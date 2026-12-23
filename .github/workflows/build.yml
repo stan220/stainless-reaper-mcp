@@ -1,0 +1,164 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  # Reused by release.yml, which builds from the release tag.
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build (defaults to the triggering commit)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: stainless-reaper-mcp-windows-x86_64
+            binary_name: stainless-reaper-mcp.exe
+            raw_asset: stainless-reaper-mcp-windows-x86_64.exe
+            archive: stainless-reaper-mcp-windows-x86_64.zip
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: stainless-reaper-mcp-linux-x86_64
+            binary_name: stainless-reaper-mcp
+            raw_asset: stainless-reaper-mcp-linux-x86_64
+            archive: stainless-reaper-mcp-linux-x86_64.tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: stainless-reaper-mcp-macos-aarch64
+            binary_name: stainless-reaper-mcp
+            raw_asset: stainless-reaper-mcp-macos-aarch64
+            archive: stainless-reaper-mcp-macos-aarch64.tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            artifact: stainless-reaper-mcp-macos-x86_64
+            binary_name: stainless-reaper-mcp
+            raw_asset: stainless-reaper-mcp-macos-x86_64
+            archive: stainless-reaper-mcp-macos-x86_64.tar.gz
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package binary with Lua/EEL2 bridges
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage/bridge out
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" "stage/${{ matrix.binary_name }}"
+          cp bridge/stainless_reaper_mcp_bridge.lua bridge/stainless_reaper_mcp_bridge.eel stage/bridge/
+          cp README.md LICENSE THIRD_PARTY_LICENSES.md stage/
+
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            7z a -tzip "${{ matrix.archive }}" ./stage/*
+          else
+            tar -czf "${{ matrix.archive }}" -C stage .
+          fi
+          cp "stage/${{ matrix.binary_name }}" "out/${{ matrix.raw_asset }}"
+          cp "${{ matrix.archive }}" out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: out/
+          if-no-files-found: error
+
+  test:
+    name: Unit tests (Linux)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-ubuntu-latest
+
+      - name: Run tests
+        run: cargo test --locked
+
+  dev-release:
+    name: Update dev pre-release
+    needs: [build, test]
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: dev-release
+      cancel-in-progress: true
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: stainless-reaper-mcp-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create SHA256 checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+
+      # Rolling dev pre-release tagged with the -dev version from Cargo.toml
+      # (e.g. v0.2.0-dev) and replaced on every push to the default branch.
+      - name: Recreate dev pre-release with fresh binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          case "$version" in
+            *-dev) ;;
+            *) echo "error: version '$version' in Cargo.toml is not a -dev version" >&2; exit 1 ;;
+          esac
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' \
+            | { grep -e '-dev$' || true; } \
+            | while read -r stale; do
+                gh release delete "$stale" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+              done
+          gh release create "v$version" --repo "$GITHUB_REPOSITORY" \
+            --title "Stainless REAPER MCP $version" \
+            --notes "Automatic dev build from \`$GITHUB_SHA\`." \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            dist/*

@@ -1,5 +1,7 @@
 # Stainless REAPER MCP
 
+[![Build](https://github.com/stan220/stainless-reaper-mcp/actions/workflows/build.yml/badge.svg)](https://github.com/stan220/stainless-reaper-mcp/actions/workflows/build.yml)
+
 **Built for AI assistants and coding agents:** **Claude Code**, **ChatGPT** (Codex / MCP-enabled clients), **Kimi**, Cursor, and other clients supporting the **Model Context Protocol (MCP)**.
 
 **Recommended REAPER version:** **REAPER 7.86+** (developed and verified on REAPER 7.86). It also works on earlier REAPER versions — most tools run fine, while individual tools or API catalog methods that call newer ReaScript APIs (for example `GetTakeMarkerInfo`/`SetTakeMarkerInfo`, added in 7.86) simply fail or are unavailable there. On versions older than 7.86 use the **Lua adapter** (`STAINLESS_REAPER_MCP_BRIDGE_ADAPTER=lua`), because the full native EEL2 bridge compiles the 555-method catalog statically and requires 7.86+.
@@ -68,6 +70,21 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 Release binary: `target/release/stainless-reaper-mcp` (Windows: `target\release\stainless-reaper-mcp.exe`).
+
+## CI builds and releases (GitHub Actions)
+
+Two workflows under `.github/workflows/`:
+
+- **`build.yml` (Build)** — runs on pushes to `main`/`master`, pull requests and manually (`workflow_dispatch`), and is reusable (`workflow_call`).
+  - Runs unit/integration tests (`cargo test --locked`) on Linux.
+  - Builds release binaries for **Windows x86_64** (`.exe` + `.zip`), **Linux x86_64** (Ubuntu 22.04 baseline, `.tar.gz`), **macOS Apple Silicon** (`aarch64`, `.tar.gz`) and **macOS Intel** (`x86_64`, `.tar.gz`). Every archive bundles the server binary together with `bridge/stainless_reaper_mcp_bridge.lua`, `bridge/stainless_reaper_mcp_bridge.eel`, README and licenses.
+  - On every push to the default branch, updates a **rolling dev pre-release** tagged with the `-dev` version from `Cargo.toml` (currently `v0.2.0-dev`) and attaches `SHA256SUMS.txt`. Stale `-dev` pre-releases are cleaned up.
+- **`release.yml` (Release)** — manual release, no tag pushes needed from your machine:
+  1. Open **GitHub → Actions → Release → Run workflow** and enter a version like `0.2.0`.
+  2. `prepare` validates `X.Y.Z`, bumps `Cargo.toml`/`Cargo.lock` via `scripts/set-version.sh`, creates commit `Release 0.2.0` and tag `v0.2.0`, then commits the next dev version (`0.2.1-dev`) and pushes branch and tag in one push.
+  3. `build` reuses `build.yml` against the tag; `publish` creates a permanent **latest** GitHub Release with `--generate-notes` release notes, all platform archives and `SHA256SUMS.txt`.
+
+Releases use only the built-in `GITHUB_TOKEN` (`contents: write` is scoped per job); no extra secrets are required.
 
 ## REAPER bridge setup
 

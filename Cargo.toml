@@ -1,10 +1,11 @@
 [package]
 name = "stainless-reaper-mcp"
-version = "0.1.0"
+version = "0.2.0-dev"
 edition = "2024"
 rust-version = "1.88"
-description = "Stainless REAPER MCP: one Rust MCP server and one Lua bridge for REAPER"
+description = "Stainless REAPER MCP: Rust MCP server with native Lua and EEL2 ReaScript bridges for REAPER"
 license = "MIT"
+repository = "https://github.com/stan220/stainless-reaper-mcp"
 
 [dependencies]
 anyhow = "1"
