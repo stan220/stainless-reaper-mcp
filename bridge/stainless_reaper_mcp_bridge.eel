@@ -1,0 +1,1225 @@
+// Stainless REAPER MCP native EEL2 adapter bridge (protocol v4).
+// Default execution adapter for native EEL2 commands; remaining commands are
+// routed by the Rust server to the Lua adapter (stainless_reaper_mcp_bridge.lua).
+// Pure EEL2 ReaScript: no Python, no network listeners, no external libraries.
+
+// Numeric base addresses for local memory arrays (words).
+G_NOD = 1000;    // 8 words per node, up to 12000 nodes
+G_STN = 200000;  // container stack node indices
+G_STS = 202000;  // container stack states
+G_STK = 204000;  // container stack pending key string pointers
+g_out_fp = 0;
+g_root_node = 0;
+g_depth = 0;
+g_parse_err = 0;
+g_pos = 0;
+g_raw_len = 0;
+g_node_count = 0;
+g_str_slot = 1;
+
+// ---------------------------------------------------------------------------
+// Basic file and string helpers
+// ---------------------------------------------------------------------------
+
+function read_text_to_slot(path dest_slot)
+local(fp c n)
+(
+  n = 0;
+  strcpy(dest_slot, "");
+  fp = fopen(path, "rb");
+  fp != 0 ? (
+    while (n < 65000 && (c = fgetc(fp)) >= 0) (
+      str_setchar(dest_slot, n, c, 'cu');
+      n += 1;
+    );
+    fclose(fp);
+  );
+  fp == 0 ? ( n = -1; );
+  n;
+);
+
+function parse_int_simple(s)
+local(i n c sign val)
+(
+  i = 0;
+  n = strlen(s);
+  sign = 1;
+  val = 0;
+  (i < n && str_getchar(s, i, 'cu') == 45) ? ( sign = -1; i = 1; );
+  while (i < n) (
+    c = str_getchar(s, i, 'cu');
+    (c >= 48 && c <= 57) ? ( val = val * 10 + (c - 48); i += 1; ) : ( i = n + 1; );
+  );
+  val * sign;
+);
+
+function contains_substr(hay, needle)
+local(i, j, ok_c, hn, nn, found_c)
+(
+  hn = strlen(hay);
+  nn = strlen(needle);
+  found_c = 0;
+  i = 0;
+  (nn > 0 && nn <= hn) ? (
+    while (i <= hn - nn && found_c == 0) (
+      ok_c = 1;
+      j = 0;
+      while (j < nn && ok_c == 1) (
+        str_getchar(hay, i + j, 'cu') == str_getchar(needle, j, 'cu') ? ( j += 1; ) : ( ok_c = 0; );
+      );
+      ok_c == 1 ? ( found_c = 1; ) : ( i += 1; );
+    );
+  );
+  found_c;
+);
+
+// ---------------------------------------------------------------------------
+// Non-recursive JSON parser (strings in slots 1..900)
+// ---------------------------------------------------------------------------
+
+function skip_ws()
+local(ws_done, c_ws)
+(
+  ws_done = 0;
+  while (g_pos < g_raw_len && ws_done == 0) (
+    c_ws = str_getchar(1501, g_pos, 'cu');
+    (c_ws == 32 || c_ws == 9 || c_ws == 10 || c_ws == 13) ? ( g_pos += 1; ) : ( ws_done = 1; );
+  );
+);
+
+function node_alloc()
+local(idx k)
+(
+  g_node_count += 1;
+  idx = g_node_count;
+  idx <= 12000 ? (
+    k = 0;
+    while (k < 8) ( G_NOD[idx * 8 + k] = 0; k += 1; );
+  ) : ( idx = 0; g_parse_err = 1; );
+  idx;
+);
+
+function node_type(n) ( G_NOD[n * 8 + 0] );
+function node_num(n) ( G_NOD[n * 8 + 1] );
+function node_str(n) ( G_NOD[n * 8 + 2] );
+function node_key(n) ( G_NOD[n * 8 + 3] );
+function node_child(n) ( G_NOD[n * 8 + 4] );
+function node_next(n) ( G_NOD[n * 8 + 5] );
+
+function node_append_child(parent child)
+local(last)
+(
+  last = G_NOD[parent * 8 + 6];
+  child != 0 ? (
+    G_NOD[child * 8 + 5] = 0;
+    last != 0 ? (
+      G_NOD[last * 8 + 5] = child;
+      G_NOD[parent * 8 + 6] = child;
+    ) : (
+      G_NOD[parent * 8 + 4] = child;
+      G_NOD[parent * 8 + 6] = child;
+    );
+  );
+);
+
+function hex_val(c)
+(
+  c >= 48 && c <= 57 ? ( c - 48 )
+  : c >= 65 && c <= 70 ? ( c - 55 )
+  : c >= 97 && c <= 122 ? ( (c >= 97 && c <= 102) ? (c - 87) : -1 )
+  : -1;
+);
+
+function parse_string_token()
+local(slot out_pos closed err c esc h1 h2 h3 h4 cp b1 b2 b3)
+(
+  slot = 0;
+  closed = 0;
+  err = 0;
+  out_pos = 0;
+  str_getchar(1501, g_pos, 'cu') == 34 ? (
+    slot = g_str_slot;
+    g_str_slot += 1;
+    slot > 900 ? ( err = 1; ) : (
+      g_pos += 1;
+      strcpy(slot, "");
+      while (closed == 0 && err == 0) (
+        g_pos < g_raw_len ? (
+          c = str_getchar(1501, g_pos, 'cu');
+          c == 34 ? (
+            closed = 1;
+            g_pos += 1;
+          ) : (
+            c == 92 ? (
+              g_pos += 1;
+              g_pos < g_raw_len ? (
+                esc = str_getchar(1501, g_pos, 'cu');
+                g_pos += 1;
+                esc == 34 ? ( str_setchar(slot, out_pos, 34, 'cu'); out_pos += 1; )
+                : esc == 92 ? ( str_setchar(slot, out_pos, 92, 'cu'); out_pos += 1; )
+                : esc == 47 ? ( str_setchar(slot, out_pos, 47, 'cu'); out_pos += 1; )
+                : esc == 98 ? ( str_setchar(slot, out_pos, 8, 'cu'); out_pos += 1; )
+                : esc == 102 ? ( str_setchar(slot, out_pos, 12, 'cu'); out_pos += 1; )
+                : esc == 110 ? ( str_setchar(slot, out_pos, 10, 'cu'); out_pos += 1; )
+                : esc == 114 ? ( str_setchar(slot, out_pos, 13, 'cu'); out_pos += 1; )
+                : esc == 116 ? ( str_setchar(slot, out_pos, 9, 'cu'); out_pos += 1; )
+                : esc == 117 ? (
+                  h1 = hex_val(str_getchar(1501, g_pos, 'cu'));
+                  h2 = hex_val(str_getchar(1501, g_pos + 1, 'cu'));
+                  h3 = hex_val(str_getchar(1501, g_pos + 2, 'cu'));
+                  h4 = hex_val(str_getchar(1501, g_pos + 3, 'cu'));
+                  g_pos += 4;
+                  (h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0 || g_pos > g_raw_len) ? ( err = 1; ) : (
+                    cp = ((h1 * 16 + h2) * 16 + h3) * 16 + h4;
+                    cp < 128 ? (
+                      str_setchar(slot, out_pos, cp, 'cu'); out_pos += 1;
+                    ) : cp < 2048 ? (
+                      b1 = 192 + floor(cp / 64);
+                      b2 = 128 + (cp % 64);
+                      str_setchar(slot, out_pos, b1, 'cu'); out_pos += 1;
+                      str_setchar(slot, out_pos, b2, 'cu'); out_pos += 1;
+                    ) : (
+                      b1 = 224 + floor(cp / 4096);
+                      b2 = 128 + (floor(cp / 64) % 64);
+                      b3 = 128 + (cp % 64);
+                      str_setchar(slot, out_pos, b1, 'cu'); out_pos += 1;
+                      str_setchar(slot, out_pos, b2, 'cu'); out_pos += 1;
+                      str_setchar(slot, out_pos, b3, 'cu'); out_pos += 1;
+                    );
+                  );
+                ) : ( err = 1; )
+              ) : ( err = 1; );
+            ) : (
+              c >= 32 ? (
+                str_setchar(slot, out_pos, c, 'cu');
+                out_pos += 1;
+                g_pos += 1;
+              ) : ( err = 1; );
+            );
+          );
+        ) : ( err = 1; );
+      );
+    );
+  ) : ( err = 1; );
+  err ? ( 0 ) : ( slot );
+);
+
+function is_num_char(c)
+(
+  (c >= 48 && c <= 57) || c == 46 || c == 43 || c == 45 || c == 101 || c == 69 ? ( 1 ) : ( 0 );
+);
+
+function parse_number_node()
+local(nidx start_p end_p ip sgn mant_v frac_v dv nd ex_v ex_s err val_v)
+(
+  nidx = 0;
+  start_p = g_pos;
+  end_p = g_pos;
+  while (end_p < g_raw_len && is_num_char(str_getchar(1501, end_p, 'cu')) == 1) ( end_p += 1; );
+  ip = start_p;
+  sgn = 1;
+  err = 0;
+  (ip < end_p && str_getchar(1501, ip, 'cu') == 45) ? ( sgn = -1; ip += 1; ) : ( ip = ip; );
+  mant_v = 0;
+  frac_v = 0;
+  dv = 1;
+  nd = 0;
+  while (ip < end_p && str_getchar(1501, ip, 'cu') >= 48 && str_getchar(1501, ip, 'cu') <= 57) (
+    mant_v = mant_v * 10 + (str_getchar(1501, ip, 'cu') - 48);
+    nd = 1;
+    ip += 1;
+  );
+  (ip < end_p && str_getchar(1501, ip, 'cu') == 46) ? (
+    ip += 1;
+    ndf = 0;
+    while (ip < end_p && str_getchar(1501, ip, 'cu') >= 48 && str_getchar(1501, ip, 'cu') <= 57) (
+      dv *= 10;
+      frac_v += (str_getchar(1501, ip, 'cu') - 48) / dv;
+      ndf = 1;
+      ip += 1;
+    );
+    ndf == 0 ? ( err = 1; );
+  );
+  ex_v = 0;
+  ex_s = 1;
+  (ip < end_p && (str_getchar(1501, ip, 'cu') == 101 || str_getchar(1501, ip, 'cu') == 69)) ? (
+    ip += 1;
+    (ip < end_p && str_getchar(1501, ip, 'cu') == 45) ? ( ex_s = -1; ip += 1; )
+    : ( (ip < end_p && str_getchar(1501, ip, 'cu') == 43) ? ( ip += 1; ) : ( ip = ip; ) );
+    nexp = 0;
+    while (ip < end_p && str_getchar(1501, ip, 'cu') >= 48 && str_getchar(1501, ip, 'cu') <= 57) (
+      ex_v = ex_v * 10 + (str_getchar(1501, ip, 'cu') - 48);
+      nexp = 1;
+      ip += 1;
+    );
+    nexp == 0 ? ( err = 1; );
+  );
+  (ip != end_p || nd != 1 || err != 0 || end_p == start_p) ? (
+    g_parse_err = 1;
+  ) : (
+    val_v = (mant_v + frac_v) * pow(10, ex_v * ex_s) * sgn;
+    nidx = node_alloc();
+    nidx != 0 ? (
+      G_NOD[nidx * 8 + 0] = 4;
+      G_NOD[nidx * 8 + 1] = val_v;
+      g_pos = end_p;
+    );
+  );
+  nidx;
+);
+
+function parse_literal_node()
+local(nidx lit_type lit_len)
+(
+  nidx = 0;
+  lit_type = 0;
+  lit_len = 0;
+  strcpy_substr(1502, 1501, g_pos, 5);
+  strncmp_dummy = 0;
+  lit_c = str_getchar(1501, g_pos, 'cu');
+  lit_c == 116 ? (
+    strcpy_substr(1502, 1501, g_pos, 4);
+    strcmp(1502, "true") == 0 ? ( lit_type = 3; lit_len = 4; );
+  ) : lit_c == 102 ? (
+    strcmp(1502, "false") == 0 ? ( lit_type = 2; lit_len = 5; );
+  ) : lit_c == 110 ? (
+    strcpy_substr(1502, 1501, g_pos, 4);
+    strcmp(1502, "null") == 0 ? ( lit_type = 1; lit_len = 4; );
+  ) : ( lit_type = 0; );
+  lit_type != 0 ? (
+    nidx = node_alloc();
+    nidx != 0 ? (
+      G_NOD[nidx * 8 + 0] = lit_type;
+      G_NOD[nidx * 8 + 1] = (lit_type == 3 ? 1 : 0);
+      g_pos += lit_len;
+    );
+  ) : ( g_parse_err = 1; );
+  nidx;
+);
+
+function parse_scalar_node()
+local(s nidx)
+(
+  nidx = 0;
+  sc = str_getchar(1501, g_pos, 'cu');
+  sc == 34 ? (
+    s = parse_string_token();
+    s != 0 ? (
+      nidx = node_alloc();
+      nidx != 0 ? (
+        G_NOD[nidx * 8 + 0] = 5;
+        G_NOD[nidx * 8 + 2] = s;
+      );
+    ) : ( g_parse_err = 1; );
+  ) : (
+    (sc == 45 || (sc >= 48 && sc <= 57)) ? ( nidx = parse_number_node(); ) : ( nidx = parse_literal_node(); );
+  );
+  nidx;
+);
+
+function stack_push(nidx st)
+(
+  g_depth += 1;
+  g_depth <= 800 ? (
+    G_STN[g_depth] = nidx;
+    G_STS[g_depth] = st;
+    G_STK[g_depth] = 0;
+  ) : ( g_parse_err = 1; );
+);
+
+function attach_value(nidx key_str)
+local(p is_obj)
+(
+  p = G_STN[g_depth];
+  is_obj = (node_type(p) == 7);
+  is_obj ? ( G_NOD[nidx * 8 + 3] = key_str; );
+  node_append_child(p, nidx);
+  is_obj ? ( G_STS[g_depth] = 14; ) : ( G_STS[g_depth] = 22; );
+);
+
+function parse_json_root()
+local(done_cond steps c top_st ks cn sn p is_obj)
+(
+  g_pos = 0;
+  g_raw_len = strlen(1501);
+  g_parse_err = 0;
+  g_node_count = 0;
+  g_str_slot = 1;
+  g_root_node = 0;
+  g_depth = 0;
+  steps = 0;
+  while (g_parse_err == 0 && steps < 2000000 && !(g_root_node != 0 && g_depth == 0)) (
+    steps += 1;
+    skip_ws();
+    g_pos >= g_raw_len ? ( g_parse_err = 1; ) : (
+      c = str_getchar(1501, g_pos, 'cu');
+      g_depth == 0 ? (
+        c == 123 ? (
+          cn = node_alloc();
+          cn != 0 ? ( G_NOD[cn * 8 + 0] = 7; g_root_node = cn; stack_push(cn, 10); g_pos += 1; );
+        ) : c == 91 ? (
+          cn = node_alloc();
+          cn != 0 ? ( G_NOD[cn * 8 + 0] = 6; g_root_node = cn; stack_push(cn, 20); g_pos += 1; );
+        ) : (
+          sn = parse_scalar_node();
+          sn != 0 ? ( g_root_node = sn; );
+        )
+      ) : (
+        top_st = G_STS[g_depth];
+        top_st == 10 || top_st == 11 ? (
+          (c == 125 && top_st == 10) ? (
+            g_depth -= 1; g_pos += 1;
+          ) : (
+            c == 34 ? (
+              ks = parse_string_token();
+              ks != 0 ? ( G_STK[g_depth] = ks; G_STS[g_depth] = 12; ) : ( g_parse_err = 1; );
+            ) : ( g_parse_err = 1; )
+          );
+        ) : top_st == 12 ? (
+          c == 58 ? ( G_STS[g_depth] = 13; g_pos += 1; ) : ( g_parse_err = 1; );
+        ) : (top_st == 13 || top_st == 20 || top_st == 21) ? (
+          (c == 123 || c == 91) ? (
+            cn = node_alloc();
+            cn != 0 ? (
+              G_NOD[cn * 8 + 0] = (c == 123 ? 7 : 6);
+              attach_value(cn, G_STK[g_depth]);
+              stack_push(cn, (c == 123 ? 10 : 20));
+              g_pos += 1;
+            );
+          ) : (
+            sn = parse_scalar_node();
+            sn != 0 ? ( attach_value(sn, G_STK[g_depth]); ) : ( g_parse_err = 1; );
+          )
+        ) : (top_st == 14 || top_st == 22) ? (
+          c == 44 ? (
+            G_STS[g_depth] = (top_st == 14 ? 11 : 21); g_pos += 1;
+          ) : (
+            ((top_st == 14 && c == 125) || (top_st == 22 && c == 93)) ? (
+              g_depth -= 1; g_pos += 1;
+            ) : ( g_parse_err = 1; )
+          );
+        ) : ( g_parse_err = 1; )
+      );
+    );
+  );
+  (g_parse_err != 0 || g_root_node == 0 || g_depth != 0) ? ( 0 ) : ( g_root_node );
+);
+
+function json_get(obj key)
+local(c found)
+(
+  found = 0;
+  obj != 0 && node_type(obj) == 7 ? (
+    c = node_child(obj);
+    while (c != 0 && found == 0) (
+      strcmp(node_key(c), key) == 0 ? ( found = c; ) : ( c = node_next(c); );
+    );
+  );
+  found;
+);
+
+// ---------------------------------------------------------------------------
+// Streaming JSON writer to file handle g_out_fp
+// ---------------------------------------------------------------------------
+
+function emit_lit(s)
+(
+  fprintf(g_out_fp, "%s", s);
+);
+
+function emit_int(v)
+(
+  fprintf(g_out_fp, "%.0f", v);
+);
+
+function emit_num(v)
+(
+  fprintf(g_out_fp, "%.15g", v);
+);
+
+function emit_bool(b)
+(
+  b != 0 ? ( emit_lit("true") ) : ( emit_lit("false") );
+);
+
+function emit_jstr(s)
+local(i n c)
+(
+  emit_lit("\"");
+  i = 0;
+  n = strlen(s);
+  while (i < n) (
+    c = str_getchar(s, i, 'cu');
+    c == 34 ? ( emit_lit("\\\"") )
+    : c == 92 ? ( emit_lit("\\\\") )
+    : c == 10 ? ( emit_lit("\\n") )
+    : c == 13 ? ( emit_lit("\\r") )
+    : c == 9 ? ( emit_lit("\\t") )
+    : c == 8 ? ( emit_lit("\\b") )
+    : c == 12 ? ( emit_lit("\\f") )
+    : ( c < 32 ? ( fprintf(g_out_fp, "%s%04x", "\\u", c) ) : ( fprintf(g_out_fp, "%c", c) ) );
+    i += 1;
+  );
+  emit_lit("\"");
+);
+
+function emit_undo_label_json()
+(
+  g_has_undo == 1 ? ( emit_jstr(#undo_lbl) ) : ( emit_lit("null") );
+);
+
+function finite_val(v) ( (v === v) ? 1 : 0 );
+function int_val(v) ( (v === v && v === floor(v)) ? 1 : 0 );
+
+function set_err(msg)
+(
+  strcpy(#err_msg, msg);
+);
+
+function set_err_code(code msg)
+(
+  strcpy(#err_code, code);
+  strcpy(#err_msg, msg);
+);
+
+function node_bool_val(n)
+(
+  n != 0 && node_type(n) == 3 ? ( 1 ) : ( 0 );
+);
+
+// ---------------------------------------------------------------------------
+// Native EEL2 handlers (10 bridge commands)
+// ---------------------------------------------------------------------------
+
+function bar_offset_eel()
+(
+  reaper_cfg_found = get_config_var_string("projmeasoffs", #cfg_s);
+  reaper_cfg_found ? ( parse_int_simple(#cfg_s) ) : ( 0 );
+);
+
+function bar_time_eel(bar_v)
+(
+  measure_v = floor(bar_v) - 1 - bar_offset_eel();
+  qn_s = 0; qn_e = 0; tn = 0; td = 0; tmp_t = 0;
+  TimeMap_GetMeasureInfo(0, measure_v, qn_s, qn_e, tn, td, tmp_t);
+);
+
+function emit_transport_data()
+local(st pos bpm bpi denom mi ok_t mt mm mb mbpm mnum mden mlin)
+(
+  st = GetPlayState();
+  (st & 1) != 0 ? ( pos = GetPlayPosition() ) : ( pos = GetCursorPosition() );
+  GetProjectTimeSignature2(0, bpm, bpi);
+  denom = 4;
+  mi = FindTempoTimeSigMarker(0, pos);
+  mi >= 0 ? (
+    ok_t = GetTempoTimeSigMarker(0, mi, mt, mm, mb, mbpm, mnum, mden, mlin);
+    ok_t ? ( bpm = mbpm; bpi = mnum; denom = mden; );
+  );
+  emit_lit("{\"play_state\":");
+  emit_int(st);
+  emit_lit(",\"playing\":");
+  emit_bool((st & 1) != 0);
+  emit_lit(",\"paused\":");
+  emit_bool((st & 2) != 0);
+  emit_lit(",\"recording\":");
+  emit_bool((st & 4) != 0);
+  emit_lit(",\"position\":");
+  emit_num(pos);
+  emit_lit(",\"cursor_position\":");
+  emit_num(GetCursorPosition());
+  emit_lit(",\"play_position\":");
+  emit_num(GetPlayPosition());
+  emit_lit(",\"bpm\":");
+  emit_num(bpm);
+  emit_lit(",\"time_sig_num\":");
+  emit_num(bpi);
+  emit_lit(",\"time_sig_den\":");
+  emit_num(denom);
+  emit_lit(",\"repeating\":");
+  emit_bool(GetSetRepeat(-1) == 1);
+  emit_lit(",\"playrate\":");
+  emit_num(Master_GetPlayRate(0));
+  emit_lit(",\"project_length\":");
+  emit_num(GetProjectLength(0));
+  emit_lit("}");
+);
+
+function emit_project_info_data()
+local(sr bpm bpi mc m_cnt r_cnt)
+(
+  GetProjectName(0, #pi_name);
+  GetProjectPath(#pi_path);
+  EnumProjects(-1, #pi_file);
+  sr = GetSetProjectInfo(0, "PROJECT_SRATE", 0, false);
+  GetProjectTimeSignature2(0, bpm, bpi);
+  mc = CountProjectMarkers(0, m_cnt, r_cnt);
+  emit_lit("{\"name\":");
+  emit_jstr(#pi_name);
+  emit_lit(",\"path\":");
+  emit_jstr(#pi_path);
+  emit_lit(",\"file_path\":");
+  emit_jstr(#pi_file);
+  emit_lit(",\"sample_rate\":");
+  emit_int(floor(sr));
+  emit_lit(",\"bpm\":");
+  emit_num(bpm);
+  emit_lit(",\"time_sig_num\":");
+  emit_num(bpi);
+  emit_lit(",\"track_count\":");
+  emit_int(CountTracks(0));
+  emit_lit(",\"item_count\":");
+  emit_int(CountMediaItems(0));
+  emit_lit(",\"marker_count\":");
+  emit_int(mc);
+  emit_lit(",\"length\":");
+  emit_num(GetProjectLength(0));
+  emit_lit("}");
+);
+
+function find_marker_idx_by_num(number_v isrgn_f)
+local(i total found ok isr ps re nm cl)
+(
+  i = 0;
+  total = CountProjectMarkers(0, mr_s, rr_s);
+  found = -1;
+  while (i < total && found < 0) (
+    ok = EnumProjectMarkers3(0, i, isr, ps, re, #mk_scan, nm, cl);
+    (ok != 0 && nm == number_v && (isrgn_f < 0 || (isr ? 1 : 0) == isrgn_f)) ? ( found = i; );
+    i += 1;
+  );
+  found;
+);
+
+function emit_marker_info_idx(idx with_total)
+local(ok isr pos rend num col)
+(
+  ok = EnumProjectMarkers3(0, idx, isr, pos, rend, #mk_name, num, col);
+  emit_lit("{\"index\":");
+  emit_int(idx);
+  emit_lit(",\"number\":");
+  emit_num(num);
+  emit_lit(",\"is_region\":");
+  emit_bool(isr);
+  emit_lit(",\"position\":");
+  emit_num(pos);
+  emit_lit(",\"region_end\":");
+  emit_num(rend);
+  emit_lit(",\"name\":");
+  emit_jstr(#mk_name);
+  emit_lit(",\"color\":");
+  emit_int(col);
+  (isr != 0) ? (
+    emit_lit(",\"start\":");
+    emit_num(pos);
+    emit_lit(",\"end\":");
+    emit_num(rend);
+  );
+  with_total != 0 ? (
+    emit_lit(",\"total_markers\":");
+    emit_int(CountProjectMarkers(0, m_c2, r_c2));
+  );
+  emit_lit("}");
+);
+
+function emit_tempo_list_data()
+local(cnt i ok_t tp mp bp bpm n d lin bar_v)
+(
+  cnt = CountTempoTimeSigMarkers(0);
+  emit_lit("{\"count\":");
+  emit_int(cnt);
+  emit_lit(",\"markers\":[");
+  i = 0;
+  while (i < cnt) (
+    i > 0 ? ( emit_lit(",") );
+    ok_t = GetTempoTimeSigMarker(0, i, tp, mp, bp, bpm, n, d, lin);
+    bar_v = floor(mp) + 1 + bar_offset_eel();
+    emit_lit("{\"index\":");
+    emit_int(i);
+    emit_lit(",\"time\":");
+    emit_num(tp);
+    emit_lit(",\"measure\":");
+    emit_num(mp);
+    emit_lit(",\"bar\":");
+    emit_int(bar_v);
+    emit_lit(",\"beat\":");
+    emit_num(bp);
+    emit_lit(",\"bpm\":");
+    emit_num(bpm);
+    emit_lit(",\"time_sig_num\":");
+    emit_num(n);
+    emit_lit(",\"time_sig_denom\":");
+    emit_num(d);
+    emit_lit(",\"linear\":");
+    emit_bool(lin != 0);
+    emit_lit("}");
+    i += 1;
+  );
+  emit_lit("],\"project_bpm\":");
+  emit_num(Master_GetTempo());
+  emit_lit("}");
+);
+
+function handler_id_for(cmd)
+(
+  cmd_id = 0;
+  strcmp(cmd, "bridge.ping") == 0 ? ( cmd_id = 1 )
+  : strcmp(cmd, "project.get_info") == 0 ? ( cmd_id = 2 )
+  : strcmp(cmd, "project.get_change_count") == 0 ? ( cmd_id = 3 )
+  : strcmp(cmd, "transport.get_state") == 0 ? ( cmd_id = 4 )
+  : strcmp(cmd, "marker.get_all") == 0 ? ( cmd_id = 5 )
+  : strcmp(cmd, "tempo.list_markers") == 0 ? ( cmd_id = 6 )
+  : strcmp(cmd, "transport.set_position") == 0 ? ( cmd_id = 7 )
+  : strcmp(cmd, "transport.set_bpm") == 0 ? ( cmd_id = 8 )
+  : strcmp(cmd, "marker.add") == 0 ? ( cmd_id = 9 )
+  : strcmp(cmd, "marker.delete") == 0 ? ( cmd_id = 10 )
+  : ( cmd_id = 0 );
+  cmd_id;
+);
+
+// Resolve a marker target into g_tgt_index / g_tgt_num / g_tgt_isreg. Returns 1 or 0.
+function resolve_marker_target(args)
+local(mi_n mn_n ir_n cnt idx tnum tisr rfn i ok isr ps re nm cl matches match_i)
+(
+  ok_ret = 0;
+  mi_n = json_get(args, "marker_index");
+  mn_n = json_get(args, "marker_number");
+  ir_n = json_get(args, "is_region");
+  has_mi = (mi_n != 0 && node_type(mi_n) != 1);
+  has_mn = (mn_n != 0 && node_type(mn_n) != 1);
+  has_ir = (ir_n != 0 && node_type(ir_n) != 1);
+  ir_f = -1;
+  err_f = 0;
+  has_ir ? (
+    (node_type(ir_n) == 3 || node_type(ir_n) == 2) ? ( ir_f = node_bool_val(ir_n) ) : ( err_f = 1; set_err("is_region must be a boolean"); );
+  );
+  (has_mi && has_mn) ? ( err_f = 1; set_err("Give marker_index or marker_number, not both"); );
+  (!has_mi && !has_mn) ? ( err_f = 1; set_err("Missing marker_index (or marker_number)"); );
+
+  cnt = CountProjectMarkers(0, m_a, r_a);
+  idx = -1;
+  tnum = -1;
+  tisr = 0;
+  err_f == 0 && has_mi ? (
+    (node_type(mi_n) == 4 && int_val(node_num(mi_n)) && node_num(mi_n) >= 0) ? (
+      idx = node_num(mi_n);
+      idx >= cnt ? ( err_f = 1; set_err("marker_index out of range"); ) : ( tnum = 0; );
+    ) : ( err_f = 1; set_err("marker_index must be an integer >= 0"); );
+  );
+
+  err_f == 0 && has_mn ? (
+    (node_type(mn_n) == 4 && int_val(node_num(mn_n)) && node_num(mn_n) >= 0) ? (
+      tnum = node_num(mn_n);
+      matches = 0;
+      match_i = -1;
+      i = 0;
+      while (i < cnt) (
+        ok = EnumProjectMarkers3(0, i, isr, ps, re, #mk_sc2, nm, cl);
+        (ok != 0 && nm == tnum && (ir_f < 0 || (isr ? 1 : 0) == ir_f)) ? (
+          matches += 1;
+          match_i = i;
+        );
+        i += 1;
+      );
+      matches == 0 ? ( err_f = 1; set_err("Marker/region number not found"); );
+      matches > 1 ? ( err_f = 1; set_err("marker_number matches both a marker and a region; pass is_region or use marker_index"); );
+      matches == 1 ? ( idx = match_i; ) : ( idx = idx; );
+    ) : ( err_f = 1; set_err("marker_number must be an integer >= 0"); );
+  );
+
+  err_f == 0 ? (
+    ok = EnumProjectMarkers3(0, idx, isr, ps, re, #mk_sc3, nm, cl);
+    ok == 0 ? ( err_f = 1; set_err("Marker could not be read"); ) : (
+      tisr = (isr ? 1 : 0);
+      tnum = nm;
+      (has_ir && ir_f != tisr) ? (
+        err_f = 1;
+        set_err("Marker type guard is_region does not match target");
+      );
+    );
+  );
+  g_tgt_index = idx;
+  g_tgt_num = tnum;
+  g_tgt_isreg = tisr;
+  err_f == 0 ? ( 1 ) : ( 0 );
+);
+
+function apply_undo_label(default_label)
+local(lbl_p)
+(
+  g_has_undo == 1 ? ( lbl_p = #undo_lbl ) : ( lbl_p = default_label );
+  Undo_OnStateChangeEx2(0, lbl_p, -1, -1);
+);
+
+function stage1(hid args)
+local(ok pos_v bar_v name_p color_v num_n before_c after_c v_node)
+(
+  ok = 0;
+  err_c = 1;
+  (node_type(args) != 7) ? (
+    set_err("args must be an object");
+  ) : (
+    err_c = 0;
+  );
+  err_c == 0 && hid == 1 ? ( ok = 1; );
+  err_c == 0 && hid == 2 ? ( ok = 1; );
+  err_c == 0 && hid == 3 ? ( ok = 1; );
+  err_c == 0 && hid == 4 ? ( ok = 1; );
+
+  // hid == 5: marker.get_all (read-only, max_results optional)
+  err_c == 0 && hid == 5 ? (
+    mr_n = json_get(args, "max_results");
+    max_r = 500;
+    (mr_n != 0 && node_type(mr_n) != 1) ? (
+      (node_type(mr_n) == 4 && int_val(node_num(mr_n)) && node_num(mr_n) >= 1 && node_num(mr_n) <= 5000) ? ( max_r = node_num(mr_n) ) : ( err_c = 1; set_err("max_results must be an integer between 1 and 5000"); );
+    );
+    g_max_results = max_r;
+    err_c == 0 ? ( ok = 1; );
+  );
+
+  // hid == 6: tempo.list_markers
+  err_c == 0 && hid == 6 ? ( ok = 1; );
+
+  // hid == 7: transport.set_position
+  err_c == 0 && hid == 7 ? (
+    v_node = json_get(args, "seconds");
+    (v_node != 0 && node_type(v_node) == 4 && finite_val(node_num(v_node)) && node_num(v_node) >= 0) ? (
+      g_s_pos = node_num(v_node);
+      ok = 1;
+    ) : ( set_err("Position must be a finite number >= 0"); );
+  );
+
+  // hid == 8: transport.set_bpm
+  err_c == 0 && hid == 8 ? (
+    v_node = json_get(args, "bpm");
+    (v_node != 0 && node_type(v_node) == 4 && finite_val(node_num(v_node)) && node_num(v_node) >= 20 && node_num(v_node) <= 999) ? (
+      g_s_bpm = node_num(v_node);
+      ok = 1;
+    ) : ( set_err("BPM must be a finite number between 20 and 999"); );
+  );
+
+  // hid == 9: marker.add
+  err_c == 0 && hid == 9 ? (
+    pos_n = json_get(args, "position");
+    bar_n = json_get(args, "bar");
+    name_n = json_get(args, "name");
+    col_n = json_get(args, "color");
+    has_p = (pos_n != 0 && node_type(pos_n) != 1);
+    has_b = (bar_n != 0 && node_type(bar_n) != 1);
+    (has_p && has_b) || (!has_p && !has_b) ? (
+      err_c = 1; set_err("Give exactly one of position or bar");
+    );
+    pos_v = 0;
+    bar_v = 0;
+    err_c == 0 && has_p ? (
+      (node_type(pos_n) == 4 && finite_val(node_num(pos_n)) && node_num(pos_n) >= 0) ? (
+        pos_v = node_num(pos_n);
+      ) : ( err_c = 1; set_err("position must be a finite number >= 0"); );
+    );
+    err_c == 0 && has_b ? (
+      first_bar = 1 + bar_offset_eel();
+      (node_type(bar_n) == 4 && int_val(node_num(bar_n)) && node_num(bar_n) >= first_bar) ? (
+        bar_v = node_num(bar_n);
+        pos_v = bar_time_eel(bar_v);
+      ) : ( err_c = 1; sprintf(#err_msg, "bar must be an integer >= %d", first_bar); );
+    );
+    name_p = "";
+    err_c == 0 && name_n != 0 && node_type(name_n) != 1 ? (
+      (node_type(name_n) == 5) ? ( name_p = node_str(name_n) ) : ( err_c = 1; set_err("name must be a string"); );
+    );
+    color_v = 0;
+    err_c == 0 && col_n != 0 && node_type(col_n) != 1 ? (
+      (node_type(col_n) == 4 && int_val(node_num(col_n)) && node_num(col_n) >= 0 && node_num(col_n) <= 33554431) ? ( color_v = node_num(col_n) ) : ( err_c = 1; set_err("color must be a non-negative native color integer"); );
+    );
+    g_s_pos = pos_v;
+    g_s_bar = bar_v;
+    strcpy(#s_name, name_p);
+    g_s_color = color_v;
+    err_c == 0 ? ( ok = 1; );
+  );
+
+  // hid == 10: marker.delete
+  err_c == 0 && hid == 10 ? (
+    ok = resolve_marker_target(args);
+    ok == 1 ? (
+      before_c = CountProjectMarkers(0, mb_c, rb_c);
+      g_del_idx = g_tgt_index;
+      g_del_num = g_tgt_num;
+      g_del_isreg = g_tgt_isreg;
+      g_del_before = before_c;
+      ok = 1;
+    );
+  );
+
+  // Execute real (non-dry-run) mutations after all validation passed.
+  ok == 1 && g_dry == 0 ? (
+    hid == 7 ? (
+      SetEditCurPos(g_s_pos, true, true);
+      ok = (abs(GetCursorPosition() - g_s_pos) < 0.0001 ? 1 : 0);
+      ok == 0 ? ( set_err("Cursor position readback mismatch"); );
+    ) : hid == 8 ? (
+      SetCurrentBPM(0, g_s_bpm, true);
+      apply_undo_label("MCP: transport_set_bpm");
+      ok = 1;
+    ) : hid == 9 ? (
+      num_n = AddProjectMarker2(0, false, g_s_pos, 0, #s_name, -1, g_s_color);
+      idx_n = find_marker_idx_by_num(num_n, 0);
+      idx_n < 0 ? (
+        ok = 0; set_err("Created marker not found in readback");
+      ) : (
+        g_new_num = num_n;
+        apply_undo_label("MCP: marker_add");
+        UpdateArrange();
+        ok = 1;
+      );
+    ) : hid == 10 ? (
+      rem_bool = DeleteProjectMarkerByIndex(0, g_del_idx);
+      after_c = CountProjectMarkers(0, ma_c, ra_c);
+      (rem_bool == 0 || after_c != g_del_before - 1) ? (
+        ok = 0; set_err("Marker deletion was not confirmed by count readback");
+      ) : (
+        g_del_remaining = after_c;
+        apply_undo_label("MCP: marker_delete");
+        ok = 1;
+      );
+    );
+  );
+
+  ok;
+);
+
+function stage2(hid args)
+local(idx)
+(
+  hid == 1 ? (
+    emit_lit("{\"pong\":true,\"source\":\"eel2\"}");
+  ) : hid == 2 ? (
+    emit_project_info_data();
+  ) : hid == 3 ? (
+    emit_lit("{\"change_count\":");
+    emit_int(GetProjectStateChangeCount(0));
+    emit_lit("}");
+  ) : hid == 4 ? (
+    emit_transport_data();
+  ) : hid == 5 ? (
+    cnt = CountProjectMarkers(0, ma_c3, ra_c3);
+    ret_n = (cnt < g_max_results ? cnt : g_max_results);
+    emit_lit("{\"count\":");
+    emit_int(cnt);
+    emit_lit(",\"returned\":");
+    emit_int(ret_n);
+    emit_lit(",\"truncated\":");
+    emit_bool(cnt > ret_n);
+    emit_lit(",\"markers\":[");
+    i_m = 0;
+    while (i_m < ret_n) (
+      i_m > 0 ? ( emit_lit(",") );
+      emit_marker_info_idx(i_m, 0);
+      i_m += 1;
+    );
+    emit_lit("]}");
+  ) : hid == 6 ? (
+    emit_tempo_list_data();
+  ) : hid == 7 ? (
+    g_dry == 1 ? (
+      emit_lit("{\"seconds\":");
+      emit_num(g_s_pos);
+      emit_lit(",\"dry_run\":true,\"command\":");
+      emit_jstr(#req_cmd);
+      emit_lit(",\"undo_label\":");
+      emit_undo_label_json();
+      emit_lit("}");
+    ) : ( emit_transport_data() );
+  ) : hid == 8 ? (
+    g_dry == 1 ? (
+      emit_lit("{\"bpm\":");
+      emit_num(g_s_bpm);
+      emit_lit(",\"dry_run\":true,\"command\":");
+      emit_jstr(#req_cmd);
+      emit_lit(",\"undo_label\":");
+      emit_undo_label_json();
+      emit_lit("}");
+    ) : ( emit_transport_data() );
+  ) : hid == 9 ? (
+    g_dry == 1 ? (
+      emit_lit("{\"is_region\":false,\"position\":");
+      emit_num(g_s_pos);
+      emit_lit(",\"name\":");
+      emit_jstr(#s_name);
+      emit_lit(",\"color\":");
+      emit_int(g_s_color);
+      emit_lit(",\"dry_run\":true,\"command\":");
+      emit_jstr(#req_cmd);
+      emit_lit(",\"undo_label\":");
+      emit_undo_label_json();
+      emit_lit(",\"total_markers\":");
+      emit_int(CountProjectMarkers(0, mc_d, rc_d));
+      emit_lit("}");
+    ) : (
+      idx = find_marker_idx_by_num(g_new_num, 0);
+      idx >= 0 ? ( emit_marker_info_idx(idx, 1) ) : ( emit_lit("null") );
+    )
+  ) : hid == 10 ? (
+    g_dry == 1 ? (
+      emit_lit("{\"deleted_index\":");
+      emit_int(g_del_idx);
+      emit_lit(",\"marker_number\":");
+      emit_int(g_del_num);
+      emit_lit(",\"is_region\":");
+      emit_bool(g_del_isreg);
+      emit_lit(",\"remaining\":");
+      emit_int(g_del_before - 1);
+      emit_lit(",\"dry_run\":true,\"command\":");
+      emit_jstr(#req_cmd);
+      emit_lit(",\"undo_label\":");
+      emit_undo_label_json();
+      emit_lit("}");
+    ) : (
+      emit_lit("{\"deleted_index\":");
+      emit_int(g_del_idx);
+      emit_lit(",\"marker_number\":");
+      emit_int(g_del_num);
+      emit_lit(",\"is_region\":");
+      emit_bool(g_del_isreg);
+      emit_lit(",\"remaining\":");
+      emit_int(g_del_remaining);
+      emit_lit("}");
+    )
+  ) : ( emit_lit("null") );
+);
+
+// ---------------------------------------------------------------------------
+// Protocol v4 file loop, lock, heartbeat, clean stop
+// ---------------------------------------------------------------------------
+
+function write_lock_eel()
+local(fp saved)
+(
+  fp = fopen(#lock_p, "wb");
+  fp != 0 ? (
+    saved = g_out_fp;
+    g_out_fp = fp;
+    emit_lit("{\"owner\":");
+    emit_jstr(#owner_s);
+    emit_lit(",\"protocol_version\":4,\"alive_at_unix_ms\":");
+    emit_num(time() * 1000);
+    emit_lit("}");
+    fclose(fp);
+    g_out_fp = saved;
+  );
+);
+
+function write_heartbeat_eel()
+local(fp saved)
+(
+  fp = fopen(#hb_p, "wb");
+  fp != 0 ? (
+    saved = g_out_fp;
+    g_out_fp = fp;
+    emit_lit("{\"adapter\":\"eel2\",\"alive_at_unix_ms\":");
+    emit_num(time() * 1000);
+    emit_lit(",\"protocol_version\":4,\"bridge_version\":\"0.1.0\",\"project_name\":");
+    GetProjectName(0, #hb_pn);
+    strlen(#hb_pn) == 0 ? ( strcpy(#hb_pn, "Untitled"); );
+    emit_jstr(#hb_pn);
+    emit_lit(",\"project_file_path\":");
+    EnumProjects(-1, #hb_pf);
+    emit_jstr(#hb_pf);
+    emit_lit(",\"project_path\":");
+    GetProjectPath(#hb_pp);
+    emit_jstr(#hb_pp);
+    emit_lit(",\"project_change_count\":");
+    emit_int(GetProjectStateChangeCount(0));
+    emit_lit(",\"track_count\":");
+    emit_int(CountTracks(0));
+    emit_lit(",\"item_count\":");
+    emit_int(CountMediaItems(0));
+    emit_lit(",\"play_state\":");
+    emit_int(GetPlayState());
+    emit_lit(",\"edit_cursor_seconds\":");
+    emit_num(GetCursorPosition());
+    emit_lit(",\"project_length_seconds\":");
+    emit_num(GetProjectLength(0));
+    emit_lit("}");
+    fclose(fp);
+    g_out_fp = saved;
+  );
+  write_lock_eel();
+);
+
+function write_done_marker_eel()
+local(fp)
+(
+  strcpy(#done_path, #inbox_p);
+  strcat(#done_path, "/");
+  strcat(#done_path, #fn_copy);
+  strcat(#done_path, ".done");
+  fp = fopen(#done_path, "wb");
+  fp != 0 ? ( fprintf(fp, "1"); fclose(fp); );
+);
+
+function process_one_file_eel(fn_ptr)
+local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node)
+(
+  strcpy(#fn_copy, fn_ptr);
+  strcpy(#in_path, #inbox_p);
+  strcat(#in_path, "/");
+  strcat(#in_path, fn_ptr);
+  n = read_text_to_slot(#in_path, 1501);
+  n >= 0 ? (
+    strcpy_substr(#req_id, #fn_copy, 0, strlen(#fn_copy) - 5);
+    run_ok = 0;
+    g_dry = 0;
+    g_has_undo = 0;
+    hid = 0;
+    args_n = 0;
+    strcpy(#err_code, "BAD_JSON");
+    strcpy(#err_msg, "Request is not a valid JSON object");
+
+    root_n = (n > 0 ? parse_json_root() : 0);
+    root_n != 0 ? (
+      v_n = json_get(root_n, "version");
+      id_n = json_get(root_n, "id");
+      cmd_n = json_get(root_n, "command");
+      args_n = json_get(root_n, "args");
+      (v_n != 0 && node_type(v_n) == 4 && node_num(v_n) == 4
+        && id_n != 0 && node_type(id_n) == 5
+        && cmd_n != 0 && node_type(cmd_n) == 5
+        && args_n != 0 && node_type(args_n) == 7) ? (
+        strcpy_substr(1505, #fn_copy, 0, strlen(#fn_copy) - 5);
+        strcmp(node_str(id_n), 1505) != 0 ? (
+          set_err_code("REQUEST_ID_MISMATCH", "request id does not match filename");
+        ) : (
+          strcpy(#req_id, node_str(id_n));
+          strcpy(#req_cmd, node_str(cmd_n));
+          dr_node = json_get(root_n, "dry_run");
+          g_dry = (dr_node != 0 && node_type(dr_node) == 3) ? 1 : 0;
+          ul_node = json_get(root_n, "undo_label");
+          g_has_undo = (ul_node != 0 && node_type(ul_node) == 5) ? 1 : 0;
+          g_has_undo == 1 ? ( strcpy(#undo_lbl, node_str(ul_node)); );
+          strcpy(#err_code, "COMMAND_FAILED");
+          strcpy(#err_msg, "Command failed");
+          hid = handler_id_for(node_str(cmd_n));
+          hid == 0 ? (
+            set_err_code("UNKNOWN_COMMAND", "Command is not implemented natively in EEL2 adapter");
+          ) : (
+            run_ok = stage1(hid, args_n);
+          );
+        );
+      ) : (
+        set_err_code("BAD_REQUEST", "Invalid protocol v4 request fields");
+      );
+    );
+
+    write_done_marker_eel();
+    write_heartbeat_eel();
+    strcpy(#out_full, #outbox_p);
+    strcat(#out_full, "/");
+    strcat(#out_full, fn_ptr);
+    out_fp = fopen(#out_full, "wb");
+    out_fp != 0 ? (
+      saved_fp = g_out_fp;
+      g_out_fp = out_fp;
+      emit_lit("{\"version\":4,\"id\":");
+      emit_jstr(#req_id);
+      run_ok == 1 ? (
+        emit_lit(",\"ok\":true,\"engine\":\"eel2\",\"data\":");
+        stage2(hid, args_n);
+        emit_lit("}");
+      ) : (
+        emit_lit(",\"ok\":false,\"engine\":\"eel2\",\"error\":{\"code\":");
+        emit_jstr(#err_code);
+        emit_lit(",\"message\":");
+        emit_jstr(#err_msg);
+        emit_lit(",\"retryable\":false}}");
+      );
+      fclose(out_fp);
+      g_out_fp = saved_fp;
+    );
+  );
+);
+
+function on_exit_cleanup_eel()
+local(fp, n_l)
+(
+  n_l = read_text_to_slot(#lock_p, 1509);
+  (n_l > 0 && contains_substr(1509, #owner_s) == 1) ? (
+    fp = fopen(#lock_p, "wb");
+    fp != 0 ? ( fprintf(fp, "%s", "{}"); fclose(fp); );
+  );
+);
+
+function eel2_main_loop()
+local(now keep_running n_lock idx n_files j t0 flen)
+(
+  now = time_precise();
+  keep_running = 1;
+  now - last_stop_t >= 0.1 ? (
+    last_stop_t = now;
+    n_lock = read_text_to_slot(#lock_p, 1508);
+    (n_lock < 0 || contains_substr(1508, "STOP") == 1 || contains_substr(1508, #owner_s) == 0) ? (
+      keep_running = 0;
+      on_exit_cleanup_eel();
+    ) : ( keep_running = 1 );
+  );
+  keep_running == 1 ? (
+    now - last_hb >= 0.4 ? (
+      write_heartbeat_eel();
+      last_hb = now;
+    );
+    n_files = 0;
+    idx = 0;
+    while (n_files < 16 && idx < 400) (
+      EnumerateFiles(#fn_enum, #inbox_p, idx) ? (
+        flen = strlen(#fn_enum);
+        flen > 5 ? (
+          strcpy_substr(1510, #fn_enum, flen - 5, 5);
+          strcmp(1510, ".json") == 0 ? (
+            strcpy(#dp_chk, #inbox_p);
+            strcat(#dp_chk, "/");
+            strcat(#dp_chk, #fn_enum);
+            strcat(#dp_chk, ".done");
+            file_exists(#dp_chk) == 0 ? (
+              n_files += 1;
+              strcpy(1000 + n_files, #fn_enum);
+            );
+          );
+        );
+        idx += 1;
+      ) : ( idx = 100000 );
+    );
+    j = 1;
+    t0 = time_precise();
+    while (j <= n_files && time_precise() - t0 < 0.008) (
+      process_one_file_eel(1000 + j);
+      j += 1;
+    );
+    defer("eel2_main_loop()");
+  );
+);
+
+// --- Startup ---
+GetResourcePath(#res_dir);
+strcpy(#main_root, #res_dir);
+strcat(#main_root, "/Scripts/reaper_unified_bridge_data");
+strcpy(#root_p, #main_root);
+strcat(#root_p, "/adapters/eel2");
+strcpy(#inbox_p, #root_p);
+strcat(#inbox_p, "/inbox");
+strcpy(#outbox_p, #root_p);
+strcat(#outbox_p, "/outbox");
+strcpy(#hb_p, #root_p);
+strcat(#hb_p, "/heartbeat.json");
+strcpy(#lock_p, #root_p);
+strcat(#lock_p, "/bridge.lock");
+
+RecursiveCreateDirectory(#root_p, 0);
+RecursiveCreateDirectory(#inbox_p, 0);
+RecursiveCreateDirectory(#outbox_p, 0);
+
+sprintf(#owner_s, "eel2_%.0f", time_precise() * 1000000);
+last_hb = 0;
+last_stop_t = 0;
+write_heartbeat_eel();
+atexit("on_exit_cleanup_eel()");
+defer("eel2_main_loop()");

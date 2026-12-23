@@ -1,0 +1,613 @@
+use directories::BaseDirs;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use thiserror::Error;
+use uuid::Uuid;
+
+use super::protocol::{BridgeRequest, BridgeResponse, PROTOCOL_VERSION};
+
+const HEARTBEAT_FILE: &str = "heartbeat.json";
+const HEARTBEAT_STALE_MS: u64 = 5_000;
+
+/// Bridge commands executed natively by bridge/stainless_reaper_mcp_bridge.eel.
+pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
+    "bridge.ping",
+    "project.get_info",
+    "project.get_change_count",
+    "transport.get_state",
+    "marker.get_all",
+    "tempo.list_markers",
+    "transport.set_position",
+    "transport.set_bpm",
+    "marker.add",
+    "marker.delete",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeAdapterMode {
+    Eel2,
+    Lua,
+}
+
+impl BridgeAdapterMode {
+    fn from_env() -> Self {
+        match std::env::var("STAINLESS_REAPER_MCP_BRIDGE_ADAPTER") {
+            Ok(value) if value.eq_ignore_ascii_case("lua") => Self::Lua,
+            _ => Self::Eel2,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Eel2 => "eel2",
+            Self::Lua => "lua",
+        }
+    }
+}
+
+fn eel2_fallback_from_env() -> bool {
+    match std::env::var("STAINLESS_REAPER_MCP_EEL2_FALLBACK") {
+        Ok(value) => !value.eq_ignore_ascii_case("false") && value != "0",
+        Err(_) => true,
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum BridgeError {
+    #[error("bridge I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid bridge response: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("bridge response ID mismatch: expected {expected}, received {received}")]
+    ResponseIdMismatch { expected: Uuid, received: Uuid },
+    #[error("unsupported bridge protocol {received}; expected {expected}")]
+    ProtocolMismatch { expected: u16, received: u16 },
+    #[error("bridge command {id} timed out; outcome unknown: {outcome_unknown}")]
+    Timeout { id: Uuid, outcome_unknown: bool },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BridgeStatus {
+    pub server: String,
+    pub server_version: String,
+    pub protocol_version: u16,
+    pub adapter: String,
+    pub bridge_root: String,
+    pub lua_bridge_root: String,
+    pub root_exists: bool,
+    pub heartbeat_present: bool,
+    pub alive: bool,
+    pub lua_adapter_alive: Option<bool>,
+    pub heartbeat_age_ms: Option<u64>,
+    pub bridge_version: Option<String>,
+    pub bridge_protocol_version: Option<u16>,
+    pub project_name: Option<String>,
+    pub project_file_path: Option<String>,
+    pub project_path: Option<String>,
+    pub project_change_count: Option<u64>,
+    pub track_count: Option<u64>,
+    pub item_count: Option<u64>,
+    pub play_state: Option<i64>,
+    pub edit_cursor_seconds: Option<f64>,
+    pub project_length_seconds: Option<f64>,
+    pub heartbeat_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Heartbeat {
+    alive_at_unix_ms: u64,
+    #[serde(default)]
+    bridge_version: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<u16>,
+    #[serde(default)]
+    project_name: Option<String>,
+    #[serde(default)]
+    project_file_path: Option<String>,
+    #[serde(default)]
+    project_path: Option<String>,
+    #[serde(default)]
+    project_change_count: Option<u64>,
+    #[serde(default)]
+    track_count: Option<u64>,
+    #[serde(default)]
+    item_count: Option<u64>,
+    #[serde(default)]
+    play_state: Option<i64>,
+    #[serde(default)]
+    edit_cursor_seconds: Option<f64>,
+    #[serde(default)]
+    project_length_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BridgeClient {
+    root: PathBuf,
+    eel2_root: PathBuf,
+    adapter: BridgeAdapterMode,
+    eel2_fallback: bool,
+    request_timeout: Duration,
+}
+
+impl Default for BridgeClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BridgeClient {
+    pub fn new() -> Self {
+        let root = default_bridge_root();
+        let eel2_root = root.join("adapters").join("eel2");
+        Self {
+            root,
+            eel2_root,
+            adapter: BridgeAdapterMode::from_env(),
+            eel2_fallback: eel2_fallback_from_env(),
+            request_timeout: Duration::from_secs(5),
+        }
+    }
+
+    pub fn with_root(root: PathBuf) -> Self {
+        let eel2_root = root.join("adapters").join("eel2");
+        Self {
+            root,
+            eel2_root,
+            adapter: BridgeAdapterMode::Lua,
+            eel2_fallback: true,
+            request_timeout: Duration::from_secs(5),
+        }
+    }
+
+    pub fn with_adapter(mut self, adapter: BridgeAdapterMode) -> Self {
+        self.adapter = adapter;
+        self
+    }
+
+    pub fn with_eel2_fallback(mut self, fallback: bool) -> Self {
+        self.eel2_fallback = fallback;
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn eel2_root(&self) -> &Path {
+        &self.eel2_root
+    }
+
+    pub fn active_root(&self) -> &Path {
+        match self.adapter {
+            BridgeAdapterMode::Eel2 => &self.eel2_root,
+            BridgeAdapterMode::Lua => &self.root,
+        }
+    }
+
+    fn route_root(&self, command: &str) -> &Path {
+        match self.adapter {
+            BridgeAdapterMode::Lua => &self.root,
+            BridgeAdapterMode::Eel2 => {
+                if EEL2_NATIVE_COMMANDS.contains(&command) || !self.eel2_fallback {
+                    &self.eel2_root
+                } else {
+                    &self.root
+                }
+            }
+        }
+    }
+
+    pub async fn status(&self) -> BridgeStatus {
+        let active_root = self.active_root().to_path_buf();
+        let heartbeat_path = active_root.join(HEARTBEAT_FILE);
+        let mut heartbeat_raw = tokio::fs::read_to_string(&heartbeat_path).await;
+        let mut parsed: Option<Heartbeat> = None;
+        let mut last_parse_error: Option<String> = None;
+        for attempt in 0..3 {
+            if let Ok(raw) = &heartbeat_raw {
+                match serde_json::from_str::<Heartbeat>(raw) {
+                    Ok(hb) => {
+                        parsed = Some(hb);
+                        break;
+                    }
+                    Err(error) => {
+                        last_parse_error = Some(error.to_string());
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            heartbeat_raw = tokio::fs::read_to_string(&heartbeat_path).await;
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        let lua_adapter_alive = if self.adapter == BridgeAdapterMode::Eel2 {
+            match tokio::fs::read_to_string(self.root.join(HEARTBEAT_FILE)).await {
+                Ok(raw) => serde_json::from_str::<Heartbeat>(&raw).ok().map(|hb| {
+                    unix_time_ms().saturating_sub(hb.alive_at_unix_ms) <= HEARTBEAT_STALE_MS
+                }),
+                Err(_) => Some(false),
+            }
+        } else {
+            None
+        };
+
+        let now_ms = unix_time_ms();
+        let mut status = BridgeStatus {
+            server: "stainless-reaper-mcp".into(),
+            server_version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: PROTOCOL_VERSION,
+            adapter: self.adapter.as_str().into(),
+            bridge_root: active_root.to_string_lossy().into_owned(),
+            lua_bridge_root: self.root.to_string_lossy().into_owned(),
+            root_exists: tokio::fs::try_exists(&active_root).await.unwrap_or(false),
+            heartbeat_present: heartbeat_raw.is_ok(),
+            alive: false,
+            lua_adapter_alive,
+            heartbeat_age_ms: None,
+            bridge_version: None,
+            bridge_protocol_version: None,
+            project_name: None,
+            project_file_path: None,
+            project_path: None,
+            project_change_count: None,
+            track_count: None,
+            item_count: None,
+            play_state: None,
+            edit_cursor_seconds: None,
+            project_length_seconds: None,
+            heartbeat_error: None,
+        };
+
+        match heartbeat_raw {
+            Ok(_) => match parsed {
+                Some(heartbeat) => {
+                    let age = now_ms.saturating_sub(heartbeat.alive_at_unix_ms);
+                    status.alive = age <= HEARTBEAT_STALE_MS;
+                    status.heartbeat_age_ms = Some(age);
+                    status.bridge_version = heartbeat.bridge_version;
+                    status.bridge_protocol_version = heartbeat.protocol_version;
+                    status.project_name = heartbeat.project_name;
+                    status.project_file_path = heartbeat.project_file_path;
+                    status.project_path = heartbeat.project_path;
+                    status.project_change_count = heartbeat.project_change_count;
+                    status.track_count = heartbeat.track_count;
+                    status.item_count = heartbeat.item_count;
+                    status.play_state = heartbeat.play_state;
+                    status.edit_cursor_seconds = heartbeat.edit_cursor_seconds;
+                    status.project_length_seconds = heartbeat.project_length_seconds;
+                }
+                None => {
+                    status.heartbeat_error =
+                        last_parse_error.or_else(|| Some("Invalid heartbeat JSON".into()));
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let script = match self.adapter {
+                    BridgeAdapterMode::Eel2 => "stainless_reaper_mcp_bridge.eel",
+                    BridgeAdapterMode::Lua => "stainless_reaper_mcp_bridge.lua",
+                };
+                status.heartbeat_error = Some(format!(
+                    "Bridge heartbeat was not found. Start REAPER and run {script}."
+                ));
+            }
+            Err(error) => status.heartbeat_error = Some(error.to_string()),
+        }
+        status
+    }
+
+    pub async fn execute(&self, request: BridgeRequest) -> Result<BridgeResponse, BridgeError> {
+        self.execute_with_timeout(request, self.request_timeout)
+            .await
+    }
+
+    pub async fn execute_with_timeout(
+        &self,
+        request: BridgeRequest,
+        request_timeout: Duration,
+    ) -> Result<BridgeResponse, BridgeError> {
+        let target_root = self.route_root(&request.command).to_path_buf();
+        let inbox = target_root.join("inbox");
+        let outbox = target_root.join("outbox");
+        tokio::fs::create_dir_all(&inbox).await?;
+        tokio::fs::create_dir_all(&outbox).await?;
+        if request.version != PROTOCOL_VERSION {
+            return Err(BridgeError::ProtocolMismatch {
+                expected: PROTOCOL_VERSION,
+                received: request.version,
+            });
+        }
+
+        let request_path = inbox.join(format!("{}.json", request.id));
+        let done_marker_path = inbox.join(format!("{}.json.done", request.id));
+        let temporary_path = inbox.join(format!(".{}.{}.tmp", request.id, std::process::id()));
+        let bytes = serde_json::to_vec(&request)?;
+        tokio::fs::write(&temporary_path, bytes).await?;
+        tokio::fs::rename(&temporary_path, &request_path).await?;
+
+        let response_path = outbox.join(format!("{}.json", request.id));
+        let deadline = tokio::time::Instant::now() + request_timeout;
+        loop {
+            match tokio::fs::read(&response_path).await {
+                Ok(bytes) => {
+                    if let Ok(response) = serde_json::from_slice::<BridgeResponse>(&bytes) {
+                        if response.id != request.id {
+                            let _ = tokio::fs::remove_file(&response_path).await;
+                            let _ = tokio::fs::remove_file(&done_marker_path).await;
+                            return Err(BridgeError::ResponseIdMismatch {
+                                expected: request.id,
+                                received: response.id,
+                            });
+                        }
+                        if response.version != PROTOCOL_VERSION {
+                            let received = response.version;
+                            let _ = tokio::fs::remove_file(&response_path).await;
+                            let _ = tokio::fs::remove_file(&done_marker_path).await;
+                            return Err(BridgeError::ProtocolMismatch {
+                                expected: PROTOCOL_VERSION,
+                                received,
+                            });
+                        }
+                        let _ = tokio::fs::remove_file(&response_path).await;
+                        let _ = tokio::fs::remove_file(&request_path).await;
+                        let _ = tokio::fs::remove_file(&done_marker_path).await;
+                        return Ok(response);
+                    }
+                    // Mid-write without rename: keep polling until the deadline.
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let done_exists = tokio::fs::try_exists(&done_marker_path)
+                    .await
+                    .unwrap_or(false);
+                if done_exists {
+                    // EEL2 writes .done before the response file: last-chance read.
+                    if let Ok(last_bytes) = tokio::fs::read(&response_path).await
+                        && let Ok(response) = serde_json::from_slice::<BridgeResponse>(&last_bytes)
+                        && response.id == request.id
+                    {
+                        let _ = tokio::fs::remove_file(&response_path).await;
+                        let _ = tokio::fs::remove_file(&request_path).await;
+                        let _ = tokio::fs::remove_file(&done_marker_path).await;
+                        return Ok(response);
+                    }
+                }
+                let outcome_unknown = if done_exists {
+                    true
+                } else {
+                    match tokio::fs::remove_file(&request_path).await {
+                        Ok(()) => false,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                let _ = tokio::fs::remove_file(&done_marker_path).await;
+                return Err(BridgeError::Timeout {
+                    id: request.id,
+                    outcome_unknown,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn new_request(&self, command: impl Into<String>, args: Value) -> BridgeRequest {
+        BridgeRequest::new(command, args)
+    }
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn default_bridge_root() -> PathBuf {
+    if let Some(path) = std::env::var_os("REAPER_UNIFIED_BRIDGE_DIR") {
+        return PathBuf::from(path);
+    }
+    reaper_resource_dir()
+        .join("Scripts")
+        .join("reaper_unified_bridge_data")
+}
+
+fn reaper_resource_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("REAPER");
+        }
+    }
+
+    let home = BaseDirs::new()
+        .map(|dirs| dirs.home_dir().to_path_buf())
+        .unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    {
+        home.join("AppData").join("Roaming").join("REAPER")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library")
+            .join("Application Support")
+            .join("REAPER")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("REAPER");
+        let legacy = home.join(".reaper");
+        if !config.exists() && legacy.exists() {
+            legacy
+        } else {
+            config
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        home.join("REAPER")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn status_reports_missing_bridge_without_panicking() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = BridgeClient::with_root(temp.path().join("missing"));
+        let status = client.status().await;
+        assert!(!status.alive);
+        assert!(!status.heartbeat_present);
+        assert!(status.heartbeat_error.is_some());
+    }
+
+    async fn spawn_one_shot_responder(
+        root: PathBuf,
+        response_engine: &'static str,
+        ok: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let inbox = root.join("inbox");
+            loop {
+                if let Ok(mut entries) = tokio::fs::read_dir(&inbox).await {
+                    while let Ok(Some(entry)) = entries.next_entry().await {
+                        let path = entry.path();
+                        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                            continue;
+                        }
+                        let Ok(raw) = tokio::fs::read_to_string(&path).await else {
+                            continue;
+                        };
+                        let Ok(request) = serde_json::from_str::<BridgeRequest>(&raw) else {
+                            continue;
+                        };
+                        let response = BridgeResponse {
+                            version: PROTOCOL_VERSION,
+                            id: request.id,
+                            ok,
+                            engine: Some(response_engine.into()),
+                            data: ok.then(|| json!({"pong": true})),
+                            error: (!ok).then(|| super::super::protocol::BridgeErrorBody {
+                                code: "UNKNOWN_COMMAND".into(),
+                                message: "not native".into(),
+                                retryable: false,
+                                details: None,
+                            }),
+                        };
+                        tokio::fs::write(
+                            root.join("inbox").join(format!("{}.json.done", request.id)),
+                            "1",
+                        )
+                        .await
+                        .unwrap();
+                        let outbox = root.join("outbox");
+                        tokio::fs::create_dir_all(&outbox).await.unwrap();
+                        tokio::fs::write(
+                            outbox.join(format!("{}.json", request.id)),
+                            serde_json::to_vec(&response).unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn execute_correlates_response_by_uuid() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = BridgeClient::with_root(temp.path().to_path_buf());
+        let root = temp.path().to_path_buf();
+        let responder = spawn_one_shot_responder(root, "lua", true).await;
+        let response = client
+            .execute(BridgeRequest::new("bridge.ping", json!({})))
+            .await
+            .unwrap();
+        assert!(response.ok);
+        assert_eq!(response.engine.as_deref(), Some("lua"));
+        assert_eq!(response.data, Some(json!({"pong": true})));
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adapter_routing_sends_eel2_native_to_eel2_and_fallback_to_lua() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let client = BridgeClient::with_root(root.clone())
+            .with_adapter(BridgeAdapterMode::Eel2)
+            .with_eel2_fallback(true);
+        assert_eq!(client.active_root(), root.join("adapters").join("eel2"));
+
+        let eel_responder =
+            spawn_one_shot_responder(root.join("adapters/eel2"), "eel2", true).await;
+        let lua_responder = spawn_one_shot_responder(root.clone(), "lua", true).await;
+
+        let r1 = client
+            .execute(BridgeRequest::new("bridge.ping", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(r1.engine.as_deref(), Some("eel2"));
+        let r2 = client
+            .execute(BridgeRequest::new("track.get_all", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(r2.engine.as_deref(), Some("lua"));
+
+        eel_responder.await.unwrap();
+        lua_responder.await.unwrap();
+        let mut eel_inbox = tokio::fs::read_dir(root.join("adapters/eel2/inbox"))
+            .await
+            .unwrap();
+        assert!(
+            eel_inbox.next_entry().await.unwrap().is_none(),
+            "EEL2 inbox not cleaned"
+        );
+        let mut lua_inbox = tokio::fs::read_dir(root.join("inbox")).await.unwrap();
+        assert!(
+            lua_inbox.next_entry().await.unwrap().is_none(),
+            "Lua inbox not cleaned"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_eel2_mode_routes_non_native_to_eel2_error_not_lua() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let client = BridgeClient::with_root(root.clone())
+            .with_adapter(BridgeAdapterMode::Eel2)
+            .with_eel2_fallback(false);
+        let strict_responder =
+            spawn_one_shot_responder(root.join("adapters/eel2"), "eel2", false).await;
+        let response = client
+            .execute(BridgeRequest::new("track.get_all", json!({})))
+            .await
+            .unwrap();
+        assert!(!response.ok);
+        assert_eq!(response.engine.as_deref(), Some("eel2"));
+        strict_responder.await.unwrap();
+    }
+
+    #[test]
+    fn adapter_mode_and_lists_are_consistent() {
+        let mode = BridgeAdapterMode::Eel2;
+        assert_eq!(mode.as_str(), "eel2");
+        assert_eq!(EEL2_NATIVE_COMMANDS.len(), 10);
+    }
+}

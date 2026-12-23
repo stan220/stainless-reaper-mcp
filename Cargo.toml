@@ -1,0 +1,27 @@
+[package]
+name = "stainless-reaper-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Stainless REAPER MCP: one Rust MCP server and one Lua bridge for REAPER"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories = "6"
+futures = "0.3.34"
+rmcp = { version = "3.16.0", features = ["server", "transport-io", "macros"] }
+rustfft = "6.4.1"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "time", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+mlua = { version = "0.11", features = ["lua54", "vendored"] }
+tempfile = "3"

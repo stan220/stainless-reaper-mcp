@@ -1,0 +1,8695 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use rmcp::{
+    ErrorData as McpError, RoleServer, ServerHandler,
+    handler::server::{tool::ToolCallContext, wrapper::Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    },
+    service::RequestContext,
+    tool, tool_router,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{bridge::BridgeClient, host, logging::OperationLogger};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackInfoParams {
+    /// Zero-based track index.
+    track_index: i64,
+}
+
+fn default_all_tracks() -> i64 {
+    -1
+}
+
+fn default_item_limit() -> i64 {
+    200
+}
+
+fn default_marker_limit() -> i64 {
+    500
+}
+
+fn default_fx_param_limit() -> i64 {
+    300
+}
+
+fn default_midi_note_limit() -> i64 {
+    500
+}
+
+fn default_envelope_point_limit() -> i64 {
+    2000
+}
+
+fn default_envelope_name() -> String {
+    "Volume".into()
+}
+
+fn default_score_tracks() -> String {
+    "all".into()
+}
+
+fn default_score_end() -> f64 {
+    -1.0
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ChopAnalysisParams {
+    /// JSON array of up to 200 non-negative global item indices.
+    item_indices: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScoreAnalysisParams {
+    /// JSON array of track indices, or "all".
+    #[serde(default = "default_score_tracks")]
+    tracks: String,
+    /// Range start in seconds.
+    #[serde(default)]
+    start_time: f64,
+    /// Range end in seconds, or -1 for the project end.
+    #[serde(default = "default_score_end")]
+    end_time: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxInventoryParams {
+    /// Optional category: eq, compressor, limiter, reverb, deesser, gate, saturator, multiband or stereo.
+    #[serde(default)]
+    category: String,
+    /// Return all installed names instead of the default 150-name cap.
+    #[serde(default)]
+    full_list: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScriptListParams {
+    /// Optional case-insensitive substring matched against relative script paths.
+    #[serde(default)]
+    filter: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiNotesParams {
+    /// Zero-based global MIDI item index.
+    item_index: i64,
+    /// Maximum notes to return, from 1 to 10000.
+    #[serde(default = "default_midi_note_limit")]
+    max_results: i64,
+    /// When true, return only notes currently selected in REAPER (covers selected-midi-notes queries).
+    #[serde(default)]
+    selected_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct EnvelopePointsParams {
+    /// Zero-based track index, or -1 for the master track.
+    track_index: i64,
+    /// Named track envelope; ignored when FX and parameter indices are nonnegative.
+    #[serde(default = "default_envelope_name")]
+    envelope_name: String,
+    /// Zero-based FX index, or -1 for a track envelope.
+    #[serde(default = "default_all_tracks")]
+    fx_index: i64,
+    /// Zero-based FX parameter index, or -1 for a track envelope.
+    #[serde(default = "default_all_tracks")]
+    param_index: i64,
+    /// Maximum automation points to return, from 1 to 20000.
+    #[serde(default = "default_envelope_point_limit")]
+    max_results: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct EnvelopeGetParams {
+    track_index: i64,
+    #[serde(default = "default_envelope_name")]
+    envelope_name: String,
+    #[serde(default = "default_all_tracks")]
+    fx_index: i64,
+    #[serde(default = "default_all_tracks")]
+    param_index: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct EnvelopePointInput {
+    time: f64,
+    value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shape: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tension: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct EnvelopeAddPointsParams {
+    track_index: i64,
+    #[serde(default = "default_envelope_name")]
+    envelope_name: String,
+    #[serde(default = "default_all_tracks")]
+    fx_index: i64,
+    #[serde(default = "default_all_tracks")]
+    param_index: i64,
+    points: Vec<EnvelopePointInput>,
+    #[serde(default = "default_true")]
+    create: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct EnvelopeDeletePointParams {
+    track_index: i64,
+    #[serde(default = "default_envelope_name")]
+    envelope_name: String,
+    #[serde(default = "default_all_tracks")]
+    fx_index: i64,
+    #[serde(default = "default_all_tracks")]
+    param_index: i64,
+    point_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct EnvelopeClearParams {
+    track_index: i64,
+    #[serde(default = "default_envelope_name")]
+    envelope_name: String,
+    #[serde(default = "default_all_tracks")]
+    fx_index: i64,
+    #[serde(default = "default_all_tracks")]
+    param_index: i64,
+    #[serde(default)]
+    start_time: Option<f64>,
+    #[serde(default)]
+    end_time: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct EnvelopeArmParams {
+    track_index: i64,
+    #[serde(default = "default_envelope_name")]
+    envelope_name: String,
+    #[serde(default = "default_all_tracks")]
+    fx_index: i64,
+    #[serde(default = "default_all_tracks")]
+    param_index: i64,
+    #[serde(default)]
+    arm: Option<bool>,
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    visible: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackAutomationModeParams {
+    /// Zero-based track index, or -1 for master.
+    track_index: i64,
+    /// Automation mode: 0=trim/read, 1=read, 2=touch, 3=write, 4=latch (up to 6).
+    mode: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct AutomationRangeInput {
+    start_time: f64,
+    end_time: f64,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct AutomationWriteSpec {
+    track_index: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    envelope_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fx_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    param_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    create: Option<bool>,
+    points: Vec<EnvelopePointInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ranges: Option<Vec<AutomationRangeInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clear_existing_in_range: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AutomationApplyParams {
+    /// Non-empty array of envelope writes applied atomically in one undo with rollback on error.
+    writes: Vec<AutomationWriteSpec>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemListParams {
+    /// Zero-based track filter, or -1 for all tracks.
+    #[serde(default = "default_all_tracks")]
+    track_index: i64,
+    /// Maximum items to return, from 1 to 2000.
+    #[serde(default = "default_item_limit")]
+    max_results: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemInfoParams {
+    /// Zero-based global item index.
+    item_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemSelectParams {
+    item_index: i64,
+    #[serde(default = "default_true")]
+    selected: bool,
+    #[serde(default)]
+    exclusive: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemSplitParams {
+    item_index: i64,
+    position: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemSplitPositionsParams {
+    item_index: i64,
+    /// JSON array of absolute project-time positions in seconds.
+    positions: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemDuplicateParams {
+    item_index: i64,
+    count: i64,
+    #[serde(default)]
+    spacing_sec: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemMoveParams {
+    item_index: i64,
+    new_position: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemLengthParams {
+    item_index: i64,
+    length: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemVolumeParams {
+    item_index: i64,
+    volume_db: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemMuteParams {
+    item_index: i64,
+    mute: bool,
+}
+
+fn default_unchanged() -> f64 {
+    -1.0
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemFadeParams {
+    item_index: i64,
+    #[serde(default = "default_unchanged")]
+    fade_in: f64,
+    #[serde(default = "default_unchanged")]
+    fade_out: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemInsertMediaParams {
+    track_index: i64,
+    /// Absolute path to an audio or MIDI file.
+    path: String,
+    #[serde(default)]
+    position: f64,
+}
+
+fn default_midi_item_length() -> f64 {
+    4.0
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemCreateMidiParams {
+    track_index: i64,
+    #[serde(default)]
+    position: f64,
+    #[serde(default = "default_midi_item_length")]
+    length: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemMoveToTrackParams {
+    item_index: i64,
+    dest_track_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemsApplyParams {
+    /// JSON array of item edits or {item_index, delete:true} entries.
+    entries: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemTakeParams {
+    item_index: i64,
+    take_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiInsertNoteParams {
+    item_index: i64,
+    channel: i64,
+    pitch: i64,
+    velocity: i64,
+    /// Note start in seconds (default time_unit) or in beats from item start when time_unit="beats".
+    start_position: f64,
+    /// Note end in seconds (default time_unit) or in beats from item start when time_unit="beats".
+    end_position: f64,
+    /// "seconds" (default) or "beats" (start_position/end_position interpreted as beats from item start, tempo-map aware).
+    #[serde(default)]
+    time_unit: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiInsertNotesBatchParams {
+    track_index: i64,
+    item_index: i64,
+    /// JSON array of {pitch, velocity, start, end, channel} note objects.
+    notes: String,
+    /// "seconds" (default) or "beats" (note start/end interpreted as beats from item start).
+    #[serde(default)]
+    time_unit: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiSetNoteParams {
+    item_index: i64,
+    note_index: i64,
+    #[serde(default = "default_unchanged_i64")]
+    pitch: i64,
+    #[serde(default = "default_unchanged_i64")]
+    velocity: i64,
+    #[serde(default = "default_unchanged")]
+    start_position: f64,
+    #[serde(default = "default_unchanged")]
+    end_position: f64,
+    #[serde(default = "default_unchanged_i64")]
+    channel: i64,
+}
+
+fn default_unchanged_i64() -> i64 {
+    -1
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiNoteIndexParams {
+    item_index: i64,
+    note_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiSelectNotesParams {
+    item_index: i64,
+    #[serde(default = "default_true")]
+    select_all: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiProgramChangeParams {
+    track_index: i64,
+    item_index: i64,
+    channel: i64,
+    program: i64,
+    position: f64,
+    #[serde(default)]
+    #[schemars(schema_with = "nullable_integer_schema")]
+    bank_msb: Option<i64>,
+    #[serde(default)]
+    #[schemars(schema_with = "nullable_integer_schema")]
+    bank_lsb: Option<i64>,
+}
+
+fn nullable_integer_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"anyOf": [{"type": "integer"}, {"type": "null"}]})
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiInsertCcParams {
+    track_index: i64,
+    item_index: i64,
+    channel: i64,
+    cc_number: i64,
+    cc_value: i64,
+    position: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiExtentsParams {
+    item_index: i64,
+    start_qn: f64,
+    end_qn: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiQuantizeParams {
+    item_index: i64,
+    grid_seconds: f64,
+    #[serde(default = "default_one")]
+    strength: f64,
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_midi_timing_ms() -> f64 {
+    15.0
+}
+
+fn default_midi_velocity_amount() -> i64 {
+    8
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiHumanizeParams {
+    item_index: i64,
+    #[serde(default = "default_midi_timing_ms")]
+    timing_ms: f64,
+    #[serde(default = "default_midi_velocity_amount")]
+    velocity_amount: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SelectionRangeParams {
+    start: f64,
+    end: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MarkerListParams {
+    /// Maximum markers and regions to return, from 1 to 5000.
+    #[serde(default = "default_marker_limit")]
+    max_results: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxTrackParams {
+    /// Zero-based track index, or -1 for the master track.
+    track_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxIndexParams {
+    /// Zero-based track index, or -1 for the master track.
+    track_index: i64,
+    /// Zero-based FX chain index.
+    fx_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxRemoveBatchParams {
+    /// JSON array with track_index and exactly one of all, fx_index or fx_indices.
+    entries: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxSetPresetParams {
+    track_index: i64,
+    fx_index: i64,
+    preset_name: String,
+    #[serde(default)]
+    include_params: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxNavigatePresetParams {
+    track_index: i64,
+    fx_index: i64,
+    /// 1 selects the next preset; -1 selects the previous preset.
+    direction: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxMoveParams {
+    track_index: i64,
+    fx_index: i64,
+    new_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxRenameParams {
+    track_index: i64,
+    fx_index: i64,
+    /// Non-empty display label, at most 1000 characters.
+    new_name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxParamsParams {
+    /// Zero-based track index, or -1 for the master track.
+    track_index: i64,
+    /// Zero-based FX chain index.
+    fx_index: i64,
+    /// Maximum post-filter parameters to return, from 1 to 2000.
+    #[serde(default = "default_fx_param_limit")]
+    max_results: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendCreateParams {
+    source_track: i64,
+    dest_track: i64,
+    #[serde(default)]
+    #[schemars(schema_with = "nullable_integer_schema")]
+    midi_source_channel: Option<i64>,
+    #[serde(default)]
+    #[schemars(schema_with = "nullable_integer_schema")]
+    midi_dest_channel: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendIndexParams {
+    track_index: i64,
+    send_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendVolumeParams {
+    track_index: i64,
+    send_index: i64,
+    volume_db: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendPanParams {
+    track_index: i64,
+    send_index: i64,
+    pan: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendMuteParams {
+    track_index: i64,
+    send_index: i64,
+    mute: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendMidiChannelParams {
+    track_index: i64,
+    send_index: i64,
+    midi_source_channel: i64,
+    midi_dest_channel: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MarkerAddParams {
+    /// Position in seconds (give position or bar).
+    #[serde(default)]
+    position: Option<f64>,
+    /// Bar number as REAPER numbers bars (alternative to position).
+    #[serde(default)]
+    bar: Option<i64>,
+    #[serde(default)]
+    name: String,
+    /// Native REAPER marker color integer (0 = default).
+    #[serde(default)]
+    color: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MarkerAddRegionParams {
+    #[serde(default)]
+    start: Option<f64>,
+    #[serde(default)]
+    end: Option<f64>,
+    /// First bar (alternative to start/end; give with end_bar).
+    #[serde(default)]
+    start_bar: Option<i64>,
+    /// Last bar, inclusive (converted to start of end_bar + 1).
+    #[serde(default)]
+    end_bar: Option<i64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    color: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MarkerTargetParams {
+    /// Zero-based enumeration index from marker_get_all (marker_index or marker_number).
+    #[serde(default)]
+    marker_index: Option<i64>,
+    /// Persistent REAPER marker/region number (alternative to marker_index).
+    #[serde(default)]
+    marker_number: Option<i64>,
+    /// Optional type guard: refuse operation if target kind does not match.
+    #[serde(default)]
+    is_region: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MarkerEditParams {
+    #[serde(default)]
+    marker_index: Option<i64>,
+    #[serde(default)]
+    marker_number: Option<i64>,
+    #[serde(default)]
+    is_region: Option<bool>,
+    #[serde(default)]
+    position: Option<f64>,
+    #[serde(default)]
+    bar: Option<i64>,
+    #[serde(default)]
+    start: Option<f64>,
+    #[serde(default)]
+    end: Option<f64>,
+    #[serde(default)]
+    start_bar: Option<i64>,
+    #[serde(default)]
+    end_bar: Option<i64>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    color: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct MarkerApplyEntry {
+    /// add (default), edit, or delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marker_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marker_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    is_region: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bar: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_bar: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_bar: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MarkersApplyParams {
+    /// Non-empty array (up to 1000) of add/edit/delete entries; validated before any write.
+    entries: Vec<MarkerApplyEntry>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TempoAddMarkerParams {
+    /// Position in seconds (give position or bar).
+    #[serde(default)]
+    position: Option<f64>,
+    #[serde(default)]
+    bar: Option<i64>,
+    /// Tempo > 0 and <= 960. Omit for a time-signature-only change.
+    #[serde(default)]
+    bpm: Option<f64>,
+    #[serde(default)]
+    time_sig_num: Option<i64>,
+    #[serde(default)]
+    time_sig_denom: Option<i64>,
+    #[serde(default)]
+    linear: bool,
+    #[serde(default)]
+    keep_audio_in_place: bool,
+    /// Optional one-step linear ramp target tempo (give with ramp_to_bar).
+    #[serde(default)]
+    ramp_to_bpm: Option<f64>,
+    #[serde(default)]
+    ramp_to_bar: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TempoEditMarkerParams {
+    #[serde(default)]
+    marker_index: i64,
+    #[serde(default)]
+    bpm: Option<f64>,
+    #[serde(default)]
+    time_sig_num: Option<i64>,
+    #[serde(default)]
+    time_sig_denom: Option<i64>,
+    #[serde(default)]
+    position: Option<f64>,
+    #[serde(default)]
+    bar: Option<i64>,
+    #[serde(default)]
+    linear: Option<bool>,
+    #[serde(default)]
+    keep_audio_in_place: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TempoDeleteMarkerParams {
+    #[serde(default)]
+    marker_index: i64,
+    #[serde(default)]
+    keep_audio_in_place: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TempoConvertPositionParams {
+    #[serde(default)]
+    seconds: Option<f64>,
+    #[serde(default)]
+    bar: Option<i64>,
+    /// Beat within bar for bar->seconds conversion (1 = downbeat).
+    #[serde(default)]
+    beat: Option<f64>,
+}
+
+fn default_undo_steps() -> i64 {
+    1
+}
+
+fn default_track_index() -> i64 {
+    -1
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct UndoParams {
+    /// Number of steps to undo or redo, from 1 to 100.
+    #[serde(default = "default_undo_steps")]
+    steps: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectNotesParams {
+    notes: String,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct ProjectMetadataParams {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    album: String,
+    #[serde(default)]
+    comment: String,
+    #[serde(default)]
+    genre: String,
+    #[serde(default)]
+    year: String,
+    #[serde(default)]
+    track_number: String,
+    #[serde(default)]
+    composer: String,
+    #[serde(default)]
+    isrc: String,
+    #[serde(default)]
+    copyright: String,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct ProjectNotesInfoParams {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    author: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GridParams {
+    grid_division: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RippleParams {
+    mode: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TransportPositionParams {
+    seconds: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TransportBpmParams {
+    bpm: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TransportSignatureParams {
+    numerator: i64,
+    denominator: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TransportRateParams {
+    rate: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackCreateParams {
+    /// Insert position, or -1 for the end.
+    #[serde(default = "default_track_index")]
+    index: i64,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackRenameParams {
+    track_index: i64,
+    name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackVolumeParams {
+    track_index: i64,
+    volume_db: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackPanParams {
+    track_index: i64,
+    pan: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackMuteParams {
+    track_index: i64,
+    mute: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackSoloParams {
+    track_index: i64,
+    solo: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackArmParams {
+    track_index: i64,
+    arm: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackColorParams {
+    track_index: i64,
+    r: i64,
+    g: i64,
+    b: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackSelectParams {
+    track_index: i64,
+    #[serde(default = "default_true")]
+    selected: bool,
+    #[serde(default)]
+    exclusive: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackInputParams {
+    track_index: i64,
+    input_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackFolderParams {
+    track_index: i64,
+    folder_depth: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectPathParams {
+    /// Absolute project or backup file path.
+    path: String,
+}
+
+fn default_wav_format() -> String {
+    "wav".into()
+}
+
+fn default_stem_pattern() -> String {
+    "$track".into()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+enum FxParamSelector {
+    Index(i64),
+    Name(String),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+enum FxParamInput {
+    Number(f64),
+    Text(String),
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxAddParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// Plugin name or partial name as REAPER resolves it (e.g. "ReaComp", "ReaEQ", "ReaLimit").
+    fx_name: String,
+    /// Insert position (0-based), or -1 to append at end.
+    #[serde(default = "default_track_index")]
+    position: i64,
+    /// Add to record-input FX chain instead of normal track FX chain.
+    #[serde(default)]
+    is_input: bool,
+    /// Open the FX window after adding.
+    #[serde(default)]
+    show: bool,
+    /// Reset newly added plugin to factory preset rather than saved default preset (default true).
+    #[serde(default = "default_true")]
+    factory_preset: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxFindParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// Plugin name or substring to find (default "ReaEQ", which uses REAPER ReaEQ lookup).
+    #[serde(default = "default_reaeq_name")]
+    fx_name: String,
+    /// Instantiate the plugin if not already present (default false).
+    #[serde(default)]
+    instantiate: bool,
+}
+
+fn default_reaeq_name() -> String {
+    "ReaEQ".into()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxSetParamParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// FX chain index (0-based).
+    fx_index: i64,
+    /// Parameter index (integer) or parameter name / substring (string).
+    param: FxParamSelector,
+    /// Parameter value: formatted number ("-16 dB" or number in display units) unless normalized/raw is true, or formatted string ("Bell", "on").
+    #[serde(default)]
+    value: Option<FxParamInput>,
+    /// Explicit normalized value 0..1 (mutually exclusive with value/formatted_value/relative).
+    #[serde(default)]
+    normalized_value: Option<f64>,
+    /// Explicit formatted value string such as "-16 dB" or "80 Hz" (mutually exclusive with value/normalized_value/relative).
+    #[serde(default)]
+    formatted_value: Option<String>,
+    /// Relative normalized delta such as 0.05 or -0.1 applied to current normalized value (clamped to 0..1).
+    #[serde(default)]
+    relative: Option<f64>,
+    /// When true, numeric `value` is treated as normalized 0..1 instead of formatted units.
+    #[serde(default)]
+    normalized: bool,
+    /// When true, numeric `value` is written via raw SetParam instead of SetParamNormalized.
+    #[serde(default)]
+    raw: bool,
+    /// Optional global item index (from item_get_all) to address a take's FX chain instead of track FX.
+    #[serde(default)]
+    item_index: Option<i64>,
+    /// Optional take index on the item (default -1 = active take) when item_index is given.
+    #[serde(default)]
+    take_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxCopyToTrackParams {
+    /// Source track index (0-based) or -1 for master.
+    src_track_index: i64,
+    /// Source FX index (0-based).
+    fx_index: i64,
+    /// Destination track index (0-based) or -1 for master.
+    dest_track_index: i64,
+    /// Destination position (0-based), or -1 to append.
+    #[serde(default = "default_track_index")]
+    position: i64,
+    /// Move instead of copy (requires different destination track).
+    #[serde(default, rename = "move")]
+    move_fx: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxOversamplingParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// FX index (0-based).
+    fx_index: i64,
+    /// Oversampling shift: 0=off, 1=~96kHz, 2=192kHz, 3=384kHz, 4=768kHz.
+    level: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxSaveChainParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// Chain name (without .RfxChain extension).
+    name: String,
+    /// Optional subset of FX indices to save (all FX when omitted).
+    #[serde(default)]
+    fx_indices: Option<Vec<i64>>,
+    /// Optional global item index to save take FX chain instead of track FX chain.
+    #[serde(default)]
+    item_index: Option<i64>,
+    /// Optional take index when item_index is given (default -1 = active take).
+    #[serde(default)]
+    take_index: Option<i64>,
+    /// Overwrite an existing chain file with the same name (default false).
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxLoadChainParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// Saved FX chain name (top-level chain in REAPER's FXChains folder).
+    name: String,
+    /// Insert position (0-based) or -1 to append.
+    #[serde(default)]
+    position: Option<i64>,
+    /// Optional global item index to load onto a take's FX chain instead.
+    #[serde(default)]
+    item_index: Option<i64>,
+    /// Optional take index when item_index is given (default -1 = active take).
+    #[serde(default)]
+    take_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxListChainsParams {
+    /// Optional case-insensitive substring filter on chain name.
+    #[serde(default)]
+    name_contains: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxProjectFileParams {
+    /// Absolute path to a saved .RPP project file.
+    rpp_path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxImportFromProjectParams {
+    /// Absolute path to a saved .RPP project file.
+    rpp_path: String,
+    /// Track index in that project (0-based, or -1 for master FX).
+    src_track_index: i64,
+    /// FX index on that source track, or -1 to import the whole chain.
+    fx_index: i64,
+    /// Destination track index in the open project (0-based, or -1 for master).
+    dest_track_index: i64,
+    /// Insert position (0-based) or -1 to append.
+    #[serde(default = "default_track_index")]
+    position: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxListPresetsParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// FX index (0-based).
+    fx_index: i64,
+    /// Enumerate preset names by stepping preset index and restoring the original preset (default true). If false, only returns count and current preset.
+    #[serde(default = "default_true")]
+    enumerate_names: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxEqBandsParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// ReaEQ FX index (0-based). Omit or pass -1 to find ReaEQ automatically.
+    #[serde(default)]
+    fx_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxEqSetBandParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// ReaEQ FX index (0-based). Omit or pass -1 to find ReaEQ automatically.
+    #[serde(default)]
+    fx_index: Option<i64>,
+    /// Band position in ReaEQ (0-based). Give either `band` or `bandtype`.
+    #[serde(default)]
+    band: Option<i64>,
+    /// ReaEQ band type for set_eq_band addressing: -1=master gain, 0=hipass, 1=loshelf, 2=band, 3=notch, 4=hishelf, 5=lopass, 6=bandpass, 7=parallel bandpass.
+    #[serde(default)]
+    bandtype: Option<i64>,
+    /// Band index within bandtype (default 0).
+    #[serde(default)]
+    bandidx: Option<i64>,
+    /// Parameter type when setting value: 0=frequency (Hz), 1=gain (dB), 2=bandwidth (octaves). Required with value.
+    #[serde(default)]
+    paramtype: Option<i64>,
+    /// Value in real units (Hz, dB, octaves) unless is_normalized=true.
+    #[serde(default)]
+    value: Option<f64>,
+    /// Write value directly as raw normalized 0..1 (default false).
+    #[serde(default)]
+    is_normalized: bool,
+    /// Enable or disable the band.
+    #[serde(default)]
+    enabled: Option<bool>,
+    /// Change band filter type: "Low Shelf", "High Shelf", "Band", "Low Pass", "High Pass", "Notch", "Band Pass", "All Pass", "Band (alt)", "Band (alt 2)", "Parallel Band Pass".
+    #[serde(default)]
+    band_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxParallelCompressionParams {
+    /// Single source track index (0-based) or -1 for master. Provide this or source_tracks.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Source track indices to feed the parallel bus. Provide this or track_index.
+    #[serde(default)]
+    source_tracks: Option<Vec<i64>>,
+    /// Bus track name (default "Parallel Comp Bus").
+    #[serde(default = "default_parallel_bus_name")]
+    bus_name: String,
+    #[serde(default)]
+    bus_position: Option<i64>,
+    /// Blend/send level from source to bus in dB (alias for send_db).
+    #[serde(default)]
+    blend_db: Option<f64>,
+    /// Send level in dB (defaults to blend_db or 0).
+    #[serde(default)]
+    send_db: Option<f64>,
+    /// Bus output return volume in dB (default -8).
+    #[serde(default)]
+    return_db: Option<f64>,
+    /// Compressor threshold in dB (default -24).
+    #[serde(default)]
+    threshold_db: Option<f64>,
+    /// Compressor ratio (default 10).
+    #[serde(default)]
+    ratio: Option<f64>,
+    /// Compressor attack in ms (default 1).
+    #[serde(default)]
+    attack_ms: Option<f64>,
+    /// Compressor release in ms (default 100).
+    #[serde(default)]
+    release_ms: Option<f64>,
+}
+
+fn default_parallel_bus_name() -> String {
+    "Parallel Comp Bus".into()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SidechainSetupParams {
+    /// full = aux send ch3/4 + pin mapping + comp tuning (default); send_only = only aux send; compress = send + ReaComp aux detector; reacomp_detector = set ReaComp detector param only.
+    #[serde(default = "default_sidechain_mode")]
+    mode: String,
+    /// Trigger/source track index (required except for reacomp_detector).
+    #[serde(default)]
+    source_track: Option<i64>,
+    /// Ducked/target track index (required except optional override for reacomp_detector).
+    #[serde(default)]
+    target_track: Option<i64>,
+    /// Target track index for mode=reacomp_detector (alternative to target_track).
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Pump amount 0..1 used to derive threshold/ratio when not explicit (default 0.7).
+    #[serde(default)]
+    amount: Option<f64>,
+    #[serde(default)]
+    attack_ms: Option<f64>,
+    #[serde(default)]
+    release_ms: Option<f64>,
+    #[serde(default)]
+    ratio: Option<f64>,
+    #[serde(default)]
+    threshold_db: Option<f64>,
+    /// Compressor plugin name when finding/adding on target (default "ReaComp").
+    #[serde(default = "default_reacomp_name")]
+    compressor_name: String,
+    /// Existing FX index on target track (omit to find-or-add by compressor_name).
+    #[serde(default)]
+    fx_index: Option<i64>,
+    /// Send level in dB (default 0).
+    #[serde(default)]
+    send_db: Option<f64>,
+    /// Alias for send_db.
+    #[serde(default)]
+    volume_db: Option<f64>,
+    /// For reacomp_detector: true = aux sidechain input, false = main input (default true).
+    #[serde(default = "default_true")]
+    use_sidechain: bool,
+}
+
+fn default_sidechain_mode() -> String {
+    "full".into()
+}
+fn default_reacomp_name() -> String {
+    "ReaComp".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct FxChainEntrySpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fx_index: Option<i64>,
+    /// "add" (default), "find_or_add" or "find_only".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    add_mode: Option<String>,
+    /// Map of parameter name/substring to numeric raw value or formatted string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    params: Option<BTreeMap<String, Value>>,
+    /// Map of parameter index (string key) to raw SetParam value or formatted string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    params_by_index: Option<BTreeMap<String, Value>>,
+    /// Named config parameters (e.g. BANDTYPE0 / BANDENABLED0 for ReaEQ).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    named_config: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renamed_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct FxChainTrackSpec {
+    track_index: i64,
+    fx_chain: Vec<FxChainEntrySpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct FxChainSendSpec {
+    source_track: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pan: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct FxSetupChainParams {
+    /// Multi-track chain specification: array of {track_index, fx_chain: [...]}.
+    #[serde(default)]
+    tracks: Option<Vec<FxChainTrackSpec>>,
+    /// Built-in recipe: "mastering", "vocal", "drum_bus" or "effect_bus". Omit for generic tracks setup.
+    #[serde(default)]
+    preset: Option<String>,
+    /// Target track index for single-track recipes ("vocal") or single-track generic setup; -1 master for "mastering" (default).
+    #[serde(default)]
+    track_index: Option<i64>,
+    #[serde(default)]
+    bus_name: Option<String>,
+    #[serde(default)]
+    bus_position: Option<i64>,
+    /// Bus RGB color as [r, g, b] integers 0..255.
+    #[serde(default)]
+    bus_color: Option<Vec<i64>>,
+    #[serde(default)]
+    bus_volume_db: Option<f64>,
+    /// FX entries for bus/master recipe or single-track setup.
+    #[serde(default)]
+    fx_chain: Option<Vec<FxChainEntrySpec>>,
+    #[serde(default)]
+    sends_from: Option<Vec<FxChainSendSpec>>,
+    #[serde(default)]
+    source_tracks: Option<Vec<i64>>,
+    #[serde(default)]
+    send_db: Option<f64>,
+    /// Remove previously [MIX]-tagged FX before applying mastering chain (default true for mastering).
+    #[serde(default = "default_true")]
+    clean: bool,
+    /// Mastering limiter ceiling in dB (default -1.0).
+    #[serde(default)]
+    true_peak_db: Option<f64>,
+    #[serde(default)]
+    hp_freq: Option<f64>,
+    #[serde(default)]
+    comp_threshold_db: Option<f64>,
+    #[serde(default)]
+    comp_ratio: Option<f64>,
+    #[serde(default)]
+    air_boost_db: Option<f64>,
+    #[serde(default)]
+    mud_cut_db: Option<f64>,
+    #[serde(default)]
+    harsh_cut_db: Option<f64>,
+    #[serde(default)]
+    plate_bus_name: Option<String>,
+    #[serde(default)]
+    plate_send_db: Option<f64>,
+    #[serde(default)]
+    glue_threshold_db: Option<f64>,
+    #[serde(default)]
+    glue_ratio: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackCreateBusParams {
+    /// Bus track name.
+    name: String,
+    /// Source track indices (non-empty array). Their master sends are disabled unless keep_direct=true.
+    source_track_indices: Vec<i64>,
+    /// Keep sources' master/parent sends enabled (for parallel buses).
+    #[serde(default)]
+    keep_direct: bool,
+    /// Optional insert position for the bus (default at end).
+    #[serde(default)]
+    bus_position: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxSetPreferencesParams {
+    /// Map of category ("eq", "compressor", "limiter", "reverb", "deesser", "gate", "saturator", "multiband", "stereo") to plugin name override. Merged with existing preferences.
+    preferences: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxGetChunkParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// FX index (0-based).
+    fx_index: i64,
+    /// Optional global item index to read take FX chunk instead.
+    #[serde(default)]
+    item_index: Option<i64>,
+    #[serde(default)]
+    take_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TakeFxTargetParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check; item must belong to this track.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Take index on the item, or -1 for active take (default -1).
+    #[serde(default = "default_take_index_minus_one")]
+    take_index: i64,
+}
+
+fn default_take_index_minus_one() -> i64 {
+    -1
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TakeFxAddParams {
+    #[serde(flatten)]
+    target: TakeFxTargetParams,
+    fx_name: String,
+    #[serde(default = "default_track_index")]
+    position: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TakeFxRemoveParams {
+    #[serde(flatten)]
+    target: TakeFxTargetParams,
+    fx_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TakeFxSetEnabledParams {
+    #[serde(flatten)]
+    target: TakeFxTargetParams,
+    fx_index: i64,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TakeFxGetParamsParams {
+    #[serde(flatten)]
+    target: TakeFxTargetParams,
+    fx_index: i64,
+    /// Optional single parameter index; omit to list all parameters.
+    #[serde(default)]
+    param_index: Option<i64>,
+    #[serde(default)]
+    max_results: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TakeFxSetParamParams {
+    #[serde(flatten)]
+    target: TakeFxTargetParams,
+    fx_index: i64,
+    param_index: i64,
+    /// Raw TakeFX_SetParam value (in parameter range).
+    value: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemTakeDeleteParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Zero-based take index to delete; omit or -1 to delete the active take.
+    #[serde(default)]
+    take_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemTakeRenameParams {
+    item_index: i64,
+    name: String,
+    #[serde(default)]
+    take_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackCompLaneParams {
+    /// Zero-based track index.
+    track_index: i64,
+    /// Zero-based fixed lane index to make play exclusively (track must be in fixed-lane mode).
+    lane_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemTakePitchParams {
+    item_index: i64,
+    /// Pitch shift in semitones (-60..60).
+    semitones: f64,
+    #[serde(default)]
+    take_index: Option<i64>,
+    #[serde(default)]
+    track_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemTakePlayrateParams {
+    item_index: i64,
+    /// Playrate / time-stretch factor (0.01..100). Give at least one of rate, pitch_semitones or preserve_pitch.
+    #[serde(default)]
+    rate: Option<f64>,
+    #[serde(default)]
+    pitch_semitones: Option<f64>,
+    #[serde(default)]
+    preserve_pitch: Option<bool>,
+    /// Keep item D_LENGTH unchanged when rate changes (default false scales length by old_rate/new_rate like set_item_rate).
+    #[serde(default)]
+    keep_length: bool,
+    #[serde(default)]
+    take_index: Option<i64>,
+    #[serde(default)]
+    track_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemReverseParams {
+    #[serde(default)]
+    item_index: Option<i64>,
+    #[serde(default)]
+    item_indices: Option<Vec<i64>>,
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Desired reversed state when not toggling (default true).
+    #[serde(default)]
+    reversed: Option<bool>,
+    /// Flip each item's current reverse state instead of setting a fixed state.
+    #[serde(default)]
+    toggle: bool,
+    /// Use action 40270 to create a reversed copy as a new take preserving the original take.
+    #[serde(default)]
+    as_new_take: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemNormalizeParams {
+    #[serde(default)]
+    item_index: Option<i64>,
+    #[serde(default)]
+    item_indices: Option<Vec<i64>>,
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Target measurement: peak, true_peak, rms, lufs_i, lufs_m_max, lufs_s_max (default peak).
+    #[serde(default = "default_norm_target")]
+    target: String,
+    /// Target level in dB (dBFS for peak/rms/true_peak, LUFS for loudness targets; default -1.0).
+    #[serde(default)]
+    level_db: Option<f64>,
+    /// Apply a single shared minimum gain across all items (default false).
+    #[serde(default)]
+    together: bool,
+}
+
+fn default_norm_target() -> String {
+    "peak".into()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemGlueParams {
+    #[serde(default)]
+    item_index: Option<i64>,
+    /// Global item indices to glue (at least 2 items).
+    #[serde(default)]
+    item_indices: Option<Vec<i64>>,
+    /// Track whose items to glue.
+    #[serde(default)]
+    track_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemClipboardParams {
+    /// One of copy, cut, paste.
+    action: String,
+    /// Optional edit cursor position in seconds for paste (cursor restored afterwards).
+    #[serde(default)]
+    position: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemFindSilenceParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Global item index; omit to scan all audio items on track_index.
+    #[serde(default)]
+    item_index: Option<i64>,
+    #[serde(default)]
+    threshold_db: Option<f64>,
+    #[serde(default)]
+    min_length_s: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemRemoveSilenceParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    #[serde(default)]
+    item_index: Option<i64>,
+    #[serde(default)]
+    threshold_db: Option<f64>,
+    #[serde(default)]
+    min_length_s: Option<f64>,
+    #[serde(default)]
+    padding_s: Option<f64>,
+    #[serde(default)]
+    fade_s: Option<f64>,
+    /// "none" (default), "track" or "all".
+    #[serde(default)]
+    ripple: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct ReverseReverbHandoffPoint {
+    /// Seconds relative to the word start (lead_in_s is added when placing the envelope point).
+    time_s: f64,
+    /// Level in dB at this point (omit/null for silence, mapped to 0 amplitude).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    level_db: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ItemAddReverseReverbParams {
+    /// Vocal/audio track index whose lines drive the reverse reverb swells.
+    track_index: i64,
+    /// Approximate line start times in seconds (native array). Each snaps to the nearest word start within snap_s.
+    words: Vec<f64>,
+    #[serde(default)]
+    lead_in_s: Option<f64>,
+    #[serde(default)]
+    phrase_s: Option<f64>,
+    #[serde(default)]
+    length_s: Option<f64>,
+    #[serde(default)]
+    level_db: Option<f64>,
+    #[serde(default)]
+    center_db: Option<f64>,
+    #[serde(default)]
+    room_size: Option<f64>,
+    #[serde(default)]
+    dampening: Option<f64>,
+    #[serde(default)]
+    highpass_hz: Option<f64>,
+    #[serde(default)]
+    lowpass_from_hz: Option<f64>,
+    #[serde(default)]
+    lowpass_to_hz: Option<f64>,
+    #[serde(default)]
+    lowpass_curve: Option<f64>,
+    #[serde(default)]
+    handoff: Option<Vec<ReverseReverbHandoffPoint>>,
+    #[serde(default)]
+    phrase_fade_s: Option<f64>,
+    #[serde(default)]
+    center_fall_s: Option<f64>,
+    #[serde(default)]
+    snap_s: Option<f64>,
+    #[serde(default)]
+    threshold_db: Option<f64>,
+    #[serde(default)]
+    min_silence_s: Option<f64>,
+    #[serde(default)]
+    output_folder: Option<String>,
+    #[serde(default)]
+    source_name: Option<String>,
+    #[serde(default)]
+    track_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemInsertMidiFileParams {
+    /// Destination track index (0-based).
+    track_index: i64,
+    /// Absolute path to an existing .mid file (parsed natively in Lua; never opens a MIDI import dialog).
+    midi_path: String,
+    /// Position: seconds number or object {"type":"cursor"|"time","seconds":..}|{"type":"bar","bar":..}|{"type":"time_selection"}|{"type":"marker","name":..}|{"type":"region","name":..} (default cursor).
+    #[serde(default)]
+    position: Option<Value>,
+    /// Length: seconds number or {"type":"bars","bars":n}|{"type":"seconds","seconds":..}|{"type":"as_generated"} (default computed from events).
+    #[serde(default)]
+    length: Option<Value>,
+    #[serde(default = "default_true", rename = "loop")]
+    loop_on: bool,
+    #[serde(default)]
+    replace_existing_in_range: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemDeleteInRangeParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Range object (e.g. {"type":"time_selection"} or {"type":"time","seconds":start} with end_time/length_seconds, or range with end).
+    #[serde(default)]
+    range: Option<Value>,
+    #[serde(default)]
+    position: Option<Value>,
+    #[serde(default)]
+    end_time: Option<f64>,
+    #[serde(default)]
+    length_seconds: Option<f64>,
+    #[serde(default)]
+    length_bars: Option<f64>,
+    #[serde(default)]
+    all_tracks: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackMoveParams {
+    /// Track indices in their current order to move together (native array).
+    track_indices: Vec<i64>,
+    /// Target position: move to immediately above this track index counted BEFORE the move (track_count = move to end).
+    before_index: i64,
+    #[serde(default)]
+    into_folder: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackDisplayParams {
+    /// Track indices (-1 allowed for master track visibility flags).
+    track_indices: Vec<i64>,
+    #[serde(default)]
+    show_in_arrange: Option<bool>,
+    #[serde(default)]
+    show_in_mixer: Option<bool>,
+    /// Track height override in pixels (0 returns to default).
+    #[serde(default)]
+    height: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackPhaseParams {
+    track_index: i64,
+    invert: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackWidthParams {
+    /// Track index (0-based) or -1 for master.
+    track_index: i64,
+    /// Stereo width (0=mono, 1=stereo, 2=200%; legacy clamp to 0..2).
+    width: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackChannelsParams {
+    track_index: i64,
+    /// Even channel count 2..64.
+    channels: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackMonitorParams {
+    track_index: i64,
+    /// Monitor mode 0=off, 1=normal, 2=not when playing.
+    #[serde(default)]
+    monitor: Option<i64>,
+    /// Optional MIDI input device index 0..63 to set record input (device 63 = all MIDI inputs).
+    #[serde(default)]
+    device: Option<i64>,
+    /// MIDI input channel 0..16 (default 0 = all channels).
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    arm: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackMasterSendParams {
+    track_index: i64,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackClickParams {
+    #[serde(default)]
+    start: Option<f64>,
+    /// End of click item in seconds (defaults to project length; required on empty projects).
+    #[serde(default)]
+    end: Option<f64>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendChannelsParams {
+    track_index: i64,
+    send_index: i64,
+    /// Source channels: -1=none, 0=stereo 1-2, 2=stereo 3-4, 1024+n=mono from channel n.
+    #[serde(default)]
+    src_chan: Option<i64>,
+    /// Destination channel pair start: 0=ch1/2, 2=ch3/4 (sidechain), 4=ch5/6, etc.
+    #[serde(default)]
+    dest_chan: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendEditParams {
+    track_index: i64,
+    send_index: i64,
+    #[serde(default)]
+    volume_db: Option<f64>,
+    #[serde(default)]
+    pan: Option<f64>,
+    #[serde(default)]
+    mute: Option<bool>,
+    /// "post-fader", "pre-fx", "post-fx" or "pre-receive".
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    phase_inverted: Option<bool>,
+    #[serde(default)]
+    mono: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct RoutingSendSpec {
+    pub source_track: i64,
+    pub dest_track: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pan: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    midi_source_channel: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    midi_dest_channel: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RoutingApplyParams {
+    /// Sends to create in one named undo step (native array; all entries validated before any send is created).
+    sends: Vec<RoutingSendSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct TrackConfigEntry {
+    track_index: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pan: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mute: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    solo: Option<bool>,
+    /// RGB array [r, g, b] (0..255) or "#RRGGBB" hex string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_depth: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master_send: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TracksConfigureParams {
+    /// Track property specs with full build_track_info readback.
+    tracks: Vec<TrackConfigEntry>,
+    /// Create tracks up to max track_index when missing (default false: missing tracks are rejected before any write).
+    #[serde(default)]
+    create_missing: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiInsertCcRampParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    item_index: i64,
+    cc: i64,
+    start_value: i64,
+    end_value: i64,
+    start_beat: f64,
+    end_beat: f64,
+    #[serde(default)]
+    channel: Option<i64>,
+    /// Curve shape: square, linear, slow_start_end, fast_start, fast_end, bezier (default linear for the ramp segment).
+    #[serde(default)]
+    shape: Option<String>,
+    #[serde(default)]
+    tension: Option<f64>,
+    #[serde(default)]
+    replace: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiInsertPitchBendParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    item_index: i64,
+    /// Bend amount in semitones (within bend_range).
+    semitones: f64,
+    /// Position in beats from item start.
+    beat: f64,
+    #[serde(default)]
+    bend_range: Option<f64>,
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    shape: Option<String>,
+    #[serde(default)]
+    replace: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiInsertPitchBendRampParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    item_index: i64,
+    start_semitones: f64,
+    end_semitones: f64,
+    start_beat: f64,
+    end_beat: f64,
+    #[serde(default)]
+    bend_range: Option<f64>,
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    shape: Option<String>,
+    #[serde(default)]
+    tension: Option<f64>,
+    #[serde(default)]
+    replace: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiInsertAftertouchParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    item_index: i64,
+    /// Aftertouch pressure 0..127.
+    pressure: i64,
+    beat: f64,
+    /// Optional note pitch for polyphonic aftertouch; omit for channel pressure.
+    #[serde(default)]
+    pitch: Option<i64>,
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    shape: Option<String>,
+    #[serde(default)]
+    replace: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct MidiBatchEventInput {
+    /// Event type: cc, pitch_bend, program_change, aftertouch or note.
+    #[serde(rename = "type")]
+    event_type: String,
+    /// Position in beats from item start (mutually exclusive with time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    beat: Option<f64>,
+    /// Offset in seconds from item start (or beats when time_unit="beats" and item is new).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time: Option<f64>,
+    /// Note duration (beats with beat placement, or seconds; see time_unit / duration_seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_beats: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cc: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    semitones: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bank_msb: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bank_lsb: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pressure: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pitch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    velocity: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tension: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct MidiInsertEventsBatchParams {
+    /// Global item index of an existing MIDI item to insert into. Omit to create a new MIDI item on track_index.
+    #[serde(default)]
+    item_index: Option<i64>,
+    /// Target track index (required when creating a new item; optional cross-check for existing item).
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Native array of event objects (all validated before any write).
+    events: Vec<MidiBatchEventInput>,
+    #[serde(default)]
+    bend_range: Option<f64>,
+    #[serde(default)]
+    replace: Option<bool>,
+    /// Time unit for event time/duration on a new item: "seconds" or "beats".
+    #[serde(default)]
+    time_unit: Option<String>,
+    #[serde(default)]
+    start_seconds: Option<f64>,
+    #[serde(default)]
+    start_beats: Option<f64>,
+    #[serde(default)]
+    start_bar: Option<f64>,
+    #[serde(default)]
+    length_seconds: Option<f64>,
+    #[serde(default)]
+    length_beats: Option<f64>,
+    #[serde(default)]
+    position: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiGetEventsParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    item_index: i64,
+    /// Event type filter: all (default), cc, pitch_bend, program_change or aftertouch.
+    #[serde(rename = "type", default)]
+    event_type: Option<String>,
+    #[serde(default)]
+    cc: Option<i64>,
+    /// MIDI channel -1 (all, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    #[serde(default)]
+    bend_range: Option<f64>,
+    #[serde(default)]
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiSetEventParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    item_index: i64,
+    /// Event index from midi_get_events.
+    event_index: i64,
+    #[serde(default)]
+    value: Option<f64>,
+    #[serde(default)]
+    beat: Option<f64>,
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    shape: Option<String>,
+    #[serde(default)]
+    tension: Option<f64>,
+    #[serde(default)]
+    bend_range: Option<f64>,
+    #[serde(default)]
+    replace: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiDeleteEventsParams {
+    #[serde(default)]
+    track_index: Option<i64>,
+    item_index: i64,
+    /// all (default), cc, pitch_bend, program_change or aftertouch. Notes are never deleted.
+    #[serde(rename = "type", default)]
+    event_type: Option<String>,
+    /// Specific CC number (0..127) filter.
+    #[serde(default)]
+    cc: Option<i64>,
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// Delete only a specific CC event by its current index (replaces old midi_delete_cc).
+    #[serde(default)]
+    event_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiTransposeParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Signed pitch shift in semitones (-127..127).
+    semitones: i64,
+    #[serde(default)]
+    pitch_low: Option<i64>,
+    #[serde(default)]
+    pitch_high: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// MIDI channel -1 (all channels, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    return_notes: bool,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiNudgeParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Signed beat shift (+ later, - earlier).
+    amount_beats: f64,
+    #[serde(default)]
+    pitch_low: Option<i64>,
+    #[serde(default)]
+    pitch_high: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// MIDI channel -1 (all channels, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    return_notes: bool,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiRampVelocityParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check.
+    #[serde(default)]
+    track_index: Option<i64>,
+    start_velocity: i64,
+    end_velocity: i64,
+    #[serde(default)]
+    pitch_low: Option<i64>,
+    #[serde(default)]
+    pitch_high: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// MIDI channel -1 (all channels, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    return_notes: bool,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiScaleVelocityParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// "multiply", "set" or "compress".
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    ratio: Option<f64>,
+    #[serde(default)]
+    value: Option<i64>,
+    #[serde(default)]
+    pivot: Option<i64>,
+    #[serde(default)]
+    pitch_low: Option<i64>,
+    #[serde(default)]
+    pitch_high: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// MIDI channel -1 (all channels, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    return_notes: bool,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiStrumParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Total first-to-last onset span within each chord in beats (>= 0).
+    spread_beats: f64,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    chord_window_beats: Option<f64>,
+    #[serde(default)]
+    pitch_low: Option<i64>,
+    #[serde(default)]
+    pitch_high: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// MIDI channel -1 (all channels, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    return_notes: bool,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiSnapToScaleParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Root pitch class 0..11 (0=C).
+    root: i64,
+    /// Scale name (major, minor, harmonic_minor, dorian, phrygian, lydian, mixolydian, locrian, major_pentatonic, minor_pentatonic, blues, whole_tone, chromatic) or custom interval array.
+    #[serde(default)]
+    mode: Option<Value>,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    pitch_low: Option<i64>,
+    #[serde(default)]
+    pitch_high: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// MIDI channel -1 (all channels, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    return_notes: bool,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiStretchParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Timing stretch factor (> 0, e.g. 2.0 for double length, 0.5 for half).
+    factor: f64,
+    #[serde(default)]
+    pivot_beat: Option<f64>,
+    #[serde(default)]
+    pitch_low: Option<i64>,
+    #[serde(default)]
+    pitch_high: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// MIDI channel -1 (all channels, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    return_notes: bool,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiLegatoParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// "connect" or "fixed".
+    #[serde(default)]
+    mode: Option<String>,
+    /// "chordal" or "per_pitch".
+    #[serde(default)]
+    voice: Option<String>,
+    #[serde(default)]
+    max_gap_beats: Option<f64>,
+    #[serde(default)]
+    length_beats: Option<f64>,
+    #[serde(default)]
+    pitch_low: Option<i64>,
+    #[serde(default)]
+    pitch_high: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// MIDI channel -1 (all channels, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    return_notes: bool,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiRemoveOverlapsParams {
+    /// Global item index as returned by item_get_all.
+    item_index: i64,
+    /// Optional track index cross-check.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// "trim" or "delete".
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    min_length_beats: Option<f64>,
+    #[serde(default)]
+    pitch_low: Option<i64>,
+    #[serde(default)]
+    pitch_high: Option<i64>,
+    #[serde(default)]
+    start_beat: Option<f64>,
+    #[serde(default)]
+    end_beat: Option<f64>,
+    /// MIDI channel -1 (all channels, default) or 0..15.
+    #[serde(default)]
+    channel: Option<i64>,
+    #[serde(default)]
+    return_notes: bool,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiSummarizeByBarParams {
+    /// Track index (0-based) to summarize; omit only if item_index is given.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Optional global item index to summarize a single MIDI item.
+    #[serde(default)]
+    item_index: Option<i64>,
+    #[serde(default)]
+    start_bar: Option<i64>,
+    #[serde(default)]
+    end_bar: Option<i64>,
+    /// "auto", "gm" or "none" (default auto).
+    #[serde(default)]
+    drum_names: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiRewriteCcParams {
+    /// "all" (default) or native array of {"track_index": i64, "ccs": [{"cc_number", "cc_value", "position", "channel"}]}.
+    #[serde(default)]
+    tracks: Option<Value>,
+    /// Range start in project seconds (>= 0).
+    start_time: f64,
+    /// Range end in project seconds (> start_time).
+    end_time: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MidiWipeAllParams {
+    /// Track indices to wipe MIDI items on (native array). Omit to wipe MIDI items on all tracks. Audio items untouched.
+    #[serde(default)]
+    track_indices: Option<Vec<i64>>,
+    /// Also clear all project markers/regions (legacy full-wipe behavior; default false for safety).
+    #[serde(default)]
+    clear_markers: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ActionListParams {
+    /// Search words (every word must appear in action name or _SWS/_RS id).
+    #[serde(default)]
+    query: Option<String>,
+    /// Action section: main (default), main_alt, midi_editor, midi_event_list, midi_inline, media_explorer (or numeric section id).
+    #[serde(default)]
+    section: Option<Value>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ActionRunParams {
+    /// Numeric action command ID (alternative: action_id).
+    #[serde(default)]
+    command_id: Option<i64>,
+    #[serde(default)]
+    action_id: Option<i64>,
+    /// Named command ID such as "_RS..." or "_SWS_..." (leading underscore optional).
+    #[serde(default)]
+    named_id: Option<String>,
+    /// Named command ID, numeric string, or exact action display name.
+    #[serde(default)]
+    action_name: Option<String>,
+    /// Action section (default "main").
+    #[serde(default)]
+    section: Option<Value>,
+    /// Explicitly allow actions that write files to disk (render/save/freeze/apply-FX; default false blocks them).
+    #[serde(default)]
+    allow_disk_write: bool,
+    /// Preview resolved action without running it.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ViewZoomParams {
+    /// "project" (default: zoom whole project) or "selection" (zoom to active time selection).
+    #[serde(default = "default_view_zoom_mode")]
+    mode: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn default_view_zoom_mode() -> String {
+    "project".into()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TransportToggleSettingParams {
+    /// Explicit enabled state; omit to only read current state (never blindly toggles).
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct BatchCommandSpec {
+    /// Bridge command name (e.g. "fx.set_param", "track.rename"). Alternative key: type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    cmd_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    args: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct BatchExecuteParams {
+    /// Native array of commands to run as ONE named undo block ("MCP: batch_execute"). Use command/args for a single raw command instead.
+    #[serde(default)]
+    commands: Option<Vec<BatchCommandSpec>>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Value>,
+    #[serde(default)]
+    stop_on_error: Option<bool>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScriptRunParams {
+    /// Inline Lua source code to run synchronously in one pass (mutually exclusive with path). `reaper.defer`/`atexit` are blocked inside the script to protect the bridge; `args` passed via global `args` and vararg.
+    #[serde(default)]
+    code: Option<String>,
+    /// Path to a .lua file (absolute path or relative to REAPER's Scripts folder).
+    #[serde(default)]
+    path: Option<String>,
+    /// Alias for path.
+    #[serde(default)]
+    script_path: Option<String>,
+    /// Optional JSON value passed to the script as global `args` and first argument.
+    #[serde(default)]
+    args: Option<Value>,
+    /// Execution timeout in seconds via debug hook (default 30, max 600).
+    #[serde(default)]
+    timeout_seconds: Option<f64>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ChopPipelineParams {
+    /// Global source audio item index.
+    item_index: i64,
+    /// Chop style: future_bass, chillstep, porter, trap, mura_masa, odesza.
+    style: Option<String>,
+    /// slice-preserve or melody.
+    mode: Option<String>,
+    /// Number of bars (1..32, default 4).
+    bars: Option<i64>,
+    /// Tempo BPM for grid (0 or omit = project tempo).
+    bpm: Option<f64>,
+    /// Source musical key root (e.g. "C", "Am").
+    source_key: Option<String>,
+    /// Target key root for uniform transpose.
+    target_key: Option<String>,
+    /// Chord progression string ("Am - F - C - G" or comma separated).
+    chord_progression: Option<String>,
+    /// Name of the main chop track.
+    target_track_name: Option<String>,
+    /// Mute the original source track (default true).
+    mute_original: Option<bool>,
+    /// PRNG seed for permutations.
+    seed: Option<i64>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ChopToChordTonesParams {
+    /// Global item indices of the chop items (1..200).
+    item_indices: Vec<i64>,
+    /// Target chord progression string (required, non-empty).
+    chord_progression: String,
+    /// Layout: follow, ascending, porter, root.
+    layout: Option<String>,
+    /// Beats per chord (1..16, default 4).
+    beats_per_chord: Option<f64>,
+    /// Tempo BPM for layout timing (0 or omit = project tempo).
+    bpm: Option<f64>,
+    /// Source root note name (e.g. "C").
+    source_root: Option<String>,
+    source_key: Option<String>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ChopStackParams {
+    /// Global item indices of chop items to stack layers from.
+    item_indices: Vec<i64>,
+    /// Layer pitch intervals in semitones (default [7, 12]).
+    intervals_semitones: Option<Vec<f64>>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ComposeArrangementParams {
+    /// Native array of track objects {track_index, track_name?, position?, length?, notes?, ccs?} or shorthand string "0|C4:1:100 r:1 ...|...".
+    tracks: Value,
+    /// Replace existing items on target tracks (default false; required to rewrite previously composed tracks).
+    clear_existing: Option<bool>,
+    /// Allow more than 2 tracks or 30 notes (max 64 tracks / 5000 notes).
+    allow_large: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ComposeEditSectionParams {
+    start_time: f64,
+    end_time: f64,
+    /// "all" (default) or array of {track_index, notes?, ccs?}.
+    tracks: Option<Value>,
+    /// all, ccs_only, or notes_only (default all).
+    mode: Option<String>,
+    /// Trim touched MIDI items to [start_time, end_time] (default false).
+    trim_item: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ComposeChordsParams {
+    /// Destination track index used when creating a new MIDI item.
+    track_index: i64,
+    /// Chord list string separated by commas or " - ", e.g. "Cmaj7, Fmaj7, G7, C".
+    chords: String,
+    /// Optional global item index of an existing MIDI item to write into.
+    item_index: Option<i64>,
+    start_qn: Option<f64>,
+    chord_duration_qn: Option<f64>,
+    velocity: Option<i64>,
+    channel: Option<i64>,
+    base_octave: Option<i64>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ComposeDrumPatternParams {
+    /// Destination track index used when creating a new MIDI item.
+    track_index: i64,
+    /// Drum lanes text, one lane per line using k/s/h/o/c/r/t/l/i/p/b and '.' rests.
+    pattern: String,
+    /// Optional global item index of an existing MIDI item.
+    item_index: Option<i64>,
+    steps_per_bar: Option<i64>,
+    bar_count: Option<i64>,
+    velocity: Option<i64>,
+    channel: Option<i64>,
+    start_qn: Option<f64>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ComposeResetParams {
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ComposeDemoProjectParams {
+    /// Project tempo BPM to set (20..400, default 140).
+    bpm: Option<f64>,
+    /// Delete existing MIDI items first (default true; pass false to preserve them).
+    clean_first: Option<bool>,
+    /// Delete markers when clean_first is true (default false).
+    clear_markers: Option<bool>,
+    /// Prefix for the 7 demo track names.
+    name_prefix: Option<String>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct LoopEntryInput {
+    /// Destination track name (matched case-sensitively, created if absent).
+    track_name: String,
+    /// Absolute path to the audio loop file.
+    file_path: String,
+    /// Start position in project seconds (default 0).
+    position_sec: Option<f64>,
+    /// Override loop source BPM (40..300) when filename has none or wrong BPM.
+    source_bpm: Option<f64>,
+    /// Per-entry tempo-match override.
+    match_tempo: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct LoopLoadParams {
+    /// Native array of up to 100 loop entries.
+    loops: Vec<LoopEntryInput>,
+    /// Project tempo to set before loading (0 = keep current; else 40..300).
+    project_bpm: Option<f64>,
+    /// Stretch loops to project tempo preserving pitch (default true).
+    match_tempo: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct AudioScanFolderParams {
+    /// Absolute path to an existing audio loop folder.
+    path: String,
+    /// Descend into subdirectories (default true).
+    recursive: Option<bool>,
+    /// Maximum results (1..5000, default 500; with filters caps matches up to 50000 visited).
+    max_files: Option<i64>,
+    /// Space-separated AND terms matched against full path (case-insensitive).
+    query: Option<String>,
+    /// Minimum parsed BPM filter (0 = no filter).
+    min_bpm: Option<i64>,
+    /// Maximum parsed BPM filter (0 = no filter).
+    max_bpm: Option<i64>,
+    /// Parsed role filter (kick, snare, hat, ride, perc, bass, pad, lead, vocal, fx, drums).
+    role: Option<String>,
+    /// Key filter root + optional accidental, e.g. "D", "F#", "Dm".
+    key: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct AudioListSubfoldersParams {
+    /// Absolute path to an existing folder.
+    path: String,
+    /// Depth levels to descend (>=1, default 2).
+    max_depth: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct AudioDetectBpmParams {
+    /// Native array of file paths (max 1000) whose filename BPMs are tallied.
+    file_paths: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct InstrumentInventoryParams {
+    /// Action: discover (default), list, show, save, load, remove.
+    action: Option<String>,
+    /// Search needle for plugin cache and preset file discovery.
+    query: Option<String>,
+    /// Content folders to scan recursively for presets (.serumpreset, .fxp, .rfxchain, .nki, .sfz).
+    content_roots: Option<Vec<String>>,
+    /// Max results per category (1..2000, default 200).
+    limit: Option<i64>,
+    /// Override REAPER resource directory for cache discovery.
+    resource_dir: Option<String>,
+    /// Instrument name (lowercase letters, digits, - or _) for library actions.
+    name: Option<String>,
+    /// Role filter (guitar, bass, drums, synth, keys, orchestral, vocal, other).
+    role: Option<String>,
+    /// Tag filter for action=list.
+    tag: Option<String>,
+    /// Track name (string) or index (integer) target for save/load.
+    track: Option<Value>,
+    /// Zero-based track index target for save/load.
+    track_index: Option<i64>,
+    library: Option<String>,
+    plugin: Option<String>,
+    maps: Option<Value>,
+    /// Playable MIDI range [low, high].
+    range: Option<Vec<i64>>,
+    articulations: Option<Value>,
+    tags: Option<Vec<String>>,
+    notes: Option<String>,
+    /// Allow replacing an existing saved user chain/entry.
+    overwrite: Option<bool>,
+    /// Allow loading onto a track that already has FX.
+    allow_existing_fx: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct InstrumentInsertAuditionParams {
+    /// GUID of target track (preferred selector).
+    target_track_guid: Option<String>,
+    /// Exact track name selector when guid is not given.
+    track: Option<String>,
+    /// Zero-based track index selector.
+    track_index: Option<i64>,
+    /// Start position in seconds (>=0, default 0).
+    start_seconds: Option<f64>,
+    /// Base MIDI pitch 0..115 (default 69).
+    pitch: Option<i64>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct RiffGridToolParams {
+    /// Path to a saved .RPP project file on disk (read-only parse).
+    project: String,
+    /// Exact track name in the project whose first audio item drives onset detection.
+    track: String,
+    /// Number of bars in the kick lane (1..128, default 4).
+    bars: Option<i64>,
+    /// Starting bar offset (0-based bar number, default 0).
+    start_bar: Option<i64>,
+    /// Grid cells per bar (default 16).
+    grid: Option<i64>,
+    /// Percent of strongest attacks to keep (0..100, default 100).
+    keep_pct: Option<f64>,
+    /// Calibration shift in grid steps (+1 = one step later).
+    offset_steps: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ProfileTrackToolParams {
+    /// Path to a saved .RPP project file on disk (read-only parse).
+    project: String,
+    /// Exact track name in the project.
+    track: String,
+    /// Number of bars to profile (omit, null or 0 for whole item).
+    bars: Option<i64>,
+    /// Starting bar offset (0-based, default 0).
+    start_bar: Option<i64>,
+    /// Optional cap on music seconds from start_bar (must fit at least one bar).
+    max_seconds: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct DrumInsertGrooveParams {
+    /// Inline drum DSL text (exclusive with dsl_path, unless comparing candidates).
+    dsl_text: Option<String>,
+    /// Path to a .dsl file (exclusive with dsl_text).
+    dsl_path: Option<String>,
+    /// Target track name or zero-based integer index.
+    track: Option<Value>,
+    /// Target track index (takes precedence).
+    track_index: Option<i64>,
+    target_track_name: Option<String>,
+    /// Insert position: seconds number or position object {type:"bar",bar:N} (default cursor).
+    position: Option<Value>,
+    position_sec: Option<f64>,
+    /// Default drum kit map name if DSL omits @map (default GM Standard).
+    map: Option<String>,
+    seed: Option<i64>,
+    /// Humanize amount 0..100 (default 20).
+    humanize: Option<f64>,
+    /// Delete overlapping items on target track before inserting (default false).
+    replace: Option<bool>,
+    /// Informational pattern tempo metadata (project tempo map governs grid timing).
+    tempo: Option<f64>,
+    /// Set project BPM to tempo/DSL tempo before inserting (default false).
+    set_project_tempo: Option<bool>,
+    /// MIDI channel 0..15 (default 9, GM drums).
+    channel: Option<i64>,
+    /// Workshop mode: compare up to 20 candidate DSL strings without writing MIDI (unless apply_best=true).
+    candidates: Option<Vec<String>>,
+    /// In candidates mode, also insert the winning DSL candidate (default false).
+    apply_best: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct DrumHumanizeTakeParams {
+    /// Target track name (when item_index omitted).
+    track: Option<String>,
+    /// Target track index (when item_index omitted).
+    track_index: Option<i64>,
+    /// Optional global item index of a MIDI item (overrides track lookup).
+    item_index: Option<i64>,
+    /// Humanize strength 0..100 (default 25).
+    amount: Option<f64>,
+    /// Deterministic seed (default 20260827).
+    seed: Option<i64>,
+    /// Meter N/D for metric velocity contour (default 4/4).
+    meter: Option<String>,
+    /// Softer contour pull (follow performance dynamics more).
+    follow_lead: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct RiffInsertParams {
+    /// Destination track name or integer index.
+    track: Option<Value>,
+    track_index: Option<i64>,
+    /// Optional global item index of an existing MIDI item to write into.
+    item_index: Option<i64>,
+    /// Instrument part: guitar (default), bass, or keys.
+    part: Option<String>,
+    /// Built-in riff preset: demo (default) or dropcs.
+    riff: Option<String>,
+    bars_text: Option<String>,
+    bars_file: Option<String>,
+    /// Chord chart e.g. "Am | F | C G" (required for part=keys, feeds '*' cells and bass roots).
+    chords: Option<String>,
+    /// Musical key e.g. "E phrygian" or "A minor" (reinterprets melodic intervals as scale degrees).
+    key: Option<String>,
+    /// Meter N/D (default 4/4).
+    meter: Option<String>,
+    /// Low string MIDI root pitch (default 28, or key tonic near 28 for guitar).
+    low_string: Option<i64>,
+    /// Insert position in seconds or position object (default 0.0).
+    position: Option<Value>,
+    tempo: Option<f64>,
+    set_project_tempo: Option<bool>,
+    seed: Option<i64>,
+    replace: Option<bool>,
+    /// Keys pattern for part=keys: pad, block, arp, broken, stabs, strings (default pad).
+    pattern: Option<String>,
+    voicing: Option<String>,
+    bars: Option<i64>,
+    steps_per_bar: Option<i64>,
+    humanize: Option<Value>,
+    channel: Option<i64>,
+    note_range: Option<Value>,
+    /// Optional articulation -> MIDI keyswitch pitch (or {pitch, channel}) map to emit keyswitches on articulation changes.
+    articulation_map: Option<Value>,
+    keyswitch_channel: Option<i64>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ComposeBandJamParams {
+    /// Track name or index for left guitar (default name "guitar-l"; created if missing).
+    guitar_l: Option<Value>,
+    guitar_r: Option<Value>,
+    bass: Option<Value>,
+    drums: Option<Value>,
+    /// Riff preset: demo (default) or dropcs.
+    riff: Option<String>,
+    bars_text: Option<String>,
+    bars_file: Option<String>,
+    /// Optional drum DSL for drums leg (otherwise a groove aligned to riff tempo and bars).
+    dsl_text: Option<String>,
+    dsl_path: Option<String>,
+    /// Seeds array of integers (default [101,202,303]).
+    seeds: Option<Vec<i64>>,
+    low_string: Option<i64>,
+    /// Start position in seconds or position object (default 0).
+    position: Option<Value>,
+    tempo: Option<f64>,
+    set_project_tempo: Option<bool>,
+    /// Replace overlapping items on target tracks (default true).
+    replace: Option<bool>,
+    map: Option<String>,
+    drum_map: Option<String>,
+    meter: Option<String>,
+    chords: Option<String>,
+    key: Option<String>,
+    articulation_map: Option<Value>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ComposeSongPlanParams {
+    /// Action: check, show, approve, or draft.
+    action: String,
+    /// Sheet JSON file path (string) or inline sheet object.
+    sheet: Option<Value>,
+    /// Alternative sheet file path argument.
+    path: Option<String>,
+    /// PRNG seed for draft generation (default 101).
+    seed: Option<i64>,
+    /// Prefix for drafted track names (useful for isolation).
+    track_prefix: Option<String>,
+    /// After verifying draft in its new tab, empty that tab's tracks/markers and keep original project active (default false).
+    cleanup_tab: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct MixRecipeParams {
+    /// Recipe action: capture (exclusive new file), diff (compare with current session), rebuild (into new project tab).
+    action: String,
+    /// Recipe JSON file path.
+    path: String,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct MixEngineParams {
+    /// Engine mode: mix (default), master (master chain on master bus), or fix (corrective EQ pass).
+    mode: Option<String>,
+    /// Catalog style name from the 35 built-in styles (e.g. modern_pop, alt_rock, future_bass, melodic_dubstep).
+    style: Option<String>,
+    /// Remove previously tagged [MIX] FX before applying (never touches user FX). Default true.
+    clean: Option<bool>,
+    /// Apply master chain in fix mode (default true).
+    include_master: Option<bool>,
+    /// Also apply style master chain in mix mode (default false).
+    include_master_in_mix: Option<bool>,
+    /// Create "MIX: ..." reverb bus tracks and route role sends (default false).
+    reverb_buses: Option<bool>,
+    /// Apply profile sidechain specs via sidechain.setup (default false).
+    apply_sidechains: Option<bool>,
+    /// Explicit map of track_index (string key) to role name overriding name matching.
+    role_overrides: Option<Value>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct FxLinkMidiCcParams {
+    /// Target track name or index.
+    track: Option<Value>,
+    track_index: Option<i64>,
+    /// FX chain index (exclusive with fx_name_contains).
+    fx_index: Option<i64>,
+    /// Substring of FX name (must match exactly 1 FX).
+    fx_name_contains: Option<String>,
+    /// Alias for fx_name_contains.
+    fx: Option<String>,
+    /// FX parameter index (0..num_params-1).
+    param_index: Option<i64>,
+    /// Parameter index alias.
+    param: Option<Value>,
+    /// MIDI CC number 0..127.
+    controller: Option<i64>,
+    /// Alias for controller.
+    cc: Option<i64>,
+    /// MIDI channel 1..16 (default 1).
+    channel: Option<i64>,
+    /// Link scale -1..1 (default 1).
+    scale: Option<f64>,
+    /// Link offset -1..1 (default 0).
+    offset: Option<f64>,
+    dry_run: Option<bool>,
+}
+
+fn check_finite_min(value: Option<f64>, name: &str, minimum: f64) -> Result<(), String> {
+    if let Some(v) = value
+        && (!v.is_finite() || v < minimum)
+    {
+        return Err(format!("{name} must be a finite number >= {minimum}"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderProjectParams {
+    /// Absolute output file path (its extension selects format unless format is given).
+    output_path: String,
+    #[serde(default)]
+    start_time: Option<f64>,
+    #[serde(default)]
+    end_time: Option<f64>,
+    #[serde(default)]
+    tail_seconds: Option<f64>,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    skip_postprocessing: bool,
+    /// Seconds to wait asynchronously before rendering (0-300).
+    #[serde(default)]
+    delay_seconds: Option<f64>,
+    /// Optional format override: wav, mp3, ogg, flac or aiff.
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    sound_threshold_db: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderStemsParams {
+    /// Absolute output folder path (created if needed).
+    output_folder: String,
+    /// Optional array of track indices (default: all tracks with items).
+    #[serde(default)]
+    track_indices: Option<Vec<i64>>,
+    #[serde(default)]
+    through_master: bool,
+    #[serde(default)]
+    start_time: Option<f64>,
+    #[serde(default)]
+    end_time: Option<f64>,
+    /// REAPER filename pattern; defaults to $track.
+    #[serde(default = "default_stem_pattern")]
+    name_pattern: String,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    skip_postprocessing: bool,
+    #[serde(default = "default_wav_format")]
+    format: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderRegionParams {
+    /// Enumeration index of a region from marker_get_all (is_region=true).
+    region_index: i64,
+    output_path: String,
+    #[serde(default)]
+    tail_seconds: Option<f64>,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    skip_postprocessing: bool,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderRegionsParams {
+    output_folder: String,
+    /// Optional array of region indices from marker_get_all (default: all regions).
+    #[serde(default)]
+    region_indices: Option<Vec<i64>>,
+    #[serde(default)]
+    name_pattern: Option<String>,
+    #[serde(default)]
+    tail_seconds: Option<f64>,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    skip_postprocessing: bool,
+    #[serde(default = "default_wav_format")]
+    format: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderItemFxParams {
+    /// Array of global item indices (as in item_get_all).
+    item_indices: Vec<i64>,
+    #[serde(default)]
+    include_track_fx: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderMetadataParams {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(default)]
+    year: Option<String>,
+    #[serde(default)]
+    genre: Option<String>,
+    #[serde(default)]
+    track_number: Option<String>,
+    #[serde(default)]
+    isrc: Option<String>,
+    #[serde(default)]
+    comment: Option<String>,
+    /// Explicitly set embed-metadata option; omitted leaves automatic behavior.
+    #[serde(default)]
+    embed_metadata: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackDeleteParams {
+    /// JSON array of {all:true}, {track_index:N} or {track_indices:[N,...]} entries.
+    entries: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackTemplateSaveParams {
+    track_index: i64,
+    name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackTemplateApplyParams {
+    name: String,
+    track_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackTemplateDeleteParams {
+    name: String,
+}
+
+fn strip_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let filtered = map
+                .into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k, strip_nulls(v)))
+                .collect();
+            Value::Object(filtered)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(strip_nulls).collect()),
+        other => other,
+    }
+}
+
+fn command_error(code: &str, message: impl Into<String>) -> String {
+    serde_json::to_string_pretty(&json!({
+        "success": false,
+        "error": {"code": code, "message": message.into(), "retryable": false},
+    }))
+    .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#))
+}
+
+#[derive(Debug, Clone)]
+pub struct ReaperUnifiedServer {
+    bridge: Arc<BridgeClient>,
+    backed_up_projects: Arc<Mutex<HashSet<String>>>,
+    operation_logger: Arc<OperationLogger>,
+}
+
+#[tool_router]
+impl ReaperUnifiedServer {
+    pub fn new() -> Self {
+        let bridge = Arc::new(BridgeClient::new());
+        let operation_logger = Arc::new(OperationLogger::new(
+            bridge.root().join("logs").join("operations.jsonl"),
+        ));
+        operation_logger.server_event(
+            "server_started",
+            json!({
+                "bridge_root": bridge.root().to_string_lossy(),
+                "operation_log": operation_logger.path().to_string_lossy(),
+                "executable": std::env::current_exe().ok().map(|path| path.to_string_lossy().into_owned()),
+            }),
+        );
+        Self {
+            bridge,
+            backed_up_projects: Arc::new(Mutex::new(HashSet::new())),
+            operation_logger,
+        }
+    }
+
+    async fn execute_bridge(
+        &self,
+        command: &str,
+        args: Value,
+        undo_label: Option<String>,
+    ) -> String {
+        self.execute_bridge_inner(command, args, undo_label, None)
+            .await
+    }
+
+    async fn execute_bridge_with_timeout(
+        &self,
+        command: &str,
+        args: Value,
+        undo_label: Option<String>,
+        timeout: Duration,
+    ) -> String {
+        self.execute_bridge_inner(command, args, undo_label, Some(timeout))
+            .await
+    }
+
+    async fn execute_bridge_inner(
+        &self,
+        command: &str,
+        args: Value,
+        undo_label: Option<String>,
+        timeout: Option<Duration>,
+    ) -> String {
+        let cleaned_args = strip_nulls(args);
+        let is_dry_run = cleaned_args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut request = self.bridge.new_request(command, cleaned_args);
+        request.dry_run = is_dry_run;
+        request.undo_label = undo_label;
+        let result = match timeout {
+            Some(timeout) => self.bridge.execute_with_timeout(request, timeout).await,
+            None => self.bridge.execute(request).await,
+        };
+        let payload = match result {
+            Ok(response) => {
+                let engine = response.engine.clone().unwrap_or_else(|| "lua".into());
+                if response.ok {
+                    json!({
+                        "success": true,
+                        "id": response.id,
+                        "engine": engine,
+                        "data": response.data,
+                    })
+                } else {
+                    json!({
+                        "success": false,
+                        "id": response.id,
+                        "engine": engine,
+                        "error": response.error,
+                    })
+                }
+            }
+            Err(error) => json!({
+                "success": false,
+                "error": {
+                    "code": "BRIDGE_TRANSPORT_ERROR",
+                    "message": error.to_string(),
+                    "retryable": false,
+                }
+            }),
+        };
+        serde_json::to_string_pretty(&payload)
+            .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#))
+    }
+
+    async fn ensure_backup(&self) -> Option<Value> {
+        let response = self
+            .bridge
+            .execute(self.bridge.new_request("project.get_info", json!({})))
+            .await
+            .ok()?;
+        if !response.ok {
+            return None;
+        }
+        let info = response.data?;
+        let file_path = info.get("file_path")?.as_str()?;
+        if file_path.is_empty() {
+            return None;
+        }
+        if info.get("track_count").and_then(Value::as_i64).unwrap_or(0) == 0
+            && info.get("item_count").and_then(Value::as_i64).unwrap_or(0) == 0
+        {
+            return None;
+        }
+        {
+            let backed_up = self.backed_up_projects.lock().ok()?;
+            if backed_up.contains(file_path) {
+                return None;
+            }
+        }
+        let path = std::path::Path::new(file_path);
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let extension = path
+            .extension()
+            .map(|value| format!(".{}", value.to_string_lossy()))
+            .unwrap_or_else(|| ".rpp".into());
+        let backup_path = path.with_extension(format!("mcp-backup-{timestamp}{extension}"));
+        let backup_path = host::safe_path(&backup_path.to_string_lossy()).ok()?;
+        let backup_text = backup_path.to_string_lossy().into_owned();
+        let response = self
+            .bridge
+            .execute(
+                self.bridge
+                    .new_request("project.backup", json!({"path": backup_text})),
+            )
+            .await
+            .ok()?;
+        if !response.ok {
+            return None;
+        }
+        self.backed_up_projects
+            .lock()
+            .ok()?
+            .insert(file_path.into());
+        Some(json!({"backup_path": backup_text}))
+    }
+
+    async fn execute_read_only(&self, command: &str, args: Value) -> String {
+        self.execute_bridge(command, args, None).await
+    }
+
+    async fn execute_mutation(&self, command: &str, args: Value, legacy_name: &str) -> String {
+        self.execute_bridge(command, args, Some(format!("MCP: {legacy_name}")))
+            .await
+    }
+
+    #[tool(
+        description = "Get project info: name, paths, sample rate, BPM, time signature, counts and length. Read-only."
+    )]
+    async fn project_get_info(&self) -> String {
+        self.execute_read_only("project.get_info", json!({})).await
+    }
+
+    #[tool(
+        description = "Get project counts, regions, change count and a lightweight selection summary. Read-only."
+    )]
+    async fn project_get_overview(&self) -> String {
+        self.execute_read_only("project.get_overview", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Get REAPER's monotonically increasing project change counter. Read-only."
+    )]
+    async fn project_get_change_count(&self) -> String {
+        self.execute_read_only("project.get_change_count", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Get transport play/record state, position, BPM, time signature, repeat, playrate and project length. Read-only."
+    )]
+    async fn transport_get_state(&self) -> String {
+        self.execute_read_only("transport.get_state", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Get all tracks with name, volume, pan, mute, solo, arm, FX/items, routing, channels, color and source filenames. Read-only."
+    )]
+    async fn track_get_all(&self) -> String {
+        self.execute_read_only("track.get_all", json!({})).await
+    }
+
+    #[tool(
+        description = "Get detailed info and the FX chain for one zero-based track index. Read-only."
+    )]
+    async fn track_get_info(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
+        self.execute_read_only("track.get_info", json!({"track_index": params.track_index}))
+            .await
+    }
+
+    #[tool(
+        description = "Get all currently selected tracks with their full properties. Read-only."
+    )]
+    async fn selection_get_selected_tracks(&self) -> String {
+        self.execute_read_only("selection.get_selected_tracks", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Get media items with position, length, gain, take name, source path, fades and state. Optionally filter by track and cap results. Read-only."
+    )]
+    async fn item_get_all(&self, Parameters(params): Parameters<ItemListParams>) -> String {
+        self.execute_read_only(
+            "item.get_all",
+            json!({"track_index": params.track_index, "max_results": params.max_results}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Get detailed properties and the audio source path for one global item index. Read-only."
+    )]
+    async fn item_get_info(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
+        self.execute_read_only("item.get_info", json!({"item_index": params.item_index}))
+            .await
+    }
+
+    #[tool(description = "List all takes on an item with active and MIDI status. Read-only.")]
+    async fn item_take_list(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
+        self.execute_read_only("item.take_list", json!({"item_index": params.item_index}))
+            .await
+    }
+
+    #[tool(
+        description = "Get all project markers and regions, including numbers, positions, colors and region ends. Read-only."
+    )]
+    async fn marker_get_all(&self, Parameters(params): Parameters<MarkerListParams>) -> String {
+        self.execute_read_only("marker.get_all", json!({"max_results": params.max_results}))
+            .await
+    }
+
+    #[tool(
+        description = "List tempo and time-signature markers with time, measure, beat, BPM and interpolation. Read-only."
+    )]
+    async fn tempo_list_markers(&self) -> String {
+        self.execute_read_only("tempo.list_markers", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Add a marker at position (seconds) or bar (bar number as REAPER numbers bars), with optional name and native color. One undoable step."
+    )]
+    async fn marker_add(&self, Parameters(params): Parameters<MarkerAddParams>) -> String {
+        if params.position.is_some() == params.bar.is_some() {
+            return command_error("INVALID_PARAMETER", "Give exactly one of position or bar");
+        }
+        self.execute_mutation(
+            "marker.add",
+            json!({
+                "position": params.position,
+                "bar": params.bar,
+                "name": params.name,
+                "color": params.color,
+            }),
+            "marker_add",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Add a region by start/end seconds or start_bar/end_bar (inclusive end bar), with optional name and native color. One undoable step."
+    )]
+    async fn marker_add_region(
+        &self,
+        Parameters(params): Parameters<MarkerAddRegionParams>,
+    ) -> String {
+        self.execute_mutation(
+            "marker.add_region",
+            json!({
+                "start": params.start,
+                "end": params.end,
+                "start_bar": params.start_bar,
+                "end_bar": params.end_bar,
+                "name": params.name,
+                "color": params.color,
+            }),
+            "marker_add_region",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Edit a marker or region by marker_index (enumeration index) or marker_number (persistent id): position/bounds, name and/or color. Also covers renaming markers and regions. One undoable step."
+    )]
+    async fn marker_edit(&self, Parameters(params): Parameters<MarkerEditParams>) -> String {
+        self.execute_mutation(
+            "marker.edit",
+            json!({
+                "marker_index": params.marker_index,
+                "marker_number": params.marker_number,
+                "is_region": params.is_region,
+                "position": params.position,
+                "bar": params.bar,
+                "start": params.start,
+                "end": params.end,
+                "start_bar": params.start_bar,
+                "end_bar": params.end_bar,
+                "name": params.name,
+                "color": params.color,
+            }),
+            "marker_edit",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete a marker or region by marker_index or marker_number. Optional is_region guards against deleting the wrong kind. One undoable step."
+    )]
+    async fn marker_delete(&self, Parameters(params): Parameters<MarkerTargetParams>) -> String {
+        self.execute_mutation(
+            "marker.delete",
+            json!({
+                "marker_index": params.marker_index,
+                "marker_number": params.marker_number,
+                "is_region": params.is_region,
+            }),
+            "marker_delete",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Move the edit cursor to a marker or region start by marker_index (enumeration index) or marker_number. Supports dry_run without moving the cursor."
+    )]
+    async fn marker_go_to(&self, Parameters(params): Parameters<MarkerTargetParams>) -> String {
+        self.execute_mutation(
+            "marker.go_to",
+            json!({
+                "marker_index": params.marker_index,
+                "marker_number": params.marker_number,
+                "is_region": params.is_region,
+            }),
+            "marker_go_to",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Atomically apply a batch of marker/region add, edit and delete entries in one undo step. Every entry is validated before any write; edits/adds run before deletes so indices cannot shift under deletes."
+    )]
+    async fn markers_apply(&self, Parameters(params): Parameters<MarkersApplyParams>) -> String {
+        if params.entries.is_empty() {
+            return command_error("INVALID_PARAMETER", "entries must be non-empty");
+        }
+        self.execute_mutation(
+            "markers.apply",
+            json!({"entries": params.entries}),
+            "markers_apply",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Add or update a tempo and/or time-signature marker by seconds position or bar. Supports time_sig_num/denom, linear ramp flag, one-step ramp_to_bpm/ramp_to_bar, and keep_audio_in_place. One undoable step."
+    )]
+    async fn tempo_add_marker(
+        &self,
+        Parameters(params): Parameters<TempoAddMarkerParams>,
+    ) -> String {
+        if params.position.is_some() == params.bar.is_some() {
+            return command_error("INVALID_PARAMETER", "Give exactly one of position or bar");
+        }
+        self.execute_mutation(
+            "tempo.add_marker",
+            json!({
+                "position": params.position,
+                "bar": params.bar,
+                "bpm": params.bpm,
+                "time_sig_num": params.time_sig_num,
+                "time_sig_denom": params.time_sig_denom,
+                "linear": params.linear,
+                "keep_audio_in_place": params.keep_audio_in_place,
+                "ramp_to_bpm": params.ramp_to_bpm,
+                "ramp_to_bar": params.ramp_to_bar,
+            }),
+            "tempo_add_marker",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Edit an existing tempo marker by marker_index: only provided fields change (bpm, time signature, position/bar, linear flag). Supports keep_audio_in_place. One undoable step."
+    )]
+    async fn tempo_edit_marker(
+        &self,
+        Parameters(params): Parameters<TempoEditMarkerParams>,
+    ) -> String {
+        self.execute_mutation(
+            "tempo.edit_marker",
+            json!({
+                "marker_index": params.marker_index,
+                "bpm": params.bpm,
+                "time_sig_num": params.time_sig_num,
+                "time_sig_denom": params.time_sig_denom,
+                "position": params.position,
+                "bar": params.bar,
+                "linear": params.linear,
+                "keep_audio_in_place": params.keep_audio_in_place,
+            }),
+            "tempo_edit_marker",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete a tempo marker by marker_index (from tempo_list_markers). Optional keep_audio_in_place keeps audio items in place. One undoable step."
+    )]
+    async fn tempo_delete_marker(
+        &self,
+        Parameters(params): Parameters<TempoDeleteMarkerParams>,
+    ) -> String {
+        self.execute_mutation(
+            "tempo.delete_marker",
+            json!({
+                "marker_index": params.marker_index,
+                "keep_audio_in_place": params.keep_audio_in_place,
+            }),
+            "tempo_delete_marker",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete all tempo and time-signature markers in one undoable step. Supports dry_run."
+    )]
+    async fn tempo_clear_all(&self) -> String {
+        self.execute_mutation("tempo.clear_all", json!({}), "tempo_clear_all")
+            .await
+    }
+
+    #[tool(
+        description = "Convert seconds to bar/beat or bar (with optional beat) to seconds through the project tempo and time-signature map. Read-only."
+    )]
+    async fn tempo_convert_position(
+        &self,
+        Parameters(params): Parameters<TempoConvertPositionParams>,
+    ) -> String {
+        self.execute_read_only(
+            "tempo.convert_position",
+            json!({
+                "seconds": params.seconds,
+                "bar": params.bar,
+                "beat": params.beat,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Get a track FX chain with names, enabled state, presets, parameter counts and instrument index. Supports -1 for master. Read-only."
+    )]
+    async fn fx_get_chain(&self, Parameters(params): Parameters<FxTrackParams>) -> String {
+        self.execute_read_only("fx.get_chain", json!({"track_index": params.track_index}))
+            .await
+    }
+
+    #[tool(
+        description = "Get FX parameter names, normalized values and formatted displays, filtering MIDI/junk parameters and capping results. Read-only."
+    )]
+    async fn fx_get_params(&self, Parameters(params): Parameters<FxParamsParams>) -> String {
+        self.execute_read_only(
+            "fx.get_params",
+            json!({
+                "track_index": params.track_index,
+                "fx_index": params.fx_index,
+                "max_results": params.max_results,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Get the current FX preset name, index and total preset count. Read-only."
+    )]
+    async fn fx_get_preset(&self, Parameters(params): Parameters<FxIndexParams>) -> String {
+        self.execute_read_only(
+            "fx.get_preset",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Remove FX from one or more chains in a single undoable batch. Entries are a JSON array with track_index and exactly one selector: all=true, fx_index or fx_indices."
+    )]
+    async fn fx_remove_batch(&self, Parameters(params): Parameters<FxRemoveBatchParams>) -> String {
+        let entries = match host::normalize_fx_remove_entries(&params.entries) {
+            Ok(entries) => entries,
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        self.execute_mutation(
+            "fx.remove_batch",
+            json!({"entries": entries}),
+            "fx_remove_batch",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Calibrate FX parameter ranges, units and curves with an on-demand scan. Every changed value is restored; results are cached by plugin name. Supports dry-run without touching parameters."
+    )]
+    async fn fx_scan_params(&self, Parameters(params): Parameters<FxIndexParams>) -> String {
+        self.execute_bridge_with_timeout(
+            "fx.scan_params",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index, "max_params": 200}),
+            Some("MCP: fx_scan_params".into()),
+            Duration::from_secs(300),
+        )
+        .await
+    }
+
+    #[tool(description = "Enable an FX plugin in one undoable operation.")]
+    async fn fx_enable(&self, Parameters(params): Parameters<FxIndexParams>) -> String {
+        self.execute_mutation(
+            "fx.enable",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index}),
+            "fx_enable",
+        )
+        .await
+    }
+
+    #[tool(description = "Bypass an FX plugin in one undoable operation.")]
+    async fn fx_disable(&self, Parameters(params): Parameters<FxIndexParams>) -> String {
+        self.execute_mutation(
+            "fx.disable",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index}),
+            "fx_disable",
+        )
+        .await
+    }
+
+    #[tool(description = "Open an FX plugin UI window without changing project content.")]
+    async fn fx_show_ui(&self, Parameters(params): Parameters<FxIndexParams>) -> String {
+        self.execute_mutation(
+            "fx.show_ui",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index}),
+            "fx_show_ui",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Load an exactly named FX preset and verify it became active. Optionally include the full parameter list."
+    )]
+    async fn fx_set_preset(&self, Parameters(params): Parameters<FxSetPresetParams>) -> String {
+        if params.preset_name.is_empty() {
+            return command_error("MISSING_PARAMETER", "preset_name cannot be empty");
+        }
+        self.execute_mutation(
+            "fx.set_preset",
+            json!({
+                "track_index": params.track_index,
+                "fx_index": params.fx_index,
+                "preset_name": params.preset_name,
+                "include_params": params.include_params,
+            }),
+            "fx_set_preset",
+        )
+        .await
+    }
+
+    #[tool(description = "Navigate to the next (1) or previous (-1) FX preset.")]
+    async fn fx_navigate_preset(
+        &self,
+        Parameters(params): Parameters<FxNavigatePresetParams>,
+    ) -> String {
+        if ![-1, 1].contains(&params.direction) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "Direction must be 1 (next) or -1 (previous)",
+            );
+        }
+        self.execute_mutation(
+            "fx.navigate_preset",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index, "direction": params.direction}),
+            "fx_navigate_preset",
+        )
+        .await
+    }
+
+    #[tool(description = "Move an FX plugin to another existing chain position.")]
+    async fn fx_move(&self, Parameters(params): Parameters<FxMoveParams>) -> String {
+        self.execute_mutation(
+            "fx.move",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index, "new_index": params.new_index}),
+            "fx_move",
+        )
+        .await
+    }
+
+    #[tool(description = "Rename an FX instance display label without replacing the plugin.")]
+    async fn fx_rename(&self, Parameters(params): Parameters<FxRenameParams>) -> String {
+        if params.new_name.is_empty() || params.new_name.chars().count() > 1000 {
+            return command_error(
+                "INVALID_PARAMETER",
+                "new_name must be non-empty and at most 1000 characters",
+            );
+        }
+        self.execute_mutation(
+            "fx.rename",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index, "new_name": params.new_name}),
+            "fx_rename",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Find the instrument on a track and return its preset and lightweight parameter list. Read-only."
+    )]
+    async fn fx_get_instrument(&self, Parameters(params): Parameters<FxTrackParams>) -> String {
+        self.execute_read_only(
+            "fx.get_instrument",
+            json!({"track_index": params.track_index}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Inspect FX audio input and output pin mappings as channel lists and raw 32-bit masks. Read-only."
+    )]
+    async fn fx_get_pin_mappings(&self, Parameters(params): Parameters<FxIndexParams>) -> String {
+        self.execute_read_only(
+            "fx.get_pin_mappings",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index}),
+        )
+        .await
+    }
+
+    #[tool(description = "List tracks with detected instrument names and item counts. Read-only.")]
+    async fn get_track_instruments(&self) -> String {
+        self.execute_read_only("track.get_instruments", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Get MIDI notes with channel, pitch, velocity, project-time bounds, duration, selection and mute. Read-only."
+    )]
+    async fn midi_get_notes(&self, Parameters(params): Parameters<MidiNotesParams>) -> String {
+        self.execute_read_only(
+            "midi.get_notes",
+            json!({"item_index": params.item_index, "max_results": params.max_results, "selected_only": params.selected_only}),
+        )
+        .await
+    }
+
+    #[tool(description = "Count MIDI notes, CC and text/sysex events in an item. Read-only.")]
+    async fn midi_count_events(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
+        self.execute_read_only(
+            "midi.count_events",
+            json!({"item_index": params.item_index}),
+        )
+        .await
+    }
+
+    #[tool(description = "Get the standard MIDI note-name to pitch-number reference. Read-only.")]
+    async fn midi_get_note_names(&self) -> String {
+        self.execute_read_only("midi.get_note_names", json!({}))
+            .await
+    }
+
+    #[tool(description = "List program names exposed by a numbered track's instrument. Read-only.")]
+    async fn midi_list_programs(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
+        self.execute_read_only(
+            "midi.list_programs",
+            json!({"track_index": params.track_index}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Get sends and receives with gain, pan, mute, MIDI channels, send mode and audio channel pairs. Read-only."
+    )]
+    async fn send_get_all(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
+        self.execute_read_only("send.get_all", json!({"track_index": params.track_index}))
+            .await
+    }
+
+    #[tool(description = "Get the project-wide send and receive routing diagram. Read-only.")]
+    async fn send_get_routing_diagram(&self) -> String {
+        self.execute_read_only("send.get_routing_diagram", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Create send between tracks. To create a MIDI-only send to a multi-timbral VSTi track, pass midi_source_channel and midi_dest_channel (0=all, 1-16). Audio on the send can be muted separately via send_set_mute."
+    )]
+    async fn send_create(&self, Parameters(params): Parameters<SendCreateParams>) -> String {
+        if params.source_track < 0 || params.dest_track < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "source_track and dest_track must be >= 0",
+            );
+        }
+        match (params.midi_source_channel, params.midi_dest_channel) {
+            (None, None) => {}
+            (Some(source), Some(dest))
+                if (0..=31).contains(&source) && (0..=31).contains(&dest) => {}
+            (Some(_), Some(_)) => {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    "midi_source_channel and midi_dest_channel must be integers 0-31 (0=all, 1-16=specific)",
+                );
+            }
+            _ => {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    "midi_source_channel and midi_dest_channel must be provided together",
+                );
+            }
+        }
+        self.execute_mutation(
+            "send.create",
+            json!({
+                "source_track": params.source_track,
+                "dest_track": params.dest_track,
+                "midi_source_channel": params.midi_source_channel,
+                "midi_dest_channel": params.midi_dest_channel,
+            }),
+            "send_create",
+        )
+        .await
+    }
+
+    #[tool(description = "Remove a send.")]
+    async fn send_remove(&self, Parameters(params): Parameters<SendIndexParams>) -> String {
+        if params.track_index < 0 || params.send_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index and send_index must be >= 0",
+            );
+        }
+        self.execute_mutation(
+            "send.remove",
+            json!({"track_index": params.track_index, "send_index": params.send_index}),
+            "send_remove",
+        )
+        .await
+    }
+
+    #[tool(description = "Set send volume (volume_db in dB, 0=unity).")]
+    async fn send_set_volume(&self, Parameters(params): Parameters<SendVolumeParams>) -> String {
+        if params.track_index < 0 || params.send_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index and send_index must be >= 0",
+            );
+        }
+        if !params.volume_db.is_finite() {
+            return command_error("VALUE_OUT_OF_RANGE", "volume_db must be a finite number");
+        }
+        self.execute_mutation(
+            "send.set_volume",
+            json!({
+                "track_index": params.track_index,
+                "send_index": params.send_index,
+                "volume_db": params.volume_db,
+            }),
+            "send_set_volume",
+        )
+        .await
+    }
+
+    #[tool(description = "Set send pan (-1.0 to 1.0; values outside the range are clamped).")]
+    async fn send_set_pan(&self, Parameters(params): Parameters<SendPanParams>) -> String {
+        if params.track_index < 0 || params.send_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index and send_index must be >= 0",
+            );
+        }
+        if !params.pan.is_finite() {
+            return command_error("VALUE_OUT_OF_RANGE", "pan must be a finite number");
+        }
+        self.execute_mutation(
+            "send.set_pan",
+            json!({
+                "track_index": params.track_index,
+                "send_index": params.send_index,
+                "pan": params.pan,
+            }),
+            "send_set_pan",
+        )
+        .await
+    }
+
+    #[tool(description = "Mute/unmute send.")]
+    async fn send_set_mute(&self, Parameters(params): Parameters<SendMuteParams>) -> String {
+        if params.track_index < 0 || params.send_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index and send_index must be >= 0",
+            );
+        }
+        self.execute_mutation(
+            "send.set_mute",
+            json!({
+                "track_index": params.track_index,
+                "send_index": params.send_index,
+                "mute": params.mute,
+            }),
+            "send_set_mute",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set MIDI source/destination channel on an existing send (0=all, 1-16=specific, 31=disabled). To disable MIDI on the send, set both channels to 31."
+    )]
+    async fn send_set_midi_channel(
+        &self,
+        Parameters(params): Parameters<SendMidiChannelParams>,
+    ) -> String {
+        if params.track_index < 0 || params.send_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index and send_index must be >= 0",
+            );
+        }
+        if !(0..=31).contains(&params.midi_source_channel)
+            || !(0..=31).contains(&params.midi_dest_channel)
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "midi_source_channel and midi_dest_channel must be integers 0-31 (0=all, 1-16=specific, 31=disabled)",
+            );
+        }
+        self.execute_mutation(
+            "send.set_midi_channel",
+            json!({
+                "track_index": params.track_index,
+                "send_index": params.send_index,
+                "midi_source_channel": params.midi_source_channel,
+                "midi_dest_channel": params.midi_dest_channel,
+            }),
+            "send_set_midi_channel",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Read track or FX-parameter automation points with scaling conversion, shape, tension and selection. Read-only."
+    )]
+    async fn envelope_get_points(
+        &self,
+        Parameters(params): Parameters<EnvelopePointsParams>,
+    ) -> String {
+        self.execute_read_only(
+            "envelope.get_points",
+            json!({
+                "track_index": params.track_index,
+                "envelope_name": params.envelope_name,
+                "fx_index": params.fx_index,
+                "param_index": params.param_index,
+                "max_results": params.max_results,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Get envelope metadata and state (active, visible, armed, point_count, scaling_mode) for a track envelope or FX parameter envelope. Read-only; does not create missing envelopes."
+    )]
+    async fn envelope_get(&self, Parameters(params): Parameters<EnvelopeGetParams>) -> String {
+        self.execute_read_only(
+            "envelope.get",
+            json!({
+                "track_index": params.track_index,
+                "envelope_name": params.envelope_name,
+                "fx_index": params.fx_index,
+                "param_index": params.param_index,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Add automation points in one undoable operation to a track envelope or FX parameter envelope, creating the envelope by default. Points are validated before any write; typed JSON array points [{time, value, shape, tension, selected}]."
+    )]
+    async fn envelope_add_points(
+        &self,
+        Parameters(params): Parameters<EnvelopeAddPointsParams>,
+    ) -> String {
+        if params.points.is_empty() {
+            return command_error("INVALID_PARAMETER", "points must be non-empty");
+        }
+        self.execute_mutation(
+            "envelope.add_points",
+            json!({
+                "track_index": params.track_index,
+                "envelope_name": params.envelope_name,
+                "fx_index": params.fx_index,
+                "param_index": params.param_index,
+                "points": params.points,
+                "create": params.create,
+            }),
+            "envelope_add_points",
+        )
+        .await
+    }
+
+    #[tool(description = "Delete one envelope point by point_index in one undoable operation.")]
+    async fn envelope_delete_point(
+        &self,
+        Parameters(params): Parameters<EnvelopeDeletePointParams>,
+    ) -> String {
+        if params.point_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "point_index must be >= 0");
+        }
+        self.execute_mutation(
+            "envelope.delete_point",
+            json!({
+                "track_index": params.track_index,
+                "envelope_name": params.envelope_name,
+                "fx_index": params.fx_index,
+                "param_index": params.param_index,
+                "point_index": params.point_index,
+            }),
+            "envelope_delete_point",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Clear all envelope points, or points in [start_time, end_time], in one undoable operation with readback of remaining points."
+    )]
+    async fn envelope_clear(&self, Parameters(params): Parameters<EnvelopeClearParams>) -> String {
+        if params.start_time.is_some() != params.end_time.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give both start_time and end_time for a range clear, or neither",
+            );
+        }
+        self.execute_mutation(
+            "envelope.clear",
+            json!({
+                "track_index": params.track_index,
+                "envelope_name": params.envelope_name,
+                "fx_index": params.fx_index,
+                "param_index": params.param_index,
+                "start_time": params.start_time,
+                "end_time": params.end_time,
+            }),
+            "envelope_clear",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set envelope arm (arm), active or visible flags via verified state-chunk rewrite in one undoable step. Covers arming track and FX envelopes."
+    )]
+    async fn envelope_arm(&self, Parameters(params): Parameters<EnvelopeArmParams>) -> String {
+        if params.arm.is_none() && params.active.is_none() && params.visible.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give at least one of arm, active or visible",
+            );
+        }
+        self.execute_mutation(
+            "envelope.arm",
+            json!({
+                "track_index": params.track_index,
+                "envelope_name": params.envelope_name,
+                "fx_index": params.fx_index,
+                "param_index": params.param_index,
+                "arm": params.arm,
+                "active": params.active,
+                "visible": params.visible,
+            }),
+            "envelope_arm",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set track automation mode (0=trim/read, 1=read, 2=touch, 3=write, 4=latch, 5-6 extended) with readback."
+    )]
+    async fn track_set_automation_mode(
+        &self,
+        Parameters(params): Parameters<TrackAutomationModeParams>,
+    ) -> String {
+        if !(0..=6).contains(&params.mode) {
+            return command_error("VALUE_OUT_OF_RANGE", "mode must be an integer 0-6");
+        }
+        self.execute_mutation(
+            "track.set_automation_mode",
+            json!({"track_index": params.track_index, "mode": params.mode}),
+            "track_set_automation_mode",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Atomically apply automation point writes to one or more envelopes in one named undo step. Declared ranges mean inclusive replacement; no ranges mean append. Any failure rolls back all mutated envelopes and creates no undo step."
+    )]
+    async fn automation_apply(
+        &self,
+        Parameters(params): Parameters<AutomationApplyParams>,
+    ) -> String {
+        if params.writes.is_empty() {
+            return command_error("INVALID_PARAMETER", "writes must be non-empty");
+        }
+        self.execute_mutation(
+            "automation.apply",
+            json!({"writes": params.writes}),
+            "automation_apply",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Inspect up to 200 chops, classify their durations, and return per-chop and summary statistics. Read-only."
+    )]
+    async fn analyze_chop_set(&self, Parameters(params): Parameters<ChopAnalysisParams>) -> String {
+        self.execute_read_only(
+            "analysis.chop_set",
+            json!({"item_indices": params.item_indices}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Analyze MIDI notes on selected tracks within a time range, including pitch, velocity, duration and gaps. Read-only."
+    )]
+    async fn analyze_score(&self, Parameters(params): Parameters<ScoreAnalysisParams>) -> String {
+        let trimmed = params.tracks.trim().trim_matches('"').trim_matches('\'');
+        let tracks = if trimmed == "all" {
+            "all"
+        } else {
+            params.tracks.as_str()
+        };
+        self.execute_read_only(
+            "analysis.score",
+            json!({
+                "tracks": tracks,
+                "start_time": params.start_time,
+                "end_time": params.end_time,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List installed FX with ranked category picks, detected racks and user overrides. Filter by category or lift the 150-plugin display cap. Read-only."
+    )]
+    async fn fx_list_installed(&self, Parameters(params): Parameters<FxInventoryParams>) -> String {
+        self.execute_read_only(
+            "fx.list_installed",
+            json!({
+                "category": params.category,
+                "full_list": params.full_list,
+                "user_overrides": host::load_fx_preferences(),
+            }),
+        )
+        .await
+    }
+
+    #[tool(description = "Get the project notes/description text. Read-only.")]
+    async fn project_get_notes(&self) -> String {
+        self.execute_read_only("project.get_notes", json!({})).await
+    }
+
+    #[tool(
+        description = "Get the render metadata tags currently set and their logical fields. REAPER does not expose stored tag values. Read-only."
+    )]
+    async fn project_get_metadata(&self) -> String {
+        self.execute_read_only("project.get_metadata", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Get the Title and Author fields from Project Settings > Notes. Read-only."
+    )]
+    async fn project_get_notes_info(&self) -> String {
+        self.execute_read_only("project.get_notes_info", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "List up to 300 .lua/.eel ReaScripts under REAPER's Scripts folder, optionally filtering relative paths. Read-only."
+    )]
+    async fn script_list(&self, Parameters(params): Parameters<ScriptListParams>) -> String {
+        self.execute_read_only("script.list", json!({"filter": params.filter}))
+            .await
+    }
+
+    #[tool(description = "Get the current time selection start, end and length. Read-only.")]
+    async fn selection_get_time(&self) -> String {
+        self.execute_read_only("selection.get_time", json!({}))
+            .await
+    }
+
+    #[tool(description = "Get all selected media items with their full properties. Read-only.")]
+    async fn selection_get_selected_items(&self) -> String {
+        self.execute_read_only("selection.get_selected_items", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "List track templates saved by the legacy MCP-compatible template store. Read-only."
+    )]
+    async fn track_template_list(&self) -> String {
+        let path = match host::ensure_track_template_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                return serde_json::to_string_pretty(&json!({
+                    "success": false,
+                    "error": {
+                        "code": "COMMAND_FAILED",
+                        "message": format!("Could not list templates: {error}"),
+                        "retryable": false,
+                    }
+                }))
+                .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#));
+            }
+        };
+        self.execute_read_only(
+            "track.template_list",
+            json!({"path": path.to_string_lossy()}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Get volume, pan, mute, solo and FX bypass state for every track. Read-only."
+    )]
+    async fn track_get_mixer_state(&self) -> String {
+        self.execute_read_only("track.get_mixer_state", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Read instantaneous left/right track peaks as linear gain and dB. Meaningful during playback. Read-only."
+    )]
+    async fn track_get_peak(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
+        self.execute_read_only("track.get_peak", json!({"track_index": params.track_index}))
+            .await
+    }
+
+    #[tool(
+        description = "Select or deselect an item, optionally clearing all other item selections first."
+    )]
+    async fn item_select(&self, Parameters(params): Parameters<ItemSelectParams>) -> String {
+        self.execute_mutation(
+            "item.select",
+            json!({"item_index": params.item_index, "selected": params.selected, "exclusive": params.exclusive}),
+            "item_select",
+        )
+        .await
+    }
+
+    #[tool(description = "Split an item at a non-negative absolute project-time position.")]
+    async fn item_split(&self, Parameters(params): Parameters<ItemSplitParams>) -> String {
+        self.execute_mutation(
+            "item.split",
+            json!({"item_index": params.item_index, "position": params.position}),
+            "item_split",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Split an item at every detected transient and return chops in playback order."
+    )]
+    async fn item_split_at_transients(
+        &self,
+        Parameters(params): Parameters<ItemInfoParams>,
+    ) -> String {
+        self.execute_mutation(
+            "item.split_at_transients",
+            json!({"item_index": params.item_index}),
+            "item_split_at_transients",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Split an item at a JSON array of absolute project-time positions in seconds."
+    )]
+    async fn item_split_at_positions(
+        &self,
+        Parameters(params): Parameters<ItemSplitPositionsParams>,
+    ) -> String {
+        self.execute_mutation(
+            "item.split_at_positions",
+            json!({"item_index": params.item_index, "positions": params.positions}),
+            "item_split_at_positions",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Clone an item 1-100 times with independent item/take identities and fixed spacing."
+    )]
+    async fn item_duplicate(&self, Parameters(params): Parameters<ItemDuplicateParams>) -> String {
+        self.execute_mutation(
+            "item.duplicate",
+            json!({"item_index": params.item_index, "count": params.count, "spacing_sec": params.spacing_sec}),
+            "item_duplicate",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete an item, taking a best-effort backup first on a non-empty saved project."
+    )]
+    async fn item_delete(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
+        let backup = self.ensure_backup().await;
+        let result = self
+            .execute_mutation(
+                "item.delete",
+                json!({"item_index": params.item_index}),
+                "item_delete",
+            )
+            .await;
+        if let Some(backup) = backup
+            && let Ok(mut payload) = serde_json::from_str::<Value>(&result)
+            && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
+        {
+            data.insert("backup".into(), backup);
+            return serde_json::to_string_pretty(&payload).unwrap_or(result);
+        }
+        result
+    }
+
+    #[tool(description = "Move an item to a non-negative absolute project-time position.")]
+    async fn item_move(&self, Parameters(params): Parameters<ItemMoveParams>) -> String {
+        self.execute_mutation(
+            "item.move",
+            json!({"item_index": params.item_index, "new_position": params.new_position}),
+            "item_move",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Move an item to another numbered track without changing its timeline position."
+    )]
+    async fn item_move_to_track(
+        &self,
+        Parameters(params): Parameters<ItemMoveToTrackParams>,
+    ) -> String {
+        self.execute_mutation(
+            "item.move_to_track",
+            json!({"item_index": params.item_index, "dest_track_index": params.dest_track_index}),
+            "item_move_to_track",
+        )
+        .await
+    }
+
+    #[tool(description = "Set an item's length in seconds; length must be greater than zero.")]
+    async fn item_set_length(&self, Parameters(params): Parameters<ItemLengthParams>) -> String {
+        self.execute_mutation(
+            "item.set_length",
+            json!({"item_index": params.item_index, "length": params.length}),
+            "item_set_length",
+        )
+        .await
+    }
+
+    #[tool(description = "Set an item's volume in dB, where 0 dB is unity gain.")]
+    async fn item_set_volume(&self, Parameters(params): Parameters<ItemVolumeParams>) -> String {
+        self.execute_mutation(
+            "item.set_volume",
+            json!({"item_index": params.item_index, "volume_db": params.volume_db}),
+            "item_set_volume",
+        )
+        .await
+    }
+
+    #[tool(description = "Mute or unmute an item.")]
+    async fn item_set_mute(&self, Parameters(params): Parameters<ItemMuteParams>) -> String {
+        self.execute_mutation(
+            "item.set_mute",
+            json!({"item_index": params.item_index, "mute": params.mute}),
+            "item_set_mute",
+        )
+        .await
+    }
+
+    #[tool(description = "Set item fade-in/out from 0 to 60 seconds; -1 leaves a fade unchanged.")]
+    async fn item_set_fade(&self, Parameters(params): Parameters<ItemFadeParams>) -> String {
+        self.execute_mutation(
+            "item.set_fade",
+            json!({"item_index": params.item_index, "fade_in": params.fade_in, "fade_out": params.fade_out}),
+            "item_set_fade",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Insert an audio or MIDI file on a numbered track at a non-negative position."
+    )]
+    async fn item_insert_media(
+        &self,
+        Parameters(params): Parameters<ItemInsertMediaParams>,
+    ) -> String {
+        let path = match host::safe_path(&params.path) {
+            Ok(path) => path,
+            Err(error) => return command_error("INVALID_PATH", error),
+        };
+        self.execute_mutation(
+            "item.insert_media",
+            json!({"track_index": params.track_index, "path": path.to_string_lossy(), "position": params.position}),
+            "item_insert_media",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Create an empty MIDI item on a numbered track and return its global item index."
+    )]
+    async fn item_create_midi(
+        &self,
+        Parameters(params): Parameters<ItemCreateMidiParams>,
+    ) -> String {
+        self.execute_mutation(
+            "item.create_midi",
+            json!({"track_index": params.track_index, "position": params.position, "length": params.length}),
+            "item_create_midi",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Apply up to 200 item edits/deletes in one batch; deletes run last in descending index order."
+    )]
+    async fn items_apply(&self, Parameters(params): Parameters<ItemsApplyParams>) -> String {
+        let entries = match host::normalize_items_apply_entries(&params.entries) {
+            Ok(entries) => entries,
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        self.execute_mutation(
+            "item.apply_batch",
+            json!({"entries": entries}),
+            "items_apply",
+        )
+        .await
+    }
+
+    #[tool(description = "Switch the active take on an item using a zero-based take index.")]
+    async fn item_take_set_active(&self, Parameters(params): Parameters<ItemTakeParams>) -> String {
+        self.execute_mutation(
+            "item.take_set_active",
+            json!({"item_index": params.item_index, "take_index": params.take_index}),
+            "item_take_set_active",
+        )
+        .await
+    }
+
+    #[tool(description = "Add a new empty take to an item and return its zero-based index.")]
+    async fn item_take_add(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
+        self.execute_mutation(
+            "item.take_add",
+            json!({"item_index": params.item_index}),
+            "item_take_add",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set the time selection; start must be non-negative and end must be after start."
+    )]
+    async fn selection_set_time(
+        &self,
+        Parameters(params): Parameters<SelectionRangeParams>,
+    ) -> String {
+        self.execute_mutation(
+            "selection.set_time",
+            json!({"start": params.start, "end": params.end}),
+            "selection_set_time",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set loop points; start must be non-negative and end must be after start."
+    )]
+    async fn selection_set_loop(
+        &self,
+        Parameters(params): Parameters<SelectionRangeParams>,
+    ) -> String {
+        self.execute_mutation(
+            "selection.set_loop",
+            json!({"start": params.start, "end": params.end}),
+            "selection_set_loop",
+        )
+        .await
+    }
+
+    #[tool(description = "Select all media items.")]
+    async fn selection_select_all_items(&self) -> String {
+        self.execute_mutation(
+            "selection.select_all_items",
+            json!({}),
+            "selection_select_all_items",
+        )
+        .await
+    }
+
+    #[tool(description = "Deselect all media items.")]
+    async fn selection_deselect_all_items(&self) -> String {
+        self.execute_mutation(
+            "selection.deselect_all_items",
+            json!({}),
+            "selection_deselect_all_items",
+        )
+        .await
+    }
+
+    #[tool(description = "Select all tracks.")]
+    async fn selection_select_all_tracks(&self) -> String {
+        self.execute_mutation(
+            "selection.select_all_tracks",
+            json!({}),
+            "selection_select_all_tracks",
+        )
+        .await
+    }
+
+    #[tool(description = "Deselect all tracks.")]
+    async fn selection_deselect_all_tracks(&self) -> String {
+        self.execute_mutation(
+            "selection.deselect_all_tracks",
+            json!({}),
+            "selection_deselect_all_tracks",
+        )
+        .await
+    }
+
+    #[tool(description = "Insert one validated MIDI note using absolute project-time seconds.")]
+    async fn midi_insert_note(
+        &self,
+        Parameters(params): Parameters<MidiInsertNoteParams>,
+    ) -> String {
+        if params
+            .time_unit
+            .as_deref()
+            .is_some_and(|u| u != "seconds" && u != "beats")
+        {
+            return command_error("INVALID_PARAMETER", "time_unit must be seconds or beats");
+        }
+        self.execute_mutation(
+            "midi.insert_note",
+            json!({
+                "item_index": params.item_index,
+                "channel": params.channel,
+                "pitch": params.pitch,
+                "velocity": params.velocity,
+                "start_position": params.start_position,
+                "end_position": params.end_position,
+                "time_unit": params.time_unit,
+            }),
+            "midi_insert_note",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Validate and batch-insert MIDI notes from a JSON array in one undoable operation."
+    )]
+    async fn midi_insert_notes_batch(
+        &self,
+        Parameters(params): Parameters<MidiInsertNotesBatchParams>,
+    ) -> String {
+        if params
+            .time_unit
+            .as_deref()
+            .is_some_and(|u| u != "seconds" && u != "beats")
+        {
+            return command_error("INVALID_PARAMETER", "time_unit must be seconds or beats");
+        }
+        let notes = match host::normalize_midi_notes(&params.notes) {
+            Ok(notes) => notes,
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        self.execute_mutation(
+            "midi.insert_notes_batch",
+            json!({"track_index": params.track_index, "item_index": params.item_index, "notes": notes, "time_unit": params.time_unit}),
+            "midi_insert_notes_batch",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Edit a MIDI note; each -1 value keeps the corresponding current property."
+    )]
+    async fn midi_set_note(&self, Parameters(params): Parameters<MidiSetNoteParams>) -> String {
+        self.execute_mutation(
+            "midi.set_note",
+            json!({
+                "item_index": params.item_index,
+                "note_index": params.note_index,
+                "pitch": params.pitch,
+                "velocity": params.velocity,
+                "start_position": params.start_position,
+                "end_position": params.end_position,
+                "channel": params.channel,
+            }),
+            "midi_set_note",
+        )
+        .await
+    }
+
+    #[tool(description = "Delete one MIDI note by its current zero-based index.")]
+    async fn midi_delete_note(
+        &self,
+        Parameters(params): Parameters<MidiNoteIndexParams>,
+    ) -> String {
+        self.execute_mutation(
+            "midi.delete_note",
+            json!({"item_index": params.item_index, "note_index": params.note_index}),
+            "midi_delete_note",
+        )
+        .await
+    }
+
+    #[tool(description = "Select or deselect all notes in a MIDI item.")]
+    async fn midi_select_notes(
+        &self,
+        Parameters(params): Parameters<MidiSelectNotesParams>,
+    ) -> String {
+        self.execute_mutation(
+            "midi.select_notes",
+            json!({"item_index": params.item_index, "select_all": params.select_all}),
+            "midi_select_notes",
+        )
+        .await
+    }
+
+    #[tool(description = "Delete all notes from a MIDI item in one undoable operation.")]
+    async fn midi_delete_all_notes(
+        &self,
+        Parameters(params): Parameters<ItemInfoParams>,
+    ) -> String {
+        self.execute_mutation(
+            "midi.delete_all_notes",
+            json!({"item_index": params.item_index}),
+            "midi_delete_all_notes",
+        )
+        .await
+    }
+
+    #[tool(description = "Insert MIDI Program Change with optional Bank Select MSB/LSB before it.")]
+    async fn midi_insert_program_change(
+        &self,
+        Parameters(params): Parameters<MidiProgramChangeParams>,
+    ) -> String {
+        self.execute_mutation(
+            "midi.insert_program_change",
+            json!({
+                "track_index": params.track_index,
+                "item_index": params.item_index,
+                "channel": params.channel,
+                "program": params.program,
+                "position": params.position,
+                "bank_msb": params.bank_msb,
+                "bank_lsb": params.bank_lsb,
+            }),
+            "midi_insert_program_change",
+        )
+        .await
+    }
+
+    #[tool(description = "Insert one validated MIDI Control Change event.")]
+    async fn midi_insert_cc(&self, Parameters(params): Parameters<MidiInsertCcParams>) -> String {
+        self.execute_mutation(
+            "midi.insert_cc",
+            json!({
+                "track_index": params.track_index,
+                "item_index": params.item_index,
+                "channel": params.channel,
+                "cc_number": params.cc_number,
+                "cc_value": params.cc_value,
+                "position": params.position,
+            }),
+            "midi_insert_cc",
+        )
+        .await
+    }
+
+    #[tool(description = "Sort MIDI notes and CC events by time.")]
+    async fn midi_sort(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
+        self.execute_mutation(
+            "midi.sort",
+            json!({"item_index": params.item_index}),
+            "midi_sort",
+        )
+        .await
+    }
+
+    #[tool(description = "Set MIDI item boundaries in non-negative quarter notes.")]
+    async fn midi_set_item_extents(
+        &self,
+        Parameters(params): Parameters<MidiExtentsParams>,
+    ) -> String {
+        self.execute_mutation(
+            "midi.set_item_extents",
+            json!({"item_index": params.item_index, "start_qn": params.start_qn, "end_qn": params.end_qn}),
+            "midi_set_item_extents",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Quantize every MIDI note start to a positive seconds grid with strength from 0 to 1."
+    )]
+    async fn midi_quantize(&self, Parameters(params): Parameters<MidiQuantizeParams>) -> String {
+        self.execute_mutation(
+            "midi.quantize",
+            json!({"item_index": params.item_index, "grid_seconds": params.grid_seconds, "strength": params.strength}),
+            "midi_quantize",
+        )
+        .await
+    }
+
+    #[tool(description = "Humanize MIDI note timing and velocity with bounded random jitter.")]
+    async fn midi_humanize(&self, Parameters(params): Parameters<MidiHumanizeParams>) -> String {
+        self.execute_mutation(
+            "midi.humanize",
+            json!({"item_index": params.item_index, "timing_ms": params.timing_ms, "velocity_amount": params.velocity_amount}),
+            "midi_humanize",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Create a new empty REAPER project. This replaces the current project; save any needed work first."
+    )]
+    async fn project_new(&self) -> String {
+        self.execute_mutation("project.new", json!({}), "project_new")
+            .await
+    }
+
+    #[tool(description = "Open an absolute .rpp project path, replacing the current project.")]
+    async fn project_open(&self, Parameters(params): Parameters<ProjectPathParams>) -> String {
+        let path = match host::safe_path(&params.path) {
+            Ok(path) => path,
+            Err(error) => return command_error("INVALID_PATH", error),
+        };
+        self.execute_mutation(
+            "project.open",
+            json!({"path": path.to_string_lossy()}),
+            "project_open",
+        )
+        .await
+    }
+
+    #[tool(description = "Save the current REAPER project and return confirmation.")]
+    async fn project_save(&self) -> String {
+        self.execute_mutation("project.save", json!({}), "project_save")
+            .await
+    }
+
+    #[tool(
+        description = "Save the project to an absolute .rpp path and make it the active project file."
+    )]
+    async fn project_save_as(&self, Parameters(params): Parameters<ProjectPathParams>) -> String {
+        let path = match host::safe_path(&params.path) {
+            Ok(path) => path,
+            Err(error) => return command_error("INVALID_PATH", error),
+        };
+        self.execute_mutation(
+            "project.save_as",
+            json!({"path": path.to_string_lossy()}),
+            "project_save_as",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Save a snapshot copy to an absolute .rpp path without changing the active project file."
+    )]
+    async fn project_backup(&self, Parameters(params): Parameters<ProjectPathParams>) -> String {
+        let path = match host::safe_path(&params.path) {
+            Ok(path) => path,
+            Err(error) => return command_error("INVALID_PATH", error),
+        };
+        self.execute_mutation(
+            "project.backup",
+            json!({"path": path.to_string_lossy()}),
+            "project_backup",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Render the master mix to an audio file (wav, mp3, ogg, flac or aiff), over the project or a time range, with tail and optional async delay. Refuses to overwrite existing files unless overwrite=true and restores render settings afterwards."
+    )]
+    async fn render_project(&self, Parameters(params): Parameters<RenderProjectParams>) -> String {
+        let path = match host::safe_path(&params.output_path) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        let tail = params.tail_seconds.unwrap_or(0.0);
+        if let Err(error) = check_finite_min(Some(tail), "tail_seconds", 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", error);
+        }
+        if let Err(error) = check_finite_min(params.start_time, "start_time", 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", error);
+        }
+        if let Err(error) = check_finite_min(params.end_time, "end_time", 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", error);
+        }
+        if let Err(error) =
+            check_finite_min(params.sound_threshold_db, "sound_threshold_db", -200.0)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", error);
+        }
+        let delay = params.delay_seconds.unwrap_or(0.0);
+        if !delay.is_finite() || !(0.0..=300.0).contains(&delay) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "delay_seconds must be a finite number between 0 and 300",
+            );
+        }
+        let format_code = match &params.format {
+            Some(fmt) => match host::render_format_code(fmt) {
+                Ok(code) => Some(code),
+                Err(error) => return command_error("INVALID_FORMAT", error),
+            },
+            None => None,
+        };
+        if delay > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+        }
+        self.execute_bridge_with_timeout(
+            "render.project",
+            json!({
+                "output_path": path,
+                "start_time": params.start_time,
+                "end_time": params.end_time,
+                "tail_seconds": tail,
+                "overwrite": params.overwrite,
+                "skip_postprocessing": params.skip_postprocessing,
+                "delay_seconds": delay,
+                "format_code": format_code,
+                "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
+            }),
+            Some("MCP: render_project".into()),
+            Duration::from_secs(600),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Render one stem file per selected track (or all tracks with items by default) into an output folder. Includes track FX, volume and pan; optional through_master pass. Uses native array track_indices."
+    )]
+    async fn render_stems(&self, Parameters(params): Parameters<RenderStemsParams>) -> String {
+        let folder = match host::safe_path(&params.output_folder) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        let format_code = match host::render_format_code(&params.format) {
+            Ok(code) => code,
+            Err(error) => return command_error("INVALID_FORMAT", error),
+        };
+        if let Err(error) = check_finite_min(params.start_time, "start_time", 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", error);
+        }
+        if let Err(error) = check_finite_min(params.end_time, "end_time", 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", error);
+        }
+        if params.track_indices.as_ref().is_some_and(Vec::is_empty) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "track_indices must be non-empty when provided",
+            );
+        }
+        self.execute_bridge_with_timeout(
+            "render.stems",
+            json!({
+                "output_folder": folder,
+                "track_indices": params.track_indices,
+                "through_master": params.through_master,
+                "start_time": params.start_time,
+                "end_time": params.end_time,
+                "name_pattern": params.name_pattern,
+                "overwrite": params.overwrite,
+                "skip_postprocessing": params.skip_postprocessing,
+                "format_code": format_code,
+            }),
+            Some("MCP: render_stems".into()),
+            Duration::from_secs(900),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Render master mix over one region (region_index from marker_get_all where is_region=true) to an output file. One undo-free file render with settings restoration."
+    )]
+    async fn render_region(&self, Parameters(params): Parameters<RenderRegionParams>) -> String {
+        if params.region_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "region_index must be >= 0");
+        }
+        let path = match host::safe_path(&params.output_path) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        if let Err(error) = check_finite_min(params.tail_seconds, "tail_seconds", 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", error);
+        }
+        let format_code = match &params.format {
+            Some(fmt) => match host::render_format_code(fmt) {
+                Ok(code) => Some(code),
+                Err(error) => return command_error("INVALID_FORMAT", error),
+            },
+            None => None,
+        };
+        self.execute_bridge_with_timeout(
+            "render.region",
+            json!({
+                "region_index": params.region_index,
+                "output_path": path,
+                "tail_seconds": params.tail_seconds.unwrap_or(0.0),
+                "overwrite": params.overwrite,
+                "skip_postprocessing": params.skip_postprocessing,
+                "format_code": format_code,
+            }),
+            Some("MCP: render_region".into()),
+            Duration::from_secs(600),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Render master mix of each chosen region (or all regions by default) to separate files in an output folder, named after the region or a $region/$regionnumber pattern."
+    )]
+    async fn render_regions(&self, Parameters(params): Parameters<RenderRegionsParams>) -> String {
+        let folder = match host::safe_path(&params.output_folder) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        let format_code = match host::render_format_code(&params.format) {
+            Ok(code) => code,
+            Err(error) => return command_error("INVALID_FORMAT", error),
+        };
+        if params.region_indices.as_ref().is_some_and(Vec::is_empty) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "region_indices must be non-empty when provided",
+            );
+        }
+        self.execute_bridge_with_timeout(
+            "render.regions",
+            json!({
+                "output_folder": folder,
+                "region_indices": params.region_indices,
+                "name_pattern": params.name_pattern,
+                "tail_seconds": params.tail_seconds.unwrap_or(0.0),
+                "overwrite": params.overwrite,
+                "skip_postprocessing": params.skip_postprocessing,
+                "format_code": format_code,
+            }),
+            Some("MCP: render_regions".into()),
+            Duration::from_secs(900),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Render items' take FX into a new active take (original take stays) for global item indices, optionally including track FX. One undoable project edit with dry_run support via bridge."
+    )]
+    async fn render_item_fx(&self, Parameters(params): Parameters<RenderItemFxParams>) -> String {
+        if params.item_indices.is_empty() {
+            return command_error("INVALID_PARAMETER", "item_indices must be non-empty");
+        }
+        self.execute_bridge_with_timeout(
+            "render.item_fx",
+            json!({
+                "item_indices": params.item_indices,
+                "include_track_fx": params.include_track_fx,
+            }),
+            Some("MCP: render_item_fx".into()),
+            Duration::from_secs(600),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Read title, artist, album, year, genre, track number, ISRC, comment metadata and embed_metadata state written into rendered files. Read-only."
+    )]
+    async fn render_get_metadata(&self) -> String {
+        self.execute_read_only("render.get_metadata", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Set rendered-file metadata fields (empty string clears a field) in one undoable step; non-empty values turn on project embed-metadata option. Returns readback."
+    )]
+    async fn render_set_metadata(
+        &self,
+        Parameters(params): Parameters<RenderMetadataParams>,
+    ) -> String {
+        let fields = [
+            ("title", &params.title),
+            ("artist", &params.artist),
+            ("album", &params.album),
+            ("year", &params.year),
+            ("genre", &params.genre),
+            ("track_number", &params.track_number),
+            ("isrc", &params.isrc),
+            ("comment", &params.comment),
+        ];
+        if !fields.iter().any(|(_, value)| value.is_some()) && params.embed_metadata.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give at least one metadata field or embed_metadata to change",
+            );
+        }
+        for (name, value) in fields {
+            if let Some(text) = value
+                && text.len() > 1000
+            {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    format!("{name} must be at most 1000 bytes"),
+                );
+            }
+        }
+        self.execute_mutation(
+            "render.set_metadata",
+            json!({
+                "title": params.title,
+                "artist": params.artist,
+                "album": params.album,
+                "year": params.year,
+                "genre": params.genre,
+                "track_number": params.track_number,
+                "isrc": params.isrc,
+                "comment": params.comment,
+                "embed_metadata": params.embed_metadata,
+            }),
+            "render_set_metadata",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete one, several or all numbered tracks in one undoable batch. Takes a best-effort project backup first on non-empty saved projects."
+    )]
+    async fn track_delete_batch(
+        &self,
+        Parameters(params): Parameters<TrackDeleteParams>,
+    ) -> String {
+        let entries = match host::normalize_track_delete_entries(&params.entries) {
+            Ok(entries) => entries,
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        let backup = self.ensure_backup().await;
+        let result = self
+            .execute_mutation(
+                "track.delete_batch",
+                json!({"entries": entries}),
+                "track_delete_batch",
+            )
+            .await;
+        if let Some(backup) = backup
+            && let Ok(mut payload) = serde_json::from_str::<Value>(&result)
+            && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
+        {
+            data.insert("backup".into(), backup);
+            return serde_json::to_string_pretty(&payload).unwrap_or(result);
+        }
+        result
+    }
+
+    #[tool(description = "Freeze a track to stereo audio using REAPER action 41223.")]
+    async fn track_freeze(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
+        self.execute_mutation(
+            "track.freeze",
+            json!({"track_index": params.track_index}),
+            "track_freeze",
+        )
+        .await
+    }
+
+    #[tool(description = "Unfreeze a track using REAPER action 41644.")]
+    async fn track_unfreeze(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
+        self.execute_mutation(
+            "track.unfreeze",
+            json!({"track_index": params.track_index}),
+            "track_unfreeze",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Save a track's full native state chunk, including FX, routing and automation, as a named template."
+    )]
+    async fn track_template_save(
+        &self,
+        Parameters(params): Parameters<TrackTemplateSaveParams>,
+    ) -> String {
+        let (path, name) = match host::track_template_path(&params.name) {
+            Ok(result) => result,
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        self.execute_mutation(
+            "track.template_save",
+            json!({
+                "track_index": params.track_index,
+                "name": name,
+                "path": path.to_string_lossy(),
+            }),
+            "track_template_save",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Apply a saved track template, replacing the target track state and regenerating its TRACKID."
+    )]
+    async fn track_template_apply(
+        &self,
+        Parameters(params): Parameters<TrackTemplateApplyParams>,
+    ) -> String {
+        let (path, name) = match host::track_template_path(&params.name) {
+            Ok(result) => result,
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        self.execute_mutation(
+            "track.template_apply",
+            json!({
+                "track_index": params.track_index,
+                "name": name,
+                "path": path.to_string_lossy(),
+            }),
+            "track_template_apply",
+        )
+        .await
+    }
+
+    #[tool(description = "Delete a saved track template from the compatible template store.")]
+    async fn track_template_delete(
+        &self,
+        Parameters(params): Parameters<TrackTemplateDeleteParams>,
+    ) -> String {
+        let (path, name) = match host::track_template_path(&params.name) {
+            Ok(result) => result,
+            Err(error) => return command_error("INVALID_PARAMETER", error),
+        };
+        self.execute_mutation(
+            "track.template_delete",
+            json!({"name": name, "path": path.to_string_lossy()}),
+            "track_template_delete",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Undo the last 1-100 project steps and report the resulting undo/redo history."
+    )]
+    async fn project_undo(&self, Parameters(params): Parameters<UndoParams>) -> String {
+        self.execute_mutation(
+            "project.undo",
+            json!({"steps": params.steps}),
+            "project_undo",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Redo the last 1-100 undone project steps and report the resulting history."
+    )]
+    async fn project_redo(&self, Parameters(params): Parameters<UndoParams>) -> String {
+        self.execute_mutation(
+            "project.redo",
+            json!({"steps": params.steps}),
+            "project_redo",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Undo all steps in the most recent legacy-compatible multi-command group."
+    )]
+    async fn project_undo_group(&self) -> String {
+        self.execute_mutation("project.undo_group", json!({}), "project_undo_group")
+            .await
+    }
+
+    #[tool(description = "Set project notes text, capped at 100 KB, and return the stored value.")]
+    async fn project_set_notes(
+        &self,
+        Parameters(params): Parameters<ProjectNotesParams>,
+    ) -> String {
+        self.execute_mutation(
+            "project.set_notes",
+            json!({"notes": params.notes}),
+            "project_set_notes",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set non-empty project render metadata fields and return written values and tags."
+    )]
+    async fn project_set_metadata(
+        &self,
+        Parameters(params): Parameters<ProjectMetadataParams>,
+    ) -> String {
+        self.execute_mutation(
+            "project.set_metadata",
+            json!({
+                "title": params.title,
+                "author": params.author,
+                "album": params.album,
+                "comment": params.comment,
+                "genre": params.genre,
+                "year": params.year,
+                "track_number": params.track_number,
+                "composer": params.composer,
+                "isrc": params.isrc,
+                "copyright": params.copyright,
+            }),
+            "project_set_metadata",
+        )
+        .await
+    }
+
+    #[tool(description = "Set non-empty Project Settings > Notes Title and Author fields.")]
+    async fn project_set_notes_info(
+        &self,
+        Parameters(params): Parameters<ProjectNotesInfoParams>,
+    ) -> String {
+        self.execute_mutation(
+            "project.set_notes_info",
+            json!({"title": params.title, "author": params.author}),
+            "project_set_notes_info",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set project grid division in quarter notes and return the stored division."
+    )]
+    async fn project_set_grid(&self, Parameters(params): Parameters<GridParams>) -> String {
+        self.execute_mutation(
+            "project.set_grid",
+            json!({"grid_division": params.grid_division}),
+            "project_set_grid",
+        )
+        .await
+    }
+
+    #[tool(description = "Set ripple editing: 0=off, 1=per-track, 2=all tracks.")]
+    async fn project_set_ripple_mode(
+        &self,
+        Parameters(params): Parameters<RippleParams>,
+    ) -> String {
+        self.execute_mutation(
+            "project.set_ripple_mode",
+            json!({"mode": params.mode}),
+            "project_set_ripple_mode",
+        )
+        .await
+    }
+
+    #[tool(description = "Start playback.")]
+    async fn transport_play(&self) -> String {
+        self.execute_mutation("transport.play", json!({}), "transport_play")
+            .await
+    }
+
+    #[tool(description = "Stop playback or recording.")]
+    async fn transport_stop(&self) -> String {
+        self.execute_mutation("transport.stop", json!({}), "transport_stop")
+            .await
+    }
+
+    #[tool(description = "Toggle transport pause.")]
+    async fn transport_pause(&self) -> String {
+        self.execute_mutation("transport.pause", json!({}), "transport_pause")
+            .await
+    }
+
+    #[tool(description = "Start recording.")]
+    async fn transport_record(&self) -> String {
+        self.execute_mutation("transport.record", json!({}), "transport_record")
+            .await
+    }
+
+    #[tool(description = "Set the edit cursor position in non-negative seconds.")]
+    async fn transport_set_position(
+        &self,
+        Parameters(params): Parameters<TransportPositionParams>,
+    ) -> String {
+        self.execute_mutation(
+            "transport.set_position",
+            json!({"seconds": params.seconds}),
+            "transport_set_position",
+        )
+        .await
+    }
+
+    #[tool(description = "Set project tempo in BPM, from 20 to 999.")]
+    async fn transport_set_bpm(
+        &self,
+        Parameters(params): Parameters<TransportBpmParams>,
+    ) -> String {
+        self.execute_mutation(
+            "transport.set_bpm",
+            json!({"bpm": params.bpm}),
+            "transport_set_bpm",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set time signature: numerator 1-32 and denominator 1, 2, 4, 8, 16 or 32."
+    )]
+    async fn transport_set_time_signature(
+        &self,
+        Parameters(params): Parameters<TransportSignatureParams>,
+    ) -> String {
+        self.execute_mutation(
+            "transport.set_time_signature",
+            json!({"numerator": params.numerator, "denominator": params.denominator}),
+            "transport_set_time_signature",
+        )
+        .await
+    }
+
+    #[tool(description = "Set playback rate from 0.25 to 4.0.")]
+    async fn transport_set_playrate(
+        &self,
+        Parameters(params): Parameters<TransportRateParams>,
+    ) -> String {
+        self.execute_mutation(
+            "transport.set_playrate",
+            json!({"rate": params.rate}),
+            "transport_set_playrate",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Create a track at an index or at the end, optionally assigning its name."
+    )]
+    async fn track_create(&self, Parameters(params): Parameters<TrackCreateParams>) -> String {
+        let legacy_name = format!("track_create {}", params.name);
+        self.execute_mutation(
+            "track.create",
+            json!({"index": params.index, "name": params.name}),
+            &legacy_name,
+        )
+        .await
+    }
+
+    #[tool(description = "Rename a numbered track.")]
+    async fn track_rename(&self, Parameters(params): Parameters<TrackRenameParams>) -> String {
+        self.execute_mutation(
+            "track.rename",
+            json!({"track_index": params.track_index, "name": params.name}),
+            "track_rename",
+        )
+        .await
+    }
+
+    #[tool(description = "Set track volume in dB and return the full track state.")]
+    async fn track_set_volume(&self, Parameters(params): Parameters<TrackVolumeParams>) -> String {
+        self.execute_mutation(
+            "track.set_volume",
+            json!({"track_index": params.track_index, "volume_db": params.volume_db}),
+            "track_set_volume",
+        )
+        .await
+    }
+
+    #[tool(description = "Set track pan from -1.0 left to 1.0 right.")]
+    async fn track_set_pan(&self, Parameters(params): Parameters<TrackPanParams>) -> String {
+        self.execute_mutation(
+            "track.set_pan",
+            json!({"track_index": params.track_index, "pan": params.pan}),
+            "track_set_pan",
+        )
+        .await
+    }
+
+    #[tool(description = "Mute or unmute a track.")]
+    async fn track_set_mute(&self, Parameters(params): Parameters<TrackMuteParams>) -> String {
+        self.execute_mutation(
+            "track.set_mute",
+            json!({"track_index": params.track_index, "mute": params.mute}),
+            "track_set_mute",
+        )
+        .await
+    }
+
+    #[tool(description = "Solo or unsolo a track.")]
+    async fn track_set_solo(&self, Parameters(params): Parameters<TrackSoloParams>) -> String {
+        self.execute_mutation(
+            "track.set_solo",
+            json!({"track_index": params.track_index, "solo": params.solo}),
+            "track_set_solo",
+        )
+        .await
+    }
+
+    #[tool(description = "Arm or disarm a track for recording.")]
+    async fn track_set_record_arm(&self, Parameters(params): Parameters<TrackArmParams>) -> String {
+        self.execute_mutation(
+            "track.set_record_arm",
+            json!({"track_index": params.track_index, "arm": params.arm}),
+            "track_set_record_arm",
+        )
+        .await
+    }
+
+    #[tool(description = "Set track RGB color with components from 0 to 255.")]
+    async fn track_set_color(&self, Parameters(params): Parameters<TrackColorParams>) -> String {
+        self.execute_mutation(
+            "track.set_color",
+            json!({"track_index": params.track_index, "r": params.r, "g": params.g, "b": params.b}),
+            "track_set_color",
+        )
+        .await
+    }
+
+    #[tool(description = "Select or deselect a track, optionally clearing other selections first.")]
+    async fn track_select(&self, Parameters(params): Parameters<TrackSelectParams>) -> String {
+        self.execute_mutation(
+            "track.select",
+            json!({"track_index": params.track_index, "selected": params.selected, "exclusive": params.exclusive}),
+            "track_select",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set track recording input; -1 selects MIDI from all inputs and channels."
+    )]
+    async fn track_set_input(&self, Parameters(params): Parameters<TrackInputParams>) -> String {
+        self.execute_mutation(
+            "track.set_input",
+            json!({"track_index": params.track_index, "input_index": params.input_index}),
+            "track_set_input",
+        )
+        .await
+    }
+
+    #[tool(description = "Set track folder depth: 0=normal, 1=folder parent, -1=last in folder.")]
+    async fn track_set_folder(&self, Parameters(params): Parameters<TrackFolderParams>) -> String {
+        self.execute_mutation(
+            "track.set_folder",
+            json!({"track_index": params.track_index, "folder_depth": params.folder_depth}),
+            "track_set_folder",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Add an FX plugin by name (ReaComp, ReaEQ, ReaLimit or any installed plugin) to a track or master. Supports insert position, optional factory preset reset and readback of the resulting chain."
+    )]
+    async fn fx_add(&self, Parameters(params): Parameters<FxAddParams>) -> String {
+        if params.track_index < -1 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index must be >= -1 (-1 = master)",
+            );
+        }
+        if params.fx_name.trim().is_empty() || params.fx_name.len() > 1024 {
+            return command_error(
+                "INVALID_PARAMETER",
+                "fx_name must be non-empty and <= 1024 bytes",
+            );
+        }
+        if params.position < -1 {
+            return command_error("VALUE_OUT_OF_RANGE", "position must be >= -1");
+        }
+        self.execute_mutation(
+            "fx.add",
+            json!({
+                "track_index": params.track_index, "fx_name": params.fx_name,
+                "position": params.position, "is_input": params.is_input,
+                "show": params.show, "factory_preset": params.factory_preset,
+            }),
+            "fx_add",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Find a plugin on a track by name (default ReaEQ, uses REAPER's native ReaEQ lookup) and optionally instantiate it with factory settings when absent."
+    )]
+    async fn fx_find(&self, Parameters(params): Parameters<FxFindParams>) -> String {
+        if params.track_index < -1 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1");
+        }
+        let args = json!({
+            "track_index": params.track_index, "fx_name": params.fx_name, "instantiate": params.instantiate,
+        });
+        if params.instantiate {
+            self.execute_mutation("fx.find", args, "fx_find").await
+        } else {
+            self.execute_read_only("fx.find", args).await
+        }
+    }
+
+    #[tool(
+        description = "Set one FX parameter by index or name: formatted string ('-16 dB', '80 Hz', 'Bell', 'on'), display-unit number, normalized_value 0..1, relative delta, or raw SetParam value. Works on track FX or take FX (with item_index). Validates via formatted readback before writing and verifies landed value."
+    )]
+    async fn fx_set_param(&self, Parameters(params): Parameters<FxSetParamParams>) -> String {
+        if params.track_index < -1 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1");
+        }
+        if params.fx_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "fx_index must be >= 0");
+        }
+        let modes = [
+            params.value.is_some(),
+            params.normalized_value.is_some(),
+            params.formatted_value.is_some(),
+            params.relative.is_some(),
+        ]
+        .into_iter()
+        .filter(|x| *x)
+        .count();
+        if modes != 1 {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Provide exactly one of value, normalized_value, formatted_value or relative",
+            );
+        }
+        if let Some(nv) = params.normalized_value
+            && (!nv.is_finite() || !(0.0..=1.0).contains(&nv))
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "normalized_value must be a finite number 0..1",
+            );
+        }
+        if let Some(rel) = params.relative
+            && !rel.is_finite()
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "relative must be a finite number");
+        }
+        let mut args = json!({
+            "track_index": params.track_index, "fx_index": params.fx_index, "param": params.param,
+            "normalized": params.normalized, "raw": params.raw,
+            "item_index": params.item_index, "take_index": params.take_index,
+        });
+        if let Some(v) = &params.value {
+            args["value"] = match v {
+                FxParamInput::Number(n) => {
+                    if !n.is_finite() {
+                        return command_error(
+                            "VALUE_OUT_OF_RANGE",
+                            "value must be a finite number",
+                        );
+                    }
+                    json!(n)
+                }
+                FxParamInput::Text(s) => {
+                    if s.trim().is_empty() {
+                        return command_error(
+                            "INVALID_PARAMETER",
+                            "value string must be non-empty",
+                        );
+                    }
+                    json!(s)
+                }
+            };
+        }
+        if let Some(nv) = params.normalized_value {
+            args["normalized_value"] = json!(nv);
+        }
+        if let Some(fv) = &params.formatted_value {
+            args["formatted_value"] = json!(fv);
+        }
+        if let Some(rv) = params.relative {
+            args["relative"] = json!(rv);
+        }
+        self.execute_mutation("fx.set_param", args, "fx_set_param")
+            .await
+    }
+
+    #[tool(
+        description = "Copy (or move) an FX with all settings from one track/master to another track/master at position (or -1 to append), with chain-count readback."
+    )]
+    async fn fx_copy_to_track(
+        &self,
+        Parameters(params): Parameters<FxCopyToTrackParams>,
+    ) -> String {
+        if params.src_track_index < -1 || params.dest_track_index < -1 {
+            return command_error("VALUE_OUT_OF_RANGE", "track indices must be >= -1");
+        }
+        if params.fx_index < 0 || params.position < -1 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "fx_index >= 0 and position >= -1 required",
+            );
+        }
+        self.execute_mutation(
+            "fx.copy_to_track",
+            json!({
+                "src_track_index": params.src_track_index, "fx_index": params.fx_index,
+                "dest_track_index": params.dest_track_index, "position": params.position,
+                "move": params.move_fx,
+            }),
+            "fx_copy_to_track",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set FX oversampling shift level 0..4 (0=off, 1=~96kHz, 2=192kHz, 3=384kHz, 4=768kHz) via instance_oversample_shift with named-config readback."
+    )]
+    async fn fx_set_oversampling(
+        &self,
+        Parameters(params): Parameters<FxOversamplingParams>,
+    ) -> String {
+        if params.track_index < -1 || params.fx_index < 0 || !(0..=4).contains(&params.level) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index >= -1, fx_index >= 0 and level in 0..4 required",
+            );
+        }
+        self.execute_mutation(
+            "fx.set_oversampling",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index, "level": params.level}),
+            "fx_set_oversampling",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Save all or selected FX (track or take chain) to a named .RfxChain file in REAPER's FXChains folder. Refuses to overwrite unless overwrite=true. Native fx_indices array."
+    )]
+    async fn fx_save_chain(&self, Parameters(params): Parameters<FxSaveChainParams>) -> String {
+        if params.track_index < -1 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1");
+        }
+        if params.name.trim().is_empty() {
+            return command_error("INVALID_PARAMETER", "name must be non-empty");
+        }
+        if params.fx_indices.as_ref().is_some_and(Vec::is_empty) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "fx_indices must be non-empty when provided",
+            );
+        }
+        self.execute_mutation(
+            "fx.save_chain",
+            json!({
+                "track_index": params.track_index, "name": params.name,
+                "fx_indices": params.fx_indices, "item_index": params.item_index,
+                "take_index": params.take_index, "overwrite": params.overwrite,
+            }),
+            "fx_save_chain",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Load a saved .RfxChain into a track/master or an item's take FX chain at position (or append) and verify added FX names and indices."
+    )]
+    async fn fx_load_chain(&self, Parameters(params): Parameters<FxLoadChainParams>) -> String {
+        if params.track_index < -1 || params.name.trim().is_empty() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "track_index >= -1 and non-empty name required",
+            );
+        }
+        if params.position.is_some_and(|p| p < -1) {
+            return command_error("VALUE_OUT_OF_RANGE", "position must be >= -1");
+        }
+        self.execute_mutation(
+            "fx.load_chain",
+            json!({
+                "track_index": params.track_index, "name": params.name,
+                "position": params.position, "item_index": params.item_index,
+                "take_index": params.take_index,
+            }),
+            "fx_load_chain",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List saved FX chains in REAPER's FXChains folder (including subfolders; loadable=false for subfolder chains). Read-only."
+    )]
+    async fn fx_list_chains(&self, Parameters(params): Parameters<FxListChainsParams>) -> String {
+        self.execute_read_only(
+            "fx.list_chains",
+            json!({"name_contains": params.name_contains}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List each track's and master's FX in a saved .RPP project file without opening it. Read-only."
+    )]
+    async fn fx_list_project_file(
+        &self,
+        Parameters(params): Parameters<FxProjectFileParams>,
+    ) -> String {
+        let path = match host::safe_path(&params.rpp_path) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(error) => return command_error("INVALID_PATH", error),
+        };
+        self.execute_read_only("fx.list_project_file", json!({"rpp_path": path}))
+            .await
+    }
+
+    #[tool(
+        description = "Import one FX or a whole FX chain from a saved .RPP file into a track or master of the open project (staging track deleted, rollback on error, readback of imported FX)."
+    )]
+    async fn fx_import_from_project(
+        &self,
+        Parameters(params): Parameters<FxImportFromProjectParams>,
+    ) -> String {
+        let path = match host::safe_path(&params.rpp_path) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(error) => return command_error("INVALID_PATH", error),
+        };
+        if params.src_track_index < -1
+            || params.fx_index < -1
+            || params.dest_track_index < -1
+            || params.position < -1
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "indices must be >= -1 (src_track/fx/dest_track/position)",
+            );
+        }
+        self.execute_mutation(
+            "fx.import_from_project",
+            json!({
+                "rpp_path": path, "src_track_index": params.src_track_index,
+                "fx_index": params.fx_index, "dest_track_index": params.dest_track_index,
+                "position": params.position,
+            }),
+            "fx_import_from_project",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List FX presets (enumerates preset names when possible and restores original preset) plus preset count and active preset. Read-only."
+    )]
+    async fn fx_list_presets(&self, Parameters(params): Parameters<FxListPresetsParams>) -> String {
+        if params.track_index < -1 || params.fx_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index >= -1 and fx_index >= 0 required",
+            );
+        }
+        self.execute_read_only(
+            "fx.list_presets",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index, "enumerate_names": params.enumerate_names}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Get ReaEQ band settings in structured form (band position, type, enabled, freq/gain/bandwidth parameters, gain_db, formatted strings). Read-only."
+    )]
+    async fn fx_eq_get_bands(&self, Parameters(params): Parameters<FxEqBandsParams>) -> String {
+        if params.track_index < -1 || params.fx_index.is_some_and(|i| i < -1) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index >= -1 and fx_index >= -1 required",
+            );
+        }
+        self.execute_read_only(
+            "fx.eq_get_bands",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Change ReaEQ band parameter (freq Hz / gain dB / bandwidth octaves with ReaEQ gain curve conversion), enabled state and/or filter type in one undoable operation with band readback."
+    )]
+    async fn fx_eq_set_band(&self, Parameters(params): Parameters<FxEqSetBandParams>) -> String {
+        if params.track_index < -1 || params.fx_index.is_some_and(|i| i < -1) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index >= -1 and fx_index >= -1 required",
+            );
+        }
+        if params.band.is_none() && params.bandtype.is_none() {
+            return command_error("INVALID_PARAMETER", "Give band (position) or bandtype");
+        }
+        if params.band.is_some_and(|b| b < 0)
+            || params.bandtype.is_some_and(|b| !(-1..=7).contains(&b))
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "Invalid band or bandtype (-1..7)");
+        }
+        if params.bandidx.is_some_and(|b| b < 0) {
+            return command_error("VALUE_OUT_OF_RANGE", "bandidx must be >= 0");
+        }
+        if params.value.is_some() && params.paramtype.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "paramtype (0=freq, 1=gain, 2=bandwidth) is required with value",
+            );
+        }
+        if params.paramtype.is_some_and(|pt| !(0..=2).contains(&pt)) {
+            return command_error("VALUE_OUT_OF_RANGE", "paramtype must be 0, 1 or 2");
+        }
+        if params.value.is_some_and(|v| !v.is_finite()) {
+            return command_error("VALUE_OUT_OF_RANGE", "value must be finite");
+        }
+        self.execute_mutation(
+            "fx.eq_set_band",
+            json!({
+                "track_index": params.track_index, "fx_index": params.fx_index,
+                "band": params.band, "bandtype": params.bandtype, "bandidx": params.bandidx,
+                "paramtype": params.paramtype, "value": params.value,
+                "is_normalized": params.is_normalized, "enabled": params.enabled,
+                "band_type": params.band_type,
+            }),
+            "fx_eq_set_band",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Create a NY-style parallel compression bus with ReaComp tuned for crushing and route one or more source tracks to it via sends (native source_tracks array supported)."
+    )]
+    async fn fx_parallel_compression(
+        &self,
+        Parameters(params): Parameters<FxParallelCompressionParams>,
+    ) -> String {
+        if params.track_index.is_none() && params.source_tracks.as_ref().is_none_or(Vec::is_empty) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Provide track_index or a non-empty source_tracks array",
+            );
+        }
+        for (val, name) in [
+            (params.blend_db, "blend_db"),
+            (params.send_db, "send_db"),
+            (params.return_db, "return_db"),
+            (params.threshold_db, "threshold_db"),
+            (params.ratio, "ratio"),
+            (params.attack_ms, "attack_ms"),
+            (params.release_ms, "release_ms"),
+        ] {
+            if let Some(v) = val
+                && !v.is_finite()
+            {
+                return command_error("VALUE_OUT_OF_RANGE", format!("{name} must be finite"));
+            }
+        }
+        self.execute_mutation(
+            "fx.parallel_compression",
+            json!({
+                "track_index": params.track_index, "source_tracks": params.source_tracks,
+                "bus_name": params.bus_name, "bus_position": params.bus_position,
+                "blend_db": params.blend_db, "send_db": params.send_db, "return_db": params.return_db,
+                "threshold_db": params.threshold_db, "ratio": params.ratio,
+                "attack_ms": params.attack_ms, "release_ms": params.release_ms,
+            }),
+            "fx_parallel_compression",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set up sidechain routing and/or compressor tuning: mode full (ch3/4 send + pin mapping + pump parameters), send_only, compress (ReaComp aux detector + send), or reacomp_detector."
+    )]
+    async fn sidechain_setup(
+        &self,
+        Parameters(params): Parameters<SidechainSetupParams>,
+    ) -> String {
+        if !matches!(
+            params.mode.as_str(),
+            "full" | "send_only" | "compress" | "reacomp_detector"
+        ) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "mode must be full, send_only, compress or reacomp_detector",
+            );
+        }
+        if params.mode == "reacomp_detector" {
+            if params.target_track.is_none() && params.track_index.is_none() {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    "reacomp_detector needs target_track or track_index",
+                );
+            }
+        } else if params.source_track.is_none() || params.target_track.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "source_track and target_track are required",
+            );
+        }
+        self.execute_mutation(
+            "sidechain.setup",
+            json!({
+                "mode": params.mode, "source_track": params.source_track,
+                "target_track": params.target_track, "track_index": params.track_index,
+                "amount": params.amount, "attack_ms": params.attack_ms,
+                "release_ms": params.release_ms, "ratio": params.ratio,
+                "threshold_db": params.threshold_db, "compressor_name": params.compressor_name,
+                "fx_index": params.fx_index, "send_db": params.send_db,
+                "volume_db": params.volume_db, "use_sidechain": params.use_sidechain,
+            }),
+            "sidechain_setup",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Apply FX chains across tracks in one undo step, or built-in recipes via preset: mastering (master chain), vocal (HP/EQ/comp + plate reverb send bus), drum_bus (glue bus), effect_bus. Uses native arrays for tracks/fx_chain/sends_from."
+    )]
+    async fn fx_setup_chain(&self, Parameters(params): Parameters<FxSetupChainParams>) -> String {
+        if let Some(p) = &params.preset
+            && !matches!(
+                p.as_str(),
+                "mastering" | "vocal" | "drum_bus" | "effect_bus"
+            )
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "preset must be mastering, vocal, drum_bus or effect_bus",
+            );
+        }
+        self.execute_mutation(
+            "fx.setup_chain",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "fx_setup_chain",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Create a submix/stem bus track and route source tracks to it, disabling their master sends unless keep_direct=true. Source pointers resolved before insertion so track index shifts are safe."
+    )]
+    async fn track_create_bus(
+        &self,
+        Parameters(params): Parameters<TrackCreateBusParams>,
+    ) -> String {
+        if params.name.trim().is_empty() || params.source_track_indices.is_empty() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "name and non-empty source_track_indices are required",
+            );
+        }
+        if params.bus_position.is_some_and(|p| p < 0) {
+            return command_error("VALUE_OUT_OF_RANGE", "bus_position must be >= 0");
+        }
+        self.execute_mutation(
+            "track.create_bus",
+            json!({
+                "name": params.name, "source_track_indices": params.source_track_indices,
+                "keep_direct": params.keep_direct, "bus_position": params.bus_position,
+            }),
+            "track_create_bus",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Save per-category FX plugin preferences (eq, compressor, limiter, reverb, deesser, gate, saturator, multiband, stereo) to the bridge's fx_prefs.json. Honored by plugin selection and fx_list_installed."
+    )]
+    async fn fx_set_preferences(
+        &self,
+        Parameters(params): Parameters<FxSetPreferencesParams>,
+    ) -> String {
+        if params.preferences.is_empty() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "preferences must be a non-empty object",
+            );
+        }
+        self.execute_bridge(
+            "fx.set_preferences",
+            json!({"preferences": params.preferences}),
+            Some("MCP: fx_set_preferences".into()),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Read raw RPP FX state chunk block (BYPASS..WAK, including plugin state/preset data) for a track FX or take FX. Read-only."
+    )]
+    async fn fx_get_chunk(&self, Parameters(params): Parameters<FxGetChunkParams>) -> String {
+        if params.track_index < -1
+            || params.fx_index < 0
+            || params.item_index.is_some_and(|i| i < 0)
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index >= -1, fx_index >= 0 and item_index >= 0 required",
+            );
+        }
+        self.execute_read_only(
+            "fx.get_chunk",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index, "item_index": params.item_index, "take_index": params.take_index}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Add an FX plugin to an item's take by name and return its verified fx_index and take FX count. item_index is global as in item_get_all."
+    )]
+    async fn take_fx_add(&self, Parameters(params): Parameters<TakeFxAddParams>) -> String {
+        if params.target.item_index < 0 || params.target.take_index < -1 || params.position < -1 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "item_index >= 0, take_index >= -1, position >= -1 required",
+            );
+        }
+        self.execute_mutation(
+            "take_fx.add",
+            json!({
+                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "take_index": params.target.take_index, "fx_name": params.fx_name, "position": params.position,
+            }),
+            "take_fx_add",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Remove one FX from an item's take by fx_index with take FX count readback. item_index is global as in item_get_all."
+    )]
+    async fn take_fx_remove(&self, Parameters(params): Parameters<TakeFxRemoveParams>) -> String {
+        if params.target.item_index < 0 || params.target.take_index < -1 || params.fx_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "item_index, take_index (-1 allowed) and fx_index must be >= -1 with fx_index >= 0",
+            );
+        }
+        self.execute_mutation(
+            "take_fx.remove",
+            json!({
+                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "take_index": params.target.take_index, "fx_index": params.fx_index,
+            }),
+            "take_fx_remove",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List all take FX plugins with index, name, enabled state and parameter count (covers count/list/name/enabled getters). Read-only."
+    )]
+    async fn take_fx_get_list(&self, Parameters(params): Parameters<TakeFxTargetParams>) -> String {
+        if params.item_index < 0 || params.take_index < -1 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "item_index >= 0 and take_index >= -1 required",
+            );
+        }
+        self.execute_read_only(
+            "take_fx.get_list",
+            json!({"item_index": params.item_index, "track_index": params.track_index, "take_index": params.take_index}),
+        )
+        .await
+    }
+
+    #[tool(description = "Enable or disable one take FX plugin with enabled-state readback.")]
+    async fn take_fx_set_enabled(
+        &self,
+        Parameters(params): Parameters<TakeFxSetEnabledParams>,
+    ) -> String {
+        if params.target.item_index < 0 || params.target.take_index < -1 || params.fx_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "item_index >= 0, take_index >= -1 and fx_index >= 0 required",
+            );
+        }
+        self.execute_mutation(
+            "take_fx.set_enabled",
+            json!({
+                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "take_index": params.target.take_index, "fx_index": params.fx_index, "enabled": params.enabled,
+            }),
+            "take_fx_set_enabled",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Get take FX parameters (names, values, min/max, formatted display, normalized) for all parameters or one param_index. Read-only."
+    )]
+    async fn take_fx_get_params(
+        &self,
+        Parameters(params): Parameters<TakeFxGetParamsParams>,
+    ) -> String {
+        if params.target.item_index < 0
+            || params.target.take_index < -1
+            || params.fx_index < 0
+            || params.param_index.is_some_and(|p| p < 0)
+            || params.max_results.is_some_and(|m| m <= 0)
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "item_index/fx_index >= 0, take_index >= -1, param_index >= 0, max_results > 0 required",
+            );
+        }
+        self.execute_read_only(
+            "take_fx.get_params",
+            json!({
+                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "take_index": params.target.take_index, "fx_index": params.fx_index,
+                "param_index": params.param_index, "max_results": params.max_results,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set one take FX parameter by fx_index and param_index via raw TakeFX_SetParam with value/min/max/formatted readback."
+    )]
+    async fn take_fx_set_param(
+        &self,
+        Parameters(params): Parameters<TakeFxSetParamParams>,
+    ) -> String {
+        if params.target.item_index < 0
+            || params.target.take_index < -1
+            || params.fx_index < 0
+            || params.param_index < 0
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "item_index, fx_index and param_index must be >= 0 (take_index >= -1)",
+            );
+        }
+        if !params.value.is_finite() {
+            return command_error("VALUE_OUT_OF_RANGE", "value must be a finite number");
+        }
+        self.execute_mutation(
+            "take_fx.set_param",
+            json!({
+                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "take_index": params.target.take_index, "fx_index": params.fx_index,
+                "param_index": params.param_index, "value": params.value,
+            }),
+            "take_fx_set_param",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete a specific take (by zero-based take_index) or the active take (default / -1) from an item with remaining-take readback. Canonical replacement for item_take_delete_active. item_index is global."
+    )]
+    async fn item_take_delete(
+        &self,
+        Parameters(params): Parameters<ItemTakeDeleteParams>,
+    ) -> String {
+        if params.item_index < 0 || params.take_index.is_some_and(|t| t < -1) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "item_index >= 0 and take_index >= -1 required",
+            );
+        }
+        self.execute_mutation(
+            "item.take_delete",
+            json!({"item_index": params.item_index, "take_index": params.take_index}),
+            "item_take_delete",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Rename a take (active by default, or take_index) and read back its name. item_index is global."
+    )]
+    async fn item_take_rename(
+        &self,
+        Parameters(params): Parameters<ItemTakeRenameParams>,
+    ) -> String {
+        if params.item_index < 0 || params.take_index.is_some_and(|t| t < -1) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "item_index >= 0 and take_index >= -1 required",
+            );
+        }
+        self.execute_mutation(
+            "item.take_rename",
+            json!({"item_index": params.item_index, "name": params.name, "take_index": params.take_index}),
+            "item_take_rename",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Explode all takes of an item (>= 2 takes) in place into separate overlapping items with item-count readback. item_index is global."
+    )]
+    async fn item_take_explode(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
+        if params.item_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "item_index must be >= 0");
+        }
+        self.execute_mutation(
+            "item.take_explode",
+            json!({"item_index": params.item_index}),
+            "item_take_explode",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Crop an item to its active take, discarding other takes, and verify exactly 1 take remains. item_index is global."
+    )]
+    async fn item_take_crop(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
+        if params.item_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "item_index must be >= 0");
+        }
+        self.execute_mutation(
+            "item.take_crop",
+            json!({"item_index": params.item_index}),
+            "item_take_crop",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Make a fixed lane play exclusively on a track in fixed-lane mode (I_FREEMODE=2), with lane range validation."
+    )]
+    async fn track_select_comp_lane(
+        &self,
+        Parameters(params): Parameters<TrackCompLaneParams>,
+    ) -> String {
+        if params.track_index < 0 || params.lane_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index and lane_index must be >= 0",
+            );
+        }
+        self.execute_mutation(
+            "track.select_comp_lane",
+            json!({"track_index": params.track_index, "lane_index": params.lane_index}),
+            "track_select_comp_lane",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Pitch-shift a take by semitones (-60..60) without time change (D_PITCH) with readback. item_index is global; take_index defaults to active take."
+    )]
+    async fn item_take_set_pitch(
+        &self,
+        Parameters(params): Parameters<ItemTakePitchParams>,
+    ) -> String {
+        if !params.semitones.is_finite() || !(-60.0..=60.0).contains(&params.semitones) {
+            return command_error("VALUE_OUT_OF_RANGE", "semitones must be between -60 and 60");
+        }
+        self.execute_mutation(
+            "item.take_set_pitch",
+            json!({
+                "item_index": params.item_index, "semitones": params.semitones,
+                "take_index": params.take_index, "track_index": params.track_index,
+            }),
+            "item_take_set_pitch",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set take playrate / time-stretch (0.01..100), pitch and preserve_pitch on a take with rate/length readback. Optional keep_length=true preserves item length. item_index is global."
+    )]
+    async fn item_take_set_playrate(
+        &self,
+        Parameters(params): Parameters<ItemTakePlayrateParams>,
+    ) -> String {
+        if params.rate.is_none()
+            && params.pitch_semitones.is_none()
+            && params.preserve_pitch.is_none()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give at least one of rate, pitch_semitones or preserve_pitch",
+            );
+        }
+        if params
+            .rate
+            .is_some_and(|r| !r.is_finite() || !(0.01..=100.0).contains(&r))
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "rate must be between 0.01 and 100");
+        }
+        if params.pitch_semitones.is_some_and(|p| !p.is_finite()) {
+            return command_error("VALUE_OUT_OF_RANGE", "pitch_semitones must be finite");
+        }
+        self.execute_mutation(
+            "item.take_set_playrate",
+            json!({
+                "item_index": params.item_index, "rate": params.rate, "pitch_semitones": params.pitch_semitones,
+                "preserve_pitch": params.preserve_pitch, "keep_length": params.keep_length,
+                "take_index": params.take_index, "track_index": params.track_index,
+            }),
+            "item_take_set_playrate",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Reverse audio items by setting absolute reversed state (reversed=true/false via source section info toggle, default true), toggle=true to flip, or as_new_take=true to create reversed copies as new takes. Target by global item_index, item_indices or track_index."
+    )]
+    async fn item_reverse(&self, Parameters(params): Parameters<ItemReverseParams>) -> String {
+        if params.item_index.is_none()
+            && params.item_indices.is_none()
+            && params.track_index.is_none()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give item_index, item_indices or track_index",
+            );
+        }
+        self.execute_mutation(
+            "item.reverse",
+            json!({
+                "item_index": params.item_index, "item_indices": params.item_indices,
+                "track_index": params.track_index, "reversed": params.reversed,
+                "toggle": params.toggle, "as_new_take": params.as_new_take,
+            }),
+            "item_reverse",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Normalize audio items to peak, true_peak, rms, lufs_i, lufs_m_max or lufs_s_max using REAPER CalculateNormalization on played source ranges (measured before writes, with optional common gain via together=true). Target by global item_index, item_indices or track_index."
+    )]
+    async fn item_normalize(&self, Parameters(params): Parameters<ItemNormalizeParams>) -> String {
+        if params.item_index.is_none()
+            && params.item_indices.is_none()
+            && params.track_index.is_none()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give item_index, item_indices or track_index",
+            );
+        }
+        if !matches!(
+            params.target.as_str(),
+            "lufs_i" | "rms" | "peak" | "true_peak" | "lufs_m_max" | "lufs_s_max"
+        ) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "target must be lufs_i, rms, peak, true_peak, lufs_m_max or lufs_s_max",
+            );
+        }
+        if params.level_db.is_some_and(|v| !v.is_finite()) {
+            return command_error("VALUE_OUT_OF_RANGE", "level_db must be finite");
+        }
+        self.execute_mutation(
+            "item.normalize",
+            json!({
+                "item_index": params.item_index, "item_indices": params.item_indices,
+                "track_index": params.track_index, "target": params.target,
+                "level_db": params.level_db, "together": params.together,
+            }),
+            "item_normalize",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Glue 2 or more media items (targeted by global item_indices array or track_index) into one item with selection preserved and item readback."
+    )]
+    async fn item_glue(&self, Parameters(params): Parameters<ItemGlueParams>) -> String {
+        if params.item_index.is_none()
+            && params.item_indices.is_none()
+            && params.track_index.is_none()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give item_indices or track_index for glue targets",
+            );
+        }
+        self.execute_mutation(
+            "item.glue",
+            json!({"item_index": params.item_index, "item_indices": params.item_indices, "track_index": params.track_index}),
+            "item_glue",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Clipboard action on items: action 'copy' or 'cut' on currently selected items (fails cleanly when none selected), or 'paste' at edit cursor (or optional position seconds)."
+    )]
+    async fn item_clipboard(&self, Parameters(params): Parameters<ItemClipboardParams>) -> String {
+        if !matches!(params.action.as_str(), "copy" | "cut" | "paste") {
+            return command_error("INVALID_PARAMETER", "action must be copy, cut or paste");
+        }
+        if params.position.is_some_and(|p| !p.is_finite() || p < 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", "position must be finite and >= 0");
+        }
+        self.execute_mutation(
+            "item.clipboard",
+            json!({"action": params.action, "position": params.position}),
+            "item_clipboard",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Find quiet stretches in one audio item (global item_index) or all items on a track (track_index) using REAPER CalculateNormalization peak analysis to sample precision. Read-only."
+    )]
+    async fn item_find_silence(
+        &self,
+        Parameters(params): Parameters<ItemFindSilenceParams>,
+    ) -> String {
+        if params.track_index.is_none() && params.item_index.is_none() {
+            return command_error("INVALID_PARAMETER", "Give track_index or item_index");
+        }
+        if params
+            .min_length_s
+            .is_some_and(|v| !v.is_finite() || v < 0.05)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "min_length_s must be >= 0.05");
+        }
+        if params.threshold_db.is_some_and(|v| !v.is_finite()) {
+            return command_error("VALUE_OUT_OF_RANGE", "threshold_db must be finite");
+        }
+        self.execute_read_only(
+            "item.find_silence",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "threshold_db": params.threshold_db, "min_length_s": params.min_length_s,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Cut quiet stretches out of one item or a track (native CalculateNormalization silence detection) keeping padding_s, applying fade_s and optional ripple (none/track/all) with overlap safety. item_index is global."
+    )]
+    async fn item_remove_silence(
+        &self,
+        Parameters(params): Parameters<ItemRemoveSilenceParams>,
+    ) -> String {
+        if params.track_index.is_none() && params.item_index.is_none() {
+            return command_error("INVALID_PARAMETER", "Give track_index or item_index");
+        }
+        if let Some(r) = &params.ripple
+            && !matches!(r.as_str(), "none" | "track" | "all")
+        {
+            return command_error("INVALID_PARAMETER", "ripple must be none, track or all");
+        }
+        if params.padding_s.is_some_and(|v| !v.is_finite() || v < 0.0)
+            || params.fade_s.is_some_and(|v| !v.is_finite() || v < 0.0)
+            || params
+                .min_length_s
+                .is_some_and(|v| !v.is_finite() || v < 0.05)
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "padding_s/fade_s >= 0 and min_length_s >= 0.05 required",
+            );
+        }
+        self.execute_mutation(
+            "item.remove_silence",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "threshold_db": params.threshold_db, "min_length_s": params.min_length_s,
+                "padding_s": params.padding_s, "fade_s": params.fade_s, "ripple": params.ripple,
+            }),
+            "item_remove_silence",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Add reverse reverb swells into vocal line starts: creates RR Source track with reversed phrases into ReaVerbate, renders stem, builds swell track with volume/lowpass/M-S automation envelopes. Pure Lua + stock plugins, native RMS leveling, cleans up tracks on failure. Native words and handoff arrays."
+    )]
+    async fn item_add_reverse_reverb(
+        &self,
+        Parameters(params): Parameters<ItemAddReverseReverbParams>,
+    ) -> String {
+        if params.track_index < 0 || params.words.is_empty() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "track_index >= 0 and non-empty words array required",
+            );
+        }
+        if params.words.iter().any(|w| !w.is_finite() || *w < 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", "words must be finite times >= 0");
+        }
+        let mut val = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        if let Some(folder) = &params.output_folder {
+            let safe = match host::safe_path(folder) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(error) => return command_error("INVALID_PATH", error),
+            };
+            val["output_folder"] = json!(safe);
+        }
+        self.execute_bridge_with_timeout(
+            "item.add_reverse_reverb",
+            val,
+            Some("MCP: item_add_reverse_reverb".into()),
+            Duration::from_secs(600),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Insert a .mid file from disk onto a track using the bridge's own SMF parser (zero modal dialogs): notes/CC/pitch-bend/program changes mapped to project time and tempo, optional position/length objects and overlap protection."
+    )]
+    async fn item_insert_midi_file(
+        &self,
+        Parameters(params): Parameters<ItemInsertMidiFileParams>,
+    ) -> String {
+        if params.track_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
+        }
+        let midi_path = match host::safe_path(&params.midi_path) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(error) => return command_error("INVALID_PATH", error),
+        };
+        self.execute_mutation(
+            "item.insert_midi_file",
+            json!({
+                "track_index": params.track_index, "midi_path": midi_path,
+                "position": params.position, "length": params.length,
+                "loop": params.loop_on, "replace_existing_in_range": params.replace_existing_in_range,
+            }),
+            "item_insert_midi_file",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete media items overlapping a time range on one track (or all_tracks=true) with dry-run preview and removed-count readback."
+    )]
+    async fn item_delete_in_range(
+        &self,
+        Parameters(params): Parameters<ItemDeleteInRangeParams>,
+    ) -> String {
+        if !params.all_tracks && params.track_index.is_none() {
+            return command_error("INVALID_PARAMETER", "Give track_index or all_tracks=true");
+        }
+        for (v, n) in [
+            (params.end_time, "end_time"),
+            (params.length_seconds, "length_seconds"),
+            (params.length_bars, "length_bars"),
+        ] {
+            if v.is_some_and(|x| !x.is_finite() || x <= 0.0) {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    format!("{n} must be positive and finite"),
+                );
+            }
+        }
+        self.execute_mutation(
+            "item.delete_in_range",
+            json!({
+                "track_index": params.track_index, "range": params.range, "position": params.position,
+                "end_time": params.end_time, "length_seconds": params.length_seconds,
+                "length_bars": params.length_bars, "all_tracks": params.all_tracks,
+            }),
+            "item_delete_in_range",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Move tracks (in their current order, folders optionally with children via into_folder) to immediately above before_index counted before the move. Native track_indices array and selection restore."
+    )]
+    async fn track_move(&self, Parameters(params): Parameters<TrackMoveParams>) -> String {
+        if params.track_indices.is_empty()
+            || params.before_index < 0
+            || params.track_indices.iter().any(|&i| i < 0)
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_indices non-empty >= 0 and before_index >= 0 required",
+            );
+        }
+        self.execute_mutation(
+            "track.move",
+            json!({"track_indices": params.track_indices, "before_index": params.before_index, "into_folder": params.into_folder}),
+            "track_move",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set track visibility in arrange/mixer and height override (pixels, 0=default) for a native array of tracks (-1 = master)."
+    )]
+    async fn track_set_display(
+        &self,
+        Parameters(params): Parameters<TrackDisplayParams>,
+    ) -> String {
+        if params.track_indices.is_empty() || params.track_indices.iter().any(|&i| i < -1) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_indices must be non-empty and >= -1",
+            );
+        }
+        if params.show_in_arrange.is_none()
+            && params.show_in_mixer.is_none()
+            && params.height.is_none()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give at least one of show_in_arrange, show_in_mixer or height",
+            );
+        }
+        if params.height.is_some_and(|h| h < 0) {
+            return command_error("VALUE_OUT_OF_RANGE", "height must be >= 0");
+        }
+        self.execute_mutation(
+            "track.set_display",
+            json!({
+                "track_indices": params.track_indices, "show_in_arrange": params.show_in_arrange,
+                "show_in_mixer": params.show_in_mixer, "height": params.height,
+            }),
+            "track_set_display",
+        )
+        .await
+    }
+
+    #[tool(description = "Set track phase inversion (B_PHASE) with readback.")]
+    async fn track_set_phase(&self, Parameters(params): Parameters<TrackPhaseParams>) -> String {
+        if params.track_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
+        }
+        self.execute_mutation(
+            "track.set_phase",
+            json!({"track_index": params.track_index, "invert": params.invert}),
+            "track_set_phase",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set track stereo width (0=mono, 1=stereo, 2=200%; clamped to 0..2) with D_WIDTH readback."
+    )]
+    async fn track_set_width(&self, Parameters(params): Parameters<TrackWidthParams>) -> String {
+        if params.track_index < -1 || !params.width.is_finite() {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index >= -1 and finite width required",
+            );
+        }
+        self.execute_mutation(
+            "track.set_width",
+            json!({"track_index": params.track_index, "width": params.width}),
+            "track_set_width",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set track channel count (even integer 2..64) via I_NCHAN with verified readback."
+    )]
+    async fn track_set_channels(
+        &self,
+        Parameters(params): Parameters<TrackChannelsParams>,
+    ) -> String {
+        if params.track_index < 0
+            || params.channels < 2
+            || params.channels > 64
+            || params.channels % 2 != 0
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index >= 0 and even channels 2..64 required",
+            );
+        }
+        self.execute_mutation(
+            "track.set_channels",
+            json!({"track_index": params.track_index, "channels": params.channels}),
+            "track_set_channels",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set track input monitoring mode (0=off, 1=normal, 2=not when playing) and/or MIDI input device/channel/arm (absorbs configure_midi_input) with I_RECMON/I_RECINPUT/I_RECARM readback."
+    )]
+    async fn track_set_monitor(
+        &self,
+        Parameters(params): Parameters<TrackMonitorParams>,
+    ) -> String {
+        if params.track_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
+        }
+        if params.monitor.is_none() && params.device.is_none() {
+            return command_error("INVALID_PARAMETER", "Give monitor or device");
+        }
+        if params.monitor.is_some_and(|m| !(0..=2).contains(&m)) {
+            return command_error("VALUE_OUT_OF_RANGE", "monitor must be 0, 1 or 2");
+        }
+        if params.device.is_some_and(|d| !(0..=63).contains(&d)) {
+            return command_error("VALUE_OUT_OF_RANGE", "device must be 0..63");
+        }
+        if params.channel.is_some_and(|c| !(0..=16).contains(&c)) {
+            return command_error("VALUE_OUT_OF_RANGE", "channel must be 0..16");
+        }
+        self.execute_mutation(
+            "track.set_monitor",
+            json!({
+                "track_index": params.track_index, "monitor": params.monitor,
+                "device": params.device, "channel": params.channel, "arm": params.arm,
+            }),
+            "track_set_monitor",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Enable or disable a track's master/parent send (B_MAINSEND) with readback."
+    )]
+    async fn track_set_master_send(
+        &self,
+        Parameters(params): Parameters<TrackMasterSendParams>,
+    ) -> String {
+        if params.track_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
+        }
+        self.execute_mutation(
+            "track.set_master_send",
+            json!({"track_index": params.track_index, "enabled": params.enabled}),
+            "track_set_master_send",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Clear peak hold indicators on master and all tracks via Track_GetPeakHoldDB(clear=true). Does not create an undo step."
+    )]
+    async fn track_clear_peak_indicators(&self) -> String {
+        self.execute_mutation(
+            "track.clear_peak_indicators",
+            json!({}),
+            "track_clear_peak_indicators",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Create a click source track covering start..end (defaults to project length) via REAPER's native click source action and verify the CLICK media source. Removes track on failure."
+    )]
+    async fn track_create_click(&self, Parameters(params): Parameters<TrackClickParams>) -> String {
+        if params.start.is_some_and(|s| !s.is_finite() || s < 0.0)
+            || params.end.is_some_and(|e| !e.is_finite())
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "start must be finite >= 0 and end finite",
+            );
+        }
+        self.execute_mutation(
+            "track.create_click",
+            json!({"start": params.start, "end": params.end, "name": params.name}),
+            "track_create_click",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set send source and/or destination channels (src_chan for audio source e.g. 1024+n mono, dest_chan 0=ch1/2, 2=ch3/4 sidechain) with send readback."
+    )]
+    async fn send_set_channels(
+        &self,
+        Parameters(params): Parameters<SendChannelsParams>,
+    ) -> String {
+        if params.track_index < 0 || params.send_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index and send_index must be >= 0",
+            );
+        }
+        if params.src_chan.is_none() && params.dest_chan.is_none() {
+            return command_error("INVALID_PARAMETER", "Give src_chan and/or dest_chan");
+        }
+        if params.src_chan.is_some_and(|c| c < -1) || params.dest_chan.is_some_and(|c| c < 0) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "src_chan >= -1 and dest_chan >= 0 required",
+            );
+        }
+        self.execute_mutation(
+            "send.set_channels",
+            json!({
+                "track_index": params.track_index, "send_index": params.send_index,
+                "src_chan": params.src_chan, "dest_chan": params.dest_chan,
+            }),
+            "send_set_channels",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Edit a send's volume_db, pan (-1..1), mute, mode (post-fader/pre-fx/post-fx/pre-receive), phase_inverted and mono in one undo step; omitted fields unchanged. Full readback."
+    )]
+    async fn send_edit(&self, Parameters(params): Parameters<SendEditParams>) -> String {
+        if params.track_index < 0 || params.send_index < 0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index and send_index must be >= 0",
+            );
+        }
+        let has_any = params.volume_db.is_some()
+            || params.pan.is_some()
+            || params.mute.is_some()
+            || params.mode.is_some()
+            || params.phase_inverted.is_some()
+            || params.mono.is_some();
+        if !has_any {
+            return command_error("INVALID_PARAMETER", "Give at least one field to edit");
+        }
+        if params.volume_db.is_some_and(|v| !v.is_finite()) {
+            return command_error("VALUE_OUT_OF_RANGE", "volume_db must be finite");
+        }
+        if params.pan.is_some_and(|v| !(-1.0..=1.0).contains(&v)) {
+            return command_error("VALUE_OUT_OF_RANGE", "pan must be between -1 and 1");
+        }
+        if let Some(m) = &params.mode
+            && !matches!(
+                m.as_str(),
+                "post-fader" | "pre-fx" | "post-fx" | "pre-receive"
+            )
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "mode must be post-fader, pre-fx, post-fx or pre-receive",
+            );
+        }
+        self.execute_mutation(
+            "send.edit",
+            json!({
+                "track_index": params.track_index, "send_index": params.send_index,
+                "volume_db": params.volume_db, "pan": params.pan, "mute": params.mute,
+                "mode": params.mode, "phase_inverted": params.phase_inverted, "mono": params.mono,
+            }),
+            "send_edit",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Batch create multiple sends with volume_db, pan and MIDI channels in one named undo step. All tracks, values and pairs validated before any send is created. Native sends array."
+    )]
+    async fn routing_apply(&self, Parameters(params): Parameters<RoutingApplyParams>) -> String {
+        if params.sends.is_empty() {
+            return command_error("INVALID_PARAMETER", "sends must be a non-empty array");
+        }
+        for (i, s) in params.sends.iter().enumerate() {
+            if s.source_track < 0 || s.dest_track < 0 || s.source_track == s.dest_track {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    format!("sends[{i}]: source/dest track indices >= 0 and must differ"),
+                );
+            }
+            if s.volume_db.is_some_and(|v| !v.is_finite())
+                || s.pan.is_some_and(|v| !(-1.0..=1.0).contains(&v))
+            {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    format!("sends[{i}]: volume_db finite and pan -1..1 required"),
+                );
+            }
+            if s.midi_source_channel.is_some() != s.midi_dest_channel.is_some() {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    format!("sends[{i}]: give both midi_source_channel and midi_dest_channel"),
+                );
+            }
+            for ch in [s.midi_source_channel, s.midi_dest_channel]
+                .into_iter()
+                .flatten()
+            {
+                if !(0..=31).contains(&ch) {
+                    return command_error(
+                        "VALUE_OUT_OF_RANGE",
+                        format!("sends[{i}]: MIDI channels must be 0..31"),
+                    );
+                }
+            }
+        }
+        self.execute_mutation(
+            "routing.apply",
+            json!({"sends": params.sends}),
+            "routing_apply",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Configure multiple tracks (name, volume_db, pan, mute, solo, color RGB/hex, folder_depth, master_send) in one named undo with full track info readback. All tracks validated before writing unless create_missing=true."
+    )]
+    async fn tracks_configure(
+        &self,
+        Parameters(params): Parameters<TracksConfigureParams>,
+    ) -> String {
+        if params.tracks.is_empty() || params.tracks.iter().any(|t| t.track_index < 0) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "tracks must be non-empty with track_index >= 0",
+            );
+        }
+        for (i, t) in params.tracks.iter().enumerate() {
+            if t.volume_db.is_some_and(|v| !v.is_finite()) || t.pan.is_some_and(|v| !v.is_finite())
+            {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    format!("tracks[{i}] volume_db/pan must be finite"),
+                );
+            }
+        }
+        self.execute_mutation(
+            "tracks.configure",
+            json!({"tracks": params.tracks, "create_missing": params.create_missing}),
+            "tracks_configure",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Insert a smooth MIDI CC ramp between start_beat and end_beat (two CC events joined by a REAPER curve) with replace support and readback."
+    )]
+    async fn midi_insert_cc_ramp(
+        &self,
+        Parameters(params): Parameters<MidiInsertCcRampParams>,
+    ) -> String {
+        if params.cc < 0
+            || params.cc > 127
+            || !(0..=127).contains(&params.start_value)
+            || !(0..=127).contains(&params.end_value)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "cc and values must be in 0..127");
+        }
+        if !params.start_beat.is_finite()
+            || !params.end_beat.is_finite()
+            || params.end_beat <= params.start_beat
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "end_beat must be finite and > start_beat",
+            );
+        }
+        self.execute_mutation(
+            "midi.insert_cc_ramp",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "cc": params.cc, "start_value": params.start_value, "end_value": params.end_value,
+                "start_beat": params.start_beat, "end_beat": params.end_beat,
+                "channel": params.channel, "shape": params.shape, "tension": params.tension,
+                "replace": params.replace,
+            }),
+            "midi_insert_cc_ramp",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Insert one pitch bend event (semitones within bend_range) at beat from item start."
+    )]
+    async fn midi_insert_pitch_bend(
+        &self,
+        Parameters(params): Parameters<MidiInsertPitchBendParams>,
+    ) -> String {
+        if !params.semitones.is_finite() || !params.beat.is_finite() || params.beat < 0.0 {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "semitones must be finite and beat >= 0",
+            );
+        }
+        if params
+            .bend_range
+            .is_some_and(|b| !b.is_finite() || b <= 0.0)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "bend_range must be > 0");
+        }
+        self.execute_mutation(
+            "midi.insert_pitch_bend",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "semitones": params.semitones, "beat": params.beat, "bend_range": params.bend_range,
+                "channel": params.channel, "shape": params.shape, "replace": params.replace,
+            }),
+            "midi_insert_pitch_bend",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Insert a pitch bend ramp from start_semitones at start_beat to end_semitones at end_beat (scoop/bend curve)."
+    )]
+    async fn midi_insert_pitch_bend_ramp(
+        &self,
+        Parameters(params): Parameters<MidiInsertPitchBendRampParams>,
+    ) -> String {
+        if params.end_beat <= params.start_beat
+            || !params.start_beat.is_finite()
+            || !params.end_beat.is_finite()
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "start_beat/end_beat must be finite and end_beat > start_beat",
+            );
+        }
+        self.execute_mutation(
+            "midi.insert_pitch_bend_ramp",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "start_semitones": params.start_semitones, "end_semitones": params.end_semitones,
+                "start_beat": params.start_beat, "end_beat": params.end_beat, "bend_range": params.bend_range,
+                "channel": params.channel, "shape": params.shape, "tension": params.tension,
+                "replace": params.replace,
+            }),
+            "midi_insert_pitch_bend_ramp",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Insert channel aftertouch (pressure 0..127) or poly aftertouch when pitch given, at beat from item start."
+    )]
+    async fn midi_insert_aftertouch(
+        &self,
+        Parameters(params): Parameters<MidiInsertAftertouchParams>,
+    ) -> String {
+        if params.pressure < 0 || params.pressure > 127 {
+            return command_error("VALUE_OUT_OF_RANGE", "pressure must be 0..127");
+        }
+        if params.pitch.is_some_and(|p| !(0..=127).contains(&p)) {
+            return command_error("VALUE_OUT_OF_RANGE", "pitch must be 0..127 when given");
+        }
+        if !params.beat.is_finite() || params.beat < 0.0 {
+            return command_error("VALUE_OUT_OF_RANGE", "beat must be >= 0 and finite");
+        }
+        self.execute_mutation(
+            "midi.insert_aftertouch",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "pressure": params.pressure, "beat": params.beat, "pitch": params.pitch,
+                "channel": params.channel, "shape": params.shape, "replace": params.replace,
+            }),
+            "midi_insert_aftertouch",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Batch insert MIDI events (CC, pitch_bend, program_change, aftertouch and notes) in one named undo with full pre-validation. Pass item_index (global) for an existing item or omit item_index and pass track_index + position/length to create a new MIDI item (also creates a new MIDI item when item_index is omitted). Native events array."
+    )]
+    async fn midi_insert_events_batch(
+        &self,
+        Parameters(params): Parameters<MidiInsertEventsBatchParams>,
+    ) -> String {
+        if params.events.is_empty() {
+            return command_error("INVALID_PARAMETER", "events must be non-empty");
+        }
+        if params.item_index.is_none() && params.track_index.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "track_index is required when item_index is omitted",
+            );
+        }
+        self.execute_mutation(
+            "midi.insert_events_batch",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "midi_insert_events_batch",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List MIDI CC, pitch bend, program change and aftertouch events of an item (type/cc/channel/beat range filters, named fields). Read-only."
+    )]
+    async fn midi_get_events(&self, Parameters(params): Parameters<MidiGetEventsParams>) -> String {
+        self.execute_read_only(
+            "midi.get_events",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "type": params.event_type, "cc": params.cc, "channel": params.channel,
+                "start_beat": params.start_beat, "end_beat": params.end_beat,
+                "bend_range": params.bend_range, "fields": params.fields,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Change one MIDI event from midi_get_events by event_index (value, beat, channel, shape, tension) with atomic rollback on failure."
+    )]
+    async fn midi_set_event(&self, Parameters(params): Parameters<MidiSetEventParams>) -> String {
+        if params.event_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "event_index must be >= 0");
+        }
+        let has_edit = params.value.is_some()
+            || params.beat.is_some()
+            || params.channel.is_some()
+            || params.shape.is_some()
+            || params.tension.is_some();
+        if !has_edit {
+            return command_error("INVALID_PARAMETER", "Give at least one edit field");
+        }
+        self.execute_mutation(
+            "midi.set_event",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "event_index": params.event_index, "value": params.value, "beat": params.beat,
+                "channel": params.channel, "shape": params.shape, "tension": params.tension,
+                "bend_range": params.bend_range, "replace": params.replace,
+            }),
+            "midi_set_event",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete matching MIDI CC/bend/program/aftertouch events (never notes) by type/cc/channel/beat filter, or delete one event by event_index (covers legacy midi_delete_cc)."
+    )]
+    async fn midi_delete_events(
+        &self,
+        Parameters(params): Parameters<MidiDeleteEventsParams>,
+    ) -> String {
+        if params.event_index.is_some_and(|i| i < 0)
+            || params.cc.is_some_and(|c| !(0..=127).contains(&c))
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "event_index >= 0 and cc in 0..127 required",
+            );
+        }
+        self.execute_mutation(
+            "midi.delete_events",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "type": params.event_type, "cc": params.cc, "channel": params.channel,
+                "start_beat": params.start_beat, "end_beat": params.end_beat,
+                "event_index": params.event_index,
+            }),
+            "midi_delete_events",
+        )
+        .await
+    }
+    #[tool(
+        description = "Transpose MIDI notes by semitones with filter and out-of-range skip count readback."
+    )]
+    async fn midi_transpose(&self, Parameters(params): Parameters<MidiTransposeParams>) -> String {
+        if params.semitones < -127 || params.semitones > 127 {
+            return command_error("VALUE_OUT_OF_RANGE", "semitones must be -127..127");
+        }
+        self.execute_mutation(
+            "midi.transpose",
+            json!({
+                "item_index": params.item_index, "track_index": params.track_index,
+                "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
+                "semitones": params.semitones,
+            }),
+            "midi_transpose",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Nudge MIDI notes in time by amount_beats preserving note lengths; clamps before item start and counts out-of-bounds."
+    )]
+    async fn midi_nudge(&self, Parameters(params): Parameters<MidiNudgeParams>) -> String {
+        if !params.amount_beats.is_finite() {
+            return command_error("VALUE_OUT_OF_RANGE", "amount_beats must be finite");
+        }
+        self.execute_mutation(
+            "midi.nudge",
+            json!({
+                "item_index": params.item_index, "track_index": params.track_index,
+                "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
+                "amount_beats": params.amount_beats,
+            }),
+            "midi_nudge",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Apply a linear velocity ramp across matching notes by onset (chords share velocity), clamped to 1..127."
+    )]
+    async fn midi_ramp_velocity(
+        &self,
+        Parameters(params): Parameters<MidiRampVelocityParams>,
+    ) -> String {
+        if !(0..=127).contains(&params.start_velocity) || !(0..=127).contains(&params.end_velocity)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "start/end velocity must be 0..127");
+        }
+        self.execute_mutation(
+            "midi.ramp_velocity",
+            json!({
+                "item_index": params.item_index, "track_index": params.track_index,
+                "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
+                "start_velocity": params.start_velocity, "end_velocity": params.end_velocity,
+            }),
+            "midi_ramp_velocity",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Scale MIDI note velocities: multiply by ratio, set to fixed value, or compress toward pivot; results clamp to 1..127."
+    )]
+    async fn midi_scale_velocity(
+        &self,
+        Parameters(params): Parameters<MidiScaleVelocityParams>,
+    ) -> String {
+        self.execute_mutation(
+            "midi.scale_velocity",
+            json!({
+                "item_index": params.item_index, "track_index": params.track_index,
+                "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
+                "mode": params.mode, "ratio": params.ratio, "value": params.value, "pivot": params.pivot,
+            }),
+            "midi_scale_velocity",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Strum chord groups by staggering onsets over spread_beats (direction up/down) preserving note lengths."
+    )]
+    async fn midi_strum(&self, Parameters(params): Parameters<MidiStrumParams>) -> String {
+        if !params.spread_beats.is_finite() || params.spread_beats < 0.0 {
+            return command_error("VALUE_OUT_OF_RANGE", "spread_beats must be >= 0");
+        }
+        self.execute_mutation(
+            "midi.strum",
+            json!({
+                "item_index": params.item_index, "track_index": params.track_index,
+                "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
+                "spread_beats": params.spread_beats, "direction": params.direction, "chord_window_beats": params.chord_window_beats,
+            }),
+            "midi_strum",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Snap off-key MIDI notes onto a named or custom scale (root 0..11, direction up/down/nearest), leaving in-scale notes untouched."
+    )]
+    async fn midi_snap_to_scale(
+        &self,
+        Parameters(params): Parameters<MidiSnapToScaleParams>,
+    ) -> String {
+        if !(0..=11).contains(&params.root) {
+            return command_error("VALUE_OUT_OF_RANGE", "root pitch class must be 0..11");
+        }
+        self.execute_mutation(
+            "midi.snap_to_scale",
+            json!({
+                "item_index": params.item_index, "track_index": params.track_index,
+                "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
+                "root": params.root, "mode": params.mode, "direction": params.direction,
+            }),
+            "midi_snap_to_scale",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Stretch or compress MIDI timing rigidly around pivot_beat by factor (half-time, double-time, etc.)."
+    )]
+    async fn midi_stretch(&self, Parameters(params): Parameters<MidiStretchParams>) -> String {
+        if !params.factor.is_finite() || params.factor <= 0.0 {
+            return command_error("VALUE_OUT_OF_RANGE", "factor must be > 0");
+        }
+        self.execute_mutation(
+            "midi.stretch",
+            json!({
+                "item_index": params.item_index, "track_index": params.track_index,
+                "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
+                "factor": params.factor, "pivot_beat": params.pivot_beat,
+            }),
+            "midi_stretch",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Close gaps between notes (legato connect) or set fixed note length; starts never move."
+    )]
+    async fn midi_legato(&self, Parameters(params): Parameters<MidiLegatoParams>) -> String {
+        self.execute_mutation(
+            "midi.legato",
+            json!({
+                "item_index": params.item_index, "track_index": params.track_index,
+                "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
+                "mode": params.mode, "voice": params.voice, "max_gap_beats": params.max_gap_beats, "length_beats": params.length_beats,
+            }),
+            "midi_legato",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Remove or trim overlapping same-pitch/same-channel notes (dedupe identical onsets; chords on other pitches untouched)."
+    )]
+    async fn midi_remove_overlaps(
+        &self,
+        Parameters(params): Parameters<MidiRemoveOverlapsParams>,
+    ) -> String {
+        self.execute_mutation(
+            "midi.remove_overlaps",
+            json!({
+                "item_index": params.item_index, "track_index": params.track_index,
+                "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
+                "mode": params.mode, "min_length_beats": params.min_length_beats,
+            }),
+            "midi_remove_overlaps",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Summarize MIDI notes bar by bar on a track (or one global item_index): note counts, pitch sets, low/high notes, average velocity and pitch-set change bars. Read-only."
+    )]
+    async fn midi_summarize_by_bar(
+        &self,
+        Parameters(params): Parameters<MidiSummarizeByBarParams>,
+    ) -> String {
+        if params.track_index.is_none() && params.item_index.is_none() {
+            return command_error("INVALID_PARAMETER", "Give track_index or item_index");
+        }
+        if params
+            .drum_names
+            .as_deref()
+            .is_some_and(|d| !matches!(d, "auto" | "gm" | "none"))
+        {
+            return command_error("INVALID_PARAMETER", "drum_names must be auto, gm or none");
+        }
+        self.execute_read_only(
+            "midi.summarize_by_bar",
+            json!({
+                "track_index": params.track_index, "item_index": params.item_index,
+                "start_bar": params.start_bar, "end_bar": params.end_bar,
+                "drum_names": params.drum_names,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Replace CC automation curves in a [start_time, end_time] range with explicit CC points on matching tracks (notes untouched), leaving omitted CC tracks cleared. Native track/cc arrays or tracks='all'."
+    )]
+    async fn midi_rewrite_cc(&self, Parameters(params): Parameters<MidiRewriteCcParams>) -> String {
+        if !params.start_time.is_finite()
+            || !params.end_time.is_finite()
+            || params.start_time < 0.0
+            || params.end_time <= params.start_time
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "start_time >= 0 and end_time > start_time required",
+            );
+        }
+        self.execute_mutation(
+            "midi.rewrite_cc",
+            json!({"tracks": params.tracks, "start_time": params.start_time, "end_time": params.end_time}),
+            "midi_rewrite_cc",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete MIDI items (active take MIDI only; audio items untouched) on given track_indices or all tracks when omitted. Optional clear_markers=true also clears markers/regions. Full pre-validation and undo."
+    )]
+    async fn midi_wipe_all(&self, Parameters(params): Parameters<MidiWipeAllParams>) -> String {
+        if params.track_indices.as_ref().is_some_and(Vec::is_empty)
+            || params
+                .track_indices
+                .as_ref()
+                .is_some_and(|v| v.iter().any(|&i| i < 0))
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_indices must be non-empty with values >= 0 when provided",
+            );
+        }
+        self.execute_mutation(
+            "midi.wipe_all",
+            json!({"track_indices": params.track_indices, "clear_markers": params.clear_markers}),
+            "midi_wipe_all",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Search REAPER's action list by query words (matches name and _SWS/_RS named IDs) with paging and toggle states. Read-only."
+    )]
+    async fn action_list(&self, Parameters(params): Parameters<ActionListParams>) -> String {
+        if params.limit.is_some_and(|l| !(1..=200).contains(&l))
+            || params.offset.is_some_and(|o| o < 0)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "limit must be 1..200 and offset >= 0");
+        }
+        self.execute_read_only(
+            "action.list",
+            json!({"query": params.query, "section": params.section, "limit": params.limit, "offset": params.offset}),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Run a REAPER action by command_id/action_id, named_id (_RS/_SWS) or action_name. Refuses Quit REAPER, closing all ReaScripts and irreversible file-deleting actions; file-writing actions require allow_disk_write=true. Supports dry_run."
+    )]
+    async fn action_run(&self, Parameters(params): Parameters<ActionRunParams>) -> String {
+        let has_sel = params.command_id.is_some()
+            || params.action_id.is_some()
+            || params.named_id.is_some()
+            || params.action_name.is_some();
+        if !has_sel {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Provide command_id/action_id, named_id or action_name",
+            );
+        }
+        if params.command_id.is_some_and(|c| c <= 0) || params.action_id.is_some_and(|c| c <= 0) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "command IDs must be positive integers",
+            );
+        }
+        self.execute_bridge(
+            "action.run",
+            json!({
+                "command_id": params.command_id, "action_id": params.action_id,
+                "named_id": params.named_id, "action_name": params.action_name,
+                "section": params.section, "allow_disk_write": params.allow_disk_write,
+                "dry_run": params.dry_run,
+            }),
+            Some("MCP: action_run".into()),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Get undo/redo state: can_undo/can_redo, next undo/redo labels, current entry index and recent undo entry descriptions. Read-only."
+    )]
+    async fn project_get_undo_state(&self) -> String {
+        self.execute_read_only("project.get_undo_state", json!({}))
+            .await
+    }
+
+    #[tool(
+        description = "Zoom arrange view to whole project (mode=project) or time selection (mode=selection, fails cleanly when no selection)."
+    )]
+    async fn view_zoom(&self, Parameters(params): Parameters<ViewZoomParams>) -> String {
+        if !matches!(params.mode.as_str(), "project" | "selection") {
+            return command_error("INVALID_PARAMETER", "mode must be project or selection");
+        }
+        self.execute_bridge(
+            "view.zoom",
+            json!({"mode": params.mode, "dry_run": params.dry_run}),
+            None,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Explicitly set metronome on/off via actions 41745/41746 (or omit enabled to read current state) with GetToggleCommandState readback. Replaces transport_toggle_metronome."
+    )]
+    async fn transport_set_metronome(
+        &self,
+        Parameters(params): Parameters<TransportToggleSettingParams>,
+    ) -> String {
+        self.execute_bridge(
+            "transport.set_metronome",
+            json!({"enabled": params.enabled, "dry_run": params.dry_run}),
+            None,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Explicitly set repeat/loop mode on/off via GetSetRepeat (or omit enabled to read current state) with readback. Replaces transport_toggle_repeat."
+    )]
+    async fn transport_set_repeat(
+        &self,
+        Parameters(params): Parameters<TransportToggleSettingParams>,
+    ) -> String {
+        self.execute_bridge(
+            "transport.set_repeat",
+            json!({"enabled": params.enabled, "dry_run": params.dry_run}),
+            None,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Execute a native array of bridge commands in ONE undo block labeled MCP: batch_execute, or one raw command via command/args (or type/payload). All entries and target commands are validated before any execution; dry_run runs every step in dry-run mode without undo."
+    )]
+    async fn batch_execute(&self, Parameters(params): Parameters<BatchExecuteParams>) -> String {
+        let single = params.command.is_some();
+        if let Some(list) = &params.commands
+            && (list.is_empty() || list.len() > 100)
+        {
+            return command_error("INVALID_PARAMETER", "commands must contain 1..100 items");
+        }
+        if params.commands.is_none() && !single {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Provide commands array or command for a single command",
+            );
+        }
+        let mut val = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        if let Some(list) = &params.commands {
+            val["commands"] = serde_json::to_value(list).unwrap_or_else(|_| json!([]));
+        }
+        self.execute_bridge_with_timeout(
+            "batch.execute",
+            val,
+            Some("MCP: batch_execute".into()),
+            Duration::from_secs(120),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Run Lua script source (code) or a .lua file (path/script_path relative to REAPER Scripts) synchronously with full ReaScript API. Captures print and ShowConsoleMsg output and return value, blocks nested reaper.defer/atexit, enforces timeout via debug hook, supports dry_run."
+    )]
+    async fn script_run(&self, Parameters(params): Parameters<ScriptRunParams>) -> String {
+        let path = params.path.or(params.script_path);
+        if params.code.is_some() == path.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Provide exactly one of code or path (not both, not neither)",
+            );
+        }
+        if let Some(p) = &path
+            && !p.to_lowercase().ends_with(".lua")
+        {
+            return command_error("INVALID_PARAMETER", "Script path must end with .lua");
+        }
+        if params
+            .timeout_seconds
+            .is_some_and(|t| !t.is_finite() || t < 0.1)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "timeout_seconds must be >= 0.1");
+        }
+        self.execute_bridge_with_timeout(
+            "script.run",
+            json!({
+                "code": params.code, "path": path, "args": params.args,
+                "timeout_seconds": params.timeout_seconds, "dry_run": params.dry_run,
+            }),
+            Some("MCP: script_run".into()),
+            Duration::from_secs(650),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Slice a file-backed audio item into a multi-bar rhythmic chop arrangement with optional transposition to chord tones, stutter slots, pitch layers and seeded per-bar permutation. Native Lua bridge, dry_run supported."
+    )]
+    async fn chop_pipeline(&self, Parameters(params): Parameters<ChopPipelineParams>) -> String {
+        self.execute_mutation(
+            "chop.pipeline",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "chop_pipeline",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Arrange existing chop audio items to follow a chord progression by repositioning and/or pitch-adjusting them (layouts: follow, ascending, porter, root)."
+    )]
+    async fn chop_to_chord_tones(
+        &self,
+        Parameters(params): Parameters<ChopToChordTonesParams>,
+    ) -> String {
+        if params.item_indices.is_empty() || params.chord_progression.trim().is_empty() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "item_indices and chord_progression are required",
+            );
+        }
+        self.execute_mutation(
+            "chop.to_chord_tones",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "chop_to_chord_tones",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Stack harmonic layer copies of chop audio items at given semitone intervals (default fifth and octave) on new layer tracks."
+    )]
+    async fn chop_stack(&self, Parameters(params): Parameters<ChopStackParams>) -> String {
+        if params.item_indices.is_empty() {
+            return command_error("INVALID_PARAMETER", "item_indices must be non-empty");
+        }
+        self.execute_mutation(
+            "chop.stack",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "chop_stack",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Compose MIDI notes and CCs on specified tracks from shorthand strings or structured arrays. Small edits default (<=2 tracks, <=30 notes unless allow_large=true). Tracks written by this tool are tracked in local bridge state."
+    )]
+    async fn compose_arrangement(
+        &self,
+        Parameters(params): Parameters<ComposeArrangementParams>,
+    ) -> String {
+        self.execute_mutation(
+            "compose.arrangement",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "compose_arrangement",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Edit or clear notes and CCs inside a time range [start_time, end_time] across all tracks or specified tracks, with optional item trimming."
+    )]
+    async fn compose_edit_section(
+        &self,
+        Parameters(params): Parameters<ComposeEditSectionParams>,
+    ) -> String {
+        if !params.start_time.is_finite()
+            || !params.end_time.is_finite()
+            || params.end_time <= params.start_time
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "end_time must be finite and > start_time",
+            );
+        }
+        self.execute_mutation(
+            "compose.edit_section",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "compose_edit_section",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Insert voiced chord voicings into a MIDI item on track_index (or existing global item_index). Uses project time mapping."
+    )]
+    async fn compose_chords(&self, Parameters(params): Parameters<ComposeChordsParams>) -> String {
+        if params.chords.trim().is_empty() {
+            return command_error("INVALID_PARAMETER", "chords must be non-empty");
+        }
+        self.execute_mutation(
+            "compose.chords",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "compose_chords",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Insert a character-grid drum pattern (lanes like k/s/h/o) into a new MIDI item on track_index or an existing global item_index."
+    )]
+    async fn compose_drum_pattern(
+        &self,
+        Parameters(params): Parameters<ComposeDrumPatternParams>,
+    ) -> String {
+        if params.pattern.trim().is_empty() {
+            return command_error("INVALID_PARAMETER", "pattern must be non-empty");
+        }
+        self.execute_mutation(
+            "compose.drum_pattern",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "compose_drum_pattern",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Clear local compose_arrangement track-lock metadata only. Never deletes MIDI items."
+    )]
+    async fn compose_reset(&self, Parameters(params): Parameters<ComposeResetParams>) -> String {
+        self.execute_mutation(
+            "compose.reset",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "compose_reset",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Create a 7-track demo arrangement (kick, snare, hats, sub bass, pad, lead, vocal chop) using ReaSynth and 8 bars of MIDI. Use clean_first=false and name_prefix on shared projects."
+    )]
+    async fn compose_demo_project(
+        &self,
+        Parameters(params): Parameters<ComposeDemoProjectParams>,
+    ) -> String {
+        self.execute_mutation(
+            "compose.demo_project",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "compose_demo_project",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Batch-load audio loops into tracks matched by name (auto-creating missing tracks) with half/normal/double-time tempo matching via playrate with preserved pitch, project BPM option, per-entry errors and tempo warnings."
+    )]
+    async fn loop_load(&self, Parameters(params): Parameters<LoopLoadParams>) -> String {
+        if params.loops.len() > 100 {
+            return command_error("INVALID_PARAMETER", "loops max length is 100");
+        }
+        self.execute_mutation(
+            "loop.load",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "loop_load",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Pure-Rust audio loop library scan: walks a folder for audio files, parses BPM, musical key and role from filenames, applies query/BPM/role/key filters and returns distributions. No REAPER round trip."
+    )]
+    async fn audio_scan_folder(
+        &self,
+        Parameters(params): Parameters<AudioScanFolderParams>,
+    ) -> String {
+        match crate::file_tools::scan_audio_folder(&crate::file_tools::AudioScanQuery {
+            path: &params.path,
+            recursive: params.recursive.unwrap_or(true),
+            max_files: params.max_files.unwrap_or(500),
+            query: params.query.as_deref().unwrap_or(""),
+            min_bpm: params.min_bpm.unwrap_or(0),
+            max_bpm: params.max_bpm.unwrap_or(0),
+            role: params.role.as_deref().unwrap_or(""),
+            key: params.key.as_deref().unwrap_or(""),
+        }) {
+            Ok(data) => serde_json::to_string_pretty(
+                &json!({"success": true, "engine": "rust", "data": data}),
+            )
+            .unwrap_or_default(),
+            Err(e) => command_error("INVALID_PARAMETER", e),
+        }
+    }
+
+    #[tool(
+        description = "Pure-Rust fast subfolder listing with cheap audio file counts per subfolder and depth limit. No REAPER round trip."
+    )]
+    async fn audio_list_subfolders(
+        &self,
+        Parameters(params): Parameters<AudioListSubfoldersParams>,
+    ) -> String {
+        match crate::file_tools::list_audio_subfolders(&params.path, params.max_depth.unwrap_or(2))
+        {
+            Ok(data) => serde_json::to_string_pretty(
+                &json!({"success": true, "engine": "rust", "data": data}),
+            )
+            .unwrap_or_default(),
+            Err(e) => command_error("INVALID_PARAMETER", e),
+        }
+    }
+
+    #[tool(
+        description = "Pure-Rust tally of loop BPMs parsed from an array of filenames, returning the most common BPM and confidence. No REAPER round trip."
+    )]
+    async fn audio_detect_bpm(
+        &self,
+        Parameters(params): Parameters<AudioDetectBpmParams>,
+    ) -> String {
+        match crate::file_tools::detect_common_bpm(&params.file_paths) {
+            Ok(data) => serde_json::to_string_pretty(
+                &json!({"success": true, "engine": "rust", "data": data}),
+            )
+            .unwrap_or_default(),
+            Err(e) => command_error("INVALID_PARAMETER", e),
+        }
+    }
+
+    #[tool(
+        description = "Unified instrument library and discovery: action=discover scans REAPER plugin cache ini files and preset content roots; action=list/show inspect the named instrument library; action=save saves a track's FX chain as FXChains/instrument-<name>.RfxChain and registers it; action=load splices a saved chain onto an empty track with readback; action=remove removes a user entry."
+    )]
+    async fn instrument_inventory(
+        &self,
+        Parameters(params): Parameters<InstrumentInventoryParams>,
+    ) -> String {
+        let action = params.action.as_deref().unwrap_or("discover");
+        if !matches!(
+            action,
+            "discover" | "list" | "show" | "save" | "load" | "remove"
+        ) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "action must be discover, list, show, save, load, or remove",
+            );
+        }
+        let read_only = matches!(action, "discover" | "list" | "show");
+        let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        if read_only {
+            self.execute_read_only("instrument.inventory", args).await
+        } else {
+            self.execute_mutation("instrument.inventory", args, "instrument_inventory")
+                .await
+        }
+    }
+
+    #[tool(
+        description = "Insert a deterministic 15-second melodic controller test (CC1 modulation, CC11 expression, sustain CC64, octave range) on the target track. MIDI success does not prove plugin controller response."
+    )]
+    async fn instrument_insert_audition(
+        &self,
+        Parameters(params): Parameters<InstrumentInsertAuditionParams>,
+    ) -> String {
+        if params.target_track_guid.is_none()
+            && params.track.is_none()
+            && params.track_index.is_none()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "target_track_guid, track or track_index is required",
+            );
+        }
+        self.execute_mutation(
+            "instrument.insert_audition",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "instrument_insert_audition",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Measure ITU-R BS.1770-4 loudness (integrated LUFS, short-term/momentary max, LRA, sample peak, 4x sinc true peak) on master, a track, or an item range via isolated render. Renders to temporary files deleted immediately after measurement; no project mutation or undo."
+    )]
+    async fn measure_loudness(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::MeasureAudioParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::measure_loudness(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Measure octave-band levels (31.5 Hz to 16 kHz), spectral centroid, tilt, stereo correlation overall and below 150 Hz, side/mid ratio and L/R balance via native Rust FFT on an isolated render. Temporary render files are deleted immediately."
+    )]
+    async fn measure_spectrum(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::MeasureAudioParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::measure_spectrum(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Measure loudness (and optionally spectrum with spectrum=true) for many tracks in one stem render pass (default all tracks with items). Native Rust BS.1770-4 metrics; no leftover render files."
+    )]
+    async fn measure_tracks(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::MeasureTracksParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::measure_tracks(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Native Rust audio analysis of a track output: integrated LUFS, true peak, LRA, FFT octave spectrum, crest factor, low/mid/high band balance and actionable mix diagnostics. Computed natively in Rust with no external processes."
+    )]
+    async fn analyze_track(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::AnalyzeTrackParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::analyze_track(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Compare two or more tracks on loudness and octave-band spectrum from one isolated stem render, reporting pairwise band-level dominance gaps (>6 dB) and balance recommendations natively in Rust."
+    )]
+    async fn compare_tracks(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::CompareTracksParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::compare_tracks(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Profile a saved project's track audio bar-by-bar from its .RPP file and WAV stems natively in Rust (energy flux onsets, decay ratio, band energies, silence, IOI CV, z-score section boundaries and A/B/C segment grouping). Read-only, no REAPER connection needed."
+    )]
+    async fn analyze_profile_track(
+        &self,
+        Parameters(params): Parameters<ProfileTrackToolParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(crate::analysis_tools::profile_track(
+            &params.project,
+            &params.track,
+            params.bars,
+            params.start_bar,
+            params.max_seconds,
+        ))
+    }
+
+    #[tool(
+        description = "Propose a kick drum pattern string ('x'/'.' cells per bar) from transients of a guitar/audio track's WAV in a saved .RPP project. Native Rust onset detector and grid quantizer computed natively. Read-only."
+    )]
+    async fn drum_riff_grid(&self, Parameters(params): Parameters<RiffGridToolParams>) -> String {
+        crate::analysis_tools::to_pretty_result(crate::analysis_tools::riff_grid(
+            &params.project,
+            &params.track,
+            params.bars,
+            params.start_bar,
+            params.grid,
+            params.keep_pct,
+            params.offset_steps,
+        ))
+    }
+
+    #[tool(
+        description = "Native drum transcription without Python/torch: isolated track stem render analyzed by spectral-flux onsets, band energies and decay heuristics in Rust. action=transcribe saves a job JSON and returns notes; action=get/status/result loads a saved job; action=insert (or insert=true) writes notes into a drum MIDI item with named undo. Classification is heuristic (kick/snare/hats/toms/crash)."
+    )]
+    async fn audio_transcribe_drums(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::TranscribeDrumsParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::audio_transcribe_drums(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Verify a project change by isolated before/after stem renders and native Rust metric deltas. Executes command_type (bridge command or MCP tool name) on payload with named undo MCP: verify_change. Pass dry_run=true to measure baseline without mutating. Never auto-retries failed mutations."
+    )]
+    async fn verify_change(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::VerifyChangeParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::verify_change(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Closed-loop FX parameter tuning toward an audio metric target (lufs_i, rms_db, peak_db, true_peak, centroid_hz, or short_term max) using isolated renders, secant/bracket search and native Rust LUFS/FFT, with final FX readback. Sets are recorded under undo label MCP: fx_tune_param. dry_run=true measures baseline and plan without setting parameters."
+    )]
+    async fn fx_tune_param(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::TuneParamParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::fx_tune_param(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Insert a humanized drum groove from step-grid DSL (27 lanes, . x X o f cells, @tempo/@map/@ppq/@meter/@swing/@timing, sections [name] bars=N feel=..., kick L/R alternation, golden-rule velocity spacing) into a new MIDI item. Also supports workshop comparison via candidates array (read-only ranking) and apply_best. Native Lua engine, dry_run and named undo."
+    )]
+    async fn drum_insert_groove(
+        &self,
+        Parameters(params): Parameters<DrumInsertGrooveParams>,
+    ) -> String {
+        if params.dsl_text.is_some() && params.dsl_path.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Provide ONE DSL source: dsl_text or dsl_path, not both",
+            );
+        }
+        self.execute_mutation(
+            "drum.insert_groove",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "drum_insert_groove",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Apply dynamics contour (pitch-family velocity bands, metric accents, ghost floor) and unison-locked micro-timing with flam anchoring and golden-rule spacing to an existing drum MIDI take. Global item_index or track selector; dry_run and named undo MCP: drum_humanize_take."
+    )]
+    async fn drum_humanize_take(
+        &self,
+        Parameters(params): Parameters<DrumHumanizeTakeParams>,
+    ) -> String {
+        if params.item_index.is_none() && params.track.is_none() && params.track_index.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "item_index, track or track_index is required",
+            );
+        }
+        self.execute_mutation(
+            "drum.humanize_take",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "drum_humanize_take",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Insert a guitar, bass or keys part from 16-step riff bars (demo/dropcs presets or bars_text/bars_file over the full token alphabet with ties, slides, chord chart, key scale degrees and optional keyswitch articulation map) or keys chord patterns (pad, block, arp, broken, stabs, strings). Native Lua generator with dry_run, readback and named undo."
+    )]
+    async fn riff_insert(&self, Parameters(params): Parameters<RiffInsertParams>) -> String {
+        if params.bars_text.is_some() && params.bars_file.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Provide ONE riff source: bars_text or bars_file",
+            );
+        }
+        self.execute_mutation(
+            "riff.insert",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "riff_insert",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Compose a 4-piece band jam (guitar L, guitar R, bass, drums) in one call with coherent riff/DSL parts, shared tempo/position, seeds and optional replace. Missing named tracks are created; per-leg results with ok flags and single named undo MCP: compose_band_jam. dry_run plans all four legs."
+    )]
+    async fn compose_band_jam(
+        &self,
+        Parameters(params): Parameters<ComposeBandJamParams>,
+    ) -> String {
+        if params.bars_text.is_some() && params.bars_file.is_some() {
+            return command_error("INVALID_PARAMETER", "Provide ONE of bars_text or bars_file");
+        }
+        if params.dsl_text.is_some() && params.dsl_path.is_some() {
+            return command_error("INVALID_PARAMETER", "Provide ONE of dsl_text or dsl_path");
+        }
+        self.execute_mutation(
+            "compose.band_jam",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "compose_band_jam",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Song sheet planner and drafter: action=check validates structure/instruments/lanes/riffs, show renders readable markdown, approve stamps SHA-256 fingerprint (canonical sorted-key JSON), draft writes an approved sheet into a NEW project tab (tracks, regions, drums, guitar/bass riffs, layers, chord parts) and restores original project focus. Supports dry_run and cleanup_tab for verification."
+    )]
+    async fn compose_song_plan(
+        &self,
+        Parameters(params): Parameters<ComposeSongPlanParams>,
+    ) -> String {
+        if !matches!(
+            params.action.as_str(),
+            "check" | "show" | "approve" | "draft"
+        ) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "action must be check, show, approve, or draft",
+            );
+        }
+        if params.sheet.is_none() && params.path.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "sheet (file path or object) or path is required",
+            );
+        }
+        self.execute_mutation(
+            "compose.song_plan",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "compose_song_plan",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Capture a local mix recipe JSON (track FX state, parameters, routing, tempo map; media excluded), diff current session against a saved recipe (semantic chunk comparison ignoring UI IDs, parameter tolerance 1e-6), or rebuild it into a new project tab with readback verification. Pure Lua engine."
+    )]
+    async fn mix_recipe(&self, Parameters(params): Parameters<MixRecipeParams>) -> String {
+        if !matches!(params.action.as_str(), "capture" | "diff" | "rebuild") {
+            return command_error(
+                "INVALID_PARAMETER",
+                "action must be capture, diff, or rebuild",
+            );
+        }
+        if params.path.trim().is_empty() {
+            return command_error("INVALID_PARAMETER", "path must be non-empty");
+        }
+        self.execute_mutation(
+            "mix.recipe",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "mix_recipe",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Automated mix/master/fix engine using 35 built-in style profiles and REAPER stock plugins (ReaEQ, ReaComp, ReaVerbate, ReaLimit, JS Stereo Enhancer) on native Lua ReaScript. mode=mix applies role-matched volume/pan/EQ/comp (and optional MIX: reverb buses and sidechains); mode=master applies HP/glue/shelf/width/limiter chain on master; mode=fix applies corrective EQ. All engine FX tagged [MIX] so clean=true removes only engine FX. dry_run and named undo MCP: mix_engine."
+    )]
+    async fn mix_engine(&self, Parameters(params): Parameters<MixEngineParams>) -> String {
+        if let Some(m) = &params.mode
+            && !matches!(m.as_str(), "mix" | "master" | "fix")
+        {
+            return command_error("INVALID_PARAMETER", "mode must be mix, master, or fix");
+        }
+        self.execute_mutation(
+            "mix.engine",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "mix_engine",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Link a track FX parameter to a MIDI CC (controller 0..127, channel 1..16, scale -1..1, offset -1..1) via REAPER parameter modulation named config parameters with full readback verification and track-chunk rollback on failure. Named undo MCP: fx_link_midi_cc."
+    )]
+    async fn fx_link_midi_cc(&self, Parameters(params): Parameters<FxLinkMidiCcParams>) -> String {
+        if params.controller.is_none() && params.cc.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "controller (MIDI CC 0..127) is required",
+            );
+        }
+        self.execute_mutation(
+            "fx.link_midi_cc",
+            serde_json::to_value(&params).unwrap_or_else(|_| json!({})),
+            "fx_link_midi_cc",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List available hardware MIDI input devices in REAPER with input indices, names and configurability flags, plus all_devices (63) and virtual_keyboard (62) constants. Read-only."
+    )]
+    async fn midi_list_inputs(&self) -> String {
+        self.execute_read_only("midi.list_inputs", json!({})).await
+    }
+
+    #[tool(
+        description = "Check the full Rust to Lua to Rust round trip without changing the REAPER project."
+    )]
+    async fn ping(&self) -> String {
+        use serde_json::json;
+
+        let request = self.bridge.new_request("bridge.ping", json!({}));
+        let payload = match self.bridge.execute(request).await {
+            Ok(response) if response.ok => json!({
+                "ok": true,
+                "id": response.id,
+                "protocol_version": response.version,
+                "data": response.data,
+            }),
+            Ok(response) => json!({
+                "ok": false,
+                "id": response.id,
+                "protocol_version": response.version,
+                "error": response.error,
+            }),
+            Err(error) => json!({
+                "ok": false,
+                "error": {
+                    "code": "BRIDGE_TRANSPORT_ERROR",
+                    "message": error.to_string(),
+                    "retryable": false,
+                }
+            }),
+        };
+        serde_json::to_string_pretty(&payload)
+            .unwrap_or_else(|error| format!(r#"{{"ok":false,"error":"{error}"}}"#))
+    }
+
+    #[tool(
+        description = "Read the unified Rust server and Lua bridge status. Does not change the REAPER project."
+    )]
+    async fn get_status(&self) -> String {
+        let mut status = match serde_json::to_value(self.bridge.status().await) {
+            Ok(status) => status,
+            Err(error) => {
+                return format!(r#"{{"ok":false,"error":"status serialization failed: {error}"}}"#);
+            }
+        };
+        status["operation_log"] = self.operation_logger.describe();
+        serde_json::to_string_pretty(&status).unwrap_or_else(|error| {
+            format!(r#"{{"ok":false,"error":"status serialization failed: {error}"}}"#)
+        })
+    }
+}
+
+impl ServerHandler for ReaperUnifiedServer {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let tool = request.name.to_string();
+        let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
+        let request_meta = serde_json::to_value(&request.meta)
+            .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
+        let mcp_request_id = serde_json::to_value(&context.id)
+            .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
+        let project_before = serde_json::to_value(self.bridge.status().await)
+            .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
+        let start = self.operation_logger.begin(
+            &tool,
+            arguments,
+            request_meta,
+            mcp_request_id,
+            project_before,
+        );
+
+        let router = Self::tool_router();
+        let dispatch =
+            std::panic::AssertUnwindSafe(router.call(ToolCallContext::new(self, request, context)));
+        let result = match futures::FutureExt::catch_unwind(dispatch).await {
+            Ok(res) => res,
+            Err(_) => Err(McpError::internal_error(
+                format!("Tool handler '{tool}' panicked; caught by server guard"),
+                Some(json!({"tool": tool})),
+            )),
+        };
+
+        let project_after = serde_json::to_value(self.bridge.status().await)
+            .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
+        let outcome = match &result {
+            Ok(CallToolResponse::Complete(response)) => serde_json::to_value(response)
+                .unwrap_or_else(|error| json!({"serialization_error": error.to_string()})),
+            Ok(response) => json!({"response_kind": format!("{response:?}")}),
+            Err(error) => serde_json::to_value(error)
+                .map(|error| json!({"mcp_error": error}))
+                .unwrap_or_else(|error| json!({"serialization_error": error.to_string()})),
+        };
+        self.operation_logger.finish(start, project_after, outcome);
+        result
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult {
+            tools: Self::tool_router().list_all(),
+            ..Default::default()
+        })
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        Self::tool_router().get(name).cloned()
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        let mut implementation = Implementation::default();
+        implementation.name = "stainless-reaper-mcp".into();
+        implementation.version = env!("CARGO_PKG_VERSION").into();
+        info.server_info = implementation;
+        info.instructions = Some(
+            "Unified REAPER control. Prefer read-only inspection before edits; never retry a mutating command after an unknown outcome.".into(),
+        );
+        info
+    }
+}
+
+impl Default for ReaperUnifiedServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_tools_publish_expected_required_fields_and_types() {
+        let router = ReaperUnifiedServer::tool_router();
+        let expected_required: [(&str, &[&str]); 6] = [
+            ("send_create", &["dest_track", "source_track"]),
+            ("send_remove", &["send_index", "track_index"]),
+            (
+                "send_set_volume",
+                &["send_index", "track_index", "volume_db"],
+            ),
+            ("send_set_pan", &["pan", "send_index", "track_index"]),
+            ("send_set_mute", &["mute", "send_index", "track_index"]),
+            (
+                "send_set_midi_channel",
+                &[
+                    "midi_dest_channel",
+                    "midi_source_channel",
+                    "send_index",
+                    "track_index",
+                ],
+            ),
+        ];
+        for (name, required) in expected_required {
+            let tool = router
+                .get(name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let schema = &tool.input_schema;
+            let mut names = schema["required"]
+                .as_array()
+                .expect("required array")
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            let mut expected = required.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            expected.sort();
+            assert_eq!(names, expected, "{name} required mismatch");
+            assert_eq!(schema["type"], "object");
+            assert!(schema.get("additionalProperties").is_none());
+        }
+        let create = router.get("send_create").unwrap();
+        let channel_schema = &create.input_schema["properties"]["midi_source_channel"];
+        assert_eq!(channel_schema["default"], Value::Null);
+        assert_eq!(
+            channel_schema["anyOf"],
+            serde_json::json!([{"type": "integer"}, {"type": "null"}])
+        );
+        let volume = router.get("send_set_volume").unwrap();
+        assert_eq!(
+            volume.input_schema["properties"]["volume_db"]["type"],
+            "number"
+        );
+        let mute = router.get("send_set_mute").unwrap();
+        assert_eq!(mute.input_schema["properties"]["mute"]["type"], "boolean");
+    }
+
+    #[test]
+    fn canonical_marker_and_tempo_tools_are_registered() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in [
+            "marker_get_all",
+            "marker_add",
+            "marker_add_region",
+            "marker_edit",
+            "marker_delete",
+            "marker_go_to",
+            "markers_apply",
+            "tempo_list_markers",
+            "tempo_add_marker",
+            "tempo_edit_marker",
+            "tempo_delete_marker",
+            "tempo_clear_all",
+            "tempo_convert_position",
+        ] {
+            assert!(router.get(name).is_some(), "missing canonical tool {name}");
+        }
+        let apply = router.get("markers_apply").unwrap();
+        assert_eq!(apply.input_schema["properties"]["entries"]["type"], "array");
+        assert_eq!(
+            apply.input_schema["required"],
+            serde_json::json!(["entries"])
+        );
+        let convert = router.get("tempo_convert_position").unwrap();
+        assert!(
+            convert.input_schema.get("required").is_none()
+                || convert.input_schema["required"]
+                    .as_array()
+                    .is_some_and(|a| a.is_empty())
+        );
+    }
+
+    #[test]
+    fn render_canonical_tools_registered_and_export_retired() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in [
+            "render_project",
+            "render_stems",
+            "render_region",
+            "render_regions",
+            "render_item_fx",
+            "render_get_metadata",
+            "render_set_metadata",
+        ] {
+            assert!(router.get(name).is_some(), "missing render tool {name}");
+        }
+        assert!(router.get("project_export_audio").is_none());
+        let stems = router.get("render_stems").unwrap();
+        let track_indices_ty = &stems.input_schema["properties"]["track_indices"]["type"];
+        assert!(
+            track_indices_ty == "array"
+                || track_indices_ty == &serde_json::json!(["array", "null"]),
+            "unexpected track_indices type schema: {track_indices_ty}"
+        );
+        assert!(check_finite_min(Some(-1.0), "tail_seconds", 0.0).is_err());
+        assert!(check_finite_min(Some(f64::NAN), "tail_seconds", 0.0).is_err());
+        assert!(check_finite_min(Some(0.0), "tail_seconds", 0.0).is_ok());
+    }
+
+    #[test]
+    fn envelope_and_automation_canonical_tools_registered() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in [
+            "envelope_get",
+            "envelope_get_points",
+            "envelope_add_points",
+            "envelope_delete_point",
+            "envelope_clear",
+            "envelope_arm",
+            "track_set_automation_mode",
+            "automation_apply",
+        ] {
+            assert!(router.get(name).is_some(), "missing tool {name}");
+        }
+        let ap = router.get("automation_apply").unwrap();
+        assert_eq!(ap.input_schema["properties"]["writes"]["type"], "array");
+        assert_eq!(ap.input_schema["required"], serde_json::json!(["writes"]));
+    }
+}
+
+#[cfg(test)]
+mod fx_ext_tests {
+    use super::*;
+
+    #[test]
+    fn fx_extended_and_take_fx_canonical_tools_registered_with_native_schemas() {
+        let router = ReaperUnifiedServer::tool_router();
+        let names = [
+            "fx_add",
+            "fx_find",
+            "fx_set_param",
+            "fx_copy_to_track",
+            "fx_set_oversampling",
+            "fx_save_chain",
+            "fx_load_chain",
+            "fx_list_chains",
+            "fx_list_project_file",
+            "fx_import_from_project",
+            "fx_list_presets",
+            "fx_eq_get_bands",
+            "fx_eq_set_band",
+            "fx_parallel_compression",
+            "sidechain_setup",
+            "fx_setup_chain",
+            "track_create_bus",
+            "fx_set_preferences",
+            "fx_get_chunk",
+            "take_fx_add",
+            "take_fx_remove",
+            "take_fx_get_list",
+            "take_fx_set_enabled",
+            "take_fx_get_params",
+            "take_fx_set_param",
+        ];
+        for name in names {
+            assert!(router.get(name).is_some(), "missing tool {name}");
+        }
+        let bus = router.get("track_create_bus").unwrap();
+        assert_eq!(
+            bus.input_schema["properties"]["source_track_indices"]["type"],
+            "array"
+        );
+        assert_eq!(
+            bus.input_schema["required"],
+            serde_json::json!(["name", "source_track_indices"])
+        );
+        let save = router.get("fx_save_chain").unwrap();
+        let fx_indices_ty = &save.input_schema["properties"]["fx_indices"]["type"];
+        assert!(fx_indices_ty == "array" || fx_indices_ty == &serde_json::json!(["array", "null"]));
+        let prefs = router.get("fx_set_preferences").unwrap();
+        assert_eq!(
+            prefs.input_schema["properties"]["preferences"]["type"],
+            "object"
+        );
+        let chain = router.get("fx_setup_chain").unwrap();
+        let tracks_ty = &chain.input_schema["properties"]["tracks"]["type"];
+        assert!(tracks_ty == "array" || tracks_ty == &serde_json::json!(["array", "null"]));
+        let take_add = router.get("take_fx_add").unwrap();
+        assert!(take_add.input_schema["properties"].get("fx_name").is_some());
+        assert!(
+            take_add.input_schema["properties"]
+                .get("item_index")
+                .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+mod ir_ext_tests {
+    use super::*;
+
+    #[test]
+    fn items_and_routing_extended_tools_registered_and_retired_absent() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in [
+            "item_take_delete",
+            "item_take_rename",
+            "item_take_explode",
+            "item_take_crop",
+            "track_select_comp_lane",
+            "item_take_set_pitch",
+            "item_take_set_playrate",
+            "item_reverse",
+            "item_normalize",
+            "item_glue",
+            "item_clipboard",
+            "item_find_silence",
+            "item_remove_silence",
+            "item_add_reverse_reverb",
+            "item_insert_midi_file",
+            "item_delete_in_range",
+            "track_move",
+            "track_set_display",
+            "track_set_phase",
+            "track_set_width",
+            "track_set_channels",
+            "track_set_monitor",
+            "track_set_master_send",
+            "track_clear_peak_indicators",
+            "track_create_click",
+            "send_set_channels",
+            "send_edit",
+            "routing_apply",
+            "tracks_configure",
+        ] {
+            assert!(router.get(name).is_some(), "missing tool {name}");
+        }
+        assert!(router.get("item_take_delete_active").is_none());
+        assert!(router.get("project_export_audio").is_none());
+        let tm = router.get("track_move").unwrap();
+        assert_eq!(
+            tm.input_schema["properties"]["track_indices"]["type"],
+            "array"
+        );
+        let ra = router.get("routing_apply").unwrap();
+        assert_eq!(ra.input_schema["properties"]["sends"]["type"], "array");
+    }
+}
+
+#[cfg(test)]
+mod midi_ext_tests {
+    use super::*;
+
+    #[test]
+    fn midi_extended_tools_registered_and_partial_fields_present() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in [
+            "midi_insert_cc_ramp",
+            "midi_insert_pitch_bend",
+            "midi_insert_pitch_bend_ramp",
+            "midi_insert_aftertouch",
+            "midi_insert_events_batch",
+            "midi_get_events",
+            "midi_set_event",
+            "midi_delete_events",
+            "midi_transpose",
+            "midi_nudge",
+            "midi_ramp_velocity",
+            "midi_scale_velocity",
+            "midi_strum",
+            "midi_snap_to_scale",
+            "midi_stretch",
+            "midi_legato",
+            "midi_remove_overlaps",
+            "midi_summarize_by_bar",
+            "midi_rewrite_cc",
+            "midi_wipe_all",
+        ] {
+            assert!(router.get(name).is_some(), "missing MIDI tool {name}");
+        }
+        assert!(router.get("midi_delete_cc").is_none());
+        let ins = router.get("midi_insert_note").unwrap();
+        assert!(ins.input_schema["properties"].get("time_unit").is_some());
+        let batch = router.get("midi_insert_notes_batch").unwrap();
+        assert!(batch.input_schema["properties"].get("time_unit").is_some());
+        let gn = router.get("midi_get_notes").unwrap();
+        assert!(gn.input_schema["properties"].get("selected_only").is_some());
+        let eb = router.get("midi_insert_events_batch").unwrap();
+        assert_eq!(eb.input_schema["properties"]["events"]["type"], "array");
+    }
+}
+
+#[cfg(test)]
+mod b10_tests {
+    use super::*;
+
+    #[test]
+    fn block10_and_script_tools_registered_and_toggles_retired() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in [
+            "action_list",
+            "action_run",
+            "project_get_undo_state",
+            "view_zoom",
+            "transport_set_metronome",
+            "transport_set_repeat",
+            "batch_execute",
+            "script_run",
+        ] {
+            assert!(router.get(name).is_some(), "missing tool {name}");
+        }
+        assert!(router.get("transport_toggle_metronome").is_none());
+        assert!(router.get("transport_toggle_repeat").is_none());
+        let be = router.get("batch_execute").unwrap();
+        let cmds_ty = &be.input_schema["properties"]["commands"]["type"];
+        assert!(cmds_ty == "array" || cmds_ty == &serde_json::json!(["array", "null"]));
+    }
+}
+
+#[cfg(test)]
+mod block09_tests {
+    use super::*;
+    #[test]
+    fn block09_tools_registered_with_expected_types() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in [
+            "chop_pipeline",
+            "chop_to_chord_tones",
+            "chop_stack",
+            "compose_arrangement",
+            "compose_edit_section",
+            "compose_chords",
+            "compose_drum_pattern",
+            "compose_reset",
+            "compose_demo_project",
+            "loop_load",
+            "audio_scan_folder",
+            "audio_list_subfolders",
+            "audio_detect_bpm",
+            "instrument_inventory",
+            "instrument_insert_audition",
+        ] {
+            assert!(router.get(name).is_some(), "missing tool {name}");
+        }
+        let ll = router.get("loop_load").unwrap();
+        assert_eq!(ll.input_schema["properties"]["loops"]["type"], "array");
+        let ch = router.get("chop_to_chord_tones").unwrap();
+        assert_eq!(
+            ch.input_schema["properties"]["item_indices"]["type"],
+            "array"
+        );
+        assert_eq!(
+            ch.input_schema["required"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0),
+            2
+        );
+    }
+}
+
+#[cfg(test)]
+mod block11_tests {
+    use super::*;
+    #[test]
+    fn final_19_tools_registered() {
+        let router = ReaperUnifiedServer::tool_router();
+        let names = [
+            "measure_loudness",
+            "measure_spectrum",
+            "measure_tracks",
+            "analyze_track",
+            "compare_tracks",
+            "analyze_profile_track",
+            "drum_riff_grid",
+            "drum_insert_groove",
+            "drum_humanize_take",
+            "riff_insert",
+            "compose_band_jam",
+            "compose_song_plan",
+            "mix_recipe",
+            "mix_engine",
+            "fx_tune_param",
+            "verify_change",
+            "fx_link_midi_cc",
+            "midi_list_inputs",
+            "audio_transcribe_drums",
+        ];
+        assert_eq!(names.len(), 19);
+        for name in names {
+            assert!(router.get(name).is_some(), "missing canonical tool {name}");
+        }
+    }
+}
