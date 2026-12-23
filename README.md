@@ -1,5 +1,9 @@
 # Stainless REAPER MCP
 
+**Built for AI assistants and coding agents:** **Claude Code**, **ChatGPT** (Codex / MCP-enabled clients), **Kimi**, Cursor, and other clients supporting the **Model Context Protocol (MCP)**.
+
+**Minimum REAPER version:** **REAPER 7.86+** (developed and verified on REAPER 7.86 — the native EEL2 bridge compiles the full ReaScript API catalog, which includes APIs introduced in REAPER 7.86; fixed track lanes and comp lanes also require REAPER 7.x).
+
 Unified Model Context Protocol (MCP) server for **REAPER** written in **Rust**, paired with self-contained **Lua** and **EEL2** ReaScript bridges running inside REAPER.
 
 - **271 tools**: 268 canonical domain tools covering project/transport, tracks, sends and routing, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 3 bridge/ReaScript API tools (`reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`).
