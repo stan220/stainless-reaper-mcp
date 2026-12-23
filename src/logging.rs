@@ -1,9 +1,9 @@
 use std::{
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use chrono::{SecondsFormat, Utc};
@@ -11,14 +11,24 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 const DEFAULT_MAX_RESULT_BYTES: usize = 65_536;
+const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB per active segment before rotation
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB (~1 GB) total across all journal segments
+
+#[derive(Debug)]
+struct LoggerState {
+    active_len: u64,
+    total_bytes: u64,
+}
 
 /// Append-only JSON Lines operation journal. Logging failures are deliberately
 /// non-fatal: diagnostics must never change the outcome of a REAPER command.
 #[derive(Debug)]
 pub struct OperationLogger {
     path: PathBuf,
-    write_lock: Mutex<()>,
+    state: Mutex<LoggerState>,
     max_result_bytes: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -38,11 +48,64 @@ impl OperationLogger {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| (1024..=10_485_760).contains(value))
             .unwrap_or(DEFAULT_MAX_RESULT_BYTES);
-        Self {
+        let max_file_env = std::env::var("REAPER_UNIFIED_LOG_MAX_FILE_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        let max_total_env = std::env::var("REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        Self::with_limits(path, max_result_bytes, max_file_env, max_total_env)
+    }
+
+    pub fn with_limits(
+        path: PathBuf,
+        max_result_bytes: usize,
+        max_file_bytes_opt: Option<u64>,
+        max_total_bytes_opt: Option<u64>,
+    ) -> Self {
+        let max_total_bytes = max_total_bytes_opt
+            .unwrap_or(DEFAULT_MAX_TOTAL_BYTES)
+            .max(256 * 1024);
+        // Invariant: active segment never exceeds max_total/4, so budget is always
+        // enforceable by deleting rotated archives without rewriting an active file.
+        let max_file_bytes = max_file_bytes_opt
+            .unwrap_or(DEFAULT_MAX_FILE_BYTES)
+            .max(16 * 1024)
+            .min(max_total_bytes / 4);
+
+        let (active_len, total_bytes) = scan_journal_state(&path);
+        let logger = Self {
             path,
-            write_lock: Mutex::new(()),
+            state: Mutex::new(LoggerState {
+                active_len,
+                total_bytes,
+            }),
             max_result_bytes,
-        }
+            max_file_bytes,
+            max_total_bytes,
+        };
+        // Startup sweep enforces the cap immediately, including pre-existing archives.
+        let _ = logger.sweep_total_budget();
+        logger
+    }
+
+    #[cfg(test)]
+    pub fn with_test_limits(path: PathBuf, max_file_bytes: u64, max_total_bytes: u64) -> Self {
+        let max_total = max_total_bytes.max(1024);
+        let max_file = max_file_bytes.max(256).min(max_total / 4);
+        let (active_len, total_bytes) = scan_journal_state(&path);
+        let logger = Self {
+            path,
+            state: Mutex::new(LoggerState {
+                active_len,
+                total_bytes,
+            }),
+            max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
+            max_file_bytes: max_file,
+            max_total_bytes: max_total,
+        };
+        logger.sweep_total_budget().ok();
+        logger
     }
 
     pub fn path(&self) -> &Path {
@@ -55,8 +118,45 @@ impl OperationLogger {
             "format": "jsonl",
             "events": ["operation_started", "operation_finished"],
             "max_result_bytes": self.max_result_bytes,
-            "note": "Arguments and project snapshots are recorded for every tools/call; oversized results are stored as UTF-8 excerpts.",
+            "max_file_bytes": self.max_file_bytes,
+            "max_total_bytes": self.max_total_bytes,
+            "rotation": "Active operations.jsonl rotates to operations-<timestamp>-<n>.jsonl when exceeding max_file_bytes; oldest rotated segments are deleted to keep all operations*.jsonl files <= max_total_bytes (startup sweep also runs).",
+            "note": "Arguments and project snapshots are recorded for every tools/call; oversized results are stored as UTF-8 excerpts. Read logs via MCP tools get_operation_log and get_bridge_logs.",
         })
+    }
+
+    fn sweep_total_budget(&self) -> io::Result<u64> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        let mut archives: Vec<(String, u64)> = Vec::new();
+        let mut total = 0u64;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_journal_segment_name(&name) {
+                    continue;
+                }
+                let p = entry.path();
+                if p != self.path {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    archives.push((name, len));
+                    total += len;
+                }
+            }
+        }
+        let active_len = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        total += active_len;
+        // Sort archives chronologically by filename (timestamp-prefixed) and delete oldest first.
+        archives.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, len) in archives {
+            if total <= self.max_total_bytes {
+                break;
+            }
+            let p = dir.join(name);
+            if fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+        Ok(total)
     }
 
     pub fn server_event(&self, event: &str, details: Value) {
@@ -153,21 +253,59 @@ impl OperationLogger {
         let result = (|| -> io::Result<()> {
             let mut encoded = serde_json::to_vec(&event).map_err(io::Error::other)?;
             encoded.push(b'\n');
-            let _guard = self
-                .write_lock
+            let line_bytes = encoded.len() as u64;
+            let mut state = self
+                .state
                 .lock()
                 .map_err(|_| io::Error::other("operation log mutex is poisoned"))?;
+
             if let Some(parent) = self.path.parent() {
-                std::fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent)?;
             }
+
+            // Rotate active segment before write if it would exceed max_file_bytes.
+            if state.active_len > 0
+                && state.active_len.saturating_add(line_bytes) > self.max_file_bytes
+                && let Some(dir) = self.path.parent()
+            {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                for attempt in 0u32..100 {
+                    let candidate = dir.join(format!("operations-{now_ms:013}-{attempt:04}.jsonl"));
+                    if !candidate.exists() {
+                        if fs::rename(&self.path, &candidate).is_ok() {
+                            state.active_len = 0;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Keep cached counters aligned if other server instances also append to the file.
+            let disk_active = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            if disk_active != state.active_len {
+                state.active_len = disk_active;
+            }
+
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&self.path)?;
-            // A single append write prevents interleaved JSON lines when a
-            // development invocation and the configured server overlap.
             file.write_all(&encoded)?;
-            file.flush()
+            file.flush()?;
+            state.active_len = state.active_len.saturating_add(line_bytes);
+            state.total_bytes = state.total_bytes.saturating_add(line_bytes);
+
+            if state.total_bytes > self.max_total_bytes {
+                let swept_total = self.sweep_total_budget()?;
+                state.total_bytes = swept_total;
+                state.active_len = fs::metadata(&self.path)
+                    .map(|m| m.len())
+                    .unwrap_or(state.active_len);
+            }
+            Ok(())
         })();
         if let Err(error) = result {
             tracing::warn!(
@@ -177,6 +315,27 @@ impl OperationLogger {
             );
         }
     }
+}
+
+fn is_journal_segment_name(name: &str) -> bool {
+    name.starts_with("operations") && name.ends_with(".jsonl")
+}
+
+fn scan_journal_state(active_path: &Path) -> (u64, u64) {
+    let active_len = fs::metadata(active_path).map(|m| m.len()).unwrap_or(0);
+    let mut total = active_len;
+    if let Some(dir) = active_path.parent()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if p != active_path && is_journal_segment_name(&name) {
+                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    (active_len, total)
 }
 
 fn operation_kind(tool: &str) -> &'static str {
@@ -209,6 +368,8 @@ fn operation_kind(tool: &str) -> &'static str {
         | "reaper_api_list"
         | "bridge_get_capabilities"
         | "reaper_guide"
+        | "get_operation_log"
+        | "get_bridge_logs"
         | "fx_get_instrument"
         | "fx_get_pin_mappings"
         | "fx_list_installed"
@@ -451,7 +612,8 @@ fn operation_kind(tool: &str) -> &'static str {
         | "fx_link_midi_cc"
         | "audio_transcribe_drums"
         | "script_run"
-        | "reaper_api_call" => "mutation",
+        | "reaper_api_call"
+        | "reaper_setup" => "mutation",
         _ => "unknown",
     }
 }
@@ -529,7 +691,10 @@ mod tests {
         assert_eq!(operation_kind("reaper_api_list"), "read_only");
         assert_eq!(operation_kind("bridge_get_capabilities"), "read_only");
         assert_eq!(operation_kind("reaper_guide"), "read_only");
+        assert_eq!(operation_kind("get_operation_log"), "read_only");
+        assert_eq!(operation_kind("get_bridge_logs"), "read_only");
         assert_eq!(operation_kind("reaper_api_call"), "mutation");
+        assert_eq!(operation_kind("reaper_setup"), "mutation");
     }
 
     #[test]
@@ -578,5 +743,73 @@ mod tests {
         assert_eq!(finish["result_truncated"], true);
         assert!(finish.get("result").is_none());
         assert!(finish["result_excerpt"].as_str().unwrap().len() <= DEFAULT_MAX_RESULT_BYTES);
+    }
+
+    fn journal_dir_bytes(dir: &Path) -> (u64, usize) {
+        let mut bytes = 0u64;
+        let mut count = 0usize;
+        for entry in fs::read_dir(dir).unwrap().filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_journal_segment_name(&name) {
+                bytes += entry.metadata().unwrap().len();
+                count += 1;
+            }
+        }
+        (bytes, count)
+    }
+
+    #[test]
+    fn rotation_keeps_total_journal_under_cap_and_rotates_oldest() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("logs").join("operations.jsonl");
+        // Small limits via internal test helper (bypassing env min clamp): use with_limits_test.
+        let logger = OperationLogger::with_test_limits(path.clone(), 400, 2_500);
+        for i in 0..120 {
+            logger.append(json!({
+                "event": "operation_started",
+                "operation_id": format!("op-{i}"),
+                "tool": "track_set_volume",
+                "operation_kind": "mutation",
+                "unix_time_ms": i,
+                "arguments": {"track_index": 0, "volume_db": -i, "pad": "x".repeat(150)},
+            }));
+            let (bytes, _) = journal_dir_bytes(path.parent().unwrap());
+            assert!(
+                bytes <= 2_500,
+                "journal total {bytes} exceeded 2500 byte cap at iter {i}"
+            );
+        }
+        let (final_bytes, file_count) = journal_dir_bytes(path.parent().unwrap());
+        assert!(file_count > 1, "expected rotated archive files to exist");
+        assert!(path.exists(), "active operations.jsonl must still exist");
+        assert!(final_bytes <= 2_500);
+
+        // Startup sweep with pre-existing oversized archives also enforces budget immediately.
+        for n in 0..8 {
+            fs::write(
+                temp.path()
+                    .join("logs")
+                    .join(format!("operations-000000000000{n}-0000.jsonl")),
+                vec![b'a'; 900],
+            )
+            .unwrap();
+        }
+        let logger2 = OperationLogger::with_test_limits(path.clone(), 400, 2_500);
+        let (swept_bytes, _) = journal_dir_bytes(path.parent().unwrap());
+        assert!(
+            swept_bytes <= 2_500,
+            "startup sweep left {swept_bytes} > 2500"
+        );
+        assert!(path.exists());
+        drop(logger2);
+    }
+
+    #[test]
+    fn default_total_limit_is_one_gib() {
+        let temp = tempfile::tempdir().unwrap();
+        let logger = OperationLogger::new(temp.path().join("logs/operations.jsonl"));
+        assert_eq!(logger.max_total_bytes, 1024 * 1024 * 1024);
+        assert!(logger.max_file_bytes <= logger.max_total_bytes / 4);
+        assert!(logger.describe()["max_total_bytes"] == json!(1024 * 1024 * 1024));
     }
 }

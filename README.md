@@ -8,7 +8,7 @@
 
 Unified Model Context Protocol (MCP) server for **REAPER** written in **Rust**, paired with self-contained **Lua** and **EEL2** ReaScript bridges running inside REAPER.
 
-- **272 tools**: 268 canonical domain tools covering project/transport, tracks, sends and routing, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 4 agent/bridge tools (`reaper_guide`, `reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`).
+- **275 tools**: 268 canonical domain tools covering project/transport, tracks, sends and routing, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 7 agent/bridge tools (`reaper_guide`, `reaper_setup`, `reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`, `get_operation_log`, `get_bridge_logs`).
 - **122 native EEL2 bridge commands** (tracks, items, sends, FX, MIDI, selection, transport, markers, take FX, capabilities and the ReaScript API catalog), with Lua fallback for the rest.
 - **One canonical tool set** with no duplicate aliases and consistent native parameter types (arrays and objects are native JSON, not double-encoded strings where supported).
 - **Zero Python at runtime**: the server and bridges never spawn a Python interpreter, worker, or CLI.
@@ -17,6 +17,18 @@ Unified Model Context Protocol (MCP) server for **REAPER** written in **Rust**, 
 ## Quick install into AI agents (Claude Code, ChatGPT, Kimi)
 
 Designed for local stdio AI clients: **Claude Code**, **Kimi Code**, **ChatGPT desktop app** (via shared Codex MCP config), **Codex CLI / IDE**, and **Claude Desktop**. Prebuilt releases are self-contained and installable without Rust, Python, or manual path editing.
+
+### 0. Zero-touch automatic setup on agent connect
+
+You do **not** need to run REAPER manually, open menus, load scripts in the Action List or ask the user to restart REAPER:
+
+- When an AI client spawns `stainless-reaper-mcp` as an MCP server (no CLI arguments needed — the client just points `command` at the binary), the server starts a **background automatic setup task** (`initialize` and `tools/list` answer immediately without waiting for it).
+- It checks bridge heartbeats first. **Already-live bridges are never restarted** and no second REAPER is spawned.
+- If bridges are missing or stopped, the server writes its embedded bridge scripts into REAPER `Scripts`, adds the managed `__startup.lua` block, finds REAPER (`STAINLESS_REAPER_MCP_REAPER_EXE` override, common install folders or `PATH`) and:
+  - **if REAPER is already open**: delegates a tiny one-shot Lua script into that running process (`reaper.exe <script.lua>` — no `-new`, no project open/close, no touching tracks/items), which only registers and starts the non-alive bridge scripts;
+  - **if REAPER is closed**: launches REAPER normally, waits for its script engine and then delegates the bootstrap script.
+- Agents can also call the **`reaper_setup`** MCP tool explicitly (`dry_run` supported, `launch_reaper` toggle) to trigger or inspect setup and verify live status.
+- Opt out of automatic setup at server startup with `STAINLESS_REAPER_MCP_AUTO_SETUP=false` (or run `stainless-reaper-mcp setup --no-launch --dry-run` from the CLI to preview).
 
 ### 1. Download a prebuilt binary
 
@@ -228,7 +240,23 @@ Default bridge data root:
 | `STAINLESS_REAPER_MCP_EEL2_FALLBACK` | `true` | Route non-EEL2 commands to the Lua bridge automatically |
 | `REAPER_UNIFIED_BRIDGE_DIR` | `%APPDATA%\REAPER\Scripts\reaper_unified_bridge_data` | Override bridge JSON/heartbeat root directory |
 | `REAPER_UNIFIED_LOG_MAX_RESULT_BYTES` | `65536` | Max result bytes embedded verbatim in operation log (oversized results stored as excerpts) |
+| `REAPER_UNIFIED_LOG_MAX_FILE_BYTES` | `67108864` (64 MiB) | Active `operations.jsonl` segment size before rotation into timestamped archives |
+| `REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES` | `1073741824` (1 GiB, ~1 GB) | Maximum combined size of all `operations*.jsonl` segments (active + rotated); oldest archives deleted to stay within cap |
 | `RUST_LOG` | `info` | Rust tracing filter (logs go to stderr only, never MCP stdio) |
+
+## Agent diagnostics and log rotation
+
+AI agents can inspect what happened and why a call failed **without asking the user to open logs**, and even when REAPER or bridges are hung:
+
+- **`get_operation_log`** — reads and aggregates `logs/operations.jsonl` directly from disk (bounded tail read from the end of the file, ordered newest-first). Pairs `operation_started`/`operation_finished` by `operation_id` and classifies each operation as `succeeded`, `failed` or `unfinished` (in-flight, crashed, or hung >30s). Returns `error_code`, `error_message`, `outcome_unknown`, duration and a ready `diagnosis_hint` explaining how to recover.
+  - Common usage: `{"only_errors": true, "limit": 20}` for recent errors; `{"tool": "midi", "only_errors": true}` for one domain; `include_arguments: true` or `include_results: true` for full payloads.
+- **`get_bridge_logs`** — reads bridge state and logs from files without talking to REAPER: Lua `bridge.log` tail (`only_error_lines: true` filters error/timeout lines), Lua and EEL2 `heartbeat` age/alive, pending `inbox` requests, commands currently in `processing/` (if non-empty and heartbeat is stale, the bridge is likely blocked on a modal dialog inside that command), outbox leftovers and `last_auto_setup_report`.
+
+### Log rotation (≤ 1 GB cap)
+
+- Active journal `<bridge_root>/logs/operations.jsonl` rotates when it would exceed `max_file_bytes` (default **64 MiB**) into a new timestamped archive `operations-<13-digit-ms>-<n>.jsonl`.
+- After rotation/append (and in a **startup sweep** when the server starts), if total bytes of all `operations*.jsonl` files exceed `max_total_bytes` (default **1 GiB = 1,073,741,824 bytes**, i.e. ≤ ~1 GB), **oldest rotated archives are deleted first**. The active file is never rewritten or deleted mid-run (the invariant `max_file_bytes ≤ max_total_bytes / 4` guarantees budget can always be met via archives).
+- Counters are cached in memory and updated O(1) per write; appends use O_APPEND line writes and `flush()`. As before, any logging error is non-fatal and never fails the user's tool call.
 
 ## MCP client configuration
 

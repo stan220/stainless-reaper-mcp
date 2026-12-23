@@ -22,6 +22,8 @@ use crate::{
     bridge::{BridgeClient, EEL2_NATIVE_COMMANDS},
     guide, host,
     logging::OperationLogger,
+    logs::{self, OperationLogQuery},
+    setup,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2474,6 +2476,60 @@ struct ReaperApiListParams {
     /// Page size 1..2000 (default 100).
     #[serde(default)]
     limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ReaperSetupParams {
+    /// Allow launching REAPER executable when REAPER is not running (default true).
+    #[serde(default)]
+    launch_reaper: Option<bool>,
+    /// Ensure managed autostart block in __startup.lua (default true).
+    #[serde(default)]
+    ensure_autostart: Option<bool>,
+    /// Report plan without writing files or launching processes when true.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct GetOperationLogParams {
+    /// Max operations to return (1..500, default 50), ordered newest_first.
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Skip N most recent matching operations for pagination (default 0).
+    #[serde(default)]
+    offset: Option<usize>,
+    /// Only return failed and unfinished (in-flight/hung) operations (default false).
+    #[serde(default)]
+    only_errors: bool,
+    /// Substring filter on tool name (e.g. "track", "midi", "fx").
+    #[serde(default)]
+    tool: Option<String>,
+    /// Filter by operation_kind ("read_only", "mutation", "diagnostic", "unknown").
+    #[serde(default)]
+    operation_kind: Option<String>,
+    /// Include full arguments object per entry (default false; failed/unfinished entries always include arguments_preview).
+    #[serde(default)]
+    include_arguments: bool,
+    /// Include full raw result payload per entry (default false; compact error_message is always included on failures).
+    #[serde(default)]
+    include_results: bool,
+    /// Only include operations started at or after this unix timestamp in milliseconds.
+    #[serde(default)]
+    since_unix_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct GetBridgeLogsParams {
+    /// Which bridge files to inspect: "all" (default), "lua", or "eel2".
+    #[serde(default)]
+    source: Option<String>,
+    /// Lines of bridge.log text log to return (1..1000, default 80).
+    #[serde(default)]
+    tail_lines: Option<usize>,
+    /// Only return bridge.log lines containing error/fail/exception/panic/timeout (default false).
+    #[serde(default)]
+    only_error_lines: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -7606,6 +7662,80 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
+        description = "Read and aggregate the local operation journal (operations.jsonl) directly from disk — works even when REAPER or bridges are hung or offline. Pairs operation_started/finished by operation_id, classifies succeeded/failed/unfinished, extracts error_code/error_message/outcome_unknown and attaches a diagnosis_hint. Supports only_errors, tool substring filter, operation_kind, time filter and pagination."
+    )]
+    async fn get_operation_log(
+        &self,
+        Parameters(params): Parameters<GetOperationLogParams>,
+    ) -> String {
+        let log_path = self.operation_logger.path().to_path_buf();
+        let query = OperationLogQuery {
+            limit: params.limit.unwrap_or(50).clamp(1, 500),
+            offset: params.offset.unwrap_or(0),
+            only_errors: params.only_errors,
+            tool_filter: params.tool,
+            operation_kind: params.operation_kind,
+            include_arguments: params.include_arguments,
+            include_results: params.include_results,
+            since_unix_ms: params.since_unix_ms,
+        };
+        let result =
+            tokio::task::spawn_blocking(move || logs::query_operation_log(&log_path, &query)).await;
+        let payload = result.unwrap_or_else(
+            |e| json!({"ok": false, "error": format!("log query task failed: {e}")}),
+        );
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
+    }
+
+    #[tool(
+        description = "Read bridge logs and live bridge file state directly from disk without talking to REAPER (works even when bridges/REAPER are unresponsive): Lua bridge.log tail with optional error-only filter, heartbeat age/alive, lock owner, pending inbox queue, currently processing commands in processing/ (helps spot modal-dialog blocks), outbox counts, EEL2 bridge files and last automatic setup report."
+    )]
+    async fn get_bridge_logs(&self, Parameters(params): Parameters<GetBridgeLogsParams>) -> String {
+        let bridge_root = self.bridge.root().to_path_buf();
+        let source = match params.source.as_deref() {
+            Some("lua") => "lua",
+            Some("eel2") => "eel2",
+            _ => "all",
+        };
+        let tail = params.tail_lines.unwrap_or(80);
+        let only_err = params.only_error_lines;
+        let result = tokio::task::spawn_blocking(move || {
+            logs::read_bridge_diagnostics(&bridge_root, source, tail, only_err)
+        })
+        .await;
+        let payload = result.unwrap_or_else(
+            |e| json!({"ok": false, "error": format!("bridge logs task failed: {e}")}),
+        );
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
+    }
+
+    #[tool(
+        description = "Ensure REAPER bridges are installed, registered for REAPER startup and running. Safe on already-running REAPER: delegates a tiny bootstrap script without restarting REAPER or touching project tracks; never restarts already-live bridges. Also runs automatically in the background when this MCP server starts."
+    )]
+    async fn reaper_setup(&self, Parameters(params): Parameters<ReaperSetupParams>) -> String {
+        let opts = setup::SetupOptions {
+            launch_reaper: params.launch_reaper.unwrap_or(true),
+            ensure_autostart: params.ensure_autostart.unwrap_or(true),
+            dry_run: params.dry_run,
+            ..Default::default()
+        };
+        let result = tokio::task::spawn_blocking(move || setup::run_auto_setup(&opts)).await;
+        let payload = match result {
+            Ok(Ok(report)) => {
+                let mut v = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+                v["success"] = Value::Bool(report.ok);
+                v
+            }
+            Ok(Err(error)) => json!({"success": false, "error": {"message": error.to_string()}}),
+            Err(join_error) => {
+                json!({"success": false, "error": {"message": format!("setup task failed: {join_error}")}})
+            }
+        };
+        serde_json::to_string_pretty(&payload)
+            .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
+    }
+
+    #[tool(
         description = "List the built-in catalog of verified ReaScript API methods (names, categories, mutating flags, positional input kinds, EEL2 and Lua signatures). Read-only, implemented natively in both Lua and EEL2 bridges."
     )]
     async fn reaper_api_list(&self, Parameters(params): Parameters<ReaperApiListParams>) -> String {
@@ -8442,7 +8572,10 @@ mod tests {
         }
         assert!(router.get("bridge_get_capabilities").is_some());
         assert!(router.get("reaper_guide").is_some());
-        assert_eq!(router.list_all().len(), 272);
+        assert!(router.get("reaper_setup").is_some());
+        assert!(router.get("get_operation_log").is_some());
+        assert!(router.get("get_bridge_logs").is_some());
+        assert_eq!(router.list_all().len(), 275);
 
         let server = ReaperUnifiedServer::default();
         let cfg = server.get_info();

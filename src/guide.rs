@@ -1,6 +1,6 @@
 //! Agent-facing documentation served via MCP server `instructions` and the `reaper_guide` tool.
 
-pub const MCP_SERVER_INSTRUCTIONS: &str = r#"stainless-reaper-mcp controls REAPER (Cockos Digital Audio Workstation) running locally: tracks, takes, MIDI/audio, FX, routing, markers and rendering. Golden rules: read state before edits; prefer `dry_run: true`; NEVER blindly retry after timeout/outcome_unknown; avoid modal dialogs (no freeze on empty tracks); never touch user files/tracks without consent. Full manual: call `reaper_guide`.
+pub const MCP_SERVER_INSTRUCTIONS: &str = r#"stainless-reaper-mcp controls REAPER (Cockos Digital Audio Workstation) running locally: tracks, takes, MIDI/audio, FX, routing, markers and rendering. Golden rules: read state before edits; prefer `dry_run: true`; NEVER blindly retry after timeout/outcome_unknown; avoid modal dialogs (no freeze on empty tracks); never touch user files/tracks without consent. Bridges auto-setup on server start (tool `reaper_setup` re-runs/checks it). Read error history via `get_operation_log` (`only_errors: true`) and `get_bridge_logs` — direct file reads that work even when REAPER hangs. Full manual: `reaper_guide`.
 
 Architecture: MCP client -> Rust MCP server (stdio) -> atomic file JSON protocol v4 -> deferred Lua and EEL2 ReaScript bridges inside REAPER. Commands supported natively by EEL2 (122 bridge commands) run in EEL2 by default; the rest fall back to the Lua adapter. Inspect `engine` in tool responses ("eel2" or "lua"), `get_status` for health and `bridge_get_capabilities` for adapter command lists.
 
@@ -177,6 +177,24 @@ Methods intentionally excluded from the catalog: interactive file-picker functio
 - **All calls timing out while heartbeat stays stale**: a modal dialog or plugin UI prompt may be blocking REAPER's main thread. Close dialogs on the REAPER window before issuing more commands.
 - **Responses show `engine: "lua"` when you expected EEL2**: that bridge command is not in the 122 native EEL2 set, so fallback routed it to Lua — this is expected and produces compatible data. Use `bridge_get_capabilities` to compare both command lists.
 - **`project_set_notes` returns `UNKNOWN_COMMAND`**: you enabled strict EEL2 mode (`STAINLESS_REAPER_MCP_EEL2_FALLBACK=false`); notes setting intentionally runs on Lua because EEL2 cannot write `GetSetProjectNotes`. Re-enable fallback or use Lua adapter for that call.
+
+## 9. Reading error history and bridge logs (self-diagnosis)
+
+Both tools read local files directly from Rust and **never send a command to REAPER**, so they still respond when REAPER or a bridge is frozen by a modal dialog or heavy render:
+
+- **`get_operation_log`** — aggregated history from `<bridge_root>/logs/operations.jsonl` (bounded tail read, newest first):
+  - `only_errors: true` returns failed (`status: "failed"`) and unfinished (`status: "unfinished"`) operations.
+  - Each entry gives `tool`, `status`, `error_code`, `error_message`, `duration_ms`, `outcome_unknown`, `started_unix_ms`, `mcp_request_id` and a concrete `diagnosis_hint`. Failed/unfinished entries also include `arguments_preview` (set `include_arguments: true` for full arguments, `include_results: true` for full result).
+  - Filters: `tool` (substring, e.g. `"track"`), `operation_kind` (`read_only` / `mutation`), `since_unix_ms`, `limit` (1..500, default 50) and `offset` for pagination.
+  - Understanding `status` and `outcome_unknown`:
+    - `failed` + `outcome_unknown: true` (`timed out; outcome unknown: true`): mutation may already have executed — never blind-retry; inspect actual project state.
+    - `failed` + `outcome_unknown: false` (bridge transport timeout where bridge never confirmed starting it): still safer to verify state once before retrying a mutation.
+    - `unfinished`: `operation_started` has no matching `operation_finished`. The current `get_operation_log` call itself appears here (its finish line is written after responding); other entries with large `unfinished_age_ms` (>30s, counted in `window_stats.unfinished_over_30s`) mean the server was killed/crashed mid-call or a call is still hanging. Check `recent_server_events` (`server_started`) to correlate restarts.
+- **`get_bridge_logs`** — bridge text logs and live file-queue diagnostics (`source`: `all` | `lua` | `eel2`, `tail_lines` default 80, `only_error_lines: true` to filter error/timeout lines from `bridge.log`):
+  - Per bridge: `heartbeat` (`alive`, `age_ms`, project/track/item counts), `lock_owner`, `queue.inbox_pending` (queued commands not yet picked up, with command name and age), `queue.processing_commands` (commands the bridge moved into `processing/` — either executing right now or stranded from a crashed run) and `outbox_unread_files` (leftover responses from timed-out callers are harmless).
+  - **Modal block signature**: `processing_commands` is non-empty AND `heartbeat.age_ms` grows/stale (>4s, `suspected_blocker_hint` set) → bridge is likely stuck inside the listed `command` waiting on a modal dialog in REAPER. Check REAPER window and dismiss dialog on the machine rather than sending more tool calls.
+  - `last_auto_setup_report` shows the latest automatic bridge setup result/errors (written after non-dry auto-setup runs).
+- **Log rotation and 1 GiB cap:** active `operations.jsonl` rotates at `max_file_bytes` (default 64 MiB) into `operations-<timestamp>-<n>.jsonl` inside `<bridge_root>/logs/`. Oldest rotated segments are deleted automatically so all `operations*.jsonl` files stay within `max_total_bytes` (default **1 GiB = 1,073,741,824 bytes**), including a startup sweep when the server starts. `get_operation_log` also works while rotation archives accumulate (reads active segment tail). Configure via `REAPER_UNIFIED_LOG_MAX_FILE_BYTES` and `REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES`.
 "#;
 
 #[cfg(test)]

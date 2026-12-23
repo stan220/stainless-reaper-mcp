@@ -26,6 +26,7 @@ pub const USAGE: &str = r#"stainless-reaper-mcp — REAPER MCP server
 Usage:
   stainless-reaper-mcp                       Run MCP server over stdio (default, used by AI clients)
   stainless-reaper-mcp install [options]     Install REAPER bridges and optional MCP client entries
+  stainless-reaper-mcp setup [options]       Run automatic REAPER/bridge setup now (auto-runs on server start)
   stainless-reaper-mcp help | --help         Show this help
 
 Install options:
@@ -266,6 +267,10 @@ pub fn parse_install_args(args: &[String]) -> Result<InstallOptions> {
 
 fn normalize_forward_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+pub fn lua_quoted_path(path: &Path) -> Result<String> {
+    lua_long_string(&normalize_forward_slashes(path))
 }
 
 fn lua_long_string(s: &str) -> Result<String> {

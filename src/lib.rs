@@ -6,4 +6,6 @@ pub mod guide;
 pub mod host;
 pub mod install;
 pub mod logging;
+pub mod logs;
 pub mod server;
+pub mod setup;
