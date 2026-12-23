@@ -7599,7 +7599,7 @@ impl ReaperUnifiedServer {
                 "adapters_lua_eel2", "safety_rules", "reaper_api_catalog",
                 "workflows", "troubleshooting"
             ],
-            "guide_markdown": guide::REAPER_AGENT_GUIDE,
+            "guide_markdown": guide::REAPER_USAGE_GUIDE,
         });
         serde_json::to_string_pretty(&payload)
             .unwrap_or_else(|_| r#"{"success":false}"#.to_string())

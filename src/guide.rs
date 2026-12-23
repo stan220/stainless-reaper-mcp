@@ -15,7 +15,7 @@ Golden rules:
 
 Extended ReaScript access: `reaper_api_list` discovers 555 cross-checked ReaScript API methods (filter by category/search/mutating); `reaper_api_call` executes them natively in Lua or EEL2 with positional `args` and returns `{method, ret, out}` (mutating methods support `dry_run` and named undo). For custom Lua automation `script_run` runs Lua source inside REAPER."#;
 
-pub const REAPER_AGENT_GUIDE: &str = r#"# Working with REAPER via stainless-reaper-mcp — Agent Guide
+pub const REAPER_USAGE_GUIDE: &str = r#"# Working with REAPER via stainless-reaper-mcp — Agent Guide
 
 ## 1. What REAPER is
 
@@ -186,9 +186,9 @@ mod tests {
         assert!(super::MCP_SERVER_INSTRUCTIONS.contains("REAPER"));
         assert!(super::MCP_SERVER_INSTRUCTIONS.contains("reaper_guide"));
         assert!(super::MCP_SERVER_INSTRUCTIONS.contains("dry_run"));
-        assert!(super::REAPER_AGENT_GUIDE.contains("## 1. What REAPER is"));
-        assert!(super::REAPER_AGENT_GUIDE.contains("Never blindly retry"));
-        assert!(super::REAPER_AGENT_GUIDE.contains("reaper_api_call"));
-        assert!(super::REAPER_AGENT_GUIDE.contains("track_delete_batch"));
+        assert!(super::REAPER_USAGE_GUIDE.contains("## 1. What REAPER is"));
+        assert!(super::REAPER_USAGE_GUIDE.contains("Never blindly retry"));
+        assert!(super::REAPER_USAGE_GUIDE.contains("reaper_api_call"));
+        assert!(super::REAPER_USAGE_GUIDE.contains("track_delete_batch"));
     }
 }
