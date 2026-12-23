@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
     bridge::{BridgeClient, EEL2_NATIVE_COMMANDS},
-    host,
+    guide, host,
     logging::OperationLogger,
 };
 
@@ -7588,6 +7588,24 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
+        description = "Read the agent guide: what REAPER is, project/track/item/take/FX/routing concepts, unit and index conventions, Lua vs EEL2 adapters, safety and undo rules, and step-by-step workflows. Read-only, served directly by the MCP server."
+    )]
+    async fn reaper_guide(&self) -> String {
+        let payload = json!({
+            "success": true,
+            "format": "markdown",
+            "topics": [
+                "what_is_reaper", "concepts", "tool_map", "conventions",
+                "adapters_lua_eel2", "safety_rules", "reaper_api_catalog",
+                "workflows", "troubleshooting"
+            ],
+            "guide_markdown": guide::REAPER_AGENT_GUIDE,
+        });
+        serde_json::to_string_pretty(&payload)
+            .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
+    }
+
+    #[tool(
         description = "List the built-in catalog of verified ReaScript API methods (names, categories, mutating flags, positional input kinds, EEL2 and Lua signatures). Read-only, implemented natively in both Lua and EEL2 bridges."
     )]
     async fn reaper_api_list(&self, Parameters(params): Parameters<ReaperApiListParams>) -> String {
@@ -8379,9 +8397,7 @@ impl ServerHandler for ReaperUnifiedServer {
         implementation.name = "stainless-reaper-mcp".into();
         implementation.version = env!("CARGO_PKG_VERSION").into();
         info.server_info = implementation;
-        info.instructions = Some(
-            "Unified REAPER control. Prefer read-only inspection before edits; never retry a mutating command after an unknown outcome.".into(),
-        );
+        info.instructions = Some(guide::MCP_SERVER_INSTRUCTIONS.into());
         info
     }
 }
@@ -8425,6 +8441,16 @@ mod tests {
             );
         }
         assert!(router.get("bridge_get_capabilities").is_some());
+        assert!(router.get("reaper_guide").is_some());
+        assert_eq!(router.list_all().len(), 272);
+
+        let server = ReaperUnifiedServer::default();
+        let cfg = server.get_info();
+        let instr = cfg.instructions.expect("server instructions for AI agents");
+        assert!(instr.contains("REAPER"));
+        assert!(instr.contains("reaper_guide"));
+        assert!(instr.contains("NEVER blindly retry"));
+        assert!(instr.contains("dry_run"));
     }
 
     #[test]

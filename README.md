@@ -6,7 +6,7 @@
 
 Unified Model Context Protocol (MCP) server for **REAPER** written in **Rust**, paired with self-contained **Lua** and **EEL2** ReaScript bridges running inside REAPER.
 
-- **271 tools**: 268 canonical domain tools covering project/transport, tracks, sends and routing, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 3 bridge/ReaScript API tools (`reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`).
+- **272 tools**: 268 canonical domain tools covering project/transport, tracks, sends and routing, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 4 agent/bridge tools (`reaper_guide`, `reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`).
 - **122 native EEL2 bridge commands** (tracks, items, sends, FX, MIDI, selection, transport, markers, take FX, capabilities and the ReaScript API catalog), with Lua fallback for the rest.
 - **One canonical tool set** with no duplicate aliases and consistent native parameter types (arrays and objects are native JSON, not double-encoded strings where supported).
 - **Zero Python at runtime**: the server and bridges never spawn a Python interpreter, worker, or CLI.
@@ -47,7 +47,7 @@ By default, commands supported natively by the EEL2 bridge (122 bridge commands)
 | Mixing | 35 built-in style profiles for track mixing, mastering chains and corrective `fix` mode, local mix recipes (capture/diff/rebuild), closed-loop `fx_tune_param` and `verify_change` |
 | Composition & drums | drum step-grid DSL engine (humanization, swing, meters, kick L/R alternation, golden-rule velocity spacing), guitar/bass/keys riff engine, band jam builder, song sheet planner (`check`/`show`/`approve`/`draft`), chops, chord progressions, loop loading |
 | Instruments & tools | named instrument chain library and plugin-cache discovery, performance audition MIDI, audio folder loop scanning, sandboxed Lua script runner, batch command execution, action list/run |
-| ReaScript API catalog | `reaper_api_list` / `reaper_api_call` expose **555 verified ReaScript API methods** natively in both Lua and EEL2 (positional `args` array, `{method, ret, out}` result, `dry_run` and named undo `MCP: reaper_api_call` for mutating methods); `bridge_get_capabilities` reports live command lists of both bridges |
+| Agent onboarding & ReaScript API | Every client receives built-in REAPER/agent **server `instructions`** in the MCP `initialize` response; `reaper_guide` returns the full REAPER concepts + workflows manual; `reaper_api_list` / `reaper_api_call` expose **555 verified ReaScript API methods** natively in both Lua and EEL2 (positional `args` array, `{method, ret, out}` result, `dry_run` and named undo `MCP: reaper_api_call` for mutating methods); `bridge_get_capabilities` reports live command lists of both bridges |
 
 ## Safety and mutation model
 

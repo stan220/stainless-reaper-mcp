@@ -208,6 +208,7 @@ fn operation_kind(tool: &str) -> &'static str {
         | "fx_get_preset"
         | "reaper_api_list"
         | "bridge_get_capabilities"
+        | "reaper_guide"
         | "fx_get_instrument"
         | "fx_get_pin_mappings"
         | "fx_list_installed"
@@ -527,6 +528,7 @@ mod tests {
     fn reaper_api_tools_have_expected_operation_kinds() {
         assert_eq!(operation_kind("reaper_api_list"), "read_only");
         assert_eq!(operation_kind("bridge_get_capabilities"), "read_only");
+        assert_eq!(operation_kind("reaper_guide"), "read_only");
         assert_eq!(operation_kind("reaper_api_call"), "mutation");
     }
 
