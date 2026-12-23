@@ -2,7 +2,7 @@
 
 **Built for AI assistants and coding agents:** **Claude Code**, **ChatGPT** (Codex / MCP-enabled clients), **Kimi**, Cursor, and other clients supporting the **Model Context Protocol (MCP)**.
 
-**Minimum REAPER version:** **REAPER 7.86+** (developed and verified on REAPER 7.86 — the native EEL2 bridge compiles the full ReaScript API catalog, which includes APIs introduced in REAPER 7.86; fixed track lanes and comp lanes also require REAPER 7.x).
+**Recommended REAPER version:** **REAPER 7.86+** (developed and verified on REAPER 7.86). It also works on earlier REAPER versions — most tools run fine, while individual tools or API catalog methods that call newer ReaScript APIs (for example `GetTakeMarkerInfo`/`SetTakeMarkerInfo`, added in 7.86) simply fail or are unavailable there. On versions older than 7.86 use the **Lua adapter** (`STAINLESS_REAPER_MCP_BRIDGE_ADAPTER=lua`), because the full native EEL2 bridge compiles the 555-method catalog statically and requires 7.86+.
 
 Unified Model Context Protocol (MCP) server for **REAPER** written in **Rust**, paired with self-contained **Lua** and **EEL2** ReaScript bridges running inside REAPER.
 
