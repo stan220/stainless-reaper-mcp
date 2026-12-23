@@ -1,6 +1,6 @@
 [package]
 name = "stainless-reaper-mcp"
-version = "0.1.1"
+version = "0.1.2-dev"
 edition = "2024"
 rust-version = "1.88"
 description = "Stainless REAPER MCP: Rust MCP server with native Lua and EEL2 ReaScript bridges for REAPER"
