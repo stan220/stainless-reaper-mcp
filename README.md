@@ -78,7 +78,7 @@ Two workflows under `.github/workflows/`:
 - **`build.yml` (Build)** — runs on pushes to `main`/`master`, pull requests and manually (`workflow_dispatch`), and is reusable (`workflow_call`).
   - Runs unit/integration tests (`cargo test --locked`) on Linux.
   - Builds release binaries for **Windows x86_64** (`.exe` + `.zip`), **Linux x86_64** (Ubuntu 22.04 baseline, `.tar.gz`) and **macOS** (`macos-latest`, `.tar.gz`). Every archive bundles the server binary together with `bridge/stainless_reaper_mcp_bridge.lua`, `bridge/stainless_reaper_mcp_bridge.eel`, README and licenses.
-  - On every push to the default branch, updates a **rolling dev pre-release** tagged with the `-dev` version from `Cargo.toml` (currently `v0.2.0-dev`) and attaches `SHA256SUMS.txt`. Stale `-dev` pre-releases are cleaned up.
+  - On every push to the default branch, updates a **rolling dev pre-release** tagged with the `-dev` version from `Cargo.toml` (currently `v0.1.1-dev`) and attaches `SHA256SUMS.txt`. Stale `-dev` pre-releases are cleaned up.
 - **`release.yml` (Release)** — manual release, no tag pushes needed from your machine:
   1. Open **GitHub → Actions → Release → Run workflow** and enter a version like `0.2.0`.
   2. `prepare` validates `X.Y.Z`, bumps `Cargo.toml`/`Cargo.lock` via `scripts/set-version.sh`, creates commit `Release 0.2.0` and tag `v0.2.0`, then commits the next dev version (`0.2.1-dev`) and pushes branch and tag in one push.
