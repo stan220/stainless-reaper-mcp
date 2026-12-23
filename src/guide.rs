@@ -13,7 +13,9 @@ Golden rules:
 4. Avoid actions that can open modal dialogs (e.g. freezing/rendering an empty track opens "Render Error: Nothing to render!"; file-open/save prompts block bridges). Do not open/save/overwrite user project files or delete user tracks/items unless the user explicitly asked.
 5. Conventions (always confirm per tool inputSchema): `track_index` is 0-based (`-1` for master where supported); `send_index`/`fx_index` are 0-based; `item_index` is often a project-global index; times are in seconds unless `time_unit`/`bar` is given (`time_unit="beats"` is beats from item start for MIDI notes); `volume_db` is in dB; `pan` is -1.0..1.0; MIDI pitch 0..127 (60 = C4), velocity 1..127; FX params may use display units (`value`), `normalized_value` 0..1 or `formatted_value`.
 
-Extended ReaScript access: `reaper_api_list` discovers 555 cross-checked ReaScript API methods (filter by category/search/mutating); `reaper_api_call` executes them natively in Lua or EEL2 with positional `args` and returns `{method, ret, out}` (mutating methods support `dry_run` and named undo). For custom Lua automation `script_run` runs Lua source inside REAPER."#;
+Extended ReaScript access: `reaper_api_list` discovers 555 cross-checked ReaScript API methods (filter by category/search/mutating); `reaper_api_call` executes them natively in Lua or EEL2 with positional `args` and returns `{method, ret, out}` (mutating methods support `dry_run` and named undo). For custom Lua automation `script_run` runs Lua source inside REAPER.
+
+Bug reporting: if you notice bugs, wrong/unexpected tool results, schema mismatches, bridge error dialogs, or repeated unexplained errors/timeouts, report them at https://github.com/stan220/stainless-reaper-mcp (new issue: https://github.com/stan220/stainless-reaper-mcp/issues/new). First collect context via get_operation_log (only_errors=true) and get_bridge_logs. Never post a GitHub issue automatically without the user's consent; redact personal paths, project names and file contents unless the user approves sharing them."#;
 
 pub const REAPER_USAGE_GUIDE: &str = r#"# Working with REAPER via stainless-reaper-mcp — Agent Guide
 
@@ -195,6 +197,29 @@ Both tools read local files directly from Rust and **never send a command to REA
   - **Modal block signature**: `processing_commands` is non-empty AND `heartbeat.age_ms` grows/stale (>4s, `suspected_blocker_hint` set) → bridge is likely stuck inside the listed `command` waiting on a modal dialog in REAPER. Check REAPER window and dismiss dialog on the machine rather than sending more tool calls.
   - `last_auto_setup_report` shows the latest automatic bridge setup result/errors (written after non-dry auto-setup runs).
 - **Log rotation and 1 GiB cap:** active `operations.jsonl` rotates at `max_file_bytes` (default 64 MiB) into `operations-<timestamp>-<n>.jsonl` inside `<bridge_root>/logs/`. Oldest rotated segments are deleted automatically so all `operations*.jsonl` files stay within `max_total_bytes` (default **1 GiB = 1,073,741,824 bytes**), including a startup sweep when the server starts. `get_operation_log` also works while rotation archives accumulate (reads active segment tail). Configure via `REAPER_UNIFIED_LOG_MAX_FILE_BYTES` and `REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES`.
+
+## 10. Reporting bugs and suspected tool errors
+
+If you notice a bug in this MCP server or its bridges — wrong return values, state readback contradicting what a tool reported, schema mismatches, bridge error dialogs, repeated unexplained timeouts (`outcome_unknown: true`), or behavior that contradicts this guide — **report it to the project repository: https://github.com/stan220/stainless-reaper-mcp** (open an issue at **https://github.com/stan220/stainless-reaper-mcp/issues/new**).
+
+**Before reporting, gather read-only diagnostics** (these tools never touch project state and work even if REAPER is unresponsive):
+1. `get_status` → `server_version`, `bridge_version`, `adapter`, `alive`, `lua_adapter_alive`, `protocol_version`.
+2. `get_operation_log` with `{"only_errors": true, "limit": 15, "include_arguments": true}` → recent failed/unfinished operations with `error_code`, `error_message`, `outcome_unknown` and `diagnosis_hint`. Note: do not confuse the current `get_operation_log` call's own `unfinished` entry with a real hang.
+3. `get_bridge_logs` with `{"tail_lines": 60, "only_error_lines": true}` → Lua `bridge.log` errors, bridge heartbeat age and any commands stuck in `processing/`.
+
+**What a good bug report contains:**
+- Clear title and short summary of the problem.
+- Environment: `server_version` / `bridge_version`, adapter (`lua` or `eel2`) and `engine` reported by failing tool responses, REAPER version, OS.
+- Exact tool name and input arguments (or `reaper_api_call` `method` and `args`) needed to reproduce, and whether it happens with `dry_run: true`.
+- Expected result vs actual result (quote the relevant `error.code` / `error.message` or conflicting readback fields).
+- Whether `outcome_unknown` was `true` and what a subsequent state readback (`track_get_all`, `item_get_all`, etc.) showed — never re-run a mutating repro blindly after a timeout.
+- Short, trimmed log excerpts (not multi-megabyte raw dumps).
+
+**Consent and privacy rules (mandatory):**
+- The MCP server itself never makes network connections or posts reports anywhere. You (the agent) may only submit an issue **after the user agrees** to file it. Otherwise present the ready-to-paste report text and the URL `https://github.com/stan220/stainless-reaper-mcp/issues/new` to the user.
+- Redact personal file paths, usernames, private project names and credentials. Never upload `.rpp` project files, audio files or full `reaper.ini` without explicit user permission.
+- If the user consents and you have GitHub access (for example `gh issue create --repo stan220/stainless-reaper-mcp --title ... --body ...`), submit a concise report and give the user the resulting issue URL; otherwise give them the report text to paste manually.
+
 "#;
 
 #[cfg(test)]
@@ -210,5 +235,14 @@ mod tests {
         assert!(super::REAPER_USAGE_GUIDE.contains("Never blindly retry"));
         assert!(super::REAPER_USAGE_GUIDE.contains("reaper_api_call"));
         assert!(super::REAPER_USAGE_GUIDE.contains("track_delete_batch"));
+        assert!(
+            super::MCP_SERVER_INSTRUCTIONS
+                .contains("https://github.com/stan220/stainless-reaper-mcp")
+        );
+        assert!(
+            super::REAPER_USAGE_GUIDE
+                .contains("https://github.com/stan220/stainless-reaper-mcp/issues")
+        );
+        assert!(super::MCP_SERVER_INSTRUCTIONS.contains("consent"));
     }
 }

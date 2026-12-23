@@ -244,6 +244,13 @@ Default bridge data root:
 | `REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES` | `1073741824` (1 GiB, ~1 GB) | Maximum combined size of all `operations*.jsonl` segments (active + rotated); oldest archives deleted to stay within cap |
 | `RUST_LOG` | `info` | Rust tracing filter (logs go to stderr only, never MCP stdio) |
 
+### Bug reporting for AI agents
+
+Agent `instructions` and `reaper_guide` instruct agents to report suspected bugs and unexpected errors to **https://github.com/stan220/stainless-reaper-mcp** (open a new issue: `https://github.com/stan220/stainless-reaper-mcp/issues/new`). Agents are guided to:
+- gather read-only context first with `get_operation_log` (`only_errors: true`) and `get_bridge_logs`;
+- include server/bridge versions, adapter (`lua`/`eel2`), tool + arguments, expected vs actual result and `outcome_unknown` state;
+- **ask the user's consent before filing an issue** (the server itself makes zero network connections) and redact personal paths, project names and file contents unless the user approves.
+
 ## Agent diagnostics and log rotation
 
 AI agents can inspect what happened and why a call failed **without asking the user to open logs**, and even when REAPER or bridges are hung:
