@@ -1,6 +1,6 @@
 //! Agent-facing documentation served via MCP server `instructions` and the `reaper_guide` tool.
 
-pub const MCP_SERVER_INSTRUCTIONS: &str = r#"stainless-reaper-mcp controls REAPER (Cockos Digital Audio Workstation) running locally: multitrack audio & MIDI recording/editing, tracks, takes, FX/instruments (VST/CLAP/AU/JSFX), sends/routing, automation envelopes, markers/regions, tempo map, actions and rendering.
+pub const MCP_SERVER_INSTRUCTIONS: &str = r#"stainless-reaper-mcp controls REAPER (Cockos Digital Audio Workstation) running locally: tracks, takes, MIDI/audio, FX, routing, markers and rendering. Golden rules: read state before edits; prefer `dry_run: true`; NEVER blindly retry after timeout/outcome_unknown; avoid modal dialogs (no freeze on empty tracks); never touch user files/tracks without consent. Full manual: call `reaper_guide`.
 
 Architecture: MCP client -> Rust MCP server (stdio) -> atomic file JSON protocol v4 -> deferred Lua and EEL2 ReaScript bridges inside REAPER. Commands supported natively by EEL2 (122 bridge commands) run in EEL2 by default; the rest fall back to the Lua adapter. Inspect `engine` in tool responses ("eel2" or "lua"), `get_status` for health and `bridge_get_capabilities` for adapter command lists.
 
@@ -186,6 +186,8 @@ mod tests {
         assert!(super::MCP_SERVER_INSTRUCTIONS.contains("REAPER"));
         assert!(super::MCP_SERVER_INSTRUCTIONS.contains("reaper_guide"));
         assert!(super::MCP_SERVER_INSTRUCTIONS.contains("dry_run"));
+        let first512 = &super::MCP_SERVER_INSTRUCTIONS[..512];
+        assert!(first512.contains("REAPER") && first512.contains("NEVER"));
         assert!(super::REAPER_USAGE_GUIDE.contains("## 1. What REAPER is"));
         assert!(super::REAPER_USAGE_GUIDE.contains("Never blindly retry"));
         assert!(super::REAPER_USAGE_GUIDE.contains("reaper_api_call"));

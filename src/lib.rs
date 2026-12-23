@@ -4,5 +4,6 @@ pub mod bridge;
 pub mod file_tools;
 pub mod guide;
 pub mod host;
+pub mod install;
 pub mod logging;
 pub mod server;
