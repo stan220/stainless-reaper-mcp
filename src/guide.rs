@@ -15,9 +15,154 @@ Golden rules:
 
 Extended ReaScript access: `reaper_api_list` discovers 555 cross-checked ReaScript API methods (filter by category/search/mutating); `reaper_api_call` executes them natively in Lua or EEL2 with positional `args` and returns `{method, ret, out}` (mutating methods support `dry_run` and named undo). For custom Lua automation `script_run` runs Lua source inside REAPER.
 
+Install without compiling: for prebuilt release download, SHA-256 verification and one-command install see reaper_guide section "Installing and connecting to AI agents without compiling from source". If you can read this guide via reaper_guide in a session, the server binary is already running — verify or repair REAPER bridges with reaper_setup and get_status rather than reinstalling.
+
 Bug reporting: if you notice bugs, wrong/unexpected tool results, schema mismatches, bridge error dialogs, or repeated unexplained errors/timeouts, report them at https://github.com/stan220/stainless-reaper-mcp (new issue: https://github.com/stan220/stainless-reaper-mcp/issues/new). First collect context via get_operation_log (only_errors=true) and get_bridge_logs. Never post a GitHub issue automatically without the user's consent; redact personal paths, project names and file contents unless the user approves sharing them."#;
 
 pub const REAPER_USAGE_GUIDE: &str = r#"# Working with REAPER via stainless-reaper-mcp — Agent Guide
+
+## Installing and connecting to AI agents without compiling from source
+
+**First decide which situation you are in:**
+
+### Case A — This MCP server is already running (you are reading this guide via `reaper_guide` inside a working session)
+
+The server binary is **already installed and running** — you do **not** need to download a binary, compile anything or reinstall. Your job is only to make sure REAPER bridges are running:
+
+1. Call **`reaper_setup`** (parameters: `launch_reaper` default `true`, `ensure_autostart` default `true`, `dry_run` default `false`). Use `dry_run: true` to preview without writing anything. When bridges are already alive it returns `ok: true` and restarts **nothing**.
+2. Call **`get_status`** and confirm `alive: true` and `lua_adapter_alive: true`.
+3. In clients that defer tool schemas (for example Kimi Code), load schemas for tools you need with `select_tools` (Kimi loads MCP tools on demand by default).
+4. Only if the user explicitly asks to write MCP client configs or REAPER `__startup.lua` autostart from the CLI, run the binary's `install` flags below (with the absolute path to the already running server binary, which you can find via `reaper_setup` or `get_status` executable metadata / client config).
+
+Skip the download steps below unless you are setting up a machine that has **no** server binary yet.
+
+### Case B — No server binary on this machine yet (clean install; also used when reading README or this text outside an MCP session)
+
+**Users and AI agents do not need Rust, Cargo (`cargo`/`rustc`) or Python to install or run this server.** Compiling from source is only a developer path (README `## Building`). Follow the prebuilt release steps:
+
+#### 1. Download the prebuilt release binary
+
+- Releases page: **https://github.com/stan220/stainless-reaper-mcp/releases**
+- Choose a release that includes all platform assets and `SHA256SUMS.txt`: use a stable release with full assets (for example `v0.1.1` or newer); if a stable release with full files is not available, use the newest **`*-dev` pre-release** that has all platform assets and `SHA256SUMS.txt`.
+- Asset names:
+  - Windows x86_64: `stainless-reaper-mcp-windows-x86_64.zip` (or standalone `stainless-reaper-mcp-windows-x86_64.exe`)
+  - Linux x86_64: `stainless-reaper-mcp-linux-x86_64.tar.gz`
+  - macOS: `stainless-reaper-mcp-macos.tar.gz`
+- Verify SHA-256 against `SHA256SUMS.txt`:
+  - Windows PowerShell: `(Get-FileHash .\stainless-reaper-mcp-windows-x86_64.zip -Algorithm SHA256).Hash` or `certutil -hashfile .\stainless-reaper-mcp-windows-x86_64.zip SHA256`
+  - Linux: `sha256sum -c --ignore-missing SHA256SUMS.txt`
+  - macOS: `shasum -a 256 -c SHA256SUMS.txt`
+- Extract to a permanent folder:
+  - Windows: `%LOCALAPPDATA%\Programs\stainless-reaper-mcp\` (binary `stainless-reaper-mcp.exe`)
+  - macOS / Linux: `~/.local/share/stainless-reaper-mcp/` (binary `stainless-reaper-mcp`)
+- On macOS / Linux run `chmod +x` on the binary:
+  `chmod +x ~/.local/share/stainless-reaper-mcp/stainless-reaper-mcp`
+- On macOS, for an internet-downloaded binary blocked by Gatekeeper quarantine, run:
+  `xattr -d com.apple.quarantine ~/.local/share/stainless-reaper-mcp/stainless-reaper-mcp`
+- Bridge scripts (`stainless_reaper_mcp_bridge.lua` and `stainless_reaper_mcp_bridge.eel`) are embedded inside the binary via `include_str!` (`src/install.rs`), so the binary is self-contained even outside the archive directory.
+
+#### 2. Run the built-in installer (`install` subcommand)
+
+Run the binary with **no arguments** to run the MCP stdio server; run with `install` to install bridges and client configs.
+
+Windows PowerShell:
+```powershell
+& "$env:LOCALAPPDATA\Programs\stainless-reaper-mcp\stainless-reaper-mcp.exe" install --autostart --client claude-code --client kimi --client codex
+```
+macOS / Linux:
+```bash
+~/.local/share/stainless-reaper-mcp/stainless-reaper-mcp install --autostart --client all
+```
+
+Exact `install` flags (`src/install.rs`):
+- `--client <name>`: `claude-code`, `kimi`, `codex`, `claude-desktop`, or `all` (all four). Repeatable or comma-separated.
+- `--adapter eel2|lua`: writes `env.STAINLESS_REAPER_MCP_BRIDGE_ADAPTER` into client configs (`eel2` is default when omitted, with Lua fallback).
+- `--autostart`: adds a managed block to `__startup.lua`. Without `--autostart` (and without `--uninstall`), `__startup.lua` is never touched.
+- `--dry-run`: returns planned actions and writes **no files** (does not even create the Scripts folder).
+- `--uninstall [--remove-files]`: removes only the managed autostart block (preserving all other `__startup.lua` lines); `--remove-files` also deletes the two installed bridge files. `--remove-autostart` is an alias for `--uninstall`.
+- `--scripts-dir <dir>`: override REAPER Scripts folder. Defaults: Windows `%APPDATA%\REAPER\Scripts` (or `REAPER_RESOURCE_PATH/Scripts`), macOS `~/Library/Application Support/REAPER/Scripts`, Linux `~/.config/REAPER/Scripts` (or `$XDG_CONFIG_HOME/REAPER/Scripts`).
+- `--json`: machine-readable JSON output.
+
+What `--autostart` and config writes do safely:
+- `__startup.lua` block is between `-- === BEGIN STAINLESS REAPER MCP BRIDGES ===` and `-- === END STAINLESS REAPER MCP BRIDGES ===` and registers and starts both bridges via `reaper.AddRemoveReaScript` and `reaper.Main_OnCommand`. It preserves all other lines/blocks in `__startup.lua` (for example other scripts' blocks), creates a one-time `__startup.lua.stainless-reaper-mcp.bak` backup of an existing file, and is idempotent across repeated runs.
+- JSON client configs are merged preserving all other `mcpServers` entries and keys with a one-time `<file>.stainless-reaper-mcp.bak` backup; invalid JSON aborts without overwriting. Entries written by installer have `"command": "<binary path>"` and `"args": []` (plus `"env"` with `STAINLESS_REAPER_MCP_BRIDGE_ADAPTER` when `--adapter` is given). For `codex` the installer writes a marked TOML block with `[mcp_servers.stainless-reaper-mcp]` and refuses if an unmanaged table for that server already exists.
+
+Client config paths, CLI commands and snippets:
+
+**Claude Code**
+- Config file: `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/claude.json`), or installer `--client claude-code`. CLI:
+  ```bash
+  claude mcp add --transport stdio stainless-reaper-mcp -- "C:/full/path/to/stainless-reaper-mcp.exe"
+  ```
+- JSON snippet:
+  ```json
+  {
+    "mcpServers": {
+      "stainless-reaper-mcp": {
+        "type": "stdio",
+        "command": "C:/full/path/to/stainless-reaper-mcp.exe",
+        "args": []
+      }
+    }
+  }
+  ```
+- Check with `claude mcp list` or `/mcp`.
+
+**Kimi Code**
+- Config file: `~/.kimi-code/mcp.json` (or `$KIMI_CODE_HOME/mcp.json`), or `--client kimi`. JSON snippet:
+  ```json
+  {
+    "mcpServers": {
+      "stainless-reaper-mcp": {
+        "command": "C:/full/path/to/stainless-reaper-mcp.exe",
+        "args": []
+      }
+    }
+  }
+  ```
+- TUI commands: `/mcp` for status, `/mcp-config` to edit. Kimi loads tool schemas on demand via `select_tools` by default.
+
+**ChatGPT desktop app / Codex CLI / IDE extension**
+- Shared config file: `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`), or `--client codex`. CLI:
+  ```bash
+  codex mcp add stainless-reaper-mcp -- "C:/full/path/to/stainless-reaper-mcp.exe"
+  ```
+- TOML snippet:
+  ```toml
+  [mcp_servers.stainless-reaper-mcp]
+  command = "C:/full/path/to/stainless-reaper-mcp.exe"
+  args = []
+  ```
+- Check with `codex mcp list` or `/mcp` in Codex TUI. These clients also read MCP server `instructions` automatically.
+
+**Claude Desktop**
+- Config file (`claude_desktop_config.json`): Windows `%APPDATA%\Claude\claude_desktop_config.json`, macOS `~/Library/Application Support/Claude/claude_desktop_config.json` (Linux `~/.config/Claude/claude_desktop_config.json` or `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json`). Use `--client claude-desktop` or merge the `mcpServers` JSON snippet. Restart Claude Desktop after editing.
+
+**ChatGPT web:** ChatGPT web only supports remote Streamable HTTP plugins/connectors. This server is **local stdio-only** (no network listeners), so use ChatGPT desktop app, Codex CLI / IDE, Claude Code or Kimi Code locally on the machine with REAPER.
+
+#### 3. Automatic bridge and REAPER setup with no manual actions
+
+Once the client launches the binary as an MCP server (no arguments), setup is automatic:
+
+- At startup a background task checks bridge heartbeats (`STAINLESS_REAPER_MCP_AUTO_SETUP=false` or `0` disables this). `initialize` and `tools/list` answer immediately.
+- Already-live bridges are never restarted; a running REAPER is never relaunched or restarted with `-new`.
+- If bridges are missing or down, embedded bridges are installed into REAPER Scripts, the `__startup.lua` block is ensured, and:
+  - **if REAPER is already open**, a tiny one-shot Lua bootstrap script is delegated into the **running REAPER process** (`reaper.exe <bootstrap.lua>` — no `-new`, no project change, no track/item edits). It only calls `AddRemoveReaScript` and `Main_OnCommand` for the bridges that are not alive;
+  - **if REAPER is closed** (`launch_reaper` enabled), REAPER is launched normally and the bootstrap script is delegated after startup.
+- Explicit MCP tool: **`reaper_setup`** (`launch_reaper` default `true`, `ensure_autostart` default `true`, `dry_run` default `false`). CLI equivalent: `stainless-reaper-mcp setup` (flags: `--no-launch`, `--dry-run`, `--no-autostart`, `--scripts-dir <dir>`, `--json`).
+
+#### 4. Verify installation inside the agent
+
+1. If your client defers MCP tool schemas (like Kimi Code), use `select_tools` to load the tools you need (e.g. `reaper_setup`, `get_status`, `track_get_all`).
+2. Call `reaper_setup` → expect `ok: true` (and `lua_bridge_alive: true`, `eel2_bridge_alive: true`). Safe to call again on a healthy session — it restarts nothing.
+3. Call `get_status` → expect `alive: true` and `lua_adapter_alive: true`.
+4. Continue using `reaper_guide` (this document) for project concepts, units and safety rules.
+
+#### 5. Bug reporting for AI agents
+
+Report bugs to **https://github.com/stan220/stainless-reaper-mcp** (`https://github.com/stan220/stainless-reaper-mcp/issues/new`), first collecting read-only diagnostics via `get_operation_log` and `get_bridge_logs`, and create issues **only with user consent** and without personal paths or files. Full rules are in the single canonical section **"Reporting bugs and suspected tool errors"** near the end of this guide (no separate duplicate rules).
+
+---
 
 ## 1. What REAPER is
 
@@ -244,5 +389,21 @@ mod tests {
                 .contains("https://github.com/stan220/stainless-reaper-mcp/issues")
         );
         assert!(super::MCP_SERVER_INSTRUCTIONS.contains("consent"));
+        assert!(super::MCP_SERVER_INSTRUCTIONS.contains("without compiling"));
+        assert!(
+            super::REAPER_USAGE_GUIDE.contains(
+                "## Installing and connecting to AI agents without compiling from source"
+            )
+        );
+        assert!(super::REAPER_USAGE_GUIDE.contains("Case A — This MCP server is already running"));
+        assert!(
+            super::REAPER_USAGE_GUIDE.contains("Case B — No server binary on this machine yet")
+        );
+        assert!(super::REAPER_USAGE_GUIDE.contains("xattr -d com.apple.quarantine"));
+        assert!(super::REAPER_USAGE_GUIDE.contains("stainless-reaper-mcp-windows-x86_64.zip"));
+        assert!(
+            super::REAPER_USAGE_GUIDE.contains("install --uninstall --remove-files")
+                || super::REAPER_USAGE_GUIDE.contains("--uninstall [--remove-files]")
+        );
     }
 }
