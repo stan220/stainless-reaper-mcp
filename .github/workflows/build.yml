@@ -32,27 +32,23 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: stainless-reaper-mcp-windows-x86_64
+            binary: target/x86_64-pc-windows-msvc/release/stainless-reaper-mcp.exe
             binary_name: stainless-reaper-mcp.exe
             raw_asset: stainless-reaper-mcp-windows-x86_64.exe
             archive: stainless-reaper-mcp-windows-x86_64.zip
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: stainless-reaper-mcp-linux-x86_64
+            binary: target/x86_64-unknown-linux-gnu/release/stainless-reaper-mcp
             binary_name: stainless-reaper-mcp
             raw_asset: stainless-reaper-mcp-linux-x86_64
             archive: stainless-reaper-mcp-linux-x86_64.tar.gz
-          - os: macos-14
-            target: aarch64-apple-darwin
-            artifact: stainless-reaper-mcp-macos-aarch64
+          - os: macos-latest
+            artifact: stainless-reaper-mcp-macos
+            binary: target/release/stainless-reaper-mcp
             binary_name: stainless-reaper-mcp
-            raw_asset: stainless-reaper-mcp-macos-aarch64
-            archive: stainless-reaper-mcp-macos-aarch64.tar.gz
-          - os: macos-13
-            target: x86_64-apple-darwin
-            artifact: stainless-reaper-mcp-macos-x86_64
-            binary_name: stainless-reaper-mcp
-            raw_asset: stainless-reaper-mcp-macos-x86_64
-            archive: stainless-reaper-mcp-macos-x86_64.tar.gz
+            raw_asset: stainless-reaper-mcp-macos
+            archive: stainless-reaper-mcp-macos.tar.gz
 
     steps:
       - uses: actions/checkout@v6
@@ -65,21 +61,21 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.target || matrix.os }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Package binary with Lua/EEL2 bridges
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p stage/bridge out
-          cp "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" "stage/${{ matrix.binary_name }}"
+          cp "${{ matrix.binary }}" "stage/${{ matrix.binary_name }}"
           cp bridge/stainless_reaper_mcp_bridge.lua bridge/stainless_reaper_mcp_bridge.eel stage/bridge/
           cp README.md LICENSE THIRD_PARTY_LICENSES.md stage/
 
-          if [[ "${{ matrix.target }}" == *windows* ]]; then
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
             7z a -tzip "${{ matrix.archive }}" ./stage/*
           else
             tar -czf "${{ matrix.archive }}" -C stage .
