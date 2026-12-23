@@ -9694,3 +9694,109 @@ fn lua_block11_mix_recipe_engine_links_and_song_plan() {
     assert!(draft_keep["data"]["draft_track_count"].as_i64().unwrap() >= 4);
     assert!(lua.load("return __test_b11_cur").eval::<i64>().unwrap() == 101);
 }
+
+#[test]
+fn lua_api_catalog_list_and_call_work_natively() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        __api_test_vol = 1.0
+        __api_test_undo = 0
+        __api_test_undo_label = ""
+        reaper.CountTracks = function(proj) return 3 end
+        reaper.GetTrack = function(proj, idx)
+            if idx >= 0 and idx < 3 then return 1000 + idx end
+            return nil
+        end
+        reaper.GetMasterTrack = function(proj) return 99 end
+        reaper.GetMediaTrackInfo_Value = function(tr, key)
+            if key == "D_VOL" then return __api_test_vol end
+            if key == "IP_TRACKNUMBER" then return tr - 1000 + 1 end
+            return 0
+        end
+        reaper.SetMediaTrackInfo_Value = function(tr, key, val)
+            if key == "D_VOL" then __api_test_vol = val; return true end
+            return false
+        end
+        reaper.Undo_OnStateChangeEx2 = function(proj, label, a, b)
+            __api_test_undo = __api_test_undo + 1
+            __api_test_undo_label = label
+            return true
+        end
+        reaper.UpdateArrange = function() end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let root = temp.path();
+    let list = call_lua(&lua, root, "reaper.api_list", json!({"limit": 10}));
+    assert_eq!(list["ok"], true, "{list}");
+    let total = list["data"]["total"].as_i64().unwrap();
+    assert!(total >= 500, "catalog total {total}");
+
+    let one = call_lua(
+        &lua,
+        root,
+        "reaper.api_list",
+        json!({"method": "SetMediaTrackInfo_Value"}),
+    );
+    assert_eq!(one["data"]["matched"], 1);
+    assert_eq!(one["data"]["methods"][0]["name"], "SetMediaTrackInfo_Value");
+
+    let ct = call_lua(
+        &lua,
+        root,
+        "reaper.api_call",
+        json!({"method": "CountTracks", "args": [0]}),
+    );
+    assert_eq!(ct["ok"], true, "{ct}");
+    assert_eq!(ct["engine"], "lua");
+    assert_eq!(ct["data"]["ret"], 3);
+    assert_eq!(
+        lua.globals().get::<i64>("__api_test_undo").unwrap(),
+        0,
+        "read-only call must not create undo"
+    );
+
+    let dry = dry_run_lua(
+        &lua,
+        root,
+        "reaper.api_call",
+        json!({"method": "SetMediaTrackInfo_Value", "args": [0, "D_VOL", 0.75]}),
+        "MCP: reaper_api_call",
+    );
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["data"]["dry_run"], true);
+    assert_eq!(lua.globals().get::<f64>("__api_test_vol").unwrap(), 1.0);
+    assert_eq!(lua.globals().get::<i64>("__api_test_undo").unwrap(), 0);
+
+    let real = call_lua(
+        &lua,
+        root,
+        "reaper.api_call",
+        json!({"method": "SetMediaTrackInfo_Value", "args": [0, "D_VOL", 0.75]}),
+    );
+    assert_eq!(real["ok"], true, "{real}");
+    assert_eq!(lua.globals().get::<f64>("__api_test_vol").unwrap(), 0.75);
+    assert_eq!(lua.globals().get::<i64>("__api_test_undo").unwrap(), 1);
+    assert_eq!(
+        lua.globals()
+            .get::<String>("__api_test_undo_label")
+            .unwrap(),
+        "MCP: reaper_api_call"
+    );
+
+    for bad in [
+        json!({"method": "SetMediaTrackInfo_Value", "args": [999, "D_VOL", 0.2]}),
+        json!({"method": "SetMediaTrackInfo_Value", "args": [0, "D_VOL", "nope"]}),
+        json!({"method": "DoesNotExistMethod123", "args": []}),
+        json!({"method": "CountTracks", "args": {}}),
+    ] {
+        let r = call_lua(&lua, root, "reaper.api_call", bad);
+        assert_eq!(r["ok"], false, "should reject: {r}");
+    }
+    assert_eq!(lua.globals().get::<f64>("__api_test_vol").unwrap(), 0.75);
+    assert_eq!(lua.globals().get::<i64>("__api_test_undo").unwrap(), 1);
+}

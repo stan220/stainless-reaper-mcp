@@ -18,7 +18,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{bridge::BridgeClient, host, logging::OperationLogger};
+use crate::{
+    bridge::{BridgeClient, EEL2_NATIVE_COMMANDS},
+    host,
+    logging::OperationLogger,
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TrackInfoParams {
@@ -2448,6 +2452,40 @@ struct BatchCommandSpec {
     payload: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ReaperApiListParams {
+    /// Exact ReaScript API method name to look up (returns single entry in methods).
+    #[serde(default)]
+    method: Option<String>,
+    /// Filter by category (e.g. track, track_fx, take_fx, midi, item, markers_regions, tempo_time).
+    #[serde(default)]
+    category: Option<String>,
+    /// Filter by mutating flag.
+    #[serde(default)]
+    mutating: Option<bool>,
+    /// Case-sensitive substring filter on method name or description.
+    #[serde(default)]
+    search: Option<String>,
+    /// Pagination offset, integer >= 0 (default 0).
+    #[serde(default)]
+    offset: Option<i64>,
+    /// Page size 1..2000 (default 100).
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ReaperApiCallParams {
+    /// Exact ReaScript API function name (discover names and positional inputs with reaper_api_list).
+    method: String,
+    /// Positional arguments array (or JSON array string). Track/item/take params accept item_index/track_index integers; take also accepts {"item_index", "take_index"}.
+    #[serde(default)]
+    args: Option<Value>,
+    /// Validate arguments and return a plan without executing when true.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -7550,6 +7588,74 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
+        description = "List the built-in catalog of verified ReaScript API methods (names, categories, mutating flags, positional input kinds, EEL2 and Lua signatures). Read-only, implemented natively in both Lua and EEL2 bridges."
+    )]
+    async fn reaper_api_list(&self, Parameters(params): Parameters<ReaperApiListParams>) -> String {
+        let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        self.execute_read_only("reaper.api_list", args).await
+    }
+
+    #[tool(
+        description = "Call a ReaScript API method from the catalog by name with positional args (native in Lua and EEL2). Validates all inputs before execution; read-only methods never create undo steps; mutating methods support dry_run and undo label MCP: reaper_api_call. Result shape: {method, ret, out}."
+    )]
+    async fn reaper_api_call(&self, Parameters(params): Parameters<ReaperApiCallParams>) -> String {
+        if params.method.trim().is_empty() {
+            return command_error("INVALID_PARAMETER", "method must be a non-empty string");
+        }
+        if let Some(args) = &params.args
+            && !args.is_array()
+            && !args.is_string()
+            && !args.is_null()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "args must be an array or a JSON array string",
+            );
+        }
+        let val = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        self.execute_mutation("reaper.api_call", val, "reaper_api_call")
+            .await
+    }
+
+    #[tool(
+        description = "Query live capabilities of both Lua and native EEL2 bridge adapters directly on their roots, plus native EEL2 routing count. Read-only."
+    )]
+    async fn bridge_get_capabilities(&self) -> String {
+        let lua_client = BridgeClient::with_root(self.bridge.root().to_path_buf());
+        let eel_client = BridgeClient::with_root(self.bridge.eel2_root().to_path_buf());
+        let lua_req = lua_client.new_request("bridge.capabilities", json!({}));
+        let eel_req = eel_client.new_request("bridge.capabilities", json!({}));
+        let (lua_res, eel_res) = tokio::join!(
+            lua_client.execute_with_timeout(lua_req, Duration::from_secs(5)),
+            eel_client.execute_with_timeout(eel_req, Duration::from_secs(5)),
+        );
+        let lua_json = match lua_res {
+            Ok(resp) if resp.ok => json!({"ok": true, "engine": resp.engine, "data": resp.data}),
+            Ok(resp) => json!({"ok": false, "error": resp.error}),
+            Err(err) => {
+                json!({"ok": false, "error": {"code": "BRIDGE_TRANSPORT_ERROR", "message": err.to_string()}})
+            }
+        };
+        let eel_json = match eel_res {
+            Ok(resp) if resp.ok => json!({"ok": true, "engine": resp.engine, "data": resp.data}),
+            Ok(resp) => json!({"ok": false, "error": resp.error}),
+            Err(err) => {
+                json!({"ok": false, "error": {"code": "BRIDGE_TRANSPORT_ERROR", "message": err.to_string()}})
+            }
+        };
+        let status = serde_json::to_value(self.bridge.status().await).unwrap_or_else(|_| json!({}));
+        let payload = json!({
+            "success": true,
+            "active_adapter": status.get("adapter").cloned().unwrap_or(Value::Null),
+            "native_eel2_routed_commands": EEL2_NATIVE_COMMANDS.len(),
+            "lua": lua_json,
+            "eel2": eel_json,
+        });
+        serde_json::to_string_pretty(&payload)
+            .unwrap_or_else(|err| format!("{{\"success\":false,\"error\":\"{err}\"}}"))
+    }
+
+    #[tool(
         description = "Run Lua script source (code) or a .lua file (path/script_path relative to REAPER Scripts) synchronously with full ReaScript API. Captures print and ShowConsoleMsg output and return value, blocks nested reaper.defer/atexit, enforces timeout via debug hook, supports dry_run."
     )]
     async fn script_run(&self, Parameters(params): Parameters<ScriptRunParams>) -> String {
@@ -8289,6 +8395,37 @@ impl Default for ReaperUnifiedServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reaper_api_tools_registered_with_expected_schemas() {
+        let router = ReaperUnifiedServer::tool_router();
+        let names = router.list_all();
+        let total = names.len();
+        assert!(total > 270, "expected expanded tool set, got {total}");
+
+        let call = router.get("reaper_api_call").expect("reaper_api_call tool");
+        let req = call.input_schema["required"].as_array().expect("required");
+        assert_eq!(req.len(), 1);
+        assert_eq!(req[0], "method");
+        assert!(call.input_schema["properties"].get("args").is_some());
+        assert!(call.input_schema["properties"].get("dry_run").is_some());
+
+        let list = router.get("reaper_api_list").expect("reaper_api_list tool");
+        let no_required = match list.input_schema.get("required") {
+            None => true,
+            Some(v) => v.as_array().map(|a| a.is_empty()).unwrap_or(false),
+        };
+        assert!(no_required);
+        for field in [
+            "method", "category", "mutating", "search", "offset", "limit",
+        ] {
+            assert!(
+                list.input_schema["properties"].get(field).is_some(),
+                "{field}"
+            );
+        }
+        assert!(router.get("bridge_get_capabilities").is_some());
+    }
 
     #[test]
     fn send_tools_publish_expected_required_fields_and_types() {

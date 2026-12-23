@@ -25,6 +25,118 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "transport.set_bpm",
     "marker.add",
     "marker.delete",
+    "bridge.capabilities",
+    "track.get_all",
+    "track.create",
+    "track.set_volume",
+    "track.get_info",
+    "track.get_peak",
+    "track.get_state_chunk",
+    "track.rename",
+    "track.set_pan",
+    "track.set_mute",
+    "track.set_solo",
+    "track.set_record_arm",
+    "track.set_color",
+    "track.select",
+    "track.set_input",
+    "track.set_monitor",
+    "track.set_master_send",
+    "track.set_phase",
+    "track.set_channels",
+    "track.set_width",
+    "track.set_automation_mode",
+    "track.set_folder",
+    "track.clear_peak_indicators",
+    "selection.get_selected_tracks",
+    "selection.get_selected_items",
+    "selection.select_all_tracks",
+    "selection.deselect_all_tracks",
+    "selection.select_all_items",
+    "selection.deselect_all_items",
+    "selection.get_time",
+    "selection.set_time",
+    "selection.set_loop",
+    "transport.play",
+    "transport.pause",
+    "transport.stop",
+    "transport.record",
+    "transport.set_metronome",
+    "transport.set_repeat",
+    "transport.set_playrate",
+    "transport.set_time_signature",
+    "project.get_notes",
+    "project.get_undo_state",
+    "project.undo",
+    "project.redo",
+    "item.get_all",
+    "item.get_info",
+    "item.create_midi",
+    "item.set_volume",
+    "item.set_mute",
+    "item.set_fade",
+    "item.set_length",
+    "item.move",
+    "item.delete",
+    "item.select",
+    "item.take_list",
+    "item.take_set_active",
+    "item.take_rename",
+    "item.take_set_pitch",
+    "item.take_set_playrate",
+    "send.get_all",
+    "send.create",
+    "send.remove",
+    "send.set_volume",
+    "send.set_mute",
+    "send.set_pan",
+    "send.set_midi_channel",
+    "send.set_channels",
+    "fx.get_chain",
+    "fx.get_params",
+    "fx.get_preset",
+    "fx.get_instrument",
+    "fx.find",
+    "fx.enable",
+    "fx.disable",
+    "fx.show_ui",
+    "fx.set_preset",
+    "fx.navigate_preset",
+    "fx.move",
+    "fx.rename",
+    "fx.set_oversampling",
+    "fx.set_param",
+    "midi.get_notes",
+    "midi.count_events",
+    "midi.get_note_names",
+    "midi.list_inputs",
+    "midi.insert_note",
+    "midi.insert_notes_batch",
+    "midi.insert_cc",
+    "midi.set_note",
+    "midi.delete_note",
+    "midi.select_notes",
+    "midi.delete_all_notes",
+    "midi.sort",
+    "midi.insert_program_change",
+    "marker.go_to",
+    "marker.add_region",
+    "tempo.delete_marker",
+    "view.zoom",
+    "fx.add",
+    "item.split",
+    "item.move_to_track",
+    "fx.copy_to_track",
+    "track.get_instruments",
+    "track.get_mixer_state",
+    "take_fx.get_list",
+    "take_fx.get_params",
+    "take_fx.add",
+    "take_fx.remove",
+    "take_fx.set_enabled",
+    "take_fx.set_param",
+    "reaper.api_list",
+    "reaper.api_call",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,6 +577,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn eel2_native_commands_match_bridge_dispatch_table() {
+        let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
+        let mut seen = std::collections::HashSet::new();
+        for name in EEL2_NATIVE_COMMANDS {
+            assert!(seen.insert(*name), "duplicate native command {name}");
+            assert!(
+                eel.contains(&format!("strcmp(cmd, \"{name}\") == 0")),
+                "EEL2 bridge lacks native dispatch for {name}"
+            );
+        }
+        assert!(EEL2_NATIVE_COMMANDS.contains(&"reaper.api_call"));
+        assert!(EEL2_NATIVE_COMMANDS.contains(&"reaper.api_list"));
+        assert!(!EEL2_NATIVE_COMMANDS.contains(&"project.set_notes"));
+    }
+
+    #[test]
+    fn eel2_native_commands_route_to_eel2_root() {
+        let root = PathBuf::from("target/tmp/test-lua-root");
+        let client = BridgeClient::with_root(root.clone())
+            .with_adapter(BridgeAdapterMode::Eel2)
+            .with_eel2_fallback(true);
+        for cmd in EEL2_NATIVE_COMMANDS {
+            assert_eq!(client.route_root(cmd), client.eel2_root(), "{cmd}");
+        }
+        assert_eq!(client.route_root("project.set_notes"), root.as_path());
+        let strict = client.with_eel2_fallback(false);
+        assert_eq!(strict.route_root("project.set_notes"), strict.eel2_root());
+    }
+
     #[tokio::test]
     async fn status_reports_missing_bridge_without_panicking() {
         let temp = tempfile::tempdir().unwrap();
@@ -565,7 +707,7 @@ mod tests {
             .unwrap();
         assert_eq!(r1.engine.as_deref(), Some("eel2"));
         let r2 = client
-            .execute(BridgeRequest::new("track.get_all", json!({})))
+            .execute(BridgeRequest::new("project.set_notes", json!({})))
             .await
             .unwrap();
         assert_eq!(r2.engine.as_deref(), Some("lua"));
@@ -596,7 +738,7 @@ mod tests {
         let strict_responder =
             spawn_one_shot_responder(root.join("adapters/eel2"), "eel2", false).await;
         let response = client
-            .execute(BridgeRequest::new("track.get_all", json!({})))
+            .execute(BridgeRequest::new("project.set_notes", json!({})))
             .await
             .unwrap();
         assert!(!response.ok);
@@ -608,6 +750,6 @@ mod tests {
     fn adapter_mode_and_lists_are_consistent() {
         let mode = BridgeAdapterMode::Eel2;
         assert_eq!(mode.as_str(), "eel2");
-        assert_eq!(EEL2_NATIVE_COMMANDS.len(), 10);
+        assert_eq!(EEL2_NATIVE_COMMANDS.len(), 122);
     }
 }

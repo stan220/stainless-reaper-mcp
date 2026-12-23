@@ -206,6 +206,8 @@ fn operation_kind(tool: &str) -> &'static str {
         | "fx_get_chain"
         | "fx_get_params"
         | "fx_get_preset"
+        | "reaper_api_list"
+        | "bridge_get_capabilities"
         | "fx_get_instrument"
         | "fx_get_pin_mappings"
         | "fx_list_installed"
@@ -447,7 +449,8 @@ fn operation_kind(tool: &str) -> &'static str {
         | "compose_song_plan"
         | "fx_link_midi_cc"
         | "audio_transcribe_drums"
-        | "script_run" => "mutation",
+        | "script_run"
+        | "reaper_api_call" => "mutation",
         _ => "unknown",
     }
 }
@@ -518,6 +521,13 @@ mod tests {
         assert_eq!(lines[1]["project_after"]["project_change_count"], 11);
         assert_eq!(lines[0]["operation_id"], lines[1]["operation_id"]);
         assert!(lines[1]["duration_ms"].as_f64().unwrap() >= 0.0);
+    }
+
+    #[test]
+    fn reaper_api_tools_have_expected_operation_kinds() {
+        assert_eq!(operation_kind("reaper_api_list"), "read_only");
+        assert_eq!(operation_kind("bridge_get_capabilities"), "read_only");
+        assert_eq!(operation_kind("reaper_api_call"), "mutation");
     }
 
     #[test]
