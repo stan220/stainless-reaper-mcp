@@ -38,7 +38,7 @@ Skip the download steps below unless you are setting up a machine that has **no*
 
 ### Case B — No server binary on this machine yet (clean install; also used when reading README or this text outside an MCP session)
 
-**Users and AI agents do not need Rust, Cargo (`cargo`/`rustc`) or Python to install or run this server.** Compiling from source is only a developer path (README `## Building`). Follow the prebuilt release steps:
+**Users and AI agents do not need Rust, Cargo (`cargo`/`rustc`) or Python to install or run this server.** Compiling from source is only a developer path (`docs/development.md`). Follow the prebuilt release steps:
 
 #### 1. Download the prebuilt release binary
 
