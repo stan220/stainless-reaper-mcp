@@ -1694,9 +1694,11 @@ struct ItemInsertMidiFileParams {
     midi_path: String,
     /// Position: seconds number or object {"type":"cursor"|"time","seconds":..}|{"type":"bar","bar":..}|{"type":"time_selection"}|{"type":"marker","name":..}|{"type":"region","name":..} (default cursor).
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     position: Option<Value>,
     /// Length: seconds number or {"type":"bars","bars":n}|{"type":"seconds","seconds":..}|{"type":"as_generated"} (default computed from events).
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     length: Option<Value>,
     #[serde(default = "default_true", rename = "loop")]
     loop_on: bool,
@@ -1710,8 +1712,10 @@ struct ItemDeleteInRangeParams {
     track_index: Option<i64>,
     /// Range object (e.g. {"type":"time_selection"} or {"type":"time","seconds":start} with end_time/length_seconds, or range with end).
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     range: Option<Value>,
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     position: Option<Value>,
     #[serde(default)]
     end_time: Option<f64>,
@@ -1866,6 +1870,7 @@ struct TrackConfigEntry {
     solo: Option<bool>,
     /// RGB array [r, g, b] (0..255) or "#RRGGBB" hex string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::any_json_schema")]
     color: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folder_depth: Option<i64>,
@@ -2244,6 +2249,7 @@ struct MidiSnapToScaleParams {
     root: i64,
     /// Scale name (major, minor, harmonic_minor, dorian, phrygian, lydian, mixolydian, locrian, major_pentatonic, minor_pentatonic, blues, whole_tone, chromatic) or custom interval array.
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     mode: Option<Value>,
     #[serde(default)]
     direction: Option<String>,
@@ -2364,6 +2370,7 @@ struct MidiSummarizeByBarParams {
 struct MidiRewriteCcParams {
     /// "all" (default) or native array of {"track_index": i64, "ccs": [{"cc_number", "cc_value", "position", "channel"}]}.
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     tracks: Option<Value>,
     /// Range start in project seconds (>= 0).
     start_time: f64,
@@ -2388,6 +2395,7 @@ struct ActionListParams {
     query: Option<String>,
     /// Action section: main (default), main_alt, midi_editor, midi_event_list, midi_inline, media_explorer (or numeric section id).
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     section: Option<Value>,
     #[serde(default)]
     limit: Option<i64>,
@@ -2410,6 +2418,7 @@ struct ActionRunParams {
     action_name: Option<String>,
     /// Action section (default "main").
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     section: Option<Value>,
     /// Explicitly allow actions that write files to disk (render/save/freeze/apply-FX; default false blocks them).
     #[serde(default)]
@@ -2449,8 +2458,10 @@ struct BatchCommandSpec {
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
     cmd_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::any_json_schema")]
     args: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::any_json_schema")]
     payload: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dry_run: Option<bool>,
@@ -2538,6 +2549,7 @@ struct ReaperApiCallParams {
     method: String,
     /// Positional arguments array (or JSON array string). Track/item/take params accept item_index/track_index integers; take also accepts {"item_index", "take_index"}.
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     args: Option<Value>,
     /// Validate arguments and return a plan without executing when true.
     #[serde(default)]
@@ -2570,6 +2582,7 @@ struct ConfigListKeysParams {
 struct ConfigGetParams {
     /// Keys to read: native array of strings or JSON array string (up to 500). Unknown catalog keys are read raw with known=false.
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     keys: Option<Value>,
     /// Category filter when keys is omitted (same 10 categories as config_list_keys).
     #[serde(default)]
@@ -2589,12 +2602,14 @@ struct ConfigGetParams {
 struct ConfigSetParams {
     /// Array of {key, value, persist?} objects (1..32 items) or a JSON array string of them. Alternative: key + value for a single entry.
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     entries: Option<Value>,
     /// Single config key name (use instead of entries).
     #[serde(default)]
     key: Option<String>,
     /// Single config value (boolean, integer, finite number or string, matching the key value_type).
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     value: Option<Value>,
     /// Persist mode 0..3: 0=session memory only, 1=memory+ini global preference, 2=project default, 3=WritePrivateProfileString to ini. Default from catalog (usually 1).
     #[serde(default)]
@@ -2643,6 +2658,7 @@ struct BatchExecuteParams {
     #[serde(default)]
     command: Option<String>,
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     args: Option<Value>,
     #[serde(default)]
     stop_on_error: Option<bool>,
@@ -2663,6 +2679,7 @@ struct ScriptRunParams {
     script_path: Option<String>,
     /// Optional JSON value passed to the script as global `args` and first argument.
     #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
     args: Option<Value>,
     /// Execution timeout in seconds via debug hook (default 30, max 600).
     #[serde(default)]
@@ -2728,6 +2745,7 @@ struct ChopStackParams {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ComposeArrangementParams {
     /// Native array of track objects {track_index, track_name?, position?, length?, notes?, ccs?} or shorthand string "0|C4:1:100 r:1 ...|...".
+    #[schemars(schema_with = "crate::any_json_schema")]
     tracks: Value,
     /// Replace existing items on target tracks (default false; required to rewrite previously composed tracks).
     clear_existing: Option<bool>,
@@ -2741,6 +2759,7 @@ struct ComposeEditSectionParams {
     start_time: f64,
     end_time: f64,
     /// "all" (default) or array of {track_index, notes?, ccs?}.
+    #[schemars(schema_with = "crate::any_json_schema")]
     tracks: Option<Value>,
     /// all, ccs_only, or notes_only (default all).
     mode: Option<String>,
@@ -2877,14 +2896,17 @@ struct InstrumentInventoryParams {
     /// Tag filter for action=list.
     tag: Option<String>,
     /// Track name (string) or index (integer) target for save/load.
+    #[schemars(schema_with = "crate::any_json_schema")]
     track: Option<Value>,
     /// Zero-based track index target for save/load.
     track_index: Option<i64>,
     library: Option<String>,
     plugin: Option<String>,
+    #[schemars(schema_with = "crate::any_json_schema")]
     maps: Option<Value>,
     /// Playable MIDI range [low, high].
     range: Option<Vec<i64>>,
+    #[schemars(schema_with = "crate::any_json_schema")]
     articulations: Option<Value>,
     tags: Option<Vec<String>>,
     notes: Option<String>,
@@ -2949,11 +2971,13 @@ struct DrumInsertGrooveParams {
     /// Path to a .dsl file (exclusive with dsl_text).
     dsl_path: Option<String>,
     /// Target track name or zero-based integer index.
+    #[schemars(schema_with = "crate::any_json_schema")]
     track: Option<Value>,
     /// Target track index (takes precedence).
     track_index: Option<i64>,
     target_track_name: Option<String>,
     /// Insert position: seconds number or position object {type:"bar",bar:N} (default cursor).
+    #[schemars(schema_with = "crate::any_json_schema")]
     position: Option<Value>,
     position_sec: Option<f64>,
     /// Default drum kit map name if DSL omits @map (default GM Standard).
@@ -2998,6 +3022,7 @@ struct DrumHumanizeTakeParams {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct RiffInsertParams {
     /// Destination track name or integer index.
+    #[schemars(schema_with = "crate::any_json_schema")]
     track: Option<Value>,
     track_index: Option<i64>,
     /// Optional global item index of an existing MIDI item to write into.
@@ -3017,6 +3042,7 @@ struct RiffInsertParams {
     /// Low string MIDI root pitch (default 28, or key tonic near 28 for guitar).
     low_string: Option<i64>,
     /// Insert position in seconds or position object (default 0.0).
+    #[schemars(schema_with = "crate::any_json_schema")]
     position: Option<Value>,
     tempo: Option<f64>,
     set_project_tempo: Option<bool>,
@@ -3027,10 +3053,13 @@ struct RiffInsertParams {
     voicing: Option<String>,
     bars: Option<i64>,
     steps_per_bar: Option<i64>,
+    #[schemars(schema_with = "crate::any_json_schema")]
     humanize: Option<Value>,
     channel: Option<i64>,
+    #[schemars(schema_with = "crate::any_json_schema")]
     note_range: Option<Value>,
     /// Optional articulation -> MIDI keyswitch pitch (or {pitch, channel}) map to emit keyswitches on articulation changes.
+    #[schemars(schema_with = "crate::any_json_schema")]
     articulation_map: Option<Value>,
     keyswitch_channel: Option<i64>,
     dry_run: Option<bool>,
@@ -3039,9 +3068,13 @@ struct RiffInsertParams {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ComposeBandJamParams {
     /// Track name or index for left guitar (default name "guitar-l"; created if missing).
+    #[schemars(schema_with = "crate::any_json_schema")]
     guitar_l: Option<Value>,
+    #[schemars(schema_with = "crate::any_json_schema")]
     guitar_r: Option<Value>,
+    #[schemars(schema_with = "crate::any_json_schema")]
     bass: Option<Value>,
+    #[schemars(schema_with = "crate::any_json_schema")]
     drums: Option<Value>,
     /// Riff preset: demo (default) or dropcs.
     riff: Option<String>,
@@ -3054,6 +3087,7 @@ struct ComposeBandJamParams {
     seeds: Option<Vec<i64>>,
     low_string: Option<i64>,
     /// Start position in seconds or position object (default 0).
+    #[schemars(schema_with = "crate::any_json_schema")]
     position: Option<Value>,
     tempo: Option<f64>,
     set_project_tempo: Option<bool>,
@@ -3064,6 +3098,7 @@ struct ComposeBandJamParams {
     meter: Option<String>,
     chords: Option<String>,
     key: Option<String>,
+    #[schemars(schema_with = "crate::any_json_schema")]
     articulation_map: Option<Value>,
     dry_run: Option<bool>,
 }
@@ -3073,6 +3108,7 @@ struct ComposeSongPlanParams {
     /// Action: check, show, approve, or draft.
     action: String,
     /// Sheet JSON file path (string) or inline sheet object.
+    #[schemars(schema_with = "crate::any_json_schema")]
     sheet: Option<Value>,
     /// Alternative sheet file path argument.
     path: Option<String>,
@@ -3111,6 +3147,7 @@ struct MixEngineParams {
     /// Apply profile sidechain specs via sidechain.setup (default false).
     apply_sidechains: Option<bool>,
     /// Explicit map of track_index (string key) to role name overriding name matching.
+    #[schemars(schema_with = "crate::any_json_schema")]
     role_overrides: Option<Value>,
     dry_run: Option<bool>,
 }
@@ -3118,6 +3155,7 @@ struct MixEngineParams {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct FxLinkMidiCcParams {
     /// Target track name or index.
+    #[schemars(schema_with = "crate::any_json_schema")]
     track: Option<Value>,
     track_index: Option<i64>,
     /// FX chain index (exclusive with fx_name_contains).
@@ -3129,6 +3167,7 @@ struct FxLinkMidiCcParams {
     /// FX parameter index (0..num_params-1).
     param_index: Option<i64>,
     /// Parameter index alias.
+    #[schemars(schema_with = "crate::any_json_schema")]
     param: Option<Value>,
     /// MIDI CC number 0..127.
     controller: Option<i64>,

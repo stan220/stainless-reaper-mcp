@@ -10,3 +10,17 @@ pub mod logging;
 pub mod logs;
 pub mod server;
 pub mod setup;
+
+pub fn any_json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::Schema::from(serde_json::Map::new())
+}
+
+#[cfg(test)]
+mod schema_tests {
+    #[test]
+    fn any_json_schema_is_object_not_bool() {
+        let s = super::any_json_schema(&mut schemars::SchemaGenerator::default());
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.is_object(), "expected JSON object schema, got {v}");
+    }
+}

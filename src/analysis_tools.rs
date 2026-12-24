@@ -45,6 +45,7 @@ pub struct AnalyzeTrackParams {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CompareTracksParams {
     /// Array of track names or track indices (at least 2) to compare.
+    #[schemars(schema_with = "crate::any_json_schema")]
     pub tracks: Option<Value>,
     /// Or explicit track indices array.
     pub track_indices: Option<Vec<i64>>,
@@ -61,6 +62,7 @@ pub struct VerifyChangeParams {
     /// Bridge command name (e.g. fx.set_param) or MCP tool name (e.g. track_set_volume) to execute after baseline render.
     pub command_type: String,
     /// Arguments object for the command. track_index from selector is injected if absent.
+    #[schemars(schema_with = "crate::any_json_schema")]
     pub payload: Value,
     /// Measurement window seconds (default 10, clamped 1..60).
     pub seconds: Option<f64>,
@@ -81,8 +83,10 @@ pub struct TuneParamParams {
     /// FX parameter name substring (exclusive with param_index).
     pub param_name_contains: Option<String>,
     /// Optional parameter index or name alias for param_index/param_name_contains.
+    #[schemars(schema_with = "crate::any_json_schema")]
     pub param: Option<Value>,
     /// Target metric spec: {metric: lufs_i|rms_db|peak_db|true_peak|centroid_hz, delta?: number, value?: number, tolerance?: number}.
+    #[schemars(schema_with = "crate::any_json_schema")]
     pub target: Value,
     /// Capture window seconds per iteration (default 10, 1..60).
     pub seconds: Option<f64>,
@@ -109,6 +113,7 @@ pub struct TranscribeDrumsParams {
     /// Destination track index for MIDI insertion.
     pub target_track_index: Option<i64>,
     /// Optional role -> MIDI pitch map overrides (e.g. {"kick":36,"snare":38,"hihat_closed":42}).
+    #[schemars(schema_with = "crate::any_json_schema")]
     pub map: Option<Value>,
     /// Onset sensitivity (1.05..5.0, default 1.5; higher = fewer onsets).
     pub sensitivity: Option<f64>,
