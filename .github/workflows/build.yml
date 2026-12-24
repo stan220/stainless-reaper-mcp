@@ -43,7 +43,7 @@ jobs:
             binary_name: stainless-reaper-mcp
             raw_asset: stainless-reaper-mcp-linux-x86_64
             archive: stainless-reaper-mcp-linux-x86_64.tar.gz
-          - os: macos-13
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: stainless-reaper-mcp-macos
             binary: target/aarch64-apple-darwin/release/stainless-reaper-mcp
