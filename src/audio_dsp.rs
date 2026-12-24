@@ -105,7 +105,7 @@ pub fn read_wav(path: &str) -> Result<WavData, String> {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Biquad {
+pub(crate) struct Biquad {
     b0: f64,
     b1: f64,
     b2: f64,
@@ -118,7 +118,7 @@ struct Biquad {
 }
 
 impl Biquad {
-    fn process(&mut self, x: f64) -> f64 {
+    pub(crate) fn process(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
             - self.a1 * self.y1
             - self.a2 * self.y2;
@@ -130,7 +130,7 @@ impl Biquad {
     }
 }
 
-fn k_weighting_filters(sr: f64) -> Vec<Biquad> {
+pub(crate) fn k_weighting_filters(sr: f64) -> Vec<Biquad> {
     let k = (PI * 1681.974450955533 / sr).tan();
     let vh = 10f64.powf(3.999843853973347 / 20.0);
     let vb = vh.powf(0.4996667741545416);

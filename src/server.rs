@@ -8568,6 +8568,54 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
+        description = "Analyze loudness and dynamics (read-only, native Rust DSP, no external processes). Source is either path (WAV/FLAC/MP3/OGG file on disk) OR REAPER track/master/item (isolated render, track_index -1 or omitted = master, optional exclude_track_indices). Returns integrated/short-term/momentary LUFS, LRA, true peak 4x, sample peak, PLR (peak-to-loudness ratio), crest factor and micro-crest (20 ms windows), short-term loudness percentiles P10/P50/P95 and macro range, loudest 3s/10s/30s windows with timestamps (what the limiter actually sees), transient rate, flat-top/clipping runs, per-channel DC offset, compact LUFS timeline and dynamics class. Use before master limiting or to compare loudness sections."
+    )]
+    async fn measure_dynamics(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::MeasureDynamicsParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::measure_dynamics(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Analyze Mid/Side stereo width, panorama balance, phase and mono compatibility (read-only). Source: path (audio file) or REAPER target (track_index -1/master default, track or item_index, start_time/end_time, exclude_track_indices). Returns Mid/Side levels and Side-to-Mid dB, correlation, L/R balance and pan_index, mono_folddown_loss_db (dB lost when folded to mono, also per frequency band), Mid/Side K-weighted loudness, negative-correlation windows and merged phase-drop segments, per-band side/mid + correlation + mono loss (detects wide/phase-risk sub below 160 Hz, lopsided panning, inverted channels), width/correlation timeline and summary stereo_flags."
+    )]
+    async fn measure_stereo_width(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::MeasureStereoWidthParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::measure_stereo_width(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Analyze spectrum AND dynamics per frequency band (read-only, zero-phase band filtering). Source: path (audio file) or REAPER target (track_index/track/item_index, time range, exclude_track_indices). Bands via preset (mastering_8 default, octave_10, multiband_4, third_octave_31), custom bands [{name, lo_hz, hi_hz}] or crossover_hz array. Each band returns rms_dbfs, peak_dbfs, crest_db, short-term RMS P10/P50/P90 and dyn_range_p90_p10_db (band-specific dynamics), share_pct, octave-normalized level and target_tilt_delta_db vs target curve, resonance excess, stereo side/mid & correlation & mono loss, timeline_db per time bucket and flags. Optional reference_path compares loudness-matched per-band balance against a reference file (reference_delta_db)."
+    )]
+    async fn measure_spectrum_bands(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::MeasureSpectrumBandsParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::measure_spectrum_bands(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Measurement-driven mastering chain with stock FX (ReaEQ -> optional glue ReaComp -> optional JS: Stereo Enhancer -> ReaLimit) on master (track_index -1 default) or a track/bus. Auto mode measures target signal first, derives corrective EQ (HP, sub/bass and mud balance, narrow resonance cuts in 300Hz-9kHz, presence/air balance), limiter ceiling and initial input gain, applies via fx.setup_chain in ONE named undo block (only [MIX]-tagged plugins replaced, user plugins untouched), then measures before/after renders and optionally trims limiter input gain in closed loop to hit target_lufs with LRA protection (max_lra_drop_lu). Supports manual overrides (eq_bands, compressor, glue_comp, stereo_width, limiter_enabled, limiter_input_db), target presets streaming (-14/-1), apple (-16/-1), loud (-9/-0.8), dry_run (full plan without applying anything) and verify (closed-loop trim toggle). For source WAV mastering from disk first analyze via measure_spectrum_bands/measure_dynamics and use eq_bands/manual settings."
+    )]
+    async fn mastering_apply(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::MasteringApplyParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::mastering_apply(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
         description = "Analyze MIDI harmony and music-theory correctness from project MIDI notes (read-only, no audio render needed). Give item_index, OR track_index/track (all MIDI items on track), OR track_indices (multiple tracks together for cross-track semitone clashes and bass-vs-chord checks). Returns chord timeline (root, quality, bass, slash chords, inversion, Roman numerals relative to key, confidence and alternatives), detected or manually specified key/mode, compact progression strings, out-of-scale notes, and theory issue hints (parallel fifths/octaves, voice crossing, unresolved large leaps/sevenths for single-track scope). Positions are project quarter-note beats matching midi.get_notes start_project_beats."
     )]
     async fn midi_analyze_harmony(
@@ -9107,7 +9155,7 @@ mod tests {
         assert!(router.get("reaper_setup").is_some());
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 287);
+        assert_eq!(router.list_all().len(), 291);
         assert!(router.get("midi_replace_range").is_some());
         assert!(router.get("instrument_drum_map").is_some());
         for new_tool in [
@@ -9117,6 +9165,10 @@ mod tests {
             "audio_detect_bpm_file",
             "loop_bpm_from_filenames",
             "midi_analyze_harmony",
+            "measure_dynamics",
+            "measure_stereo_width",
+            "measure_spectrum_bands",
+            "mastering_apply",
         ] {
             assert!(router.get(new_tool).is_some(), "missing {new_tool}");
         }
@@ -9126,6 +9178,26 @@ mod tests {
                 eq_tool.input_schema["properties"].get(field).is_some(),
                 "{field}"
             );
+        }
+        for (tool_name, fields) in [
+            ("measure_dynamics", &["path", "track_index", "timeline_seconds"][..]),
+            (
+                "measure_spectrum_bands",
+                &["path", "preset", "bands", "crossover_hz", "reference_path", "target_tilt_db_per_oct"][..],
+            ),
+            ("measure_stereo_width", &["path", "track_index", "bands", "crossover_hz"][..]),
+            (
+                "mastering_apply",
+                &["track_index", "target_preset", "target_lufs", "ceiling_dbtp", "eq_bands", "dry_run", "verify"][..],
+            ),
+        ] {
+            let t = router.get(tool_name).unwrap();
+            for field in fields {
+                assert!(
+                    t.input_schema["properties"].get(field).is_some(),
+                    "{tool_name} missing schema field {field}"
+                );
+            }
         }
 
         for cfg_tool in [
@@ -9595,7 +9667,7 @@ mod block11_tests {
             assert!(server.get_tool(retired).is_none(), "{retired} must not resolve");
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 287);
+        assert_eq!(listed.len(), 291);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();

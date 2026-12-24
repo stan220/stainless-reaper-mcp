@@ -10762,3 +10762,386 @@ async fn midi_analyze_harmony_crosses_real_lua_bridge_end_to_end() {
     lua_thread.join().unwrap().unwrap();
 }
 
+
+fn write_test_wav16(path: &std::path::Path, sr: u32, l: &[f32], r: &[f32]) {
+    let n = l.len().min(r.len());
+    let data_bytes = n * 4;
+    let mut out = Vec::with_capacity(44 + data_bytes);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    for i in 0..n {
+        out.extend_from_slice(&((l[i].clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+        out.extend_from_slice(&((r[i].clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    fs::write(path, out).unwrap();
+}
+
+#[tokio::test]
+async fn mastering_measurement_tools_work_on_wav_files_and_reference() {
+    use stainless_reaper_mcp::analysis_tools::{
+        MasteringApplyParams, MasteringSourceParams, MeasureDynamicsParams,
+        MeasureSpectrumBandsParams, MeasureStereoWidthParams, mastering_apply,
+        measure_dynamics, measure_spectrum_bands, measure_stereo_width,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let sr = 48000u32;
+    let n = (6.0 * sr as f64) as usize;
+    let l: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f64 / sr as f64;
+            let env = 0.15 + 0.85 * (-14.0 * (t % 0.5)).exp();
+            (env * (0.55 * (2.0 * std::f64::consts::PI * 80.0 * t).sin()
+                + 0.18 * (2.0 * std::f64::consts::PI * 3000.0 * t).sin())) as f32
+        })
+        .collect();
+    let r: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f64 / sr as f64;
+            let env = 0.15 + 0.85 * (-14.0 * (t % 0.5)).exp();
+            (env * (0.55 * (2.0 * std::f64::consts::PI * 80.0 * t).sin()
+                + 0.12 * (2.0 * std::f64::consts::PI * 3000.0 * t).sin())) as f32
+        })
+        .collect();
+    let mix_path = temp.path().join("master_mix.wav");
+    let ref_path = temp.path().join("reference_quieter.wav");
+    write_test_wav16(&mix_path, sr, &l, &r);
+    let rl: Vec<f32> = l.iter().map(|v| v * 0.5).collect();
+    let rr: Vec<f32> = r.iter().map(|v| v * 0.5).collect();
+    write_test_wav16(&ref_path, sr, &rl, &rr);
+
+    let client = BridgeClient::default();
+    let src = |path: Option<String>| MasteringSourceParams {
+        path,
+        track_index: None,
+        track: None,
+        item_index: None,
+        start_time: None,
+        end_time: None,
+        exclude_track_indices: None,
+    };
+
+    let dyn_out = measure_dynamics(
+        &client,
+        MeasureDynamicsParams {
+            source: src(Some(mix_path.to_string_lossy().into_owned())),
+            timeline_seconds: Some(1.5),
+        },
+    )
+    .await
+    .expect("measure_dynamics on WAV path");
+    assert_eq!(dyn_out["source"], "file");
+    assert!(dyn_out["integrated_lufs"].as_f64().unwrap() > -30.0);
+    assert!(dyn_out["plr_db"].as_f64().unwrap() > 5.0);
+    assert!(dyn_out["timeline"]["lufs"].as_array().unwrap().len() >= 3);
+
+    let st_out = measure_stereo_width(
+        &client,
+        MeasureStereoWidthParams {
+            source: src(Some(mix_path.to_string_lossy().into_owned())),
+            preset: None,
+            bands: None,
+            crossover_hz: Some(vec![100.0, 1000.0]),
+            timeline_seconds: Some(2.0),
+        },
+    )
+    .await
+    .expect("measure_stereo_width on WAV path");
+    assert_eq!(st_out["is_mono"], false);
+    assert_eq!(st_out["bands"].as_array().unwrap().len(), 3);
+    assert!(st_out["side_to_mid_db"].as_f64().is_some());
+
+    let sp_out = measure_spectrum_bands(
+        &client,
+        MeasureSpectrumBandsParams {
+            source: src(Some(mix_path.to_string_lossy().into_owned())),
+            preset: Some("multiband_4".into()),
+            bands: None,
+            crossover_hz: None,
+            target_tilt_db_per_oct: Some(0.0),
+            reference_path: Some(ref_path.to_string_lossy().into_owned()),
+            reference_start_time: None,
+            reference_end_time: None,
+            include_stereo: Some(true),
+            timeline_seconds: Some(2.0),
+        },
+    )
+    .await
+    .expect("measure_spectrum_bands on WAV path");
+    let bands = sp_out["bands"].as_array().unwrap();
+    assert_eq!(bands.len(), 4);
+    let share_sum: f64 = bands.iter().map(|b| b["share_pct"].as_f64().unwrap()).sum();
+    assert!((share_sum - 100.0).abs() < 0.5);
+    for b in bands {
+        assert!(b["crest_db"].as_f64().is_some());
+        assert!(b["dyn_range_p90_p10_db"].as_f64().is_some());
+        assert!(b["reference_delta_db"].as_f64().is_some());
+    }
+    let lufs_delta = sp_out["reference"]["lufs_delta_db_input_minus_ref"]
+        .as_f64()
+        .unwrap();
+    assert!((lufs_delta - 6.0).abs() < 0.6, "2x amplitude should give ~+6 LU delta, got {lufs_delta}");
+
+    let both_sources = measure_dynamics(
+        &client,
+        MeasureDynamicsParams {
+            source: MasteringSourceParams {
+                path: Some(mix_path.to_string_lossy().into_owned()),
+                track_index: Some(0),
+                track: None,
+                item_index: None,
+                start_time: None,
+                end_time: None,
+                exclude_track_indices: None,
+            },
+            timeline_seconds: None,
+        },
+    )
+    .await;
+    assert!(both_sources.is_err());
+
+    let bad_preset = mastering_apply(
+        &client,
+        MasteringApplyParams {
+            track_index: None,
+            track: None,
+            start_time: None,
+            end_time: None,
+            exclude_track_indices: None,
+            target_preset: Some("unknown_target".into()),
+            target_lufs: None,
+            ceiling_dbtp: None,
+            target_tilt_db_per_oct: None,
+            hp_freq: None,
+            glue_comp: None,
+            compressor: None,
+            stereo_width: None,
+            limiter_enabled: None,
+            eq_bands: None,
+            limiter_input_db: None,
+            max_boost_db: None,
+            max_lra_drop_lu: None,
+            verify: None,
+            max_iterations: None,
+            tolerance_lu: None,
+            clean: None,
+            dry_run: None,
+        },
+    )
+    .await;
+    assert!(bad_preset.is_err());
+}
+
+#[test]
+fn mastering_planned_chain_applies_and_replaces_via_real_lua_fx_setup_chain() {
+    use stainless_reaper_mcp::mastering_dsp::{
+        MasteringTune, plan_mastering_chain,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local store = {}
+        _G.__master_fx_store = store
+        local function bucket(tr)
+          if not store[tr] then store[tr] = {} end
+          return store[tr]
+        end
+        local function make_fx(name)
+          local nparams = 16
+          local names = {}
+          if name:find("ReaEQ") then
+            nparams = 15
+            names = { "Band 1 Freq", "Band 1 Gain", "Band 1 BW" }
+          elseif name:find("ReaComp") then
+            names = { "Threshold", "Ratio", "Attack", "Release" }
+          elseif name:find("Stereo Enhancer") then
+            nparams = 2
+            names = { "Width", "Mode" }
+          else
+            names = { "Ceiling", "Limit", "Mix", "Input gain" }
+          end
+          for i = 0, 15 do names[i] = names[i] or ("Param " .. i) end
+          local vals, norms = {}, {}
+          for i = 0, nparams - 1 do vals[i] = 0.0; norms[i] = 0.5 end
+          return { name = name, nparams = nparams, names = names, vals = vals, norms = norms,
+                   enabled = true, nc = {} }
+        end
+
+        reaper.GetMasterTrack = function() return 999 end
+        reaper.UpdateArrange = function() end
+        reaper.TrackFX_GetCount = function(tr) return #bucket(tr) end
+        reaper.TrackFX_GetNumParams = function(tr, fx) return bucket(tr)[fx + 1].nparams end
+        reaper.TrackFX_GetFXName = function(tr, fx) local f = bucket(tr)[fx + 1] return true, (f.renamed or f.name) end
+        reaper.TrackFX_GetParamName = function(tr, fx, p) local f = bucket(tr)[fx + 1] return true, (f.names[p] or ("P" .. p)) end
+        reaper.TrackFX_GetParam = function(tr, fx, p) return bucket(tr)[fx + 1].vals[p] or 0.0 end
+        reaper.TrackFX_GetParamNormalized = function(tr, fx, p) return bucket(tr)[fx + 1].norms[p] or 0.5 end
+        reaper.TrackFX_SetParam = function(tr, fx, p, v)
+          local f = bucket(tr)[fx + 1]
+          f.vals[p] = v
+          f.norms[p] = math.max(0, math.min(1, (v + 5.0) / 10.0))
+          return true
+        end
+        reaper.TrackFX_SetParamNormalized = function(tr, fx, p, v)
+          local f = bucket(tr)[fx + 1]
+          f.norms[p] = v
+          f.vals[p] = v * 10.0 - 5.0
+          return true
+        end
+        reaper.TrackFX_FormatParamValue = function(_, _, _, v) return true, string.format("%.4f", v) end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, _, v) return true, string.format("%.4f", v * 10.0 - 5.0) end
+        reaper.TrackFX_GetEnabled = function(tr, fx) return bucket(tr)[fx + 1].enabled end
+        reaper.TrackFX_SetEnabled = function(tr, fx, en) bucket(tr)[fx + 1].enabled = en == true return true end
+        reaper.TrackFX_SetNamedConfigParm = function(tr, fx, k, v)
+          local f = bucket(tr)[fx + 1]
+          if k == "renamed_name" then f.renamed = tostring(v) else f.nc[k] = tostring(v) end
+          return true
+        end
+        reaper.TrackFX_GetNamedConfigParm = function(tr, fx, k)
+          local v = bucket(tr)[fx + 1].nc[k]
+          if v == nil then return false, "" end
+          return true, v
+        end
+        reaper.TrackFX_AddByName = function(tr, name, _, instantiate)
+          local list = bucket(tr)
+          local f = make_fx(name)
+          if instantiate == 0 then
+            for i, ex in ipairs(list) do if ex.name == name then return i - 1 end end
+            return -1
+          end
+          local pos = (instantiate and instantiate <= -1000) and (-1000 - instantiate) or (#list + 1)
+          table.insert(list, math.max(1, math.min(#list + 1, pos)), f)
+          return pos - 1
+        end
+        reaper.TrackFX_Delete = function(tr, fx)
+          local list = bucket(tr)
+          if not list[fx + 1] then return false end
+          table.remove(list, fx + 1)
+          return true
+        end
+        reaper.TrackFX_GetPreset = function() return "", 0 end
+        reaper.TrackFX_GetPresetByIndex = function() return false end
+        reaper.TrackFX_SetPreset = function() return true end
+
+        local ul = bucket(999)
+        local user = make_fx("UserComp")
+        table.insert(ul, user)
+        _G.__fx_names_for_master = function()
+          local out = {}
+          for i, f in ipairs(bucket(999)) do out[#out + 1] = (f.renamed or f.name) end
+          return table.concat(out, ",")
+        end
+        _G.__fx_gain_val = function(fx, p)
+          return bucket(999)[fx + 1].vals[p]
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let measured = stainless_reaper_mcp::mastering_dsp::MeasuredSummary {
+        integrated_lufs: -18.0,
+        true_peak_dbtp: -0.5,
+        short_term_max_lufs: -14.0,
+        lra: 7.0,
+        dc_offset_percent_fs: 0.0,
+        bands: vec![stainless_reaper_mcp::mastering_dsp::MeasuredBandBrief {
+            name: "low_mid".into(),
+            lo_hz: 120.0,
+            hi_hz: 350.0,
+            tilt_delta_db: 4.0,
+        }],
+        resonances: vec![(3200.0, 7.5, 4.0)],
+    };
+    let tune = MasteringTune {
+        glue_comp: Some(true),
+        stereo_width: Some(1.15),
+        limiter_input_db: Some(3.5),
+        ..Default::default()
+    };
+    let plan = plan_mastering_chain(&tune, Some(&measured)).unwrap();
+    assert!(plan.fx_chain.len() >= 4);
+
+    let r1 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.setup_chain",
+        json!({
+            "preset": "mastering",
+            "track_index": -1,
+            "clean": true,
+            "true_peak_db": -1.0,
+            "fx_chain": plan.fx_chain.clone(),
+        }),
+    );
+    assert_eq!(r1["ok"], true, "first fx.setup_chain failed: {r1}");
+    let fx_indices = r1["data"]["fx_indices"].as_array().unwrap();
+    assert_eq!(fx_indices.len(), plan.fx_chain.len());
+    let fx_added = r1["data"]["fx_added"].as_array().unwrap();
+    for (ei, fa) in fx_added.iter().enumerate() {
+        let ps = fa["params_set"].as_array().unwrap();
+        assert!(!ps.is_empty(), "entry {ei} applied no params: {fa}");
+        for item in ps {
+            assert!(item.get("error").is_none(), "entry {ei} param error: {item}");
+        }
+    }
+
+    let names_fn: mlua::Function = lua
+        .globals()
+        .get::<mlua::Function>("__fx_names_for_master")
+        .unwrap();
+    let names1: String = names_fn.call(()).unwrap();
+    assert!(names1.contains("UserComp"), "user plugin missing: {names1}");
+    assert!(names1.contains("[MIX] ReaEQ"), "MIX tag missing on EQ: {names1}");
+    assert!(names1.contains("ReaLimit"), "limiter missing: {names1}");
+
+    let count_first = fx_indices.len();
+    let r2 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.setup_chain",
+        json!({
+            "preset": "mastering",
+            "track_index": -1,
+            "clean": true,
+            "true_peak_db": -1.0,
+            "fx_chain": plan.fx_chain.clone(),
+        }),
+    );
+    assert_eq!(r2["ok"], true, "second fx.setup_chain failed: {r2}");
+    let names2: String = names_fn.call(()).unwrap();
+    let mix_tags = names2.matches("[MIX] ").count();
+    assert_eq!(mix_tags, count_first, "clean=true must replace old [MIX] FX instead of stacking: {names2}");
+    assert!(names2.contains("UserComp"));
+
+    let lfx2: i64 = r2["data"]["fx_indices"].as_array().unwrap().last().unwrap().as_i64().unwrap();
+    let set_res = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({
+            "track_index": -1,
+            "fx_index": lfx2,
+            "param": 3,
+            "formatted_value": "2.50 dB",
+        }),
+    );
+    assert_eq!(set_res["ok"], true, "fx.set_param formatted_value failed: {set_res}");
+    let gain_fn: mlua::Function = lua
+        .globals()
+        .get::<mlua::Function>("__fx_gain_val")
+        .unwrap();
+    let raw_after: f64 = gain_fn.call((lfx2, 3)).unwrap();
+    assert!((raw_after - 2.5).abs() < 0.15, "expected limiter gain ~2.5 dB, got {raw_after}");
+}

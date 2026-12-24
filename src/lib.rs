@@ -8,6 +8,7 @@ pub mod host;
 pub mod install;
 pub mod logging;
 pub mod logs;
+pub mod mastering_dsp;
 pub mod music_theory;
 pub mod server;
 pub mod setup;

@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::audio_dsp::{self, DrumHit};
 use crate::bridge::BridgeClient;
+use crate::mastering_dsp;
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MeasureAudioParams {
@@ -250,6 +251,10 @@ fn r1(v: f64) -> f64 {
 
 fn r2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+fn r3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
 }
 
 fn finite_opt(v: Option<f64>, name: &str) -> Result<(), String> {
@@ -2699,6 +2704,773 @@ pub async fn midi_analyze_harmony(
         }
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MasteringSourceParams {
+    /// Audio file path (WAV/FLAC/MP3/OGG) on disk to analyze without rendering or touching the REAPER project. Exclusive with track_index, track and item_index.
+    pub path: Option<String>,
+    /// REAPER track index to render (0-based); -1 or omit (with no path/track/item) measures the master output.
+    pub track_index: Option<i64>,
+    /// Track name to render instead of track_index.
+    pub track: Option<String>,
+    /// Global item index: renders its track around the item bounds. Exclusive with path and track.
+    pub item_index: Option<i64>,
+    /// Window start in project seconds (for REAPER renders give together with end_time; for file path can be given alone).
+    pub start_time: Option<f64>,
+    /// Window end in project seconds (must be > start_time).
+    pub end_time: Option<f64>,
+    /// Only for master renders: track indices temporarily excluded during measurement render (e.g. reference tracks).
+    pub exclude_track_indices: Option<Vec<i64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MeasureDynamicsParams {
+    #[serde(flatten)]
+    pub source: MasteringSourceParams,
+    /// Timeline bucket width in seconds (default 5.0, auto-widened to keep at most 120 buckets).
+    pub timeline_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MeasureStereoWidthParams {
+    #[serde(flatten)]
+    pub source: MasteringSourceParams,
+    /// Band preset for per-band stereo table: mastering_8 (default), octave_10, multiband_4 or third_octave_31. Ignored when bands or crossover_hz is given.
+    pub preset: Option<String>,
+    /// Custom per-band frequency ranges for stereo analysis.
+    pub bands: Option<Vec<mastering_dsp::FrequencyBandParam>>,
+    /// Crossover frequencies in Hz to build contiguous bands (e.g. [80, 300, 3000]).
+    pub crossover_hz: Option<Vec<f64>>,
+    /// Timeline bucket width in seconds (default 5.0, max 60 buckets).
+    pub timeline_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MeasureSpectrumBandsParams {
+    #[serde(flatten)]
+    pub source: MasteringSourceParams,
+    /// Band preset: mastering_8 (default), octave_10, multiband_4, third_octave_31. Exclusive with bands and crossover_hz.
+    pub preset: Option<String>,
+    /// Custom band definitions [{name?, lo_hz, hi_hz}, ...] (up to 40).
+    pub bands: Option<Vec<mastering_dsp::FrequencyBandParam>>,
+    /// Crossover frequencies in Hz to build contiguous bands (e.g. [80, 300, 3000] for 4 multiband zones).
+    pub crossover_hz: Option<Vec<f64>>,
+    /// Target curve slope in dB per octave of octave-normalized band level vs 1 kHz (default 0.0 = pink-noise-like equal energy per octave; -1.5 warmer/darker, +1 brighter). Range -6..6.
+    pub target_tilt_db_per_oct: Option<f64>,
+    /// Optional reference audio file path on disk (WAV/FLAC/MP3/OGG): adds loudness-matched reference_delta_db per band (overall loudness difference removed) and reference lufs delta.
+    pub reference_path: Option<String>,
+    /// Optional reference start offset in seconds for trimming reference file before comparison.
+    pub reference_start_time: Option<f64>,
+    /// Optional reference end offset in seconds.
+    pub reference_end_time: Option<f64>,
+    /// Include per-band stereo metrics (side_to_mid_db, correlation, balance_db, mono_folddown_loss_db); default true.
+    pub include_stereo: Option<bool>,
+    /// Timeline bucket width in seconds for bands[].timeline_db (default 5.0, max 60 buckets).
+    pub timeline_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MasteringApplyParams {
+    /// Target track index: -1 or omit = master output; >= 0 track/bus index.
+    pub track_index: Option<i64>,
+    /// Track name target (exclusive with track_index other than -1).
+    pub track: Option<String>,
+    /// Render window start in seconds (give together with end_time; default = full item span of target).
+    pub start_time: Option<f64>,
+    /// Render window end in seconds.
+    pub end_time: Option<f64>,
+    /// For master renders: track indices temporarily excluded during before/after measurement renders (e.g. reference tracks).
+    pub exclude_track_indices: Option<Vec<i64>>,
+    /// Target loudness preset: streaming (-14 LUFS, -1.0 dBTP, default), apple (-16 LUFS, -1.0 dBTP) or loud (-9 LUFS, -0.8 dBTP). Individual target_lufs / ceiling_dbtp override preset values.
+    pub target_preset: Option<String>,
+    /// Target integrated LUFS (-36..-3), overrides preset.
+    pub target_lufs: Option<f64>,
+    /// Limiter ceiling in dBTP (-12..0), overrides preset. Default -1.0.
+    pub ceiling_dbtp: Option<f64>,
+    /// Auto-EQ target curve tilt in dB/octave of octave-normalized band level (default 0.0 = equal energy per octave; negative warmer, positive brighter).
+    pub target_tilt_db_per_oct: Option<f64>,
+    /// High-pass frequency in Hz (1..200; 0 disables HP; omit for auto 20 Hz or 25 Hz on DC offset).
+    pub hp_freq: Option<f64>,
+    /// Force glue ReaComp on (true) or off (false); omit = auto only on extreme peak-to-loudness ratio > 20 dB.
+    pub glue_comp: Option<bool>,
+    /// Explicit glue compressor settings (uses this compressor even when glue_comp not set).
+    pub compressor: Option<mastering_dsp::CompSpec>,
+    /// Overall stereo width multiplier (0..2, 1.0 unchanged) via JS: Stereo Enhancer; omit for no enhancer.
+    pub stereo_width: Option<f64>,
+    /// Set false to omit ReaLimit (default true). Without a limiter loudness trim loop is skipped.
+    pub limiter_enabled: Option<bool>,
+    /// Manual EQ bands (up to 4 non-HP points per ReaEQ instance, multiple instances chained automatically) overriding auto-EQ.
+    pub eq_bands: Option<Vec<mastering_dsp::EqPointParam>>,
+    /// Explicit initial ReaLimit input gain in dB; omit for auto estimate from LUFS deficit (clamped to max_boost_db).
+    pub limiter_input_db: Option<f64>,
+    /// Maximum ReaLimit input gain boost in dB for closed-loop loudness matching (default 10.0, 0..24).
+    pub max_boost_db: Option<f64>,
+    /// Maximum LRA loss (LU relative to before) allowed while chasing target loudness (default 2.5, 0.5..12).
+    pub max_lra_drop_lu: Option<f64>,
+    /// Run closed-loop limiter input-gain trim to hit target_lufs (default true). Post-chain before/after metrics are always measured and returned.
+    pub verify: Option<bool>,
+    /// Maximum gain-trim adjustments after initial apply (default 2, 0..4).
+    pub max_iterations: Option<i64>,
+    /// Accepted LUFS error from target to stop trimming (default 0.5 LU, 0.2..3).
+    pub tolerance_lu: Option<f64>,
+    /// Remove previous [MIX] tagged FX on target before applying new chain (default true; never touches non-[MIX] plugins).
+    pub clean: Option<bool>,
+    /// Return full plan and before metrics without applying any FX (default false). Still renders target to measure it.
+    pub dry_run: Option<bool>,
+}
+
+fn validate_source_times(s: &MasteringSourceParams) -> Result<(), String> {
+    finite_opt(s.start_time, "start_time")?;
+    finite_opt(s.end_time, "end_time")?;
+    if s.path.is_some() && (s.track_index.is_some() || s.track.is_some() || s.item_index.is_some()) {
+        return Err("Give either path OR a REAPER target (track_index/track/item_index), not both".into());
+    }
+    if s.track.is_some() && s.track_index.is_some() {
+        return Err("Give either track_index or track, not both".into());
+    }
+    if s.item_index.is_some() && (s.track_index.is_some() || s.track.is_some()) {
+        return Err("Give item_index or track/track_index, not both".into());
+    }
+    Ok(())
+}
+
+async fn render_target_seconds(
+    bridge: &BridgeClient,
+    ti: i64,
+    is_master: bool,
+    start: f64,
+    end: f64,
+    exclude: Option<&[i64]>,
+) -> Result<audio_dsp::WavData, String> {
+    let dir = TempDirGuard::new("mastering")?;
+    if is_master {
+        return Ok(render_master(bridge, start, end, &dir, exclude).await?.0);
+    }
+    let res = render_stems(bridge, &[ti], start, end, &dir, false).await?;
+    let stems = res
+        .get("stems")
+        .and_then(Value::as_array)
+        .ok_or("render.stems returned no stems")?;
+    let st = stems
+        .iter()
+        .find(|s| s.get("track_index").and_then(Value::as_i64) == Some(ti))
+        .unwrap_or(&stems[0]);
+    let file = st
+        .get("file")
+        .and_then(Value::as_str)
+        .ok_or("Stem entry has no file")?;
+    audio_dsp::read_wav(file)
+}
+
+async fn load_mastering_source(
+    bridge: &BridgeClient,
+    s: &MasteringSourceParams,
+) -> Result<(audio_dsp::WavData, Value), String> {
+    validate_source_times(s)?;
+    if let Some(raw_path) = s.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        let path = raw_path.to_string();
+        if !std::path::Path::new(&path).is_file() {
+            return Err(format!("Audio file not found: {path}"));
+        }
+        let p_start = s.start_time;
+        let p_end = s.end_time;
+        let wav = tokio::task::spawn_blocking(move || -> Result<audio_dsp::WavData, String> {
+            let raw = audio_dsp::read_audio_file(&path)?;
+            audio_dsp::trim_wav(&raw, p_start, p_end)
+        })
+        .await
+        .map_err(|e| format!("File decode worker failed: {e}"))??;
+        let sr = wav.sample_rate.max(1) as f64;
+        let dur = wav.channels.iter().map(|c| c.len()).max().unwrap_or(0) as f64 / sr;
+        return Ok((
+            wav,
+            json!({
+                "source": "file",
+                "path": raw_path,
+                "duration_seconds": r3(dur),
+                "start_time": s.start_time.unwrap_or(0.0),
+            }),
+        ));
+    }
+
+    let (ti, target_label, is_master) = if let Some(gi) = s.item_index {
+        if gi < 0 {
+            return Err("item_index must be >= 0".into());
+        }
+        let it = bridge_call(bridge, "item.get_info", json!({"item_index": gi}), None, false, 20).await?;
+        let track_idx = it
+            .get("track_index")
+            .and_then(Value::as_i64)
+            .ok_or("item.get_info missing track_index")?;
+        (track_idx, format!("item {gi} on track {track_idx}"), false)
+    } else if s.track.is_some() {
+        let (ti, name) = resolve_track(bridge, s.track.as_deref(), None).await?;
+        (ti, format!("track {ti} '{name}'"), false)
+    } else {
+        let idx = s.track_index.unwrap_or(-1);
+        if idx == -1 {
+            (-1, "master".to_string(), true)
+        } else if idx >= 0 {
+            (idx, format!("track {idx}"), false)
+        } else {
+            return Err("track_index must be >= -1".into());
+        }
+    };
+    let win = compute_window(bridge, ti, s.item_index, s.start_time, s.end_time, None).await?;
+    let wav = render_target_seconds(
+        bridge,
+        ti,
+        is_master,
+        win.start,
+        win.end,
+        s.exclude_track_indices.as_deref(),
+    )
+    .await?;
+    Ok((
+        wav,
+        json!({
+            "source": "reaper_render",
+            "target": target_label,
+            "track_index": if is_master { -1 } else { ti },
+            "start_time": win.start,
+            "end_time": win.end,
+            "duration_seconds": r3(win.end - win.start),
+        }),
+    ))
+}
+
+fn load_reference_wav(path: &str, start: Option<f64>, end: Option<f64>) -> Result<audio_dsp::WavData, String> {
+    finite_opt(start, "reference_start_time")?;
+    finite_opt(end, "reference_end_time")?;
+    if !std::path::Path::new(path).is_file() {
+        return Err(format!("Reference audio file not found: {path}"));
+    }
+    let raw = audio_dsp::read_audio_file(path)?;
+    audio_dsp::trim_wav(&raw, start, end)
+}
+
+fn insert_into_value_obj(v: &mut Value, extra: Value) {
+    if let (Some(obj), Some(ex)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, val) in ex {
+            obj.insert(k.clone(), val.clone());
+        }
+    }
+}
+
+pub async fn measure_dynamics(
+    bridge: &BridgeClient,
+    p: MeasureDynamicsParams,
+) -> Result<Value, String> {
+    let (wav, meta) = load_mastering_source(bridge, &p.source).await?;
+    if p.timeline_seconds.map(|t| !t.is_finite() || t <= 0.0).unwrap_or(false) {
+        return Err("timeline_seconds must be a positive finite number".into());
+    }
+    let mut out = mastering_dsp::dynamics_analysis(&wav.channels, wav.sample_rate, p.timeline_seconds);
+    insert_into_value_obj(&mut out, meta);
+    Ok(out)
+}
+
+pub async fn measure_stereo_width(
+    bridge: &BridgeClient,
+    p: MeasureStereoWidthParams,
+) -> Result<Value, String> {
+    let (wav, meta) = load_mastering_source(bridge, &p.source).await?;
+    let bands = mastering_dsp::resolve_bands(
+        p.preset.as_deref(),
+        p.bands.as_deref(),
+        p.crossover_hz.as_deref(),
+        wav.sample_rate,
+    )?;
+    if p.timeline_seconds.map(|t| !t.is_finite() || t <= 0.0).unwrap_or(false) {
+        return Err("timeline_seconds must be a positive finite number".into());
+    }
+    let mut out = mastering_dsp::stereo_analysis(&wav.channels, wav.sample_rate, &bands, p.timeline_seconds);
+    insert_into_value_obj(&mut out, meta);
+    Ok(out)
+}
+
+pub async fn measure_spectrum_bands(
+    bridge: &BridgeClient,
+    p: MeasureSpectrumBandsParams,
+) -> Result<Value, String> {
+    let (wav, meta) = load_mastering_source(bridge, &p.source).await?;
+    let bands = mastering_dsp::resolve_bands(
+        p.preset.as_deref(),
+        p.bands.as_deref(),
+        p.crossover_hz.as_deref(),
+        wav.sample_rate,
+    )?;
+    let tilt = p.target_tilt_db_per_oct.unwrap_or(0.0);
+    finite_opt(Some(tilt), "target_tilt_db_per_oct")?;
+    if !(-6.0..=6.0).contains(&tilt) {
+        return Err("target_tilt_db_per_oct must be between -6 and 6 dB/oct".into());
+    }
+    if p.timeline_seconds.map(|t| !t.is_finite() || t <= 0.0).unwrap_or(false) {
+        return Err("timeline_seconds must be a positive finite number".into());
+    }
+    let ref_wav = match p.reference_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rp) => Some(load_reference_wav(rp, p.reference_start_time, p.reference_end_time)?),
+        None => None,
+    };
+    let mut out = mastering_dsp::spectrum_bands_analysis(
+        &wav.channels,
+        wav.sample_rate,
+        &bands,
+        tilt,
+        ref_wav.as_ref().map(|w| w.channels.as_slice()),
+        p.timeline_seconds,
+        p.include_stereo.unwrap_or(true),
+    );
+    let mut m = meta.as_object().cloned().unwrap_or_default();
+    m.insert("preset".into(), json!(p.preset.as_deref().unwrap_or("mastering_8")));
+    m.insert("custom_bands".into(), json!(p.bands.is_some() || p.crossover_hz.is_some()));
+    if let Some(rp) = &p.reference_path {
+        m.insert("reference_path".into(), json!(rp));
+    }
+    insert_into_value_obj(&mut out, Value::Object(m));
+    Ok(out)
+}
+
+fn master_brief_metrics(
+    wav: &audio_dsp::WavData,
+    bands: &[mastering_dsp::BandSpec],
+    tilt: f64,
+) -> Value {
+    let dyn_v = mastering_dsp::dynamics_analysis(&wav.channels, wav.sample_rate, Some(5.0));
+    let sp_v = mastering_dsp::spectrum_bands_analysis(
+        &wav.channels,
+        wav.sample_rate,
+        bands,
+        tilt,
+        None,
+        Some(5.0),
+        true,
+    );
+    let st_v = mastering_dsp::stereo_analysis(&wav.channels, wav.sample_rate, bands, Some(5.0));
+
+    let mut band_brief = Vec::new();
+    if let (Some(sarr), Some(darr)) = (sp_v["bands"].as_array(), st_v["bands"].as_array()) {
+        for (i, sb) in sarr.iter().enumerate() {
+            let mut o = serde_json::Map::new();
+            for k in [
+                "name",
+                "range_hz",
+                "rms_dbfs",
+                "share_pct",
+                "crest_db",
+                "dyn_range_p90_p10_db",
+                "target_tilt_delta_db",
+            ] {
+                if let Some(v) = sb.get(k) {
+                    o.insert(k.into(), v.clone());
+                }
+            }
+            if let Some(stb) = darr.get(i) {
+                if let Some(v) = stb.get("side_to_mid_db") {
+                    o.insert("side_to_mid_db".into(), v.clone());
+                }
+                if let Some(v) = stb.get("correlation") {
+                    o.insert("correlation".into(), v.clone());
+                }
+            }
+            band_brief.push(Value::Object(o));
+        }
+    }
+    json!({
+        "integrated_lufs": dyn_v["integrated_lufs"].clone(),
+        "true_peak_dbtp": dyn_v["true_peak_dbtp"].clone(),
+        "loudness_range_lu": dyn_v["loudness_range_lu"].clone(),
+        "plr_db": dyn_v["plr_db"].clone(),
+        "crest_factor_db": dyn_v["crest_factor_db"].clone(),
+        "short_term_max_lufs": dyn_v["short_term_max_lufs"].clone(),
+        "dynamics_class": dyn_v["dynamics_class"].clone(),
+        "side_to_mid_db": st_v["side_to_mid_db"].clone(),
+        "correlation": st_v["correlation"].clone(),
+        "mono_folddown_loss_db": st_v["mono_folddown_loss_db"].clone(),
+        "balance_db_l_minus_r": st_v["balance_db_l_minus_r"].clone(),
+        "dc_offset_max_percent_fs": dyn_v["dc_offset"]["max_abs_percent_fs"].clone(),
+        "bands": band_brief,
+    })
+}
+
+fn build_measured_summary(
+    wav: &audio_dsp::WavData,
+    bands: &[mastering_dsp::BandSpec],
+    tilt: f64,
+) -> mastering_dsp::MeasuredSummary {
+    let dyn_v = mastering_dsp::dynamics_analysis(&wav.channels, wav.sample_rate, Some(10.0));
+    let sp_v = mastering_dsp::spectrum_bands_analysis(
+        &wav.channels,
+        wav.sample_rate,
+        bands,
+        tilt,
+        None,
+        Some(10.0),
+        true,
+    );
+    let b_brief = sp_v["bands"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| mastering_dsp::MeasuredBandBrief {
+            name: b["name"].as_str().unwrap_or("").to_string(),
+            lo_hz: b["range_hz"][0].as_f64().unwrap_or(20.0),
+            hi_hz: b["range_hz"][1].as_f64().unwrap_or(20000.0),
+            tilt_delta_db: b["target_tilt_delta_db"].as_f64().unwrap_or(0.0),
+        })
+        .collect();
+    let resonances = audio_dsp::detect_resonances(&wav.channels, wav.sample_rate, 12)
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            (
+                r["freq_hz"].as_f64().unwrap_or(0.0),
+                r["excess_db"].as_f64().unwrap_or(0.0),
+                r["estimated_q"].as_f64().unwrap_or(2.0),
+            )
+        })
+        .collect();
+    mastering_dsp::MeasuredSummary {
+        integrated_lufs: dyn_v["integrated_lufs"].as_f64().unwrap_or(-14.0),
+        true_peak_dbtp: dyn_v["true_peak_dbtp"].as_f64().unwrap_or(-1.0),
+        short_term_max_lufs: dyn_v["short_term_max_lufs"].as_f64().unwrap_or(-12.0),
+        lra: dyn_v["loudness_range_lu"].as_f64().unwrap_or(8.0),
+        dc_offset_percent_fs: dyn_v["dc_offset"]["max_abs_percent_fs"].as_f64().unwrap_or(0.0),
+        bands: b_brief,
+        resonances,
+    }
+}
+
+async fn find_limiter_gain_param(
+    bridge: &BridgeClient,
+    ti: i64,
+    fx_index: i64,
+) -> Result<Option<Value>, String> {
+    let res = bridge_call(
+        bridge,
+        "fx.get_params",
+        json!({"track_index": ti, "fx_index": fx_index, "max_results": 200}),
+        None,
+        false,
+        20,
+    )
+    .await?;
+    let params = res.get("params").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut best: Option<(u8, &Value)> = None;
+    for p in &params {
+        let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        if name.contains("makeup") || name.contains("wet") || name.contains("dry") {
+            continue;
+        }
+        let score = if name.contains("input") && name.contains("gain") {
+            3
+        } else if name.trim() == "gain" || name.trim() == "input" {
+            2
+        } else if name.contains("gain") {
+            1
+        } else {
+            0
+        };
+        if score > 0 && best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, p));
+        }
+    }
+    Ok(best.map(|(_, p)| p.clone()))
+}
+
+async fn set_limiter_gain_db(
+    bridge: &BridgeClient,
+    ti: i64,
+    fx_index: i64,
+    param_index: i64,
+    gain_db: f64,
+) -> Result<(), String> {
+    bridge_call(
+        bridge,
+        "fx.set_param",
+        json!({
+            "track_index": ti,
+            "fx_index": fx_index,
+            "param": param_index,
+            "formatted_value": format!("{gain_db:.2} dB"),
+        }),
+        Some("MCP: mastering_apply gain"),
+        false,
+        30,
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn mastering_apply(
+    bridge: &BridgeClient,
+    p: MasteringApplyParams,
+) -> Result<Value, String> {
+    let dry_run = p.dry_run.unwrap_or(false);
+    let verify = p.verify.unwrap_or(true);
+    let clean = p.clean.unwrap_or(true);
+    let limiter_enabled = p.limiter_enabled.unwrap_or(true);
+    let max_boost_db = p.max_boost_db.unwrap_or(10.0);
+    let max_lra_drop = p.max_lra_drop_lu.unwrap_or(2.5);
+    let max_iterations = p.max_iterations.unwrap_or(2);
+    let tolerance_lu = p.tolerance_lu.unwrap_or(0.5);
+    if !max_boost_db.is_finite() || !(0.0..=24.0).contains(&max_boost_db) {
+        return Err("max_boost_db must be between 0 and 24".into());
+    }
+    if !max_lra_drop.is_finite() || !(0.5..=12.0).contains(&max_lra_drop) {
+        return Err("max_lra_drop_lu must be between 0.5 and 12".into());
+    }
+    if !(0..=4).contains(&max_iterations) {
+        return Err("max_iterations must be between 0 and 4".into());
+    }
+    if !tolerance_lu.is_finite() || !(0.2..=3.0).contains(&tolerance_lu) {
+        return Err("tolerance_lu must be between 0.2 and 3.0".into());
+    }
+
+    let (preset_target, preset_tp) = match p.target_preset.as_deref().map(str::to_ascii_lowercase) {
+        None => (-14.0, -1.0),
+        Some(ref s) if s == "streaming" || s == "spotify" || s == "youtube" => (-14.0, -1.0),
+        Some(ref s) if s == "apple" || s == "apple_music" => (-16.0, -1.0),
+        Some(ref s) if s == "loud" || s == "club" || s == "cd" => (-9.0, -0.8),
+        Some(other) => {
+            return Err(format!(
+                "Unknown target_preset '{other}'. Use streaming (-14/-1), apple (-16/-1), loud (-9/-0.8), or custom target_lufs/ceiling_dbtp"
+            ));
+        }
+    };
+    let target_lufs = p.target_lufs.unwrap_or(preset_target);
+    let ceiling_dbtp = p.ceiling_dbtp.unwrap_or(preset_tp);
+    let tilt = p.target_tilt_db_per_oct.unwrap_or(0.0);
+
+    if p.track.is_some() && p.track_index.is_some_and(|ti| ti != -1) {
+        return Err("Give either track_index or track for mastering_apply, not both".into());
+    }
+    let ti = if let Some(tname) = p.track.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        resolve_track(bridge, Some(tname), None).await?.0
+    } else {
+        let idx = p.track_index.unwrap_or(-1);
+        if idx < -1 {
+            return Err("track_index must be >= -1".into());
+        }
+        idx
+    };
+    let is_master = ti == -1;
+    let target_label = if is_master { "master".to_string() } else { format!("track {ti}") };
+    let win = compute_window(bridge, ti, None, p.start_time, p.end_time, None).await?;
+
+    let before_wav = render_target_seconds(
+        bridge,
+        ti,
+        is_master,
+        win.start,
+        win.end,
+        p.exclude_track_indices.as_deref(),
+    )
+    .await?;
+    let internal_bands = mastering_dsp::resolve_bands(Some("mastering_8"), None, None, before_wav.sample_rate)?;
+    let measured = build_measured_summary(&before_wav, &internal_bands, tilt);
+
+    let tune = mastering_dsp::MasteringTune {
+        target_lufs,
+        ceiling_dbtp,
+        hp_freq: p.hp_freq,
+        glue_comp: p.glue_comp,
+        stereo_width: p.stereo_width,
+        limiter_enabled,
+        eq_bands: p.eq_bands.clone(),
+        compressor: p.compressor.clone(),
+        limiter_input_db: p.limiter_input_db,
+        max_initial_boost_db: max_boost_db,
+    };
+    let plan = mastering_dsp::plan_mastering_chain(&tune, Some(&measured))?;
+    let before_metrics = master_brief_metrics(&before_wav, &internal_bands, tilt);
+    let before_lufs = before_metrics["integrated_lufs"].as_f64().unwrap_or(target_lufs);
+    let before_lra = before_metrics["loudness_range_lu"].as_f64().unwrap_or(0.0);
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(sp_arr) = before_metrics["bands"].as_array() {
+        for b in sp_arr {
+            let hi = b["range_hz"][1].as_f64().unwrap_or(0.0);
+            let sm = b["side_to_mid_db"].as_f64().unwrap_or(-120.0);
+            let cr = b["correlation"].as_f64().unwrap_or(1.0);
+            if hi <= 160.0 && (sm > -6.0 || cr < 0.3) {
+                warnings.push(format!(
+                    "Low band {} shows stereo/phase risk (S/M {:.1} dB, r {:.2}); global JS Stereo Enhancer scales ALL bands. Consider checking mono compatibility before widening or narrowing globally.",
+                    b["name"].as_str().unwrap_or(""), sm, cr
+                ));
+            }
+        }
+    }
+
+    if dry_run {
+        return Ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "track_index": ti,
+            "target": target_label,
+            "window": {"start": win.start, "end": win.end},
+            "target_settings": {"target_lufs": target_lufs, "ceiling_dbtp": ceiling_dbtp, "target_preset": p.target_preset.as_deref().unwrap_or("streaming")},
+            "plan": {
+                "fx_chain": plan.fx_chain,
+                "eq_points": plan.eq_points.iter().map(|e| json!({"freq_hz": e.freq_hz, "gain_db": e.gain_db, "q": e.q, "shape": e.shape})).collect::<Vec<_>>(),
+                "hp_freq": plan.hp_freq,
+                "compressor_used": plan.compressor_used,
+                "stereo_width": plan.stereo_width,
+                "limiter_used": plan.limiter_used,
+                "planned_limiter_input_db": plan.limiter_input_db,
+                "rationale": plan.rationale,
+            },
+            "before": before_metrics,
+            "warnings": warnings,
+            "note": "Dry run only: nothing was applied or changed in the project. Chain will run via fx.setup_chain (preset='mastering', one named undo block, tagged [MIX]).",
+        }));
+    }
+
+    let apply_res = bridge_call(
+        bridge,
+        "fx.setup_chain",
+        json!({
+            "preset": "mastering",
+            "track_index": ti,
+            "true_peak_db": ceiling_dbtp,
+            "clean": clean,
+            "fx_chain": Value::Array(plan.fx_chain.clone()),
+        }),
+        Some("MCP: mastering_apply"),
+        false,
+        180,
+    )
+    .await?;
+    let fx_indices: Vec<i64> = apply_res
+        .get("fx_indices")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+
+    let limiter_pos = plan.fx_chain.iter().rposition(|e| e["name"] == "ReaLimit");
+    let limiter_fx_index = limiter_pos.and_then(|pos| fx_indices.get(pos).copied());
+
+    let mut gain_param_info: Option<Value> = None;
+    let mut trim_history: Vec<Value> = Vec::new();
+    let mut current_input_db = plan.limiter_input_db;
+    let mut lra_guard_triggered = false;
+
+    if limiter_enabled {
+        if let Some(lfx) = limiter_fx_index {
+            match find_limiter_gain_param(bridge, ti, lfx).await? {
+                Some(gp) => {
+                    let gidx = gp.get("index").and_then(Value::as_i64).unwrap_or(-1);
+                    gain_param_info = Some(gp.clone());
+                    if gidx >= 0 && plan.limiter_input_db.abs() > 1e-6 {
+                        set_limiter_gain_db(bridge, ti, lfx, gidx, plan.limiter_input_db).await?;
+                    }
+                }
+                None => {
+                    warnings.push("Could not find input gain parameter on ReaLimit via fx.get_params; initial input gain trim skipped and LUFS loop limited to ceiling-only behavior".into());
+                }
+            }
+        } else {
+            warnings.push("ReaLimit index not found in fx.setup_chain result; loudness trim loop skipped".into());
+        }
+    }
+
+    let mut after_wav = render_target_seconds(
+        bridge,
+        ti,
+        is_master,
+        win.start,
+        win.end,
+        p.exclude_track_indices.as_deref(),
+    )
+    .await?;
+    let mut after_metrics = master_brief_metrics(&after_wav, &internal_bands, tilt);
+    let mut after_lufs = after_metrics["integrated_lufs"].as_f64().unwrap_or(before_lufs);
+
+    if verify && limiter_enabled {
+        if let (Some(lfx), Some(gp)) = (limiter_fx_index, &gain_param_info) {
+            let gidx = gp.get("index").and_then(Value::as_i64).unwrap_or(-1);
+            if gidx >= 0 {
+                for iter_idx in 1..=max_iterations {
+                    let err = target_lufs - after_lufs;
+                    if err.abs() <= tolerance_lu {
+                        break;
+                    }
+                    let after_lra = after_metrics["loudness_range_lu"].as_f64().unwrap_or(before_lra);
+                    if err > 0.0 && (before_lra - after_lra) >= max_lra_drop {
+                        lra_guard_triggered = true;
+                        warnings.push(format!(
+                            "LRA protection triggered: loudness range already dropped from {before_lra:.1} to {after_lra:.1} LU; stopped chasing target loudness before over-limiting"
+                        ));
+                        break;
+                    }
+                    let step = (err * 0.85).clamp(-15.0, 15.0);
+                    let new_db = (current_input_db + step).clamp(-20.0, max_boost_db);
+                    if (new_db - current_input_db).abs() < 0.05 {
+                        break;
+                    }
+                    set_limiter_gain_db(bridge, ti, lfx, gidx, new_db).await?;
+                    trim_history.push(json!({
+                        "iteration": iter_idx,
+                        "set_input_gain_db": r2(new_db),
+                        "previous_lufs": r2(after_lufs),
+                        "error_lu_before_trim": r2(err),
+                    }));
+                    current_input_db = new_db;
+                    after_wav = render_target_seconds(
+                        bridge,
+                        ti,
+                        is_master,
+                        win.start,
+                        win.end,
+                        p.exclude_track_indices.as_deref(),
+                    )
+                    .await?;
+                    after_metrics = master_brief_metrics(&after_wav, &internal_bands, tilt);
+                    after_lufs = after_metrics["integrated_lufs"].as_f64().unwrap_or(after_lufs);
+                }
+            }
+        }
+    }
+
+    let after_lra_final = after_metrics["loudness_range_lu"].as_f64().unwrap_or(before_lra);
+    let deltas = json!({
+        "lufs_db": r2(after_lufs - before_lufs),
+        "true_peak_db": r2(after_metrics["true_peak_dbtp"].as_f64().unwrap_or(0.0) - before_metrics["true_peak_dbtp"].as_f64().unwrap_or(0.0)),
+        "lra_lu": r2(after_lra_final - before_lra),
+        "crest_factor_db": r2(after_metrics["crest_factor_db"].as_f64().unwrap_or(0.0) - before_metrics["crest_factor_db"].as_f64().unwrap_or(0.0)),
+        "side_to_mid_db": r2(after_metrics["side_to_mid_db"].as_f64().unwrap_or(0.0) - before_metrics["side_to_mid_db"].as_f64().unwrap_or(0.0)),
+        "mono_folddown_loss_db": r2(after_metrics["mono_folddown_loss_db"].as_f64().unwrap_or(0.0) - before_metrics["mono_folddown_loss_db"].as_f64().unwrap_or(0.0)),
+    });
+    let target_reached = limiter_enabled && (target_lufs - after_lufs).abs() <= tolerance_lu.max(0.6);
+
+    Ok(json!({
+        "ok": true,
+        "dry_run": false,
+        "track_index": ti,
+        "target": target_label,
+        "window": {"start": win.start, "end": win.end},
+        "target_settings": {"target_lufs": target_lufs, "ceiling_dbtp": ceiling_dbtp, "target_preset": p.target_preset.as_deref().unwrap_or("streaming")},
+        "applied": {
+            "fx_chain": plan.fx_chain,
+            "fx_indices": fx_indices,
+            "limiter_fx_index": limiter_fx_index,
+            "cleared_previous_mix_fx": apply_res.get("cleared").cloned().unwrap_or(json!(0)),
+            "rationale": plan.rationale,
+        },
+        "limiter_gain_param": gain_param_info,
+        "final_limiter_input_gain_db": if limiter_enabled { json!(r2(current_input_db)) } else { Value::Null },
+        "trim_history": trim_history,
+        "lra_guard_triggered": lra_guard_triggered,
+        "target_reached": target_reached,
+        "before": before_metrics,
+        "after": after_metrics,
+        "deltas": deltas,
+        "warnings": warnings,
+        "undo_note": "Chain applied in one named undo block 'MCP: mastering_apply' (plus optional 'MCP: mastering_apply gain' steps only for LUFS trim iterations); only [MIX]-tagged plugins are replaced when clean=true.",
+    }))
 }
 
 #[cfg(test)]
