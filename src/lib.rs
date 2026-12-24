@@ -8,6 +8,7 @@ pub mod host;
 pub mod install;
 pub mod logging;
 pub mod logs;
+pub mod music_theory;
 pub mod server;
 pub mod setup;
 pub mod win32;

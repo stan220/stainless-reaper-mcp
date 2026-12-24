@@ -8567,6 +8567,18 @@ impl ReaperUnifiedServer {
         crate::analysis_tools::to_pretty_result(crate::analysis_tools::analyze_file(params).await)
     }
 
+    #[tool(
+        description = "Analyze MIDI harmony and music-theory correctness from project MIDI notes (read-only, no audio render needed). Give item_index, OR track_index/track (all MIDI items on track), OR track_indices (multiple tracks together for cross-track semitone clashes and bass-vs-chord checks). Returns chord timeline (root, quality, bass, slash chords, inversion, Roman numerals relative to key, confidence and alternatives), detected or manually specified key/mode, compact progression strings, out-of-scale notes, and theory issue hints (parallel fifths/octaves, voice crossing, unresolved large leaps/sevenths for single-track scope). Positions are project quarter-note beats matching midi.get_notes start_project_beats."
+    )]
+    async fn midi_analyze_harmony(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::MidiHarmonyParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::midi_analyze_harmony(&self.bridge, params).await,
+        )
+    }
+
     #[tool(name = "measure_compare_to_reference", description = "Compare mix output (master with optional exclude_track_indices, or a track via isolated stem render) against an external reference audio file decoded outside the project. Returns LUFS delta and suggested master offset dB, LRA/crest comparison, 5 perceptual-zone tonal deltas (loudness-compensated), and concrete ReaEQ settings with ready-to-call fx_eq_set_band argument lists.")]
     async fn measure_compare_to_reference(
         &self,
@@ -9095,7 +9107,7 @@ mod tests {
         assert!(router.get("reaper_setup").is_some());
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 286);
+        assert_eq!(router.list_all().len(), 287);
         assert!(router.get("midi_replace_range").is_some());
         assert!(router.get("instrument_drum_map").is_some());
         for new_tool in [
@@ -9104,6 +9116,7 @@ mod tests {
             "render_spectrogram",
             "audio_detect_bpm_file",
             "loop_bpm_from_filenames",
+            "midi_analyze_harmony",
         ] {
             assert!(router.get(new_tool).is_some(), "missing {new_tool}");
         }
@@ -9582,7 +9595,7 @@ mod block11_tests {
             assert!(server.get_tool(retired).is_none(), "{retired} must not resolve");
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 286);
+        assert_eq!(listed.len(), 287);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();

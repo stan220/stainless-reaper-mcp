@@ -10572,3 +10572,193 @@ fn config_lua_snapshots_rotate_at_fifty() {
     assert_eq!(bk["data"]["count"], 50);
     assert_eq!(lua.globals().get::<i64>("__undo_calls").unwrap(), 0);
 }
+
+#[tokio::test]
+async fn midi_analyze_harmony_crosses_real_lua_bridge_end_to_end() {
+    use stainless_reaper_mcp::analysis_tools::{MidiHarmonyParams, midi_analyze_harmony};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_thread = Arc::clone(&done);
+    let bridge_root = root.clone();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+
+    let lua_thread = thread::spawn(move || -> Result<(), String> {
+        let lua = start_lua(&bridge_root).map_err(|e| e.to_string())?;
+        lua.load(
+            r#"
+            local item_notes = {
+              [301] = {},
+              [302] = {
+                {sppq = 0, eppq = 2 * 960, mut = false, chan = 0, pitch = 61, vel = 100},
+              },
+            }
+            local chords = {
+              {0, {45, 52, 57, 60}},
+              {4, {41, 48, 53, 57}},
+              {8, {48, 55, 60, 64}},
+              {12, {43, 50, 55, 59}},
+            }
+            for _, c in ipairs(chords) do
+              local beat0 = c[1]
+              for _, p in ipairs(c[2]) do
+                item_notes[301][#item_notes[301] + 1] = {
+                  sppq = beat0 * 960, eppq = (beat0 + 4) * 960,
+                  mut = false, chan = 0, pitch = p, vel = 100,
+                }
+              end
+            end
+            local item_for_take = {[301] = 201, [302] = 202}
+            local track_for_item = {[201] = 101, [202] = 102}
+
+            reaper.Master_GetTempo = function() return 120.0 end
+            reaper.CountTracks = function() return 2 end
+            reaper.GetTrack = function(_, i) if i == 0 then return 101 elseif i == 1 then return 102 end return nil end
+            reaper.CountMediaItems = function() return 2 end
+            reaper.GetMediaItem = function(_, idx) if idx == 0 then return 201 elseif idx == 1 then return 202 end return nil end
+            reaper.CountTrackMediaItems = function(tr) return (tr == 101 or tr == 102) and 1 or 0 end
+            reaper.GetTrackMediaItem = function(tr, i)
+              if i ~= 0 then return nil end
+              if tr == 101 then return 201 elseif tr == 102 then return 202 end
+              return nil
+            end
+            reaper.GetMediaItemTrack = function(it) return track_for_item[it] end
+            reaper.GetMediaTrackInfo_Value = function(tr, k)
+              if k == "IP_TRACKNUMBER" then return tr == 101 and 1 or 2 end
+              return 0
+            end
+            reaper.GetActiveTake = function(it) return it == 201 and 301 or 302 end
+            reaper.GetTakeName = function(tk) return true, tk == 301 and "chords" or "melody" end
+            reaper.TakeIsMIDI = function() return true end
+            reaper.GetMediaItemTakeInfo_Value = function(_, k) if k == "D_PLAYRATE" then return 1.0 end return 0 end
+            reaper.GetMediaItemInfo_Value = function(it, k)
+              if k == "D_POSITION" then return 0.0 end
+              if k == "D_LENGTH" then return it == 201 and 8.0 or 1.0 end
+              if k == "D_VOL" then return 1.0 end
+              return 0
+            end
+            reaper.IsMediaItemSelected = function() return false end
+            reaper.MIDI_CountEvts = function(tk) return 0, #item_notes[tk], 0, 0 end
+            reaper.MIDI_GetNote = function(tk, i)
+              local n = item_notes[tk][i + 1]
+              if not n then return false end
+              return true, false, n.mut, n.sppq, n.eppq, n.chan, n.pitch, n.vel
+            end
+            reaper.MIDI_GetProjTimeFromPPQPos = function(_, ppq) return ppq / 1920.0 end
+            reaper.TimeMap_timeToQN_abs = function(_, t) return t * 2.0 end
+            reaper.TimeMap2_timeToBeats = function(_, t) return t * 2.0, math.floor(t * 2.0 / 4.0) end
+            reaper.TimeMap_GetTimeSigAtTime = function() return 4, 4, 120.0 end
+            reaper.CountTempoTimeSigMarkers = function() return 0 end
+            "#,
+        )
+        .exec()
+        .map_err(|e| e.to_string())?;
+        ready_tx.send(()).map_err(|e| e.to_string())?;
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done_thread.load(Ordering::Relaxed) {
+            if Instant::now() >= deadline {
+                return Err("Bridge loop timed out waiting for requests to finish".into());
+            }
+            let has_request = fs::read_dir(bridge_root.join("inbox"))
+                .map_err(|e| e.to_string())?
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"));
+            if has_request {
+                tick(&lua).map_err(|e| e.to_string())?;
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    });
+
+    ready_rx.recv().unwrap();
+    let client = BridgeClient::with_root(root);
+
+    let single = midi_analyze_harmony(
+        &client,
+        MidiHarmonyParams {
+            item_index: Some(0),
+            track_index: None,
+            track: None,
+            track_indices: None,
+            start_beat: None,
+            end_beat: None,
+            root: Some(json!("A")),
+            mode: Some("minor".into()),
+            slice_beats: None,
+            max_issues: None,
+            max_chords: None,
+        },
+    )
+    .await
+    .expect("single item harmony analysis should succeed");
+    assert_eq!(single["items_read"], 1);
+    assert_eq!(single["scope"]["multi_track"], false);
+    assert_eq!(single["scope"]["voice_leading_checked"], true);
+    assert_eq!(single["progression"]["romans"], "i - VI - III - VII");
+    let chords = single["chords"].as_array().unwrap();
+    assert_eq!(chords.len(), 4, "{single}");
+    assert_eq!(chords[0]["chord"], "Am");
+    assert_eq!(chords[0]["start_seconds"], 0.0);
+    assert_eq!(chords[0]["end_seconds"], 2.0);
+    assert_eq!(chords[0]["bar"], 1);
+    assert_eq!(chords[1]["chord"], "F");
+    assert_eq!(chords[1]["bar"], 2);
+
+    let multi = midi_analyze_harmony(
+        &client,
+        MidiHarmonyParams {
+            item_index: None,
+            track_index: None,
+            track: None,
+            track_indices: Some(vec![0, 1]),
+            start_beat: None,
+            end_beat: None,
+            root: Some(json!(9)),
+            mode: Some("minor".into()),
+            slice_beats: None,
+            max_issues: None,
+            max_chords: None,
+        },
+    )
+    .await
+    .expect("multi-track harmony analysis should succeed");
+    assert_eq!(multi["items_read"], 2);
+    assert_eq!(multi["scope"]["multi_track"], true);
+    assert_eq!(multi["scope"]["voice_leading_checked"], false);
+    assert!(
+        multi["issue_counts"]["cross_track_semitone_clash"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{multi}"
+    );
+
+    let bad = midi_analyze_harmony(
+        &client,
+        MidiHarmonyParams {
+            item_index: Some(0),
+            track_index: Some(0),
+            track: None,
+            track_indices: None,
+            start_beat: None,
+            end_beat: None,
+            root: None,
+            mode: None,
+            slice_beats: None,
+            max_issues: None,
+            max_chords: None,
+        },
+    )
+    .await;
+    assert!(bad.is_err());
+
+    done.store(true, Ordering::Relaxed);
+    lua_thread.join().unwrap().unwrap();
+}
+

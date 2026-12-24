@@ -2329,6 +2329,378 @@ pub fn profile_track(
     audio_dsp::profile_track(project, track, bars, start_bar.unwrap_or(0), max_seconds)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MidiHarmonyParams {
+    /// Track index (0-based): analyze all MIDI items on this track. Exclusive with item_index, track and track_indices.
+    pub track_index: Option<i64>,
+    /// Track name (exact match): analyze all MIDI items on this track. Exclusive with item_index, track_index and track_indices.
+    pub track: Option<String>,
+    /// Global MIDI item index to analyze. Exclusive with track_index, track and track_indices.
+    pub item_index: Option<i64>,
+    /// Multiple track indices (0-based) analyzed together for cross-track clashes and bass-vs-chord checks. Exclusive with item_index, track_index and track.
+    pub track_indices: Option<Vec<i64>>,
+    /// Window start in project quarter-note beats from project start (same as midi.get_notes start_project_beats). Notes are clipped to [start_beat, end_beat).
+    pub start_beat: Option<f64>,
+    /// Window end in project quarter-note beats from project start (must be > start_beat).
+    pub end_beat: Option<f64>,
+    /// Key/scale root: note name ("C", "F#", "Bb") or integer 0..11. Omit to auto-detect; with mode alone auto-detects the root for that mode.
+    #[schemars(schema_with = "crate::any_json_schema")]
+    pub root: Option<Value>,
+    /// Scale/mode name (same names as midi_snap_to_scale): major, minor, harmonic_minor, melodic_minor, dorian, phrygian, lydian, mixolydian, locrian, major_pentatonic, minor_pentatonic, blues, whole_tone, chromatic (aliases ionian, aeolian, natural_minor accepted). Overrides key mode for scale checks and Roman numerals.
+    pub mode: Option<String>,
+    /// Chord sampling window in quarter-note beats (default 1.0; 0.5 for eighth-note harmonic rhythm, 2.0 for half-note). Adjacent identical chords are merged into one segment.
+    pub slice_beats: Option<f64>,
+    /// Maximum detailed issue entries to return (default 100, 0..2000); issue_counts always includes totals of all kinds.
+    pub max_issues: Option<i64>,
+    /// Maximum entries in the chord timeline array (default 300, 1..2000); progression summaries always cover the full window.
+    pub max_chords: Option<i64>,
+}
+
+pub async fn midi_analyze_harmony(
+    bridge: &BridgeClient,
+    p: MidiHarmonyParams,
+) -> Result<Value, String> {
+    use crate::music_theory::{self, HarmonyOptions, NoteEvent, TempoMap, TempoPoint};
+
+    finite_opt(p.start_beat, "start_beat")?;
+    finite_opt(p.end_beat, "end_beat")?;
+    if let (Some(s), Some(e)) = (p.start_beat, p.end_beat) {
+        if e <= s {
+            return Err("end_beat must be > start_beat".into());
+        }
+    }
+    let slice = p.slice_beats.unwrap_or(1.0);
+    finite_opt(Some(slice), "slice_beats")?;
+    if !(0.03125..=64.0).contains(&slice) {
+        return Err("slice_beats must be between 0.03125 and 64 quarter-note beats".into());
+    }
+    let max_issues = p.max_issues.unwrap_or(100);
+    if !(0..=2000).contains(&max_issues) {
+        return Err("max_issues must be between 0 and 2000".into());
+    }
+    let max_chords = p.max_chords.unwrap_or(300);
+    if !(1..=2000).contains(&max_chords) {
+        return Err("max_chords must be between 1 and 2000".into());
+    }
+
+    let root_pc: Option<u8> = match &p.root {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_u64()
+                .filter(|v| *v < 12)
+                .ok_or("root number must be an integer 0..11")?;
+            Some(v as u8)
+        }
+        Some(Value::String(s)) => Some(music_theory::parse_root_name(s).ok_or_else(|| {
+            format!("Invalid root '{s}': use note name like 'C', 'F#', 'Bb' or 0..11")
+        })?),
+        Some(other) => {
+            return Err(format!(
+                "root must be a string or integer 0..11, got {other}"
+            ));
+        }
+    };
+    if let Some(mode) = p.mode.as_deref() {
+        if music_theory::mode_intervals(mode).is_none() {
+            return Err(format!(
+                "Unknown mode '{mode}'. Supported modes: {}",
+                music_theory::known_mode_names().join(", ")
+            ));
+        }
+    }
+
+    let has_item = p.item_index.is_some();
+    let has_track = p.track_index.is_some() || p.track.is_some();
+    let has_tracks = p
+        .track_indices
+        .as_ref()
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if p.track_indices
+        .as_ref()
+        .map(|v| v.is_empty())
+        .unwrap_or(false)
+    {
+        return Err("track_indices must not be empty when provided".into());
+    }
+    let selector_count = [has_item, has_track, has_tracks]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+    if selector_count != 1 {
+        return Err(
+            "Give exactly ONE selector: item_index, OR track_index/track, OR track_indices".into(),
+        );
+    }
+
+    let mut target_items: Vec<(i64, i64, f64)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut label = String::new();
+
+    if let Some(gi) = p.item_index {
+        if gi < 0 {
+            return Err("item_index must be >= 0".into());
+        }
+        let info = bridge_call(
+            bridge,
+            "item.get_info",
+            json!({"item_index": gi}),
+            None,
+            false,
+            20,
+        )
+        .await?;
+        if info.get("is_midi").and_then(Value::as_bool) != Some(true) {
+            return Err(format!("Item {gi} is not a MIDI item"));
+        }
+        if info.get("mute").and_then(Value::as_bool) == Some(true) {
+            warnings.push(format!("Item {gi} is muted; notes were still analyzed"));
+        }
+        let ti = info
+            .get("track_index")
+            .and_then(Value::as_i64)
+            .ok_or("item.get_info missing track_index")?;
+        let pos = info.get("position").and_then(Value::as_f64).unwrap_or(0.0);
+        target_items.push((gi, ti, pos));
+        label = format!("item {gi} (track {ti})");
+    } else {
+        let track_indices: Vec<i64> = if let Some(list) = &p.track_indices {
+            let mut dedup = Vec::new();
+            for &ti in list {
+                if ti < 0 {
+                    return Err("track_indices entries must be >= 0".into());
+                }
+                if !dedup.contains(&ti) {
+                    dedup.push(ti);
+                }
+            }
+            dedup
+        } else {
+            let (ti, tname) = resolve_track(bridge, p.track.as_deref(), p.track_index).await?;
+            label = format!("track {ti} '{tname}'");
+            vec![ti]
+        };
+        if has_tracks {
+            label = format!("tracks {track_indices:?}");
+        }
+        for ti in track_indices {
+            let all = bridge_call(
+                bridge,
+                "item.get_all",
+                json!({"track_index": ti, "max_results": 2000}),
+                None,
+                false,
+                30,
+            )
+            .await?;
+            if all.get("truncated").and_then(Value::as_bool) == Some(true) {
+                warnings.push(format!(
+                    "Track {ti} has more than 2000 items; only first 2000 items were scanned"
+                ));
+            }
+            let items = all
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for it in items {
+                let is_midi = it.get("is_midi").and_then(Value::as_bool).unwrap_or(false);
+                let is_muted = it.get("mute").and_then(Value::as_bool).unwrap_or(false);
+                if !is_midi || is_muted {
+                    continue;
+                }
+                if let Some(gi) = it.get("index").and_then(Value::as_i64) {
+                    let pos = it.get("position").and_then(Value::as_f64).unwrap_or(0.0);
+                    target_items.push((gi, ti, pos));
+                }
+            }
+        }
+        target_items.sort_by_key(|&(gi, _, _)| gi);
+    }
+
+    if target_items.is_empty() {
+        return Err(format!("No MIDI items found on {label}"));
+    }
+
+    let tempo_res = bridge_call(bridge, "tempo.list_markers", json!({}), None, false, 20).await;
+    let mut tempo_points = Vec::new();
+    let mut default_bpm = 120.0f64;
+    match &tempo_res {
+        Ok(v) => {
+            if let Some(b) = v.get("project_bpm").and_then(Value::as_f64) {
+                if b.is_finite() && b > 1.0 {
+                    default_bpm = b;
+                }
+            }
+            if let Some(markers) = v.get("markers").and_then(Value::as_array) {
+                for m in markers {
+                    let time = m.get("time").and_then(Value::as_f64).unwrap_or(0.0);
+                    let bpm = m.get("bpm").and_then(Value::as_f64).unwrap_or(default_bpm);
+                    let linear = m.get("linear").and_then(Value::as_bool).unwrap_or(false);
+                    let num = m.get("time_sig_num").and_then(Value::as_u64).unwrap_or(4) as u32;
+                    let den = m.get("time_sig_denom").and_then(Value::as_u64).unwrap_or(4) as u32;
+                    tempo_points.push(TempoPoint {
+                        time,
+                        bpm,
+                        linear,
+                        time_sig_num: num,
+                        time_sig_denom: den,
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "tempo.list_markers unavailable ({e}); positions computed with fallback constant tempo"
+            ));
+        }
+    }
+
+    let mut raw_events: Vec<NoteEvent> = Vec::new();
+    let mut muted_skipped = 0usize;
+    let mut raw_read = 0usize;
+    let mut max_end_beat = 0.0f64;
+    let total_item_count = target_items.len();
+
+    let tempo_hint = TempoMap::from_markers(tempo_points.clone(), default_bpm, 1e6);
+    for &(gi, ti, pos_sec) in &target_items {
+        let resp = bridge_call(
+            bridge,
+            "midi.get_notes",
+            json!({"item_index": gi, "max_results": 10000}),
+            None,
+            false,
+            30,
+        )
+        .await?;
+        if resp.get("truncated").and_then(Value::as_bool) == Some(true) {
+            warnings.push(format!(
+                "Item {gi} has more than 10000 matching MIDI notes; notes beyond 10000 were omitted"
+            ));
+        }
+        let notes = match resp.get("notes").and_then(Value::as_array) {
+            Some(n) => n,
+            None => continue,
+        };
+        let item_start_qn = tempo_hint.sec_to_beat(pos_sec);
+        raw_read += notes.len();
+        for n in notes {
+            if n.get("muted").and_then(Value::as_bool).unwrap_or(false) {
+                muted_skipped += 1;
+                continue;
+            }
+            let pitch = match n.get("pitch").and_then(Value::as_i64) {
+                Some(pv) if (0..=127).contains(&pv) => pv as u8,
+                _ => continue,
+            };
+            let velocity = n
+                .get("velocity")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .min(127) as u8;
+            let start_sec = n.get("start").and_then(Value::as_f64).unwrap_or(0.0);
+            let end_sec = n.get("end").and_then(Value::as_f64).unwrap_or(start_sec);
+
+            let mut s_beat = if let Some(sb) = n.get("start_project_beats").and_then(Value::as_f64)
+            {
+                sb
+            } else if let Some(sb_rel) = n.get("start_beats").and_then(Value::as_f64) {
+                sb_rel + item_start_qn
+            } else {
+                tempo_hint.sec_to_beat(start_sec)
+            };
+            let mut e_beat = if let Some(eb) = n.get("end_project_beats").and_then(Value::as_f64) {
+                eb
+            } else if let Some(eb_rel) = n.get("end_beats").and_then(Value::as_f64) {
+                eb_rel + item_start_qn
+            } else {
+                tempo_hint.sec_to_beat(end_sec)
+            };
+
+            if let Some(w0) = p.start_beat {
+                s_beat = s_beat.max(w0);
+            }
+            if let Some(w1) = p.end_beat {
+                e_beat = e_beat.min(w1);
+            }
+            if e_beat - s_beat <= 1e-6 {
+                continue;
+            }
+            max_end_beat = max_end_beat.max(e_beat);
+            raw_events.push(NoteEvent {
+                pitch,
+                start: s_beat,
+                end: e_beat,
+                velocity,
+                track_index: ti,
+                item_index: gi,
+            });
+        }
+        if raw_events.len() > 250_000 {
+            return Err(
+                "More than 250000 MIDI notes selected; narrow start_beat/end_beat or item selection"
+                    .into(),
+            );
+        }
+    }
+
+    if raw_events.is_empty() {
+        return Err(format!(
+            "No sounding MIDI notes in the selected window on {label}"
+        ));
+    }
+
+    let tempo_map = TempoMap::from_markers(tempo_points, default_bpm, max_end_beat + 256.0);
+    let first_bar_label = bridge_call(
+        bridge,
+        "tempo.convert_position",
+        json!({"seconds": 0.0}),
+        None,
+        false,
+        15,
+    )
+    .await
+    .ok()
+    .and_then(|v| v.get("bar").and_then(Value::as_i64))
+    .unwrap_or(1);
+
+    let opts = HarmonyOptions {
+        root: root_pc,
+        mode: p.mode.clone(),
+        slice_beats: Some(slice),
+        max_issues: max_issues as usize,
+        max_chords: max_chords as usize,
+    };
+    let mut out =
+        music_theory::analyze_harmony(&raw_events, &opts, Some(&tempo_map), first_bar_label)?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("target".into(), json!(label));
+        obj.insert("items_read".into(), json!(total_item_count));
+        obj.insert(
+            "items_with_notes_in_window".into(),
+            json!(
+                raw_events
+                    .iter()
+                    .map(|n| n.item_index)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            ),
+        );
+        obj.insert("raw_notes_read".into(), json!(raw_read));
+        obj.insert("muted_notes_skipped".into(), json!(muted_skipped));
+        obj.insert(
+            "window_filter_beats".into(),
+            json!({"start_beat": p.start_beat, "end_beat": p.end_beat}),
+        );
+        obj.insert("first_bar_label".into(), json!(first_bar_label));
+        if !warnings.is_empty() {
+            obj.insert("warnings".into(), json!(warnings));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

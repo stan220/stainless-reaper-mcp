@@ -5,7 +5,7 @@
 
 Control **REAPER** with AI assistants — **Claude Code**, **Claude Desktop**, **ChatGPT** (desktop app / Codex), **Kimi Code**, Cursor and other **MCP (Model Context Protocol)** clients.
 
-The AI gets 286 tools for tracks, MIDI, effects, mixing and mastering, audio measurement and analysis, composition, rendering, and global REAPER preferences. Everything runs locally on your machine.
+The AI gets 287 tools for tracks, MIDI, effects, mixing and mastering, audio measurement and analysis, composition, rendering, and global REAPER preferences. Everything runs locally on your machine.
 
 **Requirements:**
 - **REAPER** — **7.86+ recommended** (earlier versions work too; on older than 7.86 the installer can use the Lua adapter — see [Installation details](docs/installation.md)).
