@@ -1,6 +1,7 @@
 # Stainless REAPER MCP
 
 [![Build](https://github.com/stan220/stainless-reaper-mcp/actions/workflows/build.yml/badge.svg)](https://github.com/stan220/stainless-reaper-mcp/actions/workflows/build.yml)
+[![stainless-reaper-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/stan220/stainless-reaper-mcp/badges/score.svg)](https://glama.ai/mcp/servers/stan220/stainless-reaper-mcp)
 
 **Built for AI assistants and coding agents:** **Claude Code**, **ChatGPT** (Codex / MCP-enabled clients), **Kimi**, Cursor, and other clients supporting the **Model Context Protocol (MCP)**.
 
