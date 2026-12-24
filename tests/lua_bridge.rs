@@ -2045,7 +2045,7 @@ fn lua_writes_heartbeat_and_executes_ping() {
     let lua = start_lua(temp.path()).unwrap();
     let heartbeat = read_json(&temp.path().join("heartbeat.json"));
     assert_eq!(heartbeat["protocol_version"], 4);
-    assert_eq!(heartbeat["bridge_version"], "1.1.0");
+    assert_eq!(heartbeat["bridge_version"], "0.1.0");
     assert_eq!(heartbeat["project_name"], "offline-test.rpp");
     assert_eq!(heartbeat["project_file_path"], "");
     assert_eq!(heartbeat["project_path"], r"C:\offline-media");
