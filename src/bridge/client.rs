@@ -137,6 +137,11 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "take_fx.set_param",
     "reaper.api_list",
     "reaper.api_call",
+    "config.list_keys",
+    "config.get",
+    "config.set",
+    "config.restore",
+    "config.backups",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -750,6 +755,6 @@ mod tests {
     fn adapter_mode_and_lists_are_consistent() {
         let mode = BridgeAdapterMode::Eel2;
         assert_eq!(mode.as_str(), "eel2");
-        assert_eq!(EEL2_NATIVE_COMMANDS.len(), 122);
+        assert_eq!(EEL2_NATIVE_COMMANDS.len(), 127);
     }
 }

@@ -2545,6 +2545,97 @@ struct ReaperApiCallParams {
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ConfigListKeysParams {
+    /// Case-insensitive substring filter on key, title and description.
+    #[serde(default)]
+    search: Option<String>,
+    /// Category filter: audio_device, buffer_performance, cpu_threads, midi_devices, recording, project_defaults, media, plugins, render, ui.
+    #[serde(default)]
+    category: Option<String>,
+    /// Filter keys by requires_restart flag.
+    #[serde(default)]
+    requires_restart: Option<bool>,
+    /// Include live current value and found flag from REAPER (default true).
+    #[serde(default)]
+    include_current: Option<bool>,
+    /// Page size 1..500 (default 100).
+    #[serde(default)]
+    limit: Option<i64>,
+    /// Pagination offset, integer >= 0 (default 0).
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ConfigGetParams {
+    /// Keys to read: native array of strings or JSON array string (up to 500). Unknown catalog keys are read raw with known=false.
+    #[serde(default)]
+    keys: Option<Value>,
+    /// Category filter when keys is omitted (same 10 categories as config_list_keys).
+    #[serde(default)]
+    category: Option<String>,
+    /// Case-insensitive substring filter when keys is omitted.
+    #[serde(default)]
+    search: Option<String>,
+    /// Page size 1..500 (default 200 when keys omitted).
+    #[serde(default)]
+    limit: Option<i64>,
+    /// Pagination offset >= 0 (default 0).
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ConfigSetParams {
+    /// Array of {key, value, persist?} objects (1..32 items) or a JSON array string of them. Alternative: key + value for a single entry.
+    #[serde(default)]
+    entries: Option<Value>,
+    /// Single config key name (use instead of entries).
+    #[serde(default)]
+    key: Option<String>,
+    /// Single config value (boolean, integer, finite number or string, matching the key value_type).
+    #[serde(default)]
+    value: Option<Value>,
+    /// Persist mode 0..3: 0=session memory only, 1=memory+ini global preference, 2=project default, 3=WritePrivateProfileString to ini. Default from catalog (usually 1).
+    #[serde(default)]
+    persist: Option<i64>,
+    /// Allow keys outside the verified catalog (requires confirm=true for real writes). Default false.
+    #[serde(default)]
+    allow_raw: Option<bool>,
+    /// Explicit confirmation after reviewing dry_run plan. Required for risk=high keys, raw allow_raw keys and reinit_audio=true.
+    #[serde(default)]
+    confirm: Option<bool>,
+    /// Opt-in Audio_Init() after writes (requires confirm=true; experimental, may drop audio briefly). Default false.
+    #[serde(default)]
+    reinit_audio: Option<bool>,
+    /// Return a full plan (old/new/persist/confirm_required) with no writes, no snapshots and no undo steps.
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ConfigRestoreParams {
+    /// Snapshot backup_id returned by config.set (or listed by config_backups).
+    backup_id: String,
+    /// Explicit confirmation (required when restoring high-risk/raw keys).
+    #[serde(default)]
+    confirm: Option<bool>,
+    /// Preview restore plan without writing.
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ConfigBackupsParams {
+    /// Max snapshots to list (1..50, default 20).
+    #[serde(default)]
+    limit: Option<i64>,
+    /// Optional specific backup_id to fetch with full items payload.
+    #[serde(default)]
+    backup_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct BatchExecuteParams {
     /// Native array of commands to run as ONE named undo block ("MCP: batch_execute"). Use command/args for a single raw command instead.
     #[serde(default)]
@@ -3313,6 +3404,58 @@ impl ReaperUnifiedServer {
                     "code": "BRIDGE_TRANSPORT_ERROR",
                     "message": error.to_string(),
                     "retryable": false,
+                }
+            }),
+        };
+        serde_json::to_string_pretty(&payload)
+            .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#))
+    }
+
+    async fn execute_config_command(&self, command: &str, args: Value) -> String {
+        let cleaned_args = strip_nulls(args);
+        let is_dry_run = cleaned_args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut request = self.bridge.new_request(command, cleaned_args);
+        request.dry_run = is_dry_run;
+        // Global Preferences are never rolled back by project undo: never attach an undo label.
+        request.undo_label = None;
+        let result = self
+            .bridge
+            .execute_with_timeout(request, Duration::from_secs(60))
+            .await;
+        let payload = match result {
+            Ok(response) => {
+                let engine = response.engine.clone().unwrap_or_else(|| "lua".into());
+                if response.ok {
+                    json!({
+                        "success": true,
+                        "id": response.id,
+                        "engine": engine,
+                        "data": response.data,
+                    })
+                } else {
+                    let raw_err = response
+                        .error
+                        .as_ref()
+                        .and_then(|e| serde_json::to_value(e).ok())
+                        .unwrap_or_else(|| json!({"code": "COMMAND_FAILED", "message": "Unknown config bridge error"}));
+                    json!({
+                        "success": false,
+                        "id": response.id,
+                        "engine": engine,
+                        "error": crate::config::normalize_config_error_object(&raw_err),
+                    })
+                }
+            }
+            Err(error) => json!({
+                "success": false,
+                "error": {
+                    "code": "BRIDGE_TRANSPORT_ERROR",
+                    "message": error.to_string(),
+                    "retryable": false,
+                    "undo_supported": false,
                 }
             }),
         };
@@ -7766,6 +7909,74 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
+        description = "Search and list verified global REAPER Preferences keys (reaper.ini config variables, live audio device info and read-only [audioconfig] ini keys) with titles, types, ranges, risk, requires_restart and optional live values. Read-only; global Preferences are NOT covered by project_undo."
+    )]
+    async fn config_list_keys(
+        &self,
+        Parameters(params): Parameters<ConfigListKeysParams>,
+    ) -> String {
+        let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        self.execute_read_only("config.list_keys", args).await
+    }
+
+    #[tool(
+        description = "Read global REAPER Preferences values by keys (array or JSON array string) or category/search. Returns value, found, known, catalog metadata, ini_path, changed_since_last_snapshot and audio_status. Read-only."
+    )]
+    async fn config_get(&self, Parameters(params): Parameters<ConfigGetParams>) -> String {
+        if let Some(keys) = &params.keys
+            && !keys.is_array()
+            && !keys.is_string()
+            && !keys.is_null()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "keys must be an array of strings or a JSON array string",
+            );
+        }
+        let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        self.execute_read_only("config.get", args).await
+    }
+
+    #[tool(
+        description = "Change global REAPER Preferences (not project settings). Validates all values/ranges/enums before any write; auto-saves a snapshot to <bridge_root>/backups/config/<id>.json (last 50 kept) plus one full reaper.ini backup per bridge session. Does NOT use project_undo (undo_supported=false; revert via config_restore with backup_id). High-risk keys (risk=high), raw keys (allow_raw=true) and reinit_audio=true require confirm=true (otherwise CONFIRM_REQUIRED); dry_run=true returns a plan without writing, snapshots or undo. Read-only audio keys return KEY_READ_ONLY."
+    )]
+    async fn config_set(&self, Parameters(params): Parameters<ConfigSetParams>) -> String {
+        if let Some(p) = params.persist
+            && !(0..=3).contains(&p)
+        {
+            return command_error("INVALID_PARAMETER", "persist must be integer 0..3");
+        }
+        if let Some(entries) = &params.entries
+            && !entries.is_array()
+            && !entries.is_string()
+            && !entries.is_null()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "entries must be an array of objects or a JSON array string",
+            );
+        }
+        let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        self.execute_config_command("config.set", args).await
+    }
+
+    #[tool(
+        description = "Restore global REAPER Preferences keys from a snapshot backup_id created by config.set (or shown by config_backups). Writes a pre-restore safety snapshot first, sets old values back and verifies via readback. High-risk/raw snapshots require confirm=true; dry_run=true previews without writing. Global Preferences are NOT covered by project_undo."
+    )]
+    async fn config_restore(&self, Parameters(params): Parameters<ConfigRestoreParams>) -> String {
+        let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        self.execute_config_command("config.restore", args).await
+    }
+
+    #[tool(
+        description = "List recent global Preferences config snapshots (newest first, up to 50 kept) or fetch one full snapshot by backup_id. Read-only; works without contacting REAPER beyond file reads via bridge."
+    )]
+    async fn config_backups(&self, Parameters(params): Parameters<ConfigBackupsParams>) -> String {
+        let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+        self.execute_config_command("config.backups", args).await
+    }
+
+    #[tool(
         description = "Query live capabilities of both Lua and native EEL2 bridge adapters directly on their roots, plus native EEL2 routing count. Read-only."
     )]
     async fn bridge_get_capabilities(&self) -> String {
@@ -8575,7 +8786,35 @@ mod tests {
         assert!(router.get("reaper_setup").is_some());
         assert!(router.get("get_operation_log").is_some());
         assert!(router.get("get_bridge_logs").is_some());
-        assert_eq!(router.list_all().len(), 275);
+        assert_eq!(router.list_all().len(), 280);
+
+        for cfg_tool in [
+            "config_list_keys",
+            "config_get",
+            "config_set",
+            "config_restore",
+            "config_backups",
+        ] {
+            assert!(router.get(cfg_tool).is_some(), "missing {cfg_tool}");
+        }
+        let restore_tool = router.get("config_restore").unwrap();
+        assert_eq!(restore_tool.input_schema["required"], json!(["backup_id"]));
+        let set_tool = router.get("config_set").unwrap();
+        for field in [
+            "entries",
+            "key",
+            "value",
+            "persist",
+            "allow_raw",
+            "confirm",
+            "reinit_audio",
+            "dry_run",
+        ] {
+            assert!(
+                set_tool.input_schema["properties"].get(field).is_some(),
+                "{field}"
+            );
+        }
 
         let server = ReaperUnifiedServer::default();
         let cfg = server.get_info();

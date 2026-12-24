@@ -19724,6 +19724,18 @@ local API_CATALOG = {
 {["name"] = "GetSelectedMediaItem", ["category"] = "item", ["mutating"] = false, ["ret_kind"] = "ptr_MediaItem", ["ret_type"] = "MediaItem", ["desc"] = "Discouraged, because GetSelectedMediaItem can be inefficient if media items are added, rearranged, or deleted in between calls. Instead see CountMediaItems, GetMediaItem, IsMediaItemSelected.", ["eel"] = "MediaItem GetSelectedMediaItem(ReaProject proj, int selitem)", ["lua"] = "MediaItem reaper.GetSelectedMediaItem(ReaProject proj, integer selitem)", ["inputs"] = {{["name"] = "selitem", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "GetSelectedTrack", ["category"] = "track", ["mutating"] = false, ["ret_kind"] = "ptr_MediaTrack", ["ret_type"] = "MediaTrack", ["desc"] = "Get a selected track from a project (proj=0 for active project) by selected track count (zero-based). This function ignores the master track, see GetSelectedTrack2.", ["eel"] = "MediaTrack GetSelectedTrack(ReaProject proj, int seltrackidx)", ["lua"] = "MediaTrack reaper.GetSelectedTrack(ReaProject proj, integer seltrackidx)", ["inputs"] = {{["name"] = "seltrackidx", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "GetSelectedTrack2", ["category"] = "track", ["mutating"] = false, ["ret_kind"] = "ptr_MediaTrack", ["ret_type"] = "MediaTrack", ["desc"] = "Get a selected track from a project (proj=0 for active project) by selected track count (zero-based).", ["eel"] = "MediaTrack GetSelectedTrack2(ReaProject proj, int seltrackidx, bool wantmaster)", ["lua"] = "MediaTrack reaper.GetSelectedTrack2(ReaProject proj, integer seltrackidx, boolean wantmaster)", ["inputs"] = {{["name"] = "seltrackidx", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "wantmaster", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"project", "int", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSetProjectGrid", ["category"] = "project", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Get or set the arrange view grid division. 0.25=quarter note, 1.0/3.0=half note triplet, etc. swingmode can be 1 for swing enabled, swingamt is -1..1. swingmode can be 3 for measure-grid. Returns grid configuration flags", ["eel"] = "int GetSetProjectGrid(ReaProject project, bool set, optional &division, optional int &swingmode, optional &swingamt)", ["lua"] = "integer retval, optional number division, optional integer swingmode, optional number swingamt = reaper.GetSetProjectGrid(ReaProject project, boolean set, optional number division, optional integer swingmode, optional number swingamt)", ["inputs"] = {{["name"] = "set", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"division", "swingmode", "swingamt"}, ["out_kinds"] = {"out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0, 1, 2, 3, 4}, ["param_kinds"] = {"project", "bool", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSetProjectInfo", ["category"] = "project", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Get or set project information. RENDER_SETTINGS : (&(1|2)==0)=master mix, &1=stems+master mix, &2=stems only, &4=multichannel tracks to multichannel files, &8=use render matrix, &16=tracks with only mono media to mono files, &32=selected me", ["eel"] = "double GetSetProjectInfo(ReaProject project, \"desc\", value, bool is_set)", ["lua"] = "number reaper.GetSetProjectInfo(ReaProject project, string desc, number value, boolean is_set)", ["inputs"] = {{["name"] = "desc", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "value", ["kind"] = "num", ["position"] = 1, ["optional"] = false, ["pi"] = 2}, {["name"] = "is_set", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"project", "in_string", "num", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSetRepeat", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "-1 == query,0=clear,1=set,>1=toggle . returns new value", ["eel"] = "int GetSetRepeat(int val)", ["lua"] = "integer reaper.GetSetRepeat(integer val)", ["inputs"] = {{["name"] = "val", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSetRepeatEx", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "-1 == query,0=clear,1=set,>1=toggle . returns new value", ["eel"] = "int GetSetRepeatEx(ReaProject proj, int val)", ["lua"] = "integer reaper.GetSetRepeatEx(ReaProject proj, integer val)", ["inputs"] = {{["name"] = "val", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSetTempoTimeSigMarkerBasis", ["category"] = "markers_regions", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Gets or sets the beat basis of a tempo/time signature marker. Supported values are 0.5 (eighth note), 0.75 (dotted eighth), 1.0 (quarter), 1.5 (dotted quarter), 2.0 (half), 3.0 (dotted half).", ["eel"] = "double GetSetTempoTimeSigMarkerBasis(ReaProject project, int point_index, beatbase, bool is_set)", ["lua"] = "number reaper.GetSetTempoTimeSigMarkerBasis(ReaProject project, integer point_index, number beatbase, boolean is_set)", ["inputs"] = {{["name"] = "point_index", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "beatbase", ["kind"] = "num", ["position"] = 1, ["optional"] = false, ["pi"] = 2}, {["name"] = "is_set", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"project", "int", "num", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSetTempoTimeSigMarkerFlag", ["category"] = "markers_regions", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Gets or sets the attribute flag of a tempo/time signature marker. flag &1=sets time signature and starts new measure, &2=does not set tempo, &4=allow previous partial measure if starting new measure, &8=set new metronome pattern if starting", ["eel"] = "int GetSetTempoTimeSigMarkerFlag(ReaProject project, int point_index, int flag, bool is_set)", ["lua"] = "integer reaper.GetSetTempoTimeSigMarkerFlag(ReaProject project, integer point_index, integer flag, boolean is_set)", ["inputs"] = {{["name"] = "point_index", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "flag", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 2}, {["name"] = "is_set", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"project", "int", "int", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSetTrackGroupMembership", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "uint", ["desc"] = "Gets or modifies the group membership for a track. Returns group state prior to call (each bit represents one of the 32 group numbers). if setmask has bits set, those bits in setvalue will be applied to group. Group can be one of: MEDIA_EDI", ["eel"] = "uint GetSetTrackGroupMembership(MediaTrack tr, \"groupname\", uint setmask, uint setvalue)", ["lua"] = "integer reaper.GetSetTrackGroupMembership(MediaTrack tr, string groupname, integer setmask, integer setvalue)", ["inputs"] = {{["name"] = "tr", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "groupname", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "setmask", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "setvalue", ["kind"] = "int", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"track", "in_string", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSetTrackGroupMembershipEx", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "uint", ["desc"] = "Gets or modifies 32 bits (at offset, where 0 is the low 32 bits of the grouping) of the group membership for a track. Returns group state prior to call. if setmask has bits set, those bits in setvalue will be applied to group. Group can be ", ["eel"] = "uint GetSetTrackGroupMembershipEx(MediaTrack tr, \"groupname\", int offset, uint setmask, uint setvalue)", ["lua"] = "integer reaper.GetSetTrackGroupMembershipEx(MediaTrack tr, string groupname, integer offset, integer setmask, integer setvalue)", ["inputs"] = {{["name"] = "tr", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "groupname", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "offset", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "setmask", ["kind"] = "int", ["position"] = 3, ["optional"] = false, ["pi"] = 3}, {["name"] = "setvalue", ["kind"] = "int", ["position"] = 4, ["optional"] = false, ["pi"] = 4}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3, 4}, ["param_kinds"] = {"track", "in_string", "int", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSetTrackGroupMembershipHigh", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "uint", ["desc"] = "Gets or modifies the group membership for a track. Returns group state prior to call (each bit represents one of the high 32 group numbers). if setmask has bits set, those bits in setvalue will be applied to group. Group can be one of: MEDI", ["eel"] = "uint GetSetTrackGroupMembershipHigh(MediaTrack tr, \"groupname\", uint setmask, uint setvalue)", ["lua"] = "integer reaper.GetSetTrackGroupMembershipHigh(MediaTrack tr, string groupname, integer setmask, integer setvalue)", ["inputs"] = {{["name"] = "tr", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "groupname", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "setmask", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "setvalue", ["kind"] = "int", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"track", "in_string", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GetSet_ArrangeView2", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Gets or sets the arrange view start/end time for screen coordinates. use screen_x_start=screen_x_end=0 to use the full arrange view's start/end time", ["eel"] = "GetSet_ArrangeView2(ReaProject proj, bool isSet, int screen_x_start, int screen_x_end, &start_time, &end_time)", ["lua"] = "number start_time, number end_time = reaper.GetSet_ArrangeView2(ReaProject proj, boolean isSet, integer screen_x_start, integer screen_x_end, number start_time, number end_time)", ["inputs"] = {{["name"] = "isSet", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "screen_x_start", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 2}, {["name"] = "screen_x_end", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"start_time", "end_time"}, ["out_kinds"] = {"out_num", "out_num"}, ["lua_arg_pis"] = {0, 1, 2, 3, 4, 5}, ["param_kinds"] = {"project", "bool", "int", "int", "out_num", "out_num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "GetSet_LoopTimeRange", ["category"] = "transport_action", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "GetSet_LoopTimeRange(bool isSet, bool isLoop, &start, &end, bool allowautoseek)", ["lua"] = "number start, number end = reaper.GetSet_LoopTimeRange(boolean isSet, boolean isLoop, number start, number end, boolean allowautoseek)", ["inputs"] = {{["name"] = "isSet", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "isLoop", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "allowautoseek", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 4}}, ["out_names"] = {"start", "end"}, ["out_kinds"] = {"out_num", "out_num"}, ["lua_arg_pis"] = {0, 1, 2, 3, 4}, ["param_kinds"] = {"bool", "bool", "out_num", "out_num", "bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "GetSet_LoopTimeRange2", ["category"] = "transport_action", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "GetSet_LoopTimeRange2(ReaProject proj, bool isSet, bool isLoop, &start, &end, bool allowautoseek)", ["lua"] = "number start, number end = reaper.GetSet_LoopTimeRange2(ReaProject proj, boolean isSet, boolean isLoop, number start, number end, boolean allowautoseek)", ["inputs"] = {{["name"] = "isSet", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "isLoop", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 2}, {["name"] = "allowautoseek", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 5}}, ["out_names"] = {"start", "end"}, ["out_kinds"] = {"out_num", "out_num"}, ["lua_arg_pis"] = {0, 1, 2, 3, 4, 5}, ["param_kinds"] = {"project", "bool", "bool", "out_num", "out_num", "bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "GetTCPFXParm", ["category"] = "fx_chain", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Get information about a specific FX parameter knob (see CountTCPFXParms).", ["eel"] = "bool GetTCPFXParm(ReaProject project, MediaTrack track, int index, int &fxindex, int &parmidx)", ["lua"] = "boolean retval, integer fxindex, integer parmidx = reaper.GetTCPFXParm(ReaProject project, MediaTrack track, integer index)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "index", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {"fxindex", "parmidx"}, ["out_kinds"] = {"out_num", "out_num"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"project", "track", "int", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "GetTake", ["category"] = "take", ["mutating"] = false, ["ret_kind"] = "ptr_MediaItem_Take", ["ret_type"] = "MediaItem_Take", ["desc"] = "get a take from an item by take count (zero-based)", ["eel"] = "MediaItem_Take GetTake(MediaItem item, int takeidx)", ["lua"] = "MediaItem_Take reaper.GetTake(MediaItem item, integer takeidx)", ["inputs"] = {{["name"] = "item", ["kind"] = "item", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "takeidx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"item", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "GetTakeMarker", ["category"] = "markers_regions", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Get information about a take marker. Returns the position in media item source time, or -1 if the take marker does not exist. See GetNumTakeMarkers, SetTakeMarker, DeleteTakeMarker, GetTakeMarkerInfo, SetTakeMarkerInfo", ["eel"] = "double GetTakeMarker(MediaItem_Take take, int idx, #name, optional int &color)", ["lua"] = "number retval, string name, optional integer color = reaper.GetTakeMarker(MediaItem_Take take, integer idx)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "idx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"name", "color"}, ["out_kinds"] = {"out_string", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"take", "int", "out_string", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -20078,7 +20090,8 @@ local API_CATALOG = {
 {["name"] = "format_timestr_len", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "time formatting mode overrides: -1=proj default. 0=time 1=measures.beats + time 2=measures.beats 3=seconds 4=samples 5=h:m:s:f offset is start of where the length will be calculated from", ["eel"] = "format_timestr_len(tpos, #buf, offset, int modeoverride)", ["lua"] = "string buf = reaper.format_timestr_len(number tpos, string buf, number offset, integer modeoverride)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "offset", ["kind"] = "num", ["position"] = 1, ["optional"] = false, ["pi"] = 2}, {["name"] = "modeoverride", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"num", "out_string", "num", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "format_timestr_pos", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "time formatting mode overrides: -1=proj default. 0=time 1=measures.beats + time 2=measures.beats 3=seconds 4=samples 5=h:m:s:f", ["eel"] = "format_timestr_pos(tpos, #buf, int modeoverride)", ["lua"] = "string buf = reaper.format_timestr_pos(number tpos, string buf, integer modeoverride)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "modeoverride", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"num", "out_string", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "genGuid", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "genGuid(#gGUID)", ["lua"] = "string gGUID = reaper.genGuid(string gGUID)", ["inputs"] = {}, ["out_names"] = {"gGUID"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "get_ini_file", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "Get reaper.ini full filename.", ["eel"] = "bool get_ini_file(#retval)", ["lua"] = "string reaper.get_ini_file()", ["inputs"] = {}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {}, ["param_kinds"] = {"out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "get_config_var_string", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "gets ini configuration variable value as string. For most keys, this will get the in-memory copy of it, but for others it will actually read the .ini file directly.", ["eel"] = "bool get_config_var_string(\"name\", #buf)", ["lua"] = "boolean retval, string buf = reaper.get_config_var_string(string name)", ["inputs"] = {{["name"] = "name", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "get_ini_file", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "Get reaper.ini full filename.", ["eel"] = "bool get_ini_file(#retval)", ["lua"] = "string reaper.get_ini_file()", ["inputs"] = {}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {}, ["param_kinds"] = {"out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "guidToString", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "dest should be at least 64 chars long to be safe", ["eel"] = "guidToString(\"gGUID\", #destNeed64)", ["lua"] = "string destNeed64 = reaper.guidToString(string gGUID, string destNeed64)", ["inputs"] = {{["name"] = "gGUID", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"destNeed64"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "image_resolve_fn", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "image_resolve_fn(\"in\", #out)", ["lua"] = "string out = reaper.image_resolve_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "joystick_enum", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "enumerates installed devices, returns GUID as a string", ["eel"] = "bool joystick_enum(#retval, int index, optional #namestr)", ["lua"] = "string retval, optional string namestr = reaper.joystick_enum(integer index)", ["inputs"] = {{["name"] = "index", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval", "namestr"}, ["out_kinds"] = {"out_string", "out_string"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "int", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
@@ -20095,6 +20108,7 @@ local API_CATALOG = {
 {["name"] = "relative_fn", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Makes a filename \"in\" relative to the current project, if any.", ["eel"] = "relative_fn(\"in\", #out)", ["lua"] = "string out = reaper.relative_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "resolve_fn", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "See resolve_fn2.", ["eel"] = "resolve_fn(\"in\", #out)", ["lua"] = "string out = reaper.resolve_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "resolve_fn2", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Resolves a filename \"in\" by using project settings etc. If no file found, out will be a copy of in.", ["eel"] = "resolve_fn2(\"in\", #out, optional \"checkSubDir\")", ["lua"] = "string out = reaper.resolve_fn2(string in, string out, optional string checkSubDir)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "checkSubDir", ["kind"] = "in_string", ["position"] = 1, ["optional"] = true, ["pi"] = 2}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "out_string", "in_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "set_config_var_string", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "sets ini configuration variable value as string (converted to the appropriate type), in memory. Return value is 0 if failed, 1 if global preference, 2 if project setting. If persist is set to the correct type (1=global preference, 2=project", ["eel"] = "int set_config_var_string(\"name\", \"value\", int persist)", ["lua"] = "integer reaper.set_config_var_string(string name, string value, integer persist)", ["inputs"] = {{["name"] = "name", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "value", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "persist", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "in_string", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "stringToGuid", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "stringToGuid(\"str\", #gGUID)", ["lua"] = "string gGUID = reaper.stringToGuid(string str, string gGUID)", ["inputs"] = {{["name"] = "str", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"gGUID"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false}
 }
 local API_BY_NAME = {}
@@ -20320,6 +20334,736 @@ handlers["reaper.api_call"] = function(request)
 end
 
 -- === END GENERATED API CATALOG ===
+
+-- === BEGIN GENERATED CONFIG BLOCK ===
+do
+  local CFG = {}
+  CFG.cat = json.decode([=[{"version":1,"categories":["audio_device","buffer_performance","cpu_threads","midi_devices","recording","project_defaults","media","plugins","render","ui"],"max_entries_per_set":32,"max_backups_kept":50,"verified_actions":{"audio_device_settings":{"id":40099,"name":"Audio device configuration...","opens_modal_dialog":true,"verified":true},"reopen_audio_midi_devices":{"id":43726,"name":"Close and re-open audio/MIDI devices","reinitializes_devices":true,"verified":true}},"keys":[{"key":"audio_device.info.bit_depth","category":"audio_device","title":"Current audio device bit depth (live)","description":"Live read-only value from GetAudioDeviceInfo('BPS'). Audio device parameters are not written via set_config_var_string.","value_type":"int","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":false,"source":"audio_device_info","attr":"BPS"},{"key":"audio_device.info.buffer_size","category":"audio_device","title":"Current audio device buffer size (live)","description":"Live read-only value from GetAudioDeviceInfo('BSIZE'). Audio device parameters are not written via set_config_var_string.","value_type":"int","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"high","verified":true,"writable":false,"source":"audio_device_info","attr":"BSIZE"},{"key":"audio_device.info.ident_in","category":"audio_device","title":"Current audio input device ident (live)","description":"Live read-only value from GetAudioDeviceInfo('IDENT_IN'). Audio device parameters are not written via set_config_var_string.","value_type":"string","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":false,"source":"audio_device_info","attr":"IDENT_IN"},{"key":"audio_device.info.ident_out","category":"audio_device","title":"Current audio output device ident (live)","description":"Live read-only value from GetAudioDeviceInfo('IDENT_OUT'). Audio device parameters are not written via set_config_var_string.","value_type":"string","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":false,"source":"audio_device_info","attr":"IDENT_OUT"},{"key":"audio_device.info.mode","category":"audio_device","title":"Current audio driver mode (live)","description":"Live read-only value from GetAudioDeviceInfo('MODE'). Audio device parameters are not written via set_config_var_string.","value_type":"string","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":false,"source":"audio_device_info","attr":"MODE"},{"key":"audio_device.info.sample_rate","category":"audio_device","title":"Current audio device sample rate (live)","description":"Live read-only value from GetAudioDeviceInfo('SRATE'). Audio device parameters are not written via set_config_var_string.","value_type":"int","enum_values":null,"unit":"Hz","min":null,"max":null,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"high","verified":true,"writable":false,"source":"audio_device_info","attr":"SRATE"},{"key":"audiocloseinactive","category":"audio_device","title":"Close audio device when inactive","description":"Close audio device when application is inactive (0/1).","value_type":"bool","enum_values":null,"unit":null,"min":0,"max":1,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":true,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"audioclosestop","category":"audio_device","title":"Close audio device when stopped","description":"Close audio device when stopped and application inactive (0/1).","value_type":"bool","enum_values":null,"unit":null,"min":0,"max":1,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":true,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"ini.audioconfig.asio_bsize","category":"audio_device","title":"Configured ASIO buffer size ([audioconfig])","description":"Read from [audioconfig] section key 'asio_bsize' of reaper.ini. Not writable via set_config_var_string (writes [reaper] section only); exposed read-only.","value_type":"int","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":3,"requires_restart":true,"requires_audio_reinit":true,"risk":"high","verified":true,"writable":false,"source":"ini_section","ini_section":"audioconfig","ini_key":"asio_bsize"},{"key":"ini.audioconfig.asio_bsize_use","category":"audio_device","title":"Use ASIO buffer size setting flag ([audioconfig])","description":"Read from [audioconfig] section key 'asio_bsize_use' of reaper.ini. Not writable via set_config_var_string (writes [reaper] section only); exposed read-only.","value_type":"int","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":3,"requires_restart":false,"requires_audio_reinit":false,"risk":"high","verified":true,"writable":false,"source":"ini_section","ini_section":"audioconfig","ini_key":"asio_bsize_use"},{"key":"ini.audioconfig.asio_driver_name","category":"audio_device","title":"Configured ASIO driver name ([audioconfig])","description":"Read from [audioconfig] section key 'asio_driver_name' of reaper.ini. Not writable via set_config_var_string (writes [reaper] section only); exposed read-only.","value_type":"string","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":3,"requires_restart":true,"requires_audio_reinit":true,"risk":"high","verified":true,"writable":false,"source":"ini_section","ini_section":"audioconfig","ini_key":"asio_driver_name"},{"key":"ini.audioconfig.asio_srate","category":"audio_device","title":"Configured ASIO sample rate ([audioconfig])","description":"Read from [audioconfig] section key 'asio_srate' of reaper.ini. Not writable via set_config_var_string (writes [reaper] section only); exposed read-only.","value_type":"int","enum_values":null,"unit":"Hz","min":null,"max":null,"persist_mode":3,"requires_restart":true,"requires_audio_reinit":true,"risk":"high","verified":true,"writable":false,"source":"ini_section","ini_section":"audioconfig","ini_key":"asio_srate"},{"key":"ini.audioconfig.wasapi_bs","category":"audio_device","title":"Configured WASAPI buffer size ([audioconfig])","description":"Read from [audioconfig] section key 'wasapi_bs' of reaper.ini. Not writable via set_config_var_string (writes [reaper] section only); exposed read-only.","value_type":"int","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":3,"requires_restart":true,"requires_audio_reinit":true,"risk":"high","verified":true,"writable":false,"source":"ini_section","ini_section":"audioconfig","ini_key":"wasapi_bs"},{"key":"ini.audioconfig.wasapi_mode","category":"audio_device","title":"Configured WASAPI mode ([audioconfig])","description":"Read from [audioconfig] section key 'wasapi_mode' of reaper.ini. Not writable via set_config_var_string (writes [reaper] section only); exposed read-only.","value_type":"int","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":3,"requires_restart":false,"requires_audio_reinit":false,"risk":"high","verified":true,"writable":false,"source":"ini_section","ini_section":"audioconfig","ini_key":"wasapi_mode"},{"key":"ini.audioconfig.wasapi_srate","category":"audio_device","title":"Configured WASAPI sample rate ([audioconfig])","description":"Read from [audioconfig] section key 'wasapi_srate' of reaper.ini. Not writable via set_config_var_string (writes [reaper] section only); exposed read-only.","value_type":"int","enum_values":null,"unit":"Hz","min":null,"max":null,"persist_mode":3,"requires_restart":true,"requires_audio_reinit":true,"risk":"high","verified":true,"writable":false,"source":"ini_section","ini_section":"audioconfig","ini_key":"wasapi_srate"},{"key":"disk_peaks_mmapkb","category":"buffer_performance","title":"Memory-mapped peak cache (KB)","description":"Memory-mapped peak cache size parameter in KB.","value_type":"int","enum_values":null,"unit":"KB","min":0,"max":1048576,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"disk_peaks_ramkb","category":"buffer_performance","title":"Peak cache RAM (KB)","description":"RAM budget for peak caches in kilobytes.","value_type":"int","enum_values":null,"unit":"KB","min":0,"max":1048576,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"loopback_size","category":"buffer_performance","title":"Loopback / buffer size parameter","description":"Loopback size config key (requires persist=1; readback can reflect discrete values).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":32,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":true,"risk":"high","verified":true,"writable":true,"source":"config_var"},{"key":"prebufperb","category":"buffer_performance","title":"Pre-buffer parameter","description":"Pre-buffer percentage/parameter (integer, config map prebufperb).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":200,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"workbuffxuims","category":"buffer_performance","title":"UI work buffer (ms)","description":"UI work buffer timing parameter in milliseconds.","value_type":"int","enum_values":null,"unit":"ms","min":0,"max":5000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"workbufmsex","category":"buffer_performance","title":"Work buffer extra (ms)","description":"Additional work buffer timing parameter in milliseconds.","value_type":"int","enum_values":null,"unit":"ms","min":0,"max":20000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"audiothreadpr","category":"cpu_threads","title":"Audio thread priority","description":"Audio thread priority setting (config map key audiothreadpr, integer).","value_type":"int","enum_values":null,"unit":null,"min":-3,"max":10,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"autonbworkerthreads","category":"cpu_threads","title":"Auto-count CPU worker threads","description":"Enable automatic CPU worker thread count detection (0/1).","value_type":"bool","enum_values":null,"unit":null,"min":0,"max":1,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"threadpr","category":"cpu_threads","title":"Thread priority","description":"Thread scheduling priority setting (config map key threadpr, integer).","value_type":"int","enum_values":null,"unit":null,"min":-2,"max":16,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"workrender","category":"cpu_threads","title":"Render threading flags","description":"Render threading/mode flags integer (config map key workrender).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":255,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"workthreads","category":"cpu_threads","title":"CPU worker threads","description":"Number of CPU worker threads for processing (config map key workthreads).","value_type":"int","enum_values":null,"unit":"threads","min":1,"max":256,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"autoxfade","category":"media","title":"Auto-crossfade flags","description":"Automatic crossfade behavior flags (integer bitmask).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":255,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"deffadelen","category":"media","title":"Default fade length (seconds)","description":"Default fade length in seconds for new fades.","value_type":"float","enum_values":null,"unit":"s","min":0.0,"max":60.0,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"deffadeshape","category":"media","title":"Default fade shape","description":"Default fade shape index (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":7,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"defsendvol","category":"media","title":"Default send volume (linear)","description":"Default send volume in linear amplitude.","value_type":"float","enum_values":null,"unit":"linear","min":0.01,"max":16.0,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"deftrackvol","category":"media","title":"Default track volume (linear)","description":"Default track volume in linear amplitude (1.0 = 0 dB).","value_type":"float","enum_values":null,"unit":"linear","min":0.01,"max":16.0,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"defxfadeshape","category":"media","title":"Default crossfade shape","description":"Default crossfade shape index (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":7,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"loopnewitems","category":"media","title":"Loop source for new items","description":"Enable looped source for newly inserted items (0/1).","value_type":"bool","enum_values":null,"unit":null,"min":0,"max":1,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"deftrackrecinput","category":"midi_devices","title":"Default track record input","description":"Default track recording input setting (integer; used for default input of new tracks). High-risk change of default input requires confirm.","value_type":"int","enum_values":null,"unit":null,"min":0,"max":100000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"high","verified":true,"writable":true,"source":"config_var"},{"key":"midioutthread","category":"midi_devices","title":"MIDI output thread mode","description":"MIDI output threading setting (integer, config map key midioutthread).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":8,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"midisendflags","category":"midi_devices","title":"MIDI send flags","description":"MIDI send/merge behavior flags (integer bitmask, config map key midisendflags).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":63,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"disabledxscan","category":"plugins","title":"Disable DirectX plugin scan","description":"Disable scanning for DirectX plugins (integer flag).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":1,"persist_mode":1,"requires_restart":true,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"lv2_opts","category":"plugins","title":"LV2 plugin options","description":"LV2 plugin options bitmask (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":255,"persist_mode":1,"requires_restart":true,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"usedxplugs","category":"plugins","title":"Enable DirectX plugins","description":"Enable DirectX plugin support (0/1; takes effect after restart).","value_type":"bool","enum_values":null,"unit":null,"min":0,"max":1,"persist_mode":1,"requires_restart":true,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"vst_scan","category":"plugins","title":"VST scan mode","description":"VST plugin scanning mode flags (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":63,"persist_mode":1,"requires_restart":true,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"vstfullstate","category":"plugins","title":"VST full state flags","description":"VST full-state handling flags (integer bitmask).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":1000000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"autosavebackuplimit","category":"project_defaults","title":"Autosave backup limit","description":"Number of autosave backup files to keep.","value_type":"int","enum_values":null,"unit":null,"min":0,"max":1000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"autosaveint","category":"project_defaults","title":"Autosave interval (minutes)","description":"Automatic project save interval in minutes.","value_type":"int","enum_values":null,"unit":"minutes","min":1,"max":1440,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"autosavemode","category":"project_defaults","title":"Autosave mode flags","description":"Autosave mode flags (integer, 0..15).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":15,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"defsavepath","category":"project_defaults","title":"Default project save path","description":"Default folder for saving project files (string path; empty = default).","value_type":"string","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"loadlastproj","category":"project_defaults","title":"Load last project on startup flags","description":"Startup behavior for loading last project (integer flags; applies on next launch).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":31,"persist_mode":1,"requires_restart":true,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"metronome_defout","category":"project_defaults","title":"Metronome default output","description":"Default metronome output channel/device index (integer, -1 default).","value_type":"int","enum_values":null,"unit":null,"min":-1,"max":64,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"metronome_flags","category":"project_defaults","title":"Metronome flags","description":"Global metronome flags (integer bitmask).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":63,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"multiprojopt","category":"project_defaults","title":"Multiple project tabs option","description":"Project tabs / multi-project behavior option (integer flags).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":15,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projbpm","category":"project_defaults","title":"Default project BPM","description":"Default tempo (BPM) preference for new projects (config map key projbpm).","value_type":"float","enum_values":null,"unit":"BPM","min":1.0,"max":1000.0,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projdefrecpath","category":"project_defaults","title":"Default recording path name","description":"Default recording directory name or relative path preference.","value_type":"string","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projmeaslen","category":"project_defaults","title":"Default measure length (beats)","description":"Default measure length beats parameter (config map key projmeaslen).","value_type":"int","enum_values":null,"unit":null,"min":1,"max":64,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projmetrobeatlen","category":"project_defaults","title":"Metronome subdivision length","description":"Default metronome beat/subdivision length parameter (integer).","value_type":"int","enum_values":null,"unit":null,"min":1,"max":16,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projmetroclick","category":"project_defaults","title":"Metronome click mode (default)","description":"Default metronome click mode flags (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":31,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projmetrocountin","category":"project_defaults","title":"Default metronome count-in","description":"Default metronome count-in value (float, measures).","value_type":"float","enum_values":null,"unit":"measures","min":0.0,"max":32.0,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projmetroen","category":"project_defaults","title":"Metronome enable flags (default)","description":"Default metronome enabled/playback flags (integer bitmask).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":63,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projmetrov1","category":"project_defaults","title":"Metronome primary click volume","description":"Default primary metronome click volume (float gain 0..1).","value_type":"float","enum_values":null,"unit":null,"min":0.0,"max":1.0,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projmetrov2","category":"project_defaults","title":"Metronome secondary click volume","description":"Default secondary metronome click volume (float gain 0..1).","value_type":"float","enum_values":null,"unit":null,"min":0.0,"max":1.0,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projsrate","category":"project_defaults","title":"Default project sample rate","description":"Default project sample rate value in Hz (config map key projsrate).","value_type":"int","enum_values":null,"unit":"Hz","min":8000,"max":768000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projsrateuse","category":"project_defaults","title":"Use default project sample rate","description":"Flag to use the default project sample rate (0/1).","value_type":"bool","enum_values":null,"unit":null,"min":0,"max":1,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projtsdenom","category":"project_defaults","title":"Default time signature denominator","description":"Default time signature denominator (enum: 2, 4, 8, 16).","value_type":"enum","enum_values":[2,4,8,16],"unit":null,"min":2,"max":16,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"savebackuplimit","category":"project_defaults","title":"Project backup limit","description":"Number of project timestamped backups to keep.","value_type":"int","enum_values":null,"unit":null,"min":0,"max":1000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"adjreclat","category":"recording","title":"Recording latency adjustment","description":"Automatic record latency adjustment parameter (integer).","value_type":"int","enum_values":null,"unit":null,"min":-10000,"max":10000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"adjrecmanlat","category":"recording","title":"Manual recording latency offset","description":"Manual latency compensation parameter (integer).","value_type":"int","enum_values":null,"unit":null,"min":-10000,"max":10000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"deftrackrecflags","category":"recording","title":"Default track record flags","description":"Default track recording flags (integer bitmask).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":1000000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"maxrecsize","category":"recording","title":"Maximum recording file size","description":"Maximum recording file size parameter (MB).","value_type":"int","enum_values":null,"unit":"MB","min":1,"max":1048576,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"maxrecsize_use","category":"recording","title":"Limit maximum recording size","description":"Enable maximum recording file size limit (0/1).","value_type":"bool","enum_values":null,"unit":null,"min":0,"max":1,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"promptendrec","category":"recording","title":"Prompt at end of recording","description":"Prompt or confirm at the end of recording (0/1).","value_type":"bool","enum_values":null,"unit":null,"min":0,"max":1,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"recaddatloop","category":"recording","title":"Record loop add/overwrite behavior","description":"Recording behavior when looping (flags integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":16,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"medium","verified":true,"writable":true,"source":"config_var"},{"key":"recfile_wildcards","category":"recording","title":"Recording filename wildcards","description":"Filename wildcard template for recorded files.","value_type":"string","enum_values":null,"unit":null,"min":null,"max":null,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"recupdatems","category":"recording","title":"Recording UI update interval","description":"Recording update interval in milliseconds.","value_type":"int","enum_values":null,"unit":"ms","min":1,"max":10000,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projrenderlimit","category":"render","title":"Default render limiter mode","description":"Default render peak limiter mode flags (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":15,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projrendernorm","category":"render","title":"Default render normalization flags","description":"Default render normalization flags (integer bitmask).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":255,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projrendersrate","category":"render","title":"Default render sample rate mode","description":"Default render sample rate mode option (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":15,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"projrenderstems","category":"render","title":"Default render stems mode","description":"Default render stems selection flags (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":63,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"renderclosewhendone","category":"render","title":"Close render dialog when done","description":"Render dialog auto-close behavior mode (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":15,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"renderpeaks","category":"render","title":"Render peaks options","description":"Render peak generation options flags (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":255,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"numrecent","category":"ui","title":"Max recent items","description":"Maximum recent files/projects list count (integer, persisted via WritePrivateProfileString persist=3; applies after restart).","value_type":"int","enum_values":null,"unit":null,"min":1,"max":200,"persist_mode":3,"requires_restart":true,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"},{"key":"workbehvr","category":"ui","title":"Application work behavior flags","description":"Work behavior preference flags (integer).","value_type":"int","enum_values":null,"unit":null,"min":0,"max":15,"persist_mode":1,"requires_restart":false,"requires_audio_reinit":false,"risk":"low","verified":true,"writable":true,"source":"config_var"}]}]=])
+  CFG.hash = "114bbf9ed38a4a75"
+  CFG.by_key = {}
+  for i, e in ipairs(CFG.cat.keys) do CFG.by_key[e.key] = e end
+  CFG.categories = CFG.cat.categories
+  CFG.cat_set = {}
+  for _, c in ipairs(CFG.categories) do CFG.cat_set[c] = true end
+  CFG.max_set = CFG.cat.max_entries_per_set or 32
+  CFG.max_backups = CFG.cat.max_backups_kept or 50
+  CFG.backup_dir = join(root, "backups", "config")
+  CFG.ini_backup_dir = join(CFG.backup_dir, "ini")
+  CFG.index_path = join(CFG.backup_dir, "index.txt")
+  CFG.latest_json = join(CFG.backup_dir, "latest.json")
+  CFG.latest_tsv = join(CFG.backup_dir, "latest.tsv")
+  CFG.session_id = tostring(os.time()) .. "_" .. tostring({}):gsub("[^%w]", ""):sub(1, 6)
+  CFG.seq = 0
+
+  local function split_tsv_line(line)
+    local out, start = {}, 1
+    while true do
+      local p = line:find("\t", start, true)
+      if not p then out[#out+1] = line:sub(start); break end
+      out[#out+1] = line:sub(start, p - 1)
+      start = p + 1
+    end
+    return out
+  end
+
+  function CFG.norm_eq(a, b)
+    if a == b then return true end
+    local na, nb = tonumber(a), tonumber(b)
+    if na and nb then return math.abs(na - nb) <= 1e-4 * math.max(1, math.abs(na), math.abs(nb)) end
+    return false
+  end
+
+  function CFG.clean_str(s)
+    if type(s) ~= "string" or #s > 4096 then return false end
+    if s:find("[%z\1-\31\127]") then return false end
+    return true
+  end
+
+  function CFG.validate_value(meta, v)
+    local vt = meta.value_type
+    if vt == "bool" then
+      if type(v) == "boolean" then return true, v and "1" or "0" end
+      if v == 0 or v == "0" then return true, "0" end
+      if v == 1 or v == "1" then return true, "1" end
+      return false, nil, "must be a boolean (or 0/1)"
+    end
+    if vt == "int" then
+      local n = tonumber(v)
+      if (type(v) ~= "number" and type(v) ~= "string") or n == nil or n ~= n or n == math.huge or n == -math.huge or n % 1 ~= 0 then
+        return false, nil, "must be an integer"
+      end
+      if type(v) == "string" and not v:match("^%-?%d+$") then return false, nil, "must be an integer" end
+      if meta.min ~= nil and n < meta.min then return false, nil, "below minimum " .. tostring(meta.min) end
+      if meta.max ~= nil and n > meta.max then return false, nil, "above maximum " .. tostring(meta.max) end
+      return true, string.format("%.0f", n)
+    end
+    if vt == "float" then
+      local n = tonumber(v)
+      if type(v) ~= "number" and type(v) ~= "string" then return false, nil, "must be a number" end
+      if n == nil or n ~= n or n == math.huge or n == -math.huge then return false, nil, "must be a finite number" end
+      if meta.min ~= nil and n < meta.min then return false, nil, "below minimum " .. tostring(meta.min) end
+      if meta.max ~= nil and n > meta.max then return false, nil, "above maximum " .. tostring(meta.max) end
+      return true, string.format("%.15g", n)
+    end
+    if vt == "enum" then
+      local list = meta.enum_values or {}
+      for _, ev in ipairs(list) do
+        if CFG.norm_eq(v, ev) then return true, type(ev) == "number" and tostring(ev) or tostring(ev) end
+      end
+      return false, nil, "value is not in enum_values"
+    end
+    -- string
+    if type(v) ~= "string" then return false, nil, "must be a string" end
+    if not CFG.clean_str(v) then return false, nil, "string must be <= 4096 bytes and contain no control characters" end
+    return true, v
+  end
+
+  function CFG.raw_key_ok(k)
+    if type(k) ~= "string" or #k < 1 or #k > 64 then return false end
+    return k:match("^[A-Za-z0-9_][A-Za-z0-9_.%-]*$") ~= nil
+  end
+
+  function CFG.read_config_var(k)
+    local ok, a, b = pcall(reaper.get_config_var_string, k)
+    if not ok then return false, "" end
+    if type(a) == "boolean" then return a, b or "" end
+    if a == nil then return false, "" end
+    return true, tostring(a)
+  end
+
+  function CFG.ini_section_map(sec_name)
+    local ini_path = reaper.get_ini_file and reaper.get_ini_file() or nil
+    local out = {}
+    if not ini_path then return out, ini_path end
+    local text = read_file(ini_path) or ""
+    local sec = ""
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+      local s = line:gsub("\r", ""):gsub("^%s+", ""):gsub("%s+$", "")
+      local sn = s:match("^%[(.+)%]$")
+      if sn then sec = sn
+      elseif sec == sec_name and s ~= "" and s:sub(1, 1) ~= ";" then
+        local k, v = s:match("^([^=]+)=(.*)$")
+        if k then out[k] = v end
+      end
+    end
+    return out, ini_path
+  end
+
+  local function read_ini_cached(entry, ini_cache)
+    ini_cache[entry.ini_section] = ini_cache[entry.ini_section] or CFG.ini_section_map(entry.ini_section)
+    local m = ini_cache[entry.ini_section]
+    local v = m and m[entry.ini_key]
+    if v == nil then return false, "" end
+    return true, v
+  end
+
+  function CFG.read_entry(entry, ini_cache)
+    if entry.source == "audio_device_info" then
+      local ok, a, b = pcall(reaper.GetAudioDeviceInfo, entry.attr)
+      if not ok then return false, "" end
+      if type(a) == "boolean" then return a, tostring(b or "") end
+      return a ~= nil, tostring(a or "")
+    end
+    if entry.source == "ini_section" then
+      return read_ini_cached(entry, ini_cache)
+    end
+    return CFG.read_config_var(entry.key)
+  end
+
+  local function public_meta(entry)
+    return {
+      category = entry.category, title = entry.title, description = entry.description,
+      value_type = entry.value_type, enum_values = entry.enum_values or json.null,
+      unit = entry.unit or json.null, min = entry.min ~= nil and entry.min or json.null,
+      max = entry.max ~= nil and entry.max or json.null,
+      persist_mode = entry.persist_mode, requires_restart = entry.requires_restart == true,
+      requires_audio_reinit = entry.requires_audio_reinit == true,
+      risk = entry.risk, verified = entry.verified == true, writable = entry.writable == true,
+      source = entry.source,
+    }
+  end
+
+  function CFG.get_ini_path()
+    if reaper.get_ini_file then
+      local ok, p = pcall(reaper.get_ini_file)
+      if ok and type(p) == "string" then return p end
+    end
+    return nil
+  end
+
+  local function read_tsv_items(path)
+    local text = read_file(path)
+    local items = {}
+    if not text then return items, false end
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+      line = line:gsub("\r", "")
+      if line ~= "" then
+        local parts = split_tsv_line(line)
+        items[#items+1] = parts
+      end
+    end
+    return items, true
+  end
+
+  local function write_tsv_items(path, rows)
+    local lines = {}
+    for _, r in ipairs(rows) do lines[#lines+1] = table.concat(r, "\t") end
+    write_file(path, (#lines > 0 and (table.concat(lines, "\n") .. "\n")) or "")
+  end
+
+  function CFG.rotated_backups()
+    local lines = {}
+    local text = read_file(CFG.index_path) or ""
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+      line = line:gsub("\r", "")
+      if line ~= "" then lines[#lines+1] = line end
+    end
+    -- Remove any index lines whose json file is missing or zero-byte
+    local valid = {}
+    for _, l in ipairs(lines) do
+      local bid = split_tsv_line(l)[1]
+      local p = join(CFG.backup_dir, bid .. ".json")
+      local sz = 0
+      local f = io.open(p, "rb")
+      if f then sz = f:seek("end") or 0; f:close() end
+      if sz > 0 then valid[#valid+1] = l end
+    end
+    return valid
+  end
+
+  function CFG.prune_backups()
+    reaper.RecursiveCreateDirectory(CFG.backup_dir, 0)
+    local valid = CFG.rotated_backups()
+    local excess = #valid - CFG.max_backups
+    if excess > 0 then
+      for i = 1, excess do
+        local bid = split_tsv_line(valid[i])[1]
+        os.remove(join(CFG.backup_dir, bid .. ".json"))
+        os.remove(join(CFG.backup_dir, bid .. ".tsv"))
+      end
+      local keep = {}
+      for i = excess + 1, #valid do keep[#keep+1] = valid[i] end
+      write_file(CFG.index_path, #keep > 0 and (table.concat(keep, "\n") .. "\n") or "")
+    end
+  end
+
+  function CFG.ini_full_backup_once(ini_path)
+    if not ini_path then return json.null end
+    reaper.RecursiveCreateDirectory(CFG.backup_dir, 0)
+    reaper.RecursiveCreateDirectory(CFG.ini_backup_dir, 0)
+    local target = join(CFG.ini_backup_dir, "reaper-" .. CFG.session_id .. ".ini")
+    local f = io.open(target, "rb")
+    if f then f:close(); return target end
+    local data = read_file(ini_path)
+    if data ~= nil then write_file(target, data); return target end
+    return json.null
+  end
+
+  function CFG.write_snapshot(rows, ini_path, adapter_name)
+    -- rows: array of {key=..., old=..., new=..., persist=..., risk=..., requires_restart=...}
+    CFG.seq = CFG.seq + 1
+    local now_ms = unix_ms() + CFG.seq % 1000
+    local now_s = math.floor(now_ms / 1000)
+    local bid = string.format("cfg-%013d-%04x", now_ms, CFG.seq % 65536)
+    reaper.RecursiveCreateDirectory(CFG.backup_dir, 0)
+    local ibp = CFG.ini_full_backup_once(ini_path)
+
+    local items, tsv_rows, csv_keys = {}, {}, {}
+    local high_any = false
+    for _, r in ipairs(rows) do
+      items[#items+1] = {
+        key = r.key, old_value = r.old, new_value = r.new, persist = r.persist,
+        risk = r.risk, requires_restart = r.requires_restart == true,
+      }
+      tsv_rows[#tsv_rows+1] = { r.key, r.old, r.new, tostring(r.persist), r.risk, r.requires_restart and "1" or "0" }
+      csv_keys[#csv_keys+1] = r.key
+      if r.risk == "high" then high_any = true end
+    end
+    local created_at = os.date("!%Y-%m-%dT%H:%M:%SZ", now_s)
+    local snap = {
+      backup_id = bid, created_unix_ms = now_ms, created_at = created_at, adapter = adapter_name,
+      ini_path = ini_path or json.null, ini_backup_path = ibp, count = #rows,
+      max_backups_kept = CFG.max_backups, items = items,
+    }
+    local path_json = join(CFG.backup_dir, bid .. ".json")
+    local path_tsv = join(CFG.backup_dir, bid .. ".tsv")
+    atomic_write_json(path_json, snap)
+    write_tsv_items(path_tsv, tsv_rows)
+    write_file(CFG.latest_tsv, read_file(path_tsv) or "")
+    atomic_write_json(CFG.latest_json, snap)
+
+    local idx_rows = CFG.rotated_backups()
+    idx_rows[#idx_rows+1] = table.concat({ bid, tostring(now_ms), created_at, adapter_name, tostring(#rows), table.concat(csv_keys, ",") }, "\t")
+    local excess_before_write = #idx_rows - CFG.max_backups
+    if excess_before_write > 0 then
+      for i = 1, excess_before_write do
+        local drop_bid = split_tsv_line(idx_rows[i])[1]
+        os.remove(join(CFG.backup_dir, drop_bid .. ".json"))
+        os.remove(join(CFG.backup_dir, drop_bid .. ".tsv"))
+      end
+    end
+    local keep_lines = #idx_rows > CFG.max_backups and { table.unpack(idx_rows, #idx_rows - CFG.max_backups + 1) } or idx_rows
+    write_file(CFG.index_path, #keep_lines > 0 and (table.concat(keep_lines, "\n") .. "\n") or "")
+    CFG.prune_backups()
+    return bid, ibp, created_at, now_ms
+  end
+
+  local function csv_to_list(csv)
+    local out = {}
+    if type(csv) ~= "string" or csv == "" then return out end
+    for part in (csv .. ","):gmatch("(.-),") do out[#out+1] = part end
+    return out
+  end
+
+  local function latest_backup_meta()
+    local lines = CFG.rotated_backups()
+    if #lines == 0 then return nil, nil end
+    local p = split_tsv_line(lines[#lines])
+    return p[1], tonumber(p[2])
+  end
+
+  local function latest_tsv_map()
+    local map = {}
+    local rows = read_tsv_items(CFG.latest_tsv)
+    for _, parts in ipairs(rows) do map[parts[1]] = parts[2] end
+    return map
+  end
+
+  -- Shared parsing of config.set items; returns normalized list or nil, error message (NO side effects).
+  function CFG.parse_set_args(args)
+    local raw_items = nil
+    if is_present(args.entries) then
+      local v = args.entries
+      if type(v) == "string" then
+        local ok, dec = pcall(json.decode, v)
+        if not ok then return nil, "INVALID_PARAMETER: entries string is not valid JSON" end
+        v = dec
+      end
+      if type(v) ~= "table" or not is_array(v) or #v == 0 or #v > CFG.max_set then
+        return nil, "INVALID_PARAMETER: entries must be an array of 1.." .. tostring(CFG.max_set) .. " items (or JSON array string)"
+      end
+      raw_items = v
+    else
+      if not is_present(args.key) then
+        return nil, "INVALID_PARAMETER: Provide entries array or a single key + value"
+      end
+      raw_items = { { key = args.key, value = args.value, persist = args.persist } }
+    end
+
+    local out, seen = {}, {}
+    for i, item in ipairs(raw_items) do
+      if type(item) ~= "table" then return nil, "INVALID_PARAMETER: entries[" .. (i - 1) .. "] must be an object" end
+      local key = item.key
+      if type(key) ~= "string" or key == "" then return nil, "INVALID_PARAMETER: entries[" .. (i - 1) .. "] needs non-empty string key" end
+      if seen[key] then return nil, "INVALID_PARAMETER: Duplicate key in request: " .. key end
+      seen[key] = true
+
+      local meta = CFG.by_key[key]
+      local in_catalog = meta ~= nil
+      local persist, risk, vtype = nil, "high", "string"
+      if in_catalog then
+        if not meta.writable then
+          return nil, "KEY_READ_ONLY: key '" .. key .. "' is read-only (" .. tostring(meta.source) .. ") and cannot be written via set_config_var_string. " .. tostring(meta.description)
+        end
+        persist = meta.persist_mode or 1
+        risk = meta.risk or "low"
+        vtype = meta.value_type
+      else
+        if not CFG.raw_key_ok(key) then
+          return nil, "INVALID_CONFIG_KEY: key '" .. key .. "' is not in verified catalog and raw key name is invalid (expected ^[A-Za-z0-9_][A-Za-z0-9_.-]*$, <=64 chars)"
+        end
+        persist = 3
+      end
+
+      if is_present(item.persist) and item.persist ~= json.null then
+        local p, perr = checked_integer(item.persist, "persist", 0)
+        if not p or p > 3 then return nil, "INVALID_PARAMETER: persist for '" .. key .. "' must be integer 0..3" end
+        persist = p
+      end
+
+      local ok_v, val_str, verr
+      if in_catalog then
+        ok_v, val_str, verr = CFG.validate_value(meta, item.value)
+      end
+      if not in_catalog then
+        local vv = item.value
+        if type(vv) == "boolean" then val_str = vv and "1" or "0"; ok_v = true
+        elseif type(vv) == "number" then
+          if vv ~= vv or vv == math.huge or vv == -math.huge then ok_v = false; verr = "value must be finite"
+          elseif vv % 1 == 0 then val_str = string.format("%.0f", vv) else val_str = string.format("%.15g", vv); ok_v = true end
+        elseif type(vv) == "string" and CFG.clean_str(vv) then val_str = vv; ok_v = true
+        else ok_v = false; verr = "raw value must be finite number, boolean, or clean string (<=4096 chars, no control chars)" end
+      end
+      if not ok_v then
+        return nil, "INVALID_PARAMETER: invalid value for key '" .. key .. "': " .. tostring(verr or "invalid value")
+      end
+
+      out[#out+1] = {
+        key = key, meta = meta, in_catalog = in_catalog, value = val_str, persist = persist,
+        risk = risk, value_type = vtype, raw_mode = not in_catalog,
+      }
+    end
+    return out
+  end
+
+  handlers["config.list_keys"] = function(request)
+    local args = (request and request.args) or {}
+    local search = nil
+    if is_present(args.search) and args.search ~= json.null then
+      if type(args.search) ~= "string" then return nil, "INVALID_PARAMETER: search must be a string" end
+      search = args.search:lower()
+    end
+    local category = nil
+    if is_present(args.category) and args.category ~= json.null and args.category ~= "" then
+      if type(args.category) ~= "string" or not CFG.cat_set[args.category] then
+        return nil, "INVALID_PARAMETER: Unknown category: " .. tostring(args.category) .. " (see categories in response)"
+      end
+      category = args.category
+    end
+    local req_restart = nil
+    if is_present(args.requires_restart) and args.requires_restart ~= json.null then
+      if type(args.requires_restart) ~= "boolean" then return nil, "INVALID_PARAMETER: requires_restart must be a boolean" end
+      req_restart = args.requires_restart
+    end
+    local include_current = args.include_current ~= false
+    local offset = 0
+    if is_present(args.offset) and args.offset ~= json.null then
+      local o, oe = checked_integer(args.offset, "offset", 0)
+      if not o then return nil, "INVALID_PARAMETER: " .. tostring(oe) end
+      offset = o
+    end
+    local limit = 100
+    if is_present(args.limit) and args.limit ~= json.null then
+      local l, le = checked_integer(args.limit, "limit", 1)
+      if not l or l > 500 then return nil, "INVALID_PARAMETER: limit must be 1..500" end
+      limit = l
+    end
+
+    local matched, items, ini_cache = 0, {}, {}
+    for _, e in ipairs(CFG.cat.keys) do
+      local ok = (not category or e.category == category)
+        and (req_restart == nil or (e.requires_restart == true) == req_restart)
+        and (not search or e.key:lower():find(search, 1, true) ~= nil or (e.title or ""):lower():find(search, 1, true) ~= nil or (e.description or ""):lower():find(search, 1, true) ~= nil)
+      if ok then
+        matched = matched + 1
+        if matched > offset and #items < limit then
+          local row = public_meta(e)
+          row.key = e.key
+          if include_current then
+            local found, val = CFG.read_entry(e, ini_cache)
+            row.value = found and val or json.null
+            row.found = found == true
+          end
+          items[#items+1] = row
+        end
+      end
+    end
+    return {
+      count = #items, matched = matched, offset = offset, limit = limit,
+      catalog_version = CFG.cat.version, catalog_hash = CFG.hash,
+      categories = CFG.categories, keys = items,
+    }
+  end
+
+  handlers["config.get"] = function(request)
+    local args = (request and request.args) or {}
+    local ini_path = CFG.get_ini_path()
+    local ini_cache = {}
+    local last_bid, last_ms = latest_backup_meta()
+    local latest_map = latest_tsv_map()
+    local has_latest = next(latest_map) ~= nil
+
+    local selected, unknown_keys = {}, {}
+    local has_keys = is_present(args.keys) and args.keys ~= json.null
+    if has_keys then
+      local kv = args.keys
+      if type(kv) == "string" then
+        local ok, dec = pcall(json.decode, kv)
+        if not ok then return nil, "INVALID_PARAMETER: keys string is not valid JSON array" end
+        kv = dec
+      end
+      if type(kv) ~= "table" or not is_array(kv) or #kv > 500 then
+        return nil, "INVALID_PARAMETER: keys must be an array of strings (or JSON array string) of up to 500 items"
+      end
+      for i, k in ipairs(kv) do
+        if type(k) ~= "string" or k == "" then return nil, "INVALID_PARAMETER: keys[" .. (i - 1) .. "] must be a non-empty string" end
+        local e = CFG.by_key[k]
+        if e then selected[#selected+1] = e else unknown_keys[#unknown_keys+1] = k end
+      end
+    else
+      local category = (is_present(args.category) and args.category ~= json.null and args.category ~= "" and args.category) or nil
+      if category and not CFG.cat_set[category] then return nil, "INVALID_PARAMETER: Unknown category: " .. tostring(category) end
+      local search = is_present(args.search) and args.search ~= json.null and tostring(args.search):lower() or nil
+      local limit = is_present(args.limit) and args.limit or 200
+      local offset = is_present(args.offset) and args.offset or 0
+      if type(limit) ~= "number" or limit < 1 or limit > 500 or type(offset) ~= "number" or offset < 0 then
+        return nil, "INVALID_PARAMETER: limit must be 1..500 and offset >= 0"
+      end
+      local matched = 0
+      for _, e in ipairs(CFG.cat.keys) do
+        local ok = (not category or e.category == category)
+          and (not search or e.key:lower():find(search, 1, true) ~= nil or (e.title or ""):lower():find(search, 1, true) ~= nil)
+        if ok then
+          matched = matched + 1
+          if matched > offset and #selected < limit then selected[#selected+1] = e end
+        end
+      end
+    end
+
+    local out = {}
+    for _, e in ipairs(selected) do
+      local found, val = CFG.read_entry(e, ini_cache)
+      local row = public_meta(e)
+      row.key = e.key
+      row.value = found and val or json.null
+      row.found = found == true
+      row.known = true
+      row.changed_since_last_snapshot = json.null
+      if has_latest and latest_map[e.key] ~= nil then
+        if found then
+          row.changed_since_last_snapshot = not CFG.norm_eq(val, latest_map[e.key])
+        else
+          row.changed_since_last_snapshot = true
+        end
+      end
+      out[#out+1] = row
+    end
+    for _, k in ipairs(unknown_keys) do
+      local fnd, rval = CFG.read_config_var(k)
+      out[#out+1] = { key = k, value = fnd and rval or json.null, found = fnd == true, known = false, verified = false, writable = false, changed_since_last_snapshot = json.null }
+    end
+
+    local audio_status = {}
+    for _, pair in ipairs({ { "mode", "MODE" }, { "sample_rate", "SRATE" }, { "buffer_size", "BSIZE" }, { "bit_depth", "BPS" }, { "input_ident", "IDENT_IN" }, { "output_ident", "IDENT_OUT" } }) do
+      local ok, a, b = pcall(reaper.GetAudioDeviceInfo, pair[2])
+      local val = nil
+      if ok then val = (type(a) == "boolean") and (a and tostring(b or "") or nil) or (a ~= nil and tostring(a) or nil) end
+      audio_status[pair[1]] = val ~= nil and val or json.null
+    end
+
+    return {
+      count = #out, ini_path = ini_path or json.null,
+      last_backup_id = last_bid or json.null, last_backup_unix_ms = last_ms or json.null,
+      keys = out, audio_status = audio_status,
+      note = "Global Preferences are NOT covered by project_undo. Use config_restore with backup_id to revert config.set changes.",
+    }
+  end
+
+  handlers["config.set"] = function(request)
+    local args = (request and request.args) or {}
+    local list, perr = CFG.parse_set_args(args)
+    if not list then return nil, perr end
+    local allow_raw = args.allow_raw == true
+    local confirm = args.confirm == true
+
+    -- Gate checks BEFORE snapshot or any write
+    local needs_confirm = false
+    local warnings = {}
+    for _, it in ipairs(list) do
+      if not it.in_catalog then
+        if not allow_raw then
+          return nil, "INVALID_CONFIG_KEY: key '" .. it.key .. "' is not in the verified catalog; pass allow_raw=true (and confirm=true) to write raw ini/config keys"
+        end
+        needs_confirm = true
+      end
+      if it.risk == "high" then
+        needs_confirm = true
+        warnings[#warnings+1] = "High-risk key '" .. it.key .. "' (risk=high): requires confirm=true, applied_live may be false until reinit/restart."
+      end
+      if it.meta and it.meta.requires_restart then
+        warnings[#warnings+1] = "Key '" .. it.key .. "' requires REAPER restart to take effect in behavior."
+      end
+      if it.meta and it.meta.requires_audio_reinit then
+        warnings[#warnings+1] = "Key '" .. it.key .. "' relates to audio device/buffer behavior; verify audio state or explicitly request reinit_audio."
+      end
+    end
+    if args.reinit_audio == true then needs_confirm = true; warnings[#warnings+1] = "reinit_audio=true was requested (Audio_Init will be called after writes)." end
+
+    if not request.dry_run and needs_confirm and not confirm then
+      return nil, "CONFIRM_REQUIRED: one or more high-risk or raw keys (or reinit_audio) require explicit confirm: true after reviewing dry_run plan"
+    end
+
+    local ini_path = CFG.get_ini_path()
+    local plan_rows, read_rows = {}, {}
+    local n_pending_restart, n_pending_init = 0, 0
+    for _, it in ipairs(list) do
+      local found, old_val = CFG.read_config_var(it.key)
+      local req_restart = (it.meta and it.meta.requires_restart == true) or it.persist == 3
+      local req_init = it.meta and it.meta.requires_audio_reinit == true or false
+      if req_restart then n_pending_restart = n_pending_restart + 1 end
+      if req_init then n_pending_init = n_pending_init + 1 end
+      read_rows[#read_rows+1] = { it, found, old_val, req_restart, req_init }
+      plan_rows[#plan_rows+1] = {
+        key = it.key, old_value = found and old_val or json.null, new_value = it.value,
+        persist = it.persist, risk = it.risk, in_catalog = it.in_catalog, verified_in_catalog = it.in_catalog,
+        value_type = it.value_type, requires_restart = req_restart, requires_audio_reinit = req_init,
+        would_apply_live = not req_restart and not req_init,
+        warning = it.risk == "high" and "High-risk change; review carefully and use config_restore if needed." or json.null,
+      }
+    end
+
+    if request.dry_run then
+      return dry_run_result(request, {
+        count = #plan_rows, entries = plan_rows,
+        confirm_required = needs_confirm, requires_restart = n_pending_restart > 0,
+        pending_restart_count = n_pending_restart, warnings = warnings,
+        undo_supported = false, backup_would_be_created = true,
+      })
+    end
+
+    -- Snapshot BEFORE any write
+    local snap_rows = {}
+    for _, rr in ipairs(read_rows) do
+      local it = rr[1]
+      snap_rows[#snap_rows+1] = {
+        key = it.key, old = rr[2] and rr[3] or "", new = it.value, persist = it.persist,
+        risk = it.risk, requires_restart = rr[4],
+      }
+    end
+    local backup_id, ibp = CFG.write_snapshot(snap_rows, ini_path, "lua")
+
+    local results, pending_restart, pending_audio = {}, {}, {}
+    local changed_n, unchanged_n, verified_n = 0, 0, 0
+    for i, it in ipairs(list) do
+      local rr = read_rows[i]
+      local ok_write = reaper.set_config_var_string(it.key, it.value, it.persist)
+      local _, rb = CFG.read_config_var(it.key)
+      local verified = CFG.norm_eq(rb, it.value)
+      if verified then verified_n = verified_n + 1 end
+      local changed = not CFG.norm_eq(rr[3], it.value)
+      if changed then changed_n = changed_n + 1 else unchanged_n = unchanged_n + 1 end
+      local applied_live = verified and not rr[4] and not rr[5] and it.persist ~= 3
+      if rr[4] then pending_restart[#pending_restart+1] = it.key end
+      if rr[5] then pending_audio[#pending_audio+1] = it.key end
+      results[#results+1] = {
+        key = it.key, old_value = rr[2] and rr[3] or json.null, value = it.value, readback = rb,
+        verified = verified == true, set_ret = ok_write or 0, persist = it.persist, risk = it.risk,
+        changed = changed, applied_live = applied_live, in_catalog = it.in_catalog,
+      }
+    end
+
+    if args.reinit_audio == true then
+      local ok_ai = pcall(function() reaper.Audio_Init() end)
+      warnings[#warnings+1] = "Audio_Init() called (pcall ok=" .. tostring(ok_ai) .. ")."
+    end
+    if n_pending_restart > 0 then
+      warnings[#warnings+1] = "Some keys only take effect after REAPER restart or config reload; use config_restore to revert."
+    end
+
+    return {
+      changed = changed_n, unchanged = unchanged_n, verified_count = verified_n,
+      results = results,
+      applied_live = (n_pending_restart == 0 and n_pending_init == 0 and verified_n == #list),
+      requires_restart = n_pending_restart > 0,
+      pending_restart = pending_restart, pending_audio_reinit = pending_audio,
+      backup_id = backup_id, ini_backup_path = ibp,
+      undo_supported = false, restore_tool = "config_restore", warnings = warnings,
+    }
+  end
+
+  local function load_snapshot_by_id(bid)
+    if type(bid) ~= "string" or not bid:match("^cfg%-[%d]+%-%x+$") then
+      return nil, "BACKUP_NOT_FOUND: invalid or unsafe backup_id format"
+    end
+    local path = join(CFG.backup_dir, bid .. ".json")
+    local snap = read_json(path)
+    if not snap or type(snap.items) ~= "table" then
+      return nil, "BACKUP_NOT_FOUND: backup snapshot not found: " .. bid
+    end
+    return snap
+  end
+
+  handlers["config.restore"] = function(request)
+    local args = (request and request.args) or {}
+    local snap, err = load_snapshot_by_id(args.backup_id)
+    if not snap then return nil, err end
+    local confirm = args.confirm == true
+    local items = snap.items
+    if #items > 200 then return nil, "INVALID_PARAMETER: Backup snapshot too large" end
+
+    local entries, warnings, cur_raw, cur_found = {}, {}, {}, {}
+    local need_confirm = false
+    for _, it in ipairs(items) do
+      local found, cur = CFG.read_config_var(it.key)
+      cur_raw[#cur_raw+1] = cur
+      cur_found[#cur_found+1] = found
+      if it.risk == "high" then need_confirm = true; warnings[#warnings+1] = "Snapshot contains high-risk key '" .. it.key .. "'; confirm=true required to restore." end
+      entries[#entries+1] = {
+        key = it.key, current_value = found and cur or json.null, restore_to = tostring(it.old_value),
+        persist = it.persist, risk = it.risk,
+      }
+    end
+    if not request.dry_run and need_confirm and not confirm then
+      return nil, "CONFIRM_REQUIRED: restoring snapshot with high-risk keys requires confirm=true"
+    end
+
+    if request.dry_run then
+      return dry_run_result(request, {
+        backup_id = args.backup_id, count = #entries, entries = entries,
+        confirm_required = need_confirm, warnings = warnings, undo_supported = false,
+      })
+    end
+
+    -- Pre-restore safety snapshot of current values
+    local pre_rows = {}
+    for i, e in ipairs(entries) do
+      pre_rows[#pre_rows+1] = { key = e.key, old = cur_found[i] and cur_raw[i] or "", new = tostring(e.restore_to), persist = e.persist, risk = e.risk, requires_restart = false }
+    end
+    -- compute requires_restart from catalog or persist
+    for i, it in ipairs(items) do
+      local m = CFG.by_key[it.key]
+      pre_rows[i].requires_restart = (m and m.requires_restart == true) or it.persist == 3
+    end
+    local pre_bid = CFG.write_snapshot(pre_rows, CFG.get_ini_path(), "lua")
+
+    local results, restored_n = {}, 0
+    for _, it in ipairs(items) do
+      local _, before = CFG.read_config_var(it.key)
+      reaper.set_config_var_string(it.key, tostring(it.old_value), it.persist)
+      local _, rb = CFG.read_config_var(it.key)
+      local verified = CFG.norm_eq(rb, it.old_value)
+      if verified then restored_n = restored_n + 1 end
+      results[#results+1] = {
+        key = it.key, before_value = before, restore_to = tostring(it.old_value),
+        readback = rb, verified = verified == true, persist = it.persist,
+      }
+    end
+    return {
+      count = #items, restored = restored_n, results = results,
+      restored_from = args.backup_id, pre_restore_backup_id = pre_bid,
+      backup_id = pre_bid, undo_supported = false, warnings = warnings,
+    }
+  end
+
+  handlers["config.backups"] = function(request)
+    local args = (request and request.args) or {}
+    local limit = is_present(args.limit) and args.limit or 20
+    if type(limit) ~= "number" or limit < 1 or limit > CFG.max_backups then limit = 20 end
+    local only_bid = is_present(args.backup_id) and args.backup_id ~= json.null and args.backup_id or nil
+
+    if only_bid then
+      local snap, err = load_snapshot_by_id(only_bid)
+      if not snap then return nil, err end
+      return { total_stored = #CFG.rotated_backups(), count = 1, backup = snap, backup_dir = CFG.backup_dir, max_backups_kept = CFG.max_backups }
+    end
+
+    local valid = CFG.rotated_backups()
+    local backups, out = {}, {}
+    for i = #valid, 1, -1 do
+      local p = split_tsv_line(valid[i])
+      backups[#backups+1] = p
+      if #out < limit then
+        out[#out+1] = {
+          backup_id = p[1], created_unix_ms = tonumber(p[2]) or 0, created_at = p[3],
+          adapter = p[4], count = tonumber(p[5]) or 0, keys = csv_to_list(p[6] or ""),
+        }
+      end
+    end
+    return { total_stored = #valid, count = #out, backups = out, backup_dir = CFG.backup_dir, max_backups_kept = CFG.max_backups }
+  end
+end
+
+-- === END GENERATED CONFIG BLOCK ===
 
 local function validate_request(request, filename_id)
   if type(request) ~= "table" then

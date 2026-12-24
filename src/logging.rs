@@ -408,7 +408,10 @@ fn operation_kind(tool: &str) -> &'static str {
         | "analyze_profile_track"
         | "drum_riff_grid"
         | "midi_list_inputs"
-        | "project_get_undo_state" => "read_only",
+        | "project_get_undo_state"
+        | "config_list_keys"
+        | "config_get"
+        | "config_backups" => "read_only",
         "project_new"
         | "project_open"
         | "project_save"
@@ -613,7 +616,9 @@ fn operation_kind(tool: &str) -> &'static str {
         | "audio_transcribe_drums"
         | "script_run"
         | "reaper_api_call"
-        | "reaper_setup" => "mutation",
+        | "reaper_setup"
+        | "config_set"
+        | "config_restore" => "mutation",
         _ => "unknown",
     }
 }
@@ -695,6 +700,11 @@ mod tests {
         assert_eq!(operation_kind("get_bridge_logs"), "read_only");
         assert_eq!(operation_kind("reaper_api_call"), "mutation");
         assert_eq!(operation_kind("reaper_setup"), "mutation");
+        assert_eq!(operation_kind("config_list_keys"), "read_only");
+        assert_eq!(operation_kind("config_get"), "read_only");
+        assert_eq!(operation_kind("config_backups"), "read_only");
+        assert_eq!(operation_kind("config_set"), "mutation");
+        assert_eq!(operation_kind("config_restore"), "mutation");
     }
 
     #[test]

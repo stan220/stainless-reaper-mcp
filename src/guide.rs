@@ -1,8 +1,8 @@
 //! Agent-facing documentation served via MCP server `instructions` and the `reaper_guide` tool.
 
-pub const MCP_SERVER_INSTRUCTIONS: &str = r#"stainless-reaper-mcp controls REAPER (Cockos Digital Audio Workstation) running locally: tracks, takes, MIDI/audio, FX, routing, markers and rendering. Golden rules: read state before edits; prefer `dry_run: true`; NEVER blindly retry after timeout/outcome_unknown; avoid modal dialogs (no freeze on empty tracks); never touch user files/tracks without consent. Bridges auto-setup on server start (tool `reaper_setup` re-runs/checks it). Read error history via `get_operation_log` (`only_errors: true`) and `get_bridge_logs` — direct file reads that work even when REAPER hangs. Full manual: `reaper_guide`.
+pub const MCP_SERVER_INSTRUCTIONS: &str = r#"stainless-reaper-mcp controls REAPER (Cockos Digital Audio Workstation) running locally: tracks, takes, MIDI/audio, FX, routing, markers and rendering. Golden rules: read state before edits; prefer `dry_run: true`; NEVER blindly retry after timeout/outcome_unknown; avoid modal dialogs (no freeze on empty tracks); never touch user files/tracks without consent. Bridges auto-setup on server start (tool `reaper_setup` re-runs/checks it). Read error history via `get_operation_log` (`only_errors: true`) and `get_bridge_logs` — direct file reads that work even when REAPER hangs. Global Preferences (`config_*` tools) are NOT covered by project_undo: use dry_run and revert via config_restore with backup_id. Full manual: `reaper_guide`.
 
-Architecture: MCP client -> Rust MCP server (stdio) -> atomic file JSON protocol v4 -> deferred Lua and EEL2 ReaScript bridges inside REAPER. Commands supported natively by EEL2 (122 bridge commands) run in EEL2 by default; the rest fall back to the Lua adapter. Inspect `engine` in tool responses ("eel2" or "lua"), `get_status` for health and `bridge_get_capabilities` for adapter command lists.
+Architecture: MCP client -> Rust MCP server (stdio) -> atomic file JSON protocol v4 -> deferred Lua and EEL2 ReaScript bridges inside REAPER. Commands supported natively by EEL2 (127 bridge commands) run in EEL2 by default; the rest fall back to the Lua adapter. Inspect `engine` in tool responses ("eel2" or "lua"), `get_status` for health and `bridge_get_capabilities` for adapter command lists.
 
 Before complex work call `reaper_guide` (full REAPER concepts, units, safety rules and recipes) and use `tools/list` inputSchema for exact parameter names.
 
@@ -13,7 +13,7 @@ Golden rules:
 4. Avoid actions that can open modal dialogs (e.g. freezing/rendering an empty track opens "Render Error: Nothing to render!"; file-open/save prompts block bridges). Do not open/save/overwrite user project files or delete user tracks/items unless the user explicitly asked.
 5. Conventions (always confirm per tool inputSchema): `track_index` is 0-based (`-1` for master where supported); `send_index`/`fx_index` are 0-based; `item_index` is often a project-global index; times are in seconds unless `time_unit`/`bar` is given (`time_unit="beats"` is beats from item start for MIDI notes); `volume_db` is in dB; `pan` is -1.0..1.0; MIDI pitch 0..127 (60 = C4), velocity 1..127; FX params may use display units (`value`), `normalized_value` 0..1 or `formatted_value`.
 
-Extended ReaScript access: `reaper_api_list` discovers 555 cross-checked ReaScript API methods (filter by category/search/mutating); `reaper_api_call` executes them natively in Lua or EEL2 with positional `args` and returns `{method, ret, out}` (mutating methods support `dry_run` and named undo). For custom Lua automation `script_run` runs Lua source inside REAPER.
+Extended ReaScript access: `reaper_api_list` discovers 569 cross-checked ReaScript API methods (filter by category/search/mutating); `reaper_api_call` executes them natively in Lua or EEL2 with positional `args` and returns `{method, ret, out}` (mutating methods support `dry_run` and named undo). For custom Lua automation `script_run` runs Lua source inside REAPER.
 
 Install without compiling: for prebuilt release download, SHA-256 verification and one-command install see reaper_guide section "Installing and connecting to AI agents without compiling from source". If you can read this guide via reaper_guide in a session, the server binary is already running — verify or repair REAPER bridges with reaper_setup and get_status rather than reinstalling.
 
@@ -43,7 +43,7 @@ Skip the download steps below unless you are setting up a machine that has **no*
 #### 1. Download the prebuilt release binary
 
 - Releases page: **https://github.com/stan220/stainless-reaper-mcp/releases**
-- Choose a release that includes all platform assets and `SHA256SUMS.txt`: use a stable release with full assets (for example `v0.1.1` or newer); if a stable release with full files is not available, use the newest **`*-dev` pre-release** that has all platform assets and `SHA256SUMS.txt`.
+- Choose a release that includes all platform assets and `SHA256SUMS.txt`: use a stable release with full assets (for example `v1.1.1` or newer); if a stable release with full files is not available, use the newest **`*-dev` pre-release** that has all platform assets and `SHA256SUMS.txt`.
 - Asset names:
   - Windows x86_64: `stainless-reaper-mcp-windows-x86_64.zip` (or standalone `stainless-reaper-mcp-windows-x86_64.exe`)
   - Linux x86_64: `stainless-reaper-mcp-linux-x86_64.tar.gz`
@@ -227,9 +227,9 @@ Always check `tools/list` for the exact `inputSchema` of a tool before calling a
 ## 4. Adapters: EEL2 vs Lua and strict EEL2 mode
 
 - `get_status` reports `adapter` (configured primary adapter), `alive` (primary bridge heartbeat alive) and `lua_adapter_alive`.
-- Default primary adapter is **`eel2`** with Lua fallback enabled. **122 bridge commands run natively in EEL2** (track/item/send/FX/MIDI/selection/transport basics, capabilities and the ReaScript API catalog); remaining commands run in Lua. Check `engine` inside tool result JSON: `"eel2"` or `"lua"`.
+- Default primary adapter is **`eel2`** with Lua fallback enabled. **127 bridge commands run natively in EEL2** (track/item/send/FX/MIDI/selection/transport basics, capabilities and the ReaScript API catalog); remaining commands run in Lua. Check `engine` inside tool result JSON: `"eel2"` or `"lua"`.
 - Setting `STAINLESS_REAPER_MCP_EEL2_FALLBACK=false` enforces strict native-only EEL2 routing: non-native commands return `UNKNOWN_COMMAND` instead of silently executing in Lua. Do not enable strict mode mid-task unless you intend that behavior.
-- Setting `STAINLESS_REAPER_MCP_BRIDGE_ADAPTER=lua` forces all bridge commands through Lua. This is also the right choice on REAPER versions older than 7.86 (the full native EEL2 bridge compiles 555 catalog calls statically and requires 7.86+).
+- Setting `STAINLESS_REAPER_MCP_BRIDGE_ADAPTER=lua` forces all bridge commands through Lua. This is also the right choice on REAPER versions older than 7.86 (the full native EEL2 bridge compiles 569 catalog calls statically and requires 7.86+).
 - Environment overrides read `REAPER_UNIFIED_BRIDGE_DIR` for the file bridge root and `STAINLESS_REAPER_MCP_BRIDGE_ADAPTER` for adapter selection. They are process environment variables — changing them inside the MCP server process cannot be done via a tool call; they are read when the server starts.
 
 ## 5. Safety rules (read carefully)
@@ -249,13 +249,15 @@ Always check `tools/list` for the exact `inputSchema` of a tool before calling a
 5. **`action_run` and `script_run` are powerful escape hatches.** Only use known action IDs or reviewed Lua code; `script_run` blocks nested `defer`/`atexit` to protect the bridge loop and supports `dry_run` and `timeout_seconds`.
 6. **Undo granularity:** grouping via `Undo_OnStateChangeEx2` labels state transitions after edits; not every plugin parameter tweak or MIDI editor state is guaranteed to be its own undo step. Use `project_get_undo_state` to verify when undo matters.
 
-## 6. Universal ReaScript API catalog (555 methods in Lua and EEL2)
+## 6. Universal ReaScript API catalog (569 methods in Lua and EEL2)
 
 When a dedicated tool does not exist or you want exact native ReaScript semantics, use:
 
 1. **`reaper_api_list`** — discover methods and their exact signatures and positional inputs:
    - `{ "method": "TrackFX_AddByName" }` → exact method metadata (`inputs` with `position`, `kind`, `optional`; `out` output names; `eel2` and `lua` signatures).
    - `{ "category": "track_fx", "mutating": false, "limit": 50 }` or `{ "search": "Marker", "limit": 50 }`.
+The catalog also includes numeric `GetSet*` functions without `char*` output buffers (for example `GetSetProjectInfo` with `args: ["BPM", 0, false]` — `project` is filled automatically — and `GetSet_LoopTimeRange2`) plus `get_config_var_string` (`out.buf`) and `set_config_var_string`. Prefer dedicated `config_*` tools for global Preferences changes.
+
 2. **`reaper_api_call`** — call it natively:
    - `method`: exact ReaScript function name.
    - `args`: positional array (or JSON array string) for the method's `inputs` in `position` order (out-params `&`/`#` do NOT appear in `args`).
@@ -279,6 +281,28 @@ Concrete verified examples:
 - Count MIDI notes/CCs on active take of item 0: `{"method": "MIDI_CountEvts", "args": [0]}` → `out.notecnt`, `out.ccevtcnt`, `out.textsyxevtcnt` (check exact `out` keys via `reaper_api_list`).
 
 Methods intentionally excluded from the catalog: interactive file-picker functions (`GetUserFileName*`), binary MIDI blob getters (`MIDI_GetEvt`, `MIDI_GetAllEvts`) that are not UTF-8 JSON-safe, raw pointer-out parameters, and `GetSet*String` string setters (use the dedicated tools `track_rename`, `item_take_rename`, `project_set_notes` which handle them properly). For anything else, `script_run` can run arbitrary Lua ReaScript code with `reaper.*` access and `pcall` error handling.
+
+## 6.5 Global REAPER Preferences (`config_*` tools) vs project settings
+
+REAPER has two different scopes of settings. Mixing them up is a common agent mistake:
+
+- **Project settings** belong to the current project (`.rpp`), change `project_change_count`, and are rolled back by `project_undo` / `project_redo`: project BPM/time signature, project sample rate override, project render settings, metronome/project notes/grid settings via `project_*` and `transport_*` tools, or numeric `GetSetProjectInfo` via `reaper_api_call`.
+- **Global Preferences** belong to the REAPER application profile (`reaper.ini` / Preferences dialog): CPU worker threads, audio/buffer/loopback variables, default project and default tempo/metronome/autosave settings, plugin scan/DX flags, UI and recent-file settings. They are managed by **`config_list_keys`, `config_get`, `config_set`, `config_restore`, `config_backups`** and are **NOT covered by `project_undo`** (`undo_supported: false`, no undo label is attached, `project_undo` will NOT revert them).
+
+How to use them safely:
+1. **Discover and read**: `config_list_keys` with `search`/`category` (10 categories: `audio_device`, `buffer_performance`, `cpu_threads`, `midi_devices`, `recording`, `project_defaults`, `media`, `plugins`, `render`, `ui`), `requires_restart`, `include_current` (default `true`). All 79 dictionary keys are `verified: true` (66 writable via `set_config_var_string`, 13 read-only). `config_get` accepts `keys` (native array or JSON array string of strings) or `category`/`search` and returns `value`, `found`, `known`, `ini_path`, `changed_since_last_snapshot`, `audio_status`.
+2. **Always preview with `dry_run: true` before risky writes**: `config_set` with `dry_run: true` returns `entries` (`old_value`, `new_value`, `persist`, `risk`, `requires_restart`, `requires_audio_reinit`, `would_apply_live`) and `confirm_required`. Dry-run never writes values, never creates snapshots/backups and never creates undo steps. `config_restore` also supports `dry_run: true`.
+3. **Know the confirmation gates (`CONFIRM_REQUIRED`)**: `config_set` requires `confirm: true` for real writes when:
+   - any target key has `risk == "high"` (for example `loopback_size`, `deftrackrecinput`), OR
+   - a key is outside the catalog: then `allow_raw: true` is also required (unknown keys without `allow_raw: true` fail with `INVALID_CONFIG_KEY`), OR
+   - `reinit_audio: true` is passed (calls `Audio_Init()` after writes — experimental, avoid in automated runs).
+   Without `confirm: true` you get `success: false` and `error.code == "CONFIRM_REQUIRED"` plus `error.requires_confirm: true` and `error.suggest_dry_run: true`. Show the dry-run plan to the user before confirming. Never blindly retry a failed `config_set` — inspect `config_get` first.
+4. **Snapshots and rollback instead of project undo**: before any real write a snapshot is written to `<bridge_root>/backups/config/<id>.json` (plus `.tsv`, `latest.json`/`latest.tsv`, `index.txt`) and a full copy of `reaper.ini` is saved once per bridge session under `backups/config/ini/`. Only the last **50** active snapshots are kept in rotation (`config_backups` lists them, or fetch one by `backup_id`). To revert, call **`config_restore` with `backup_id`** (pass `confirm: true` when the snapshot includes high-risk/raw keys; restore creates a pre-restore snapshot of current values first). Note: Lua deletes rotated-out snapshot files; EEL2 truncates them to 0 bytes and removes them from `index.txt` (EEL2 has no file-unlink API). `config.restore` on an already-rotated-out backup returns `BACKUP_NOT_FOUND`.
+5. **Interpret `applied_live` and `requires_restart` honestly**:
+   - `persist` modes: `0` = session memory only (not written to `reaper.ini`), `1` = global preference (memory + ini; if value equals REAPER's default, REAPER may remove the ini line while `get_config_var_string` still reads the right value), `2` = project default, `3` = direct ini `WritePrivateProfileString` write (raw `allow_raw` keys default to `persist: 3`; catalog default is usually `1`). `persist: 3` always marks `requires_restart: true` / `applied_live: false`.
+   - `applied_live: true` is reported only when all readbacks verified and no key requires restart (`requires_restart` metadata or `persist: 3`) or audio reinit (`requires_audio_reinit`). `pending_restart` and `pending_audio_reinit` list affected keys. Do not claim an audio buffer/driver change is live until it is actually verified after reinit/restart.
+6. **Read-only audio keys (`KEY_READ_ONLY`)**: `set_config_var_string` writes ONLY `[reaper]` ini section. Therefore `ini.audioconfig.*` (ASIO/WASAPI settings stored in `[audioconfig]`, read from the ini file) and `audio_device.info.*` (live `GetAudioDeviceInfo` values `MODE`, `SRATE`, `BSIZE`, `BPS`, `IDENT_IN`, `IDENT_OUT`) have `writable: false` and are read-only. `config_set` on them returns `KEY_READ_ONLY` and changes nothing.
+7. **Both bridges natively**: all five `config.*` bridge commands run natively in Lua and EEL2 (`engine` reflects the executing bridge) and share the same catalog (`catalog_hash`), snapshots and restore format — a snapshot created by Lua can be restored by EEL2 and vice versa. Only use `reaper_api_call` with `get_config_var_string`/`set_config_var_string` for one-off raw access you understand (its mutating catalog flag for `set_config_var_string` uses normal `reaper_api_call` semantics; prefer `config_set` for guided Preferences changes with snapshots and `CONFIRM_REQUIRED` protection).
 
 ## 7. Step-by-step recipes
 
@@ -322,7 +346,7 @@ Methods intentionally excluded from the catalog: interactive file-picker functio
 
 - **`alive: false` / bridge timeout at startup**: the Lua and/or EEL2 script is not running in REAPER. Start `stainless_reaper_mcp_bridge.lua` and/or `stainless_reaper_mcp_bridge.eel` in REAPER's Actions list (or run REAPER startup setup). Check `get_status` `lua_adapter_alive` and `heartbeat_error`.
 - **All calls timing out while heartbeat stays stale**: a modal dialog or plugin UI prompt may be blocking REAPER's main thread. Close dialogs on the REAPER window before issuing more commands.
-- **Responses show `engine: "lua"` when you expected EEL2**: that bridge command is not in the 122 native EEL2 set, so fallback routed it to Lua — this is expected and produces compatible data. Use `bridge_get_capabilities` to compare both command lists.
+- **Responses show `engine: "lua"` when you expected EEL2**: that bridge command is not in the 127 native EEL2 set, so fallback routed it to Lua — this is expected and produces compatible data. Use `bridge_get_capabilities` to compare both command lists.
 - **`project_set_notes` returns `UNKNOWN_COMMAND`**: you enabled strict EEL2 mode (`STAINLESS_REAPER_MCP_EEL2_FALLBACK=false`); notes setting intentionally runs on Lua because EEL2 cannot write `GetSetProjectNotes`. Re-enable fallback or use Lua adapter for that call.
 
 ## 9. Reading error history and bridge logs (self-diagnosis)

@@ -2045,7 +2045,7 @@ fn lua_writes_heartbeat_and_executes_ping() {
     let lua = start_lua(temp.path()).unwrap();
     let heartbeat = read_json(&temp.path().join("heartbeat.json"));
     assert_eq!(heartbeat["protocol_version"], 4);
-    assert_eq!(heartbeat["bridge_version"], "0.1.0");
+    assert_eq!(heartbeat["bridge_version"], "1.1.0");
     assert_eq!(heartbeat["project_name"], "offline-test.rpp");
     assert_eq!(heartbeat["project_file_path"], "");
     assert_eq!(heartbeat["project_path"], r"C:\offline-media");
@@ -9799,4 +9799,385 @@ fn lua_api_catalog_list_and_call_work_natively() {
     }
     assert_eq!(lua.globals().get::<f64>("__api_test_vol").unwrap(), 0.75);
     assert_eq!(lua.globals().get::<i64>("__api_test_undo").unwrap(), 1);
+}
+
+fn config_test_lua(root: &Path) -> mlua::Result<Lua> {
+    let lua = mock_lua(root)?;
+    let ini_path = root.join("test_reaper.ini");
+    fs::write(
+        &ini_path,
+        "[reaper]\nworkthreads=12\n[audioconfig]\nasio_srate=48000\nasio_driver_name=\"MockDrv\"\n",
+    )
+    .map_err(mlua::Error::external)?;
+    let api = lua.globals().get::<mlua::Table>("reaper")?;
+    let ini_str = ini_path.to_string_lossy().into_owned();
+    api.set(
+        "get_ini_file",
+        lua.create_function(move |_, ()| Ok(ini_str.clone()))?,
+    )?;
+    lua.load(
+        r#"
+        __cfg_mem = {
+          workthreads = "12", deftrackrecinput = "100", loopback_size = "2",
+          audiocloseinactive = "0", promptendrec = "1", numrecent = "10", projtsdenom = "4"
+        }
+        __cfg_set_calls = 0
+        __cfg_persists = {}
+        __undo_calls = 0
+        __audio_init_calls = 0
+        reaper.get_config_var_string = function(k)
+          local v = __cfg_mem[k]
+          if v == nil then return false, "" end
+          return true, v
+        end
+        reaper.set_config_var_string = function(k, v, p)
+          __cfg_set_calls = __cfg_set_calls + 1
+          __cfg_persists[#__cfg_persists + 1] = p
+          __cfg_mem[k] = tostring(v)
+          return 1
+        end
+        reaper.GetAudioDeviceInfo = function(attr)
+          local m = { MODE = "ASIO", BSIZE = "256", SRATE = "48000", BPS = "32", IDENT_IN = "in0", IDENT_OUT = "out0" }
+          local v = m[attr]
+          if v == nil then return false, "" end
+          return true, v
+        end
+        reaper.Audio_Init = function() __audio_init_calls = __audio_init_calls + 1 end
+        reaper.Undo_OnStateChangeEx2 = function() __undo_calls = __undo_calls + 1 end
+        reaper.Undo_OnStateChange2 = function() __undo_calls = __undo_calls + 1 end
+        reaper.Undo_BeginBlock = function() __undo_calls = __undo_calls + 1 end
+        reaper.Undo_EndBlock = function() __undo_calls = __undo_calls + 1 end
+        "#,
+    )
+    .exec()?;
+    lua.load(SCRIPT)
+        .set_name("@stainless_reaper_mcp_bridge.lua")
+        .exec()?;
+    Ok(lua)
+}
+
+fn cfg_mem_val(lua: &Lua, key: &str) -> Option<String> {
+    lua.globals()
+        .get::<mlua::Table>("__cfg_mem")
+        .ok()?
+        .get::<Option<String>>(key)
+        .ok()
+        .flatten()
+}
+
+fn count_named_files(dir: &Path, pred: impl Fn(&str) -> bool) -> usize {
+    fs::read_dir(dir)
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                .filter(|e| pred(&e.file_name().to_string_lossy()))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn config_lua_read_and_dry_run_have_no_side_effects() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = config_test_lua(root).unwrap();
+
+    let lk = call_lua(
+        &lua,
+        root,
+        "config.list_keys",
+        json!({"search": "workthreads"}),
+    );
+    assert_eq!(lk["ok"], true, "{lk}");
+    assert!(lk["data"]["matched"].as_u64().unwrap() >= 1);
+    assert_eq!(lk["data"]["keys"][0]["key"], "workthreads");
+    assert_eq!(lk["data"]["keys"][0]["value"], "12");
+
+    let g1 = call_lua(
+        &lua,
+        root,
+        "config.get",
+        json!({"keys": ["workthreads", "audio_device.info.sample_rate", "ini.audioconfig.asio_srate", "unknown_raw_k"]}),
+    );
+    assert_eq!(g1["ok"], true, "{g1}");
+    let keys = g1["data"]["keys"].as_array().unwrap();
+    assert_eq!(keys[0]["value"], "12");
+    assert_eq!(keys[1]["value"], "48000");
+    assert_eq!(keys[2]["value"], "48000");
+    assert_eq!(keys[3]["known"], false);
+
+    let g2 = call_lua(
+        &lua,
+        root,
+        "config.get",
+        json!({"keys": "[\"workthreads\"]"}),
+    );
+    assert_eq!(g2["ok"], true, "{g2}");
+    assert_eq!(g2["data"]["count"], 1);
+
+    let dry1 = call_lua_with_options(
+        &lua,
+        root,
+        "config.set",
+        json!({"key": "workthreads", "value": 24, "persist": 0}),
+        true,
+        Some("MCP: config_set"),
+    );
+    assert_eq!(dry1["ok"], true, "{dry1}");
+    assert_eq!(dry1["data"]["dry_run"], true);
+    assert_eq!(dry1["data"]["entries"][0]["old_value"], "12");
+    assert_eq!(dry1["data"]["entries"][0]["new_value"], "24");
+    assert_eq!(dry1["data"]["undo_supported"], false);
+
+    let dry2 = call_lua_with_options(
+        &lua,
+        root,
+        "config.set",
+        json!({"key": "loopback_size", "value": 6, "persist": 0}),
+        true,
+        None,
+    );
+    assert_eq!(dry2["ok"], true, "{dry2}");
+    assert_eq!(dry2["data"]["confirm_required"], true);
+
+    assert_eq!(lua.globals().get::<i64>("__cfg_set_calls").unwrap(), 0);
+    assert_eq!(lua.globals().get::<i64>("__undo_calls").unwrap(), 0);
+    assert_eq!(cfg_mem_val(&lua, "workthreads").as_deref(), Some("12"));
+    assert_eq!(cfg_mem_val(&lua, "loopback_size").as_deref(), Some("2"));
+    assert_eq!(
+        count_named_files(&root.join("backups/config"), |n| n.ends_with(".json")),
+        0
+    );
+}
+
+#[test]
+fn config_lua_set_confirm_gates_and_restore_without_project_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = config_test_lua(root).unwrap();
+
+    let denied = call_lua(
+        &lua,
+        root,
+        "config.set",
+        json!({"key": "loopback_size", "value": 6, "persist": 0}),
+    );
+    assert_eq!(denied["ok"], false, "{denied}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("CONFIRM_REQUIRED:")
+    );
+    assert_eq!(cfg_mem_val(&lua, "loopback_size").as_deref(), Some("2"));
+    assert_eq!(lua.globals().get::<i64>("__cfg_set_calls").unwrap(), 0);
+
+    let s1 = call_lua(
+        &lua,
+        root,
+        "config.set",
+        json!({"key": "loopback_size", "value": 6, "persist": 0, "confirm": true}),
+    );
+    assert_eq!(s1["ok"], true, "{s1}");
+    assert_eq!(s1["data"]["undo_supported"], false);
+    assert_eq!(s1["data"]["restore_tool"], "config_restore");
+    // loopback_size has requires_audio_reinit=true so applied_live must NOT be claimed true.
+    assert_eq!(s1["data"]["applied_live"], false);
+    assert_eq!(s1["data"]["results"][0]["readback"], "6");
+    assert_eq!(s1["data"]["results"][0]["verified"], true);
+    let bid1 = s1["data"]["backup_id"].as_str().unwrap().to_string();
+    assert!(
+        root.join("backups/config")
+            .join(format!("{bid1}.json"))
+            .exists()
+    );
+
+    let s2 = call_lua(
+        &lua,
+        root,
+        "config.set",
+        json!({"entries": [{"key": "workthreads", "value": 24, "persist": 0}]}),
+    );
+    assert_eq!(s2["ok"], true, "{s2}");
+    assert_eq!(s2["data"]["applied_live"], true);
+    let bid2 = s2["data"]["backup_id"].as_str().unwrap().to_string();
+    assert_ne!(bid1, bid2);
+    assert_eq!(
+        count_named_files(&root.join("backups/config/ini"), |n| n.ends_with(".ini")),
+        1,
+        "one full ini backup per bridge session"
+    );
+
+    let g_changed = call_lua(&lua, root, "config.get", json!({"keys": ["workthreads"]}));
+    assert_eq!(
+        g_changed["data"]["keys"][0]["changed_since_last_snapshot"],
+        true
+    );
+
+    let r1_guard = call_lua(&lua, root, "config.restore", json!({"backup_id": bid1}));
+    assert_eq!(r1_guard["ok"], false, "{r1_guard}");
+    assert!(
+        r1_guard["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("CONFIRM_REQUIRED:")
+    );
+    assert_eq!(cfg_mem_val(&lua, "loopback_size").as_deref(), Some("6"));
+    let r1 = call_lua(
+        &lua,
+        root,
+        "config.restore",
+        json!({"backup_id": bid1, "confirm": true}),
+    );
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["data"]["undo_supported"], false);
+    assert_eq!(r1["data"]["restored"], 1);
+    assert_eq!(cfg_mem_val(&lua, "loopback_size").as_deref(), Some("2"));
+
+    let r2 = call_lua_with_options(
+        &lua,
+        root,
+        "config.restore",
+        json!({"backup_id": bid2}),
+        true,
+        None,
+    );
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["data"]["dry_run"], true);
+    assert_eq!(r2["data"]["entries"][0]["restore_to"], "12");
+    assert_eq!(cfg_mem_val(&lua, "workthreads").as_deref(), Some("24"));
+
+    let r2_real = call_lua(&lua, root, "config.restore", json!({"backup_id": bid2}));
+    assert_eq!(r2_real["ok"], true, "{r2_real}");
+    assert_eq!(cfg_mem_val(&lua, "workthreads").as_deref(), Some("12"));
+
+    let bks = call_lua(&lua, root, "config.backups", json!({"limit": 10}));
+    assert_eq!(bks["ok"], true, "{bks}");
+    assert!(bks["data"]["total_stored"].as_u64().unwrap() >= 4);
+    let b_one = call_lua(&lua, root, "config.backups", json!({"backup_id": bid1}));
+    assert_eq!(b_one["ok"], true, "{b_one}");
+    assert_eq!(b_one["data"]["backup"]["backup_id"], json!(bid1));
+    assert_eq!(lua.globals().get::<i64>("__undo_calls").unwrap(), 0);
+
+    let bad_bid = call_lua(
+        &lua,
+        root,
+        "config.restore",
+        json!({"backup_id": "../../evil"}),
+    );
+    assert_eq!(bad_bid["ok"], false);
+    assert!(
+        bad_bid["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("BACKUP_NOT_FOUND:")
+    );
+}
+
+#[test]
+fn config_lua_validation_raw_readonly_enum_and_audio_init_guards() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = config_test_lua(root).unwrap();
+
+    let cases = [
+        (
+            json!({"key": "audio_device.info.sample_rate", "value": 44100}),
+            "KEY_READ_ONLY:",
+        ),
+        (
+            json!({"key": "not_in_catalog_xyz", "value": "5"}),
+            "INVALID_CONFIG_KEY:",
+        ),
+        (
+            json!({"key": "workthreads", "value": 99999, "persist": 0}),
+            "INVALID_PARAMETER:",
+        ),
+        (
+            json!({"key": "projtsdenom", "value": 7, "persist": 0}),
+            "INVALID_PARAMETER:",
+        ),
+        (
+            json!({"key": "workthreads", "value": 20, "persist": 9}),
+            "INVALID_PARAMETER:",
+        ),
+        (
+            json!({"entries": [
+                {"key": "workthreads", "value": 24},
+                {"key": "workthreads", "value": 25}
+            ]}),
+            "INVALID_PARAMETER:",
+        ),
+        (
+            json!({"key": "workthreads", "value": 24, "reinit_audio": true, "persist": 0}),
+            "CONFIRM_REQUIRED:",
+        ),
+    ];
+    for (args, prefix) in cases {
+        let r = call_lua(&lua, root, "config.set", args);
+        assert_eq!(r["ok"], false, "expected rejection: {r}");
+        assert!(
+            r["error"]["message"].as_str().unwrap().starts_with(prefix),
+            "expected {prefix} in {r}"
+        );
+    }
+    assert_eq!(lua.globals().get::<i64>("__cfg_set_calls").unwrap(), 0);
+    assert_eq!(lua.globals().get::<i64>("__audio_init_calls").unwrap(), 0);
+
+    let raw_ok = call_lua(
+        &lua,
+        root,
+        "config.set",
+        json!({"key": "custom_raw_cfg", "value": "hello", "allow_raw": true, "confirm": true, "persist": 3}),
+    );
+    assert_eq!(raw_ok["ok"], true, "{raw_ok}");
+    assert_eq!(
+        cfg_mem_val(&lua, "custom_raw_cfg").as_deref(),
+        Some("hello")
+    );
+
+    let enum_ok = call_lua(
+        &lua,
+        root,
+        "config.set",
+        json!({"key": "projtsdenom", "value": 8, "persist": 0}),
+    );
+    assert_eq!(enum_ok["ok"], true, "{enum_ok}");
+    assert_eq!(cfg_mem_val(&lua, "projtsdenom").as_deref(), Some("8"));
+
+    let ai_ok = call_lua(
+        &lua,
+        root,
+        "config.set",
+        json!({"key": "workthreads", "value": 24, "reinit_audio": true, "confirm": true, "persist": 0}),
+    );
+    assert_eq!(ai_ok["ok"], true, "{ai_ok}");
+    assert_eq!(lua.globals().get::<i64>("__audio_init_calls").unwrap(), 1);
+    assert_eq!(lua.globals().get::<i64>("__undo_calls").unwrap(), 0);
+}
+
+#[test]
+fn config_lua_snapshots_rotate_at_fifty() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = config_test_lua(root).unwrap();
+
+    for i in 0..55 {
+        let v = if i % 2 == 0 { 21 } else { 22 };
+        let r = call_lua(
+            &lua,
+            root,
+            "config.set",
+            json!({"key": "workthreads", "value": v, "persist": 0}),
+        );
+        assert_eq!(r["ok"], true, "iteration {i}: {r}");
+    }
+    let dir = root.join("backups/config");
+    let json_snaps = count_named_files(&dir, |n| n.starts_with("cfg-") && n.ends_with(".json"));
+    assert_eq!(json_snaps, 50, "expected exactly 50 snapshot json files");
+    let bk = call_lua(&lua, root, "config.backups", json!({"limit": 50}));
+    assert_eq!(bk["ok"], true);
+    assert_eq!(bk["data"]["total_stored"], 50);
+    assert_eq!(bk["data"]["count"], 50);
+    assert_eq!(lua.globals().get::<i64>("__undo_calls").unwrap(), 0);
 }
