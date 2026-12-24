@@ -1609,20 +1609,77 @@ handlers["track.get_peak"] = function(request)
 end
 
 handlers["project.new"] = mutating("MCP: project_new", function(request)
-  if request.dry_run then return dry_run_result(request) end
+  local args = request.args or {}
+  local mode = (args.on_unsaved_changes ~= nil and args.on_unsaved_changes ~= json.null) and args.on_unsaved_changes or nil
+  if mode ~= nil and mode ~= "save" and mode ~= "discard" and mode ~= "cancel" then
+    return nil, "on_unsaved_changes must be 'save', 'discard' or 'cancel'"
+  end
+  local dirty = (reaper.IsProjectDirty and reaper.IsProjectDirty(0) ~= 0) or false
+  if request.dry_run then return dry_run_result(request, { on_unsaved_changes = mode, dirty = dirty }) end
+  if dirty then
+    if mode == nil or mode == "cancel" then
+      return nil, "UNSAVED_CHANGES: current project has unsaved changes; pass on_unsaved_changes='save' or 'discard' so REAPER's modal Save dialog does not block the bridge"
+    end
+    if mode == "save" then
+      local _, cur_fn = reaper.EnumProjects(-1, "")
+      if cur_fn and cur_fn ~= "" then reaper.Main_SaveProject(0, false) end
+    end
+    if mode == "discard" then
+      local empty_rpp = join(root, "mcp_empty_project_template.rpp")
+      local fp = io.open(empty_rpp, "w")
+      if fp then
+        fp:write("<REAPER_PROJECT 0.1 6.00 0.0000000000\n>\n")
+        fp:close()
+        reaper.Main_openProject("noprompt:" .. empty_rpp)
+        local _, n_name = reaper.GetProjectName(0, "")
+        return { name = n_name, track_count = reaper.CountTracks(0), opened_clean_template = true }
+      end
+    end
+  end
   reaper.Main_OnCommand(40023, 0)
   local _, name = reaper.GetProjectName(0, "")
   return { name = name, track_count = reaper.CountTracks(0) }
 end, false, false)
 
 handlers["project.open"] = mutating("MCP: project_open", function(request)
-  local path = request.args.path
+  local args = request.args
+  local path = args.path
   if type(path) ~= "string" or path == "" then return nil, "Missing parameter: path" end
-  if request.dry_run then return dry_run_result(request, { path = path }) end
-  reaper.Main_openProject(path)
+  local mode = (args.on_unsaved_changes ~= nil and args.on_unsaved_changes ~= json.null) and args.on_unsaved_changes or nil
+  if mode ~= nil and mode ~= "save" and mode ~= "discard" and mode ~= "cancel" then
+    return nil, "on_unsaved_changes must be 'save', 'discard' or 'cancel'"
+  end
+  local dirty = (reaper.IsProjectDirty and reaper.IsProjectDirty(0) ~= 0) or false
+  if request.dry_run then
+    return dry_run_result(request, { path = path, on_unsaved_changes = mode, dirty = dirty })
+  end
+  if mode == nil then
+    if dirty then
+      return nil, "UNSAVED_CHANGES: current project has unsaved changes; pass on_unsaved_changes='save' or 'discard' (and consider project_backup first) so REAPER's modal Save dialog never blocks the bridge"
+    end
+    reaper.Main_openProject(path)
+  else
+    if dirty and mode == "cancel" then
+      return nil, "UNSAVED_CHANGES: open cancelled because current project has unsaved changes"
+    end
+    if dirty and mode == "save" then
+      local _, cur_fn = reaper.EnumProjects(-1, "")
+      if cur_fn and cur_fn ~= "" then
+        reaper.Main_SaveProject(0, false)
+      else
+        local safe_path = join(root, "safety_before_open.rpp")
+        reaper.Main_SaveProjectEx(0, safe_path, 8)
+      end
+    end
+    reaper.Main_openProject("noprompt:" .. path)
+  end
+  local _, open_fn = reaper.EnumProjects(-1, "")
   local _, name = reaper.GetProjectName(0, "")
   return {
     name = name,
+    file_path = open_fn,
+    requested_path = path,
+    on_unsaved_changes = mode,
     track_count = reaper.CountTracks(0),
     item_count = reaper.CountMediaItems(0),
     bpm = reaper.Master_GetTempo(),
@@ -1897,6 +1954,10 @@ local function render_restore_state(saved)
   for key, value in pairs(saved.values) do
     reaper.GetSetProjectInfo(0, key, value, true)
   end
+  for _, m in ipairs(saved.mutes or {}) do
+    local valid = not reaper.ValidatePtr2 or reaper.ValidatePtr2(0, m.track, "MediaTrack*")
+    if valid then reaper.SetMediaTrackInfo_Value(m.track, "B_MUTE", m.muted and 1 or 0) end
+  end
   for _, e in ipairs(saved.tracks) do
     local valid = not reaper.ValidatePtr2 or reaper.ValidatePtr2(0, e.track, "MediaTrack*")
     if valid then reaper.SetTrackSelected(e.track, e.selected) end
@@ -2043,12 +2104,38 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
       skip_postprocessing = skip_post,
       tail_seconds = tail,
       processing = processing,
+      track_indices = args.track_indices,
+      exclude_track_indices = args.exclude_track_indices,
     })
   end
 
   local saved = render_save_state()
+  saved.mutes = {}
   local expected_targets = { path }
   local run_ok, run_err = pcall(function()
+    if has_val(args.track_indices) or has_val(args.exclude_track_indices) then
+      local inc_set, exc_set = nil, {}
+      if has_val(args.track_indices) then
+        inc_set = {}
+        for _, ti in ipairs(args.track_indices) do inc_set[ti] = true end
+      else
+        for _, ti in ipairs(args.exclude_track_indices or {}) do exc_set[ti] = true end
+      end
+      local mute_changes = {}
+      for i = 0, reaper.CountTracks(0) - 1 do
+        local tr = reaper.GetTrack(0, i)
+        local want_audible = inc_set and (inc_set[i] == true) or (not inc_set and not exc_set[i])
+        local was_muted = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5
+        local target_muted = not want_audible
+        if target_muted ~= was_muted then
+          mute_changes[#mute_changes + 1] = { track = tr, was_muted = was_muted, target_muted = target_muted }
+        end
+      end
+      for _, mc in ipairs(mute_changes) do
+        reaper.SetMediaTrackInfo_Value(mc.track, "B_MUTE", mc.target_muted and 1 or 0)
+        saved.mutes[#saved.mutes + 1] = { track = mc.track, muted = mc.was_muted }
+      end
+    end
     render_apply_prepare(saved, dir, base, 0, bounds_s, planned_bounds_end, format_code, skip_post)
     local _, targets_raw = reaper.GetSetProjectInfo_String(0, "RENDER_TARGETS", "", false)
     local targets = {}
@@ -2068,6 +2155,7 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   if not run_ok then return nil, tostring(run_err) end
 
   local files, missing = render_read_files(expected_targets, threshold_db)
+  local muted_during_render = #(saved.mutes or {})
   if #missing > 0 then
     return nil, "Render produced no output at: " .. table.concat(missing, "; ")
   end
@@ -2081,6 +2169,9 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
     render_speed = slow_render_speed_name(),
     tail_seconds = tail,
     delay_seconds = tonumber(args.delay_seconds) or 0,
+    track_indices = args.track_indices,
+    exclude_track_indices = args.exclude_track_indices,
+    track_mute_states_changed = muted_during_render,
   }
   if files[1].peak_dbfs ~= nil then result.peak_dbfs = files[1].peak_dbfs end
   if files[1].silent ~= nil then result.silent = files[1].silent end
@@ -2101,6 +2192,48 @@ handlers["render.project"] = mutating("MCP: render_project", function(request)
   if not delay_n or delay_n < 0 then return nil, d_err or "delay_seconds must be >= 0" end
   if not has_val(args.format_code) then
     args.format_code = format_code_for_output_path(args.output_path, nil)
+  end
+  if has_val(args.track_indices) and has_val(args.exclude_track_indices) then
+    return nil, "Give either track_indices or exclude_track_indices, not both"
+  end
+  local function check_idx_array(arr, label)
+    if type(arr) ~= "table" or not is_array(arr) or #arr == 0 then
+      return nil, label .. " must be a non-empty array of non-negative track indices"
+    end
+    for _, idx in ipairs(arr) do
+      if type(idx) ~= "number" or idx < 0 or idx % 1 ~= 0 or idx >= reaper.CountTracks(0) then
+        return nil, label .. " contains invalid track index " .. tostring(idx)
+      end
+    end
+    return true
+  end
+  if has_val(args.track_indices) then
+    local ok_i, err_i = check_idx_array(args.track_indices, "track_indices")
+    if not ok_i then return nil, err_i end
+  end
+  if has_val(args.exclude_track_indices) then
+    if type(args.exclude_track_indices) ~= "table" or not is_array(args.exclude_track_indices) then
+      return nil, "exclude_track_indices must be an array of non-negative track indices"
+    end
+    for _, idx in ipairs(args.exclude_track_indices) do
+      if type(idx) ~= "number" or idx < 0 or idx % 1 ~= 0 or idx >= reaper.CountTracks(0) then
+        return nil, "exclude_track_indices contains invalid track index " .. tostring(idx)
+      end
+    end
+  end
+  local rbounds = has_val(args.render_bounds) and args.render_bounds or "project"
+  if rbounds ~= "project" and rbounds ~= "time_selection" then
+    return nil, "render_bounds must be 'project' or 'time_selection'"
+  end
+  if rbounds == "time_selection" and s == nil then
+    if not reaper.GetSet_LoopTimeRange2 then
+      return nil, "GetSet_LoopTimeRange2 is unavailable in this REAPER build"
+    end
+    local ts_s, ts_e = reaper.GetSet_LoopTimeRange2(0, false, false, 0, 0, false)
+    if not ts_s or not ts_e or ts_e <= ts_s then
+      return nil, "Time selection is empty; select a time range or pass start_time and end_time"
+    end
+    s, e = ts_s, ts_e
   end
   return run_master_render(request, s, e, tail, tonumber(args.sound_threshold_db) or -60)
 end, false, false)
@@ -4996,13 +5129,23 @@ handlers["fx.remove_batch"] = mutating("MCP: fx_remove_batch", function(request)
   local entries, decode_err = decode_array(request.args.entries, "entries")
   if not entries then return nil, decode_err end
   if #entries == 0 or #entries > 200 then return nil, "entries must contain 1-200 entries" end
-  local per_track, errors = {}, {}
+  local top_allow_inst = request.args.include_instrument == true
+  local per_track, errors, skipped_instruments = {}, {}, {}
   local function add_error(entry_index, track_index, fx_index, message)
     errors[#errors + 1] = {
       index = entry_index and (entry_index - 1) or nil,
       track_index = track_index,
       fx_index = fx_index,
       error = message,
+    }
+  end
+  local function note_instrument_skip(slot, fx_index)
+    local _, iname = reaper.TrackFX_GetFXName(slot.track, fx_index, "")
+    skipped_instruments[#skipped_instruments + 1] = {
+      track_index = slot.track_index,
+      fx_index = fx_index,
+      name = iname or "",
+      reason = "instrument slot protected; pass include_instrument=true to remove it",
     }
   end
   for entry_index, entry in ipairs(entries) do
@@ -5015,11 +5158,20 @@ handlers["fx.remove_batch"] = mutating("MCP: fx_remove_batch", function(request)
       else
         local slot = per_track[track_index]
         if not slot then
-          slot = { track = track, count = reaper.TrackFX_GetCount(track), targets = {} }
+          local inst_idx = reaper.TrackFX_GetInstrument and reaper.TrackFX_GetInstrument(track) or -1
+          slot = { track = track, track_index = track_index, count = reaper.TrackFX_GetCount(track), targets = {}, inst_idx = inst_idx }
           per_track[track_index] = slot
         end
+        local allow_inst = top_allow_inst or entry.include_instrument == true
+        local function add_target(fx_index)
+          if slot.inst_idx and fx_index == slot.inst_idx and not allow_inst then
+            note_instrument_skip(slot, fx_index)
+            return
+          end
+          slot.targets[fx_index] = true
+        end
         if entry.all == true then
-          for fx_index = 0, slot.count - 1 do slot.targets[fx_index] = true end
+          for fx_index = 0, slot.count - 1 do add_target(fx_index) end
         else
           local indices = entry.fx_indices
           if indices == nil and entry.fx_index ~= nil then indices = { entry.fx_index } end
@@ -5034,7 +5186,7 @@ handlers["fx.remove_batch"] = mutating("MCP: fx_remove_batch", function(request)
                 add_error(entry_index, track_index, fx_index,
                   "fx_index out of range (chain has " .. slot.count .. ")")
               else
-                slot.targets[fx_index] = true
+                add_target(fx_index)
               end
             end
           end
@@ -5047,16 +5199,21 @@ handlers["fx.remove_batch"] = mutating("MCP: fx_remove_batch", function(request)
     for _ in pairs(slot.targets) do planned = planned + 1 end
   end
   if request.dry_run then
-    return dry_run_result(request, { success = true, removed = planned, errors = errors })
+    return dry_run_result(request, {
+      success = true, removed = planned, errors = errors,
+      skipped_instruments = skipped_instruments, instrument_protected = #skipped_instruments > 0,
+    })
   end
-  local removed, tracks = 0, {}
+  local removed, tracks, removed_fx = 0, {}, {}
   for track_index, slot in pairs(per_track) do
     local order = {}
     for fx_index in pairs(slot.targets) do order[#order + 1] = fx_index end
     table.sort(order, function(left, right) return left > right end)
     for _, fx_index in ipairs(order) do
+      local _, fx_name = reaper.TrackFX_GetFXName(slot.track, fx_index, "")
       if reaper.TrackFX_Delete(slot.track, fx_index) then
         removed = removed + 1
+        removed_fx[#removed_fx + 1] = { track_index = track_index, fx_index = fx_index, name = fx_name or "" }
       else
         add_error(nil, track_index, fx_index, "TrackFX_Delete failed")
       end
@@ -5067,7 +5224,17 @@ handlers["fx.remove_batch"] = mutating("MCP: fx_remove_batch", function(request)
     }
   end
   table.sort(tracks, function(left, right) return left.track_index < right.track_index end)
-  return { success = true, removed = removed, tracks = tracks, errors = errors }
+  table.sort(removed_fx, function(a, b)
+    if a.track_index ~= b.track_index then return a.track_index < b.track_index end
+    return a.fx_index < b.fx_index
+  end)
+  local removed_names = {}
+  for _, r in ipairs(removed_fx) do removed_names[#removed_names + 1] = r.name end
+  return {
+    success = true, removed = removed, tracks = tracks, errors = errors,
+    removed_fx = removed_fx, removed_names = removed_names,
+    skipped_instruments = skipped_instruments, instrument_protected = #skipped_instruments > 0,
+  }
 end, true, true)
 
 local function fx_cache_path(fx_name)
@@ -5672,6 +5839,13 @@ handlers["midi.get_notes"] = function(request)
   if not max_results then return nil, limit_err end
   local selected_only = request.args.selected_only == true
   local _, note_count = reaper.MIDI_CountEvts(take)
+  local item_pos = 0
+  if reaper.GetMediaItemTake_Item and reaper.GetMediaItemInfo_Value then
+    local item_ptr = reaper.GetMediaItemTake_Item(take)
+    item_pos = (item_ptr and reaper.GetMediaItemInfo_Value(item_ptr, "D_POSITION")) or 0
+  end
+  local item_qn = reaper.TimeMap_timeToQN_abs and reaper.TimeMap_timeToQN_abs(0, item_pos) or nil
+  local project_qn0 = reaper.TimeMap_timeToQN_abs and reaper.TimeMap_timeToQN_abs(0, 0.0) or nil
   local notes = {}
   local matched_count = 0
   for i = 0, note_count - 1 do
@@ -5681,7 +5855,7 @@ handlers["midi.get_notes"] = function(request)
       if #notes < max_results then
         local start_time = reaper.MIDI_GetProjTimeFromPPQPos(take, start_ppq)
         local end_time = reaper.MIDI_GetProjTimeFromPPQPos(take, end_ppq)
-        notes[#notes + 1] = {
+        local entry = {
           index = i,
           channel = channel,
           pitch = pitch,
@@ -5692,6 +5866,18 @@ handlers["midi.get_notes"] = function(request)
           selected = selected,
           muted = muted,
         }
+        if item_qn and reaper.TimeMap_timeToQN_abs then
+          local s_beats = reaper.TimeMap_timeToQN_abs(0, start_time) - item_qn
+          local e_beats = reaper.TimeMap_timeToQN_abs(0, end_time) - item_qn
+          entry.start_beats = round_to(s_beats, 6)
+          entry.end_beats = round_to(e_beats, 6)
+          entry.duration_beats = round_to(e_beats - s_beats, 6)
+          if project_qn0 then
+            entry.start_project_beats = round_to(reaper.TimeMap_timeToQN_abs(0, start_time) - project_qn0, 6)
+            entry.end_project_beats = round_to(reaper.TimeMap_timeToQN_abs(0, end_time) - project_qn0, 6)
+          end
+        end
+        notes[#notes + 1] = entry
       end
     end
   end
@@ -5703,6 +5889,230 @@ handlers["midi.get_notes"] = function(request)
     notes_returned = returned,
     truncated = matched_count > max_results,
     notes = notes,
+  }
+end
+
+handlers["midi.replace_range"] = mutating("MCP: midi_replace_range", function(request)
+  local args = request.args
+  local track, track_index, terr = resolve_track(args)
+  if not track then return nil, terr end
+  local sb, sbe = checked_number(args.start_beats or args.start, "start_beats", 0)
+  if not sb then return nil, sbe end
+  local eb, ebe = checked_number(args.end_beats or args["end"], "end_beats", 0)
+  if not eb then return nil, ebe end
+  if eb <= sb then return nil, "end_beats must be greater than start_beats" end
+  local time_unit = args.time_unit or "beats"
+  if time_unit ~= "beats" and time_unit ~= "seconds" then return nil, "time_unit must be beats or seconds" end
+  local s_sec, e_sec
+  if time_unit == "beats" then
+    local qn0 = reaper.TimeMap_timeToQN_abs(0, 0.0)
+    s_sec = reaper.TimeMap2_QNToTime(0, qn0 + sb)
+    e_sec = reaper.TimeMap2_QNToTime(0, qn0 + eb)
+  else
+    s_sec, e_sec = sb, eb
+  end
+
+  local raw_notes = args.notes
+  if type(raw_notes) == "string" then
+    local decoded, derr = decode_array(raw_notes, "notes")
+    if not decoded then return nil, derr end
+    raw_notes = decoded
+  end
+  if raw_notes == nil or raw_notes == json.null then raw_notes = {} end
+  if type(raw_notes) ~= "table" or not is_array(raw_notes) then
+    return nil, "notes must be an array of note objects (may be empty to only delete in range)"
+  end
+  if #raw_notes > 20000 then return nil, "notes must contain at most 20000 entries" end
+  local prepared = {}
+  for i, n in ipairs(raw_notes) do
+    if type(n) ~= "table" then return nil, "notes[" .. (i - 1) .. "] must be an object" end
+    local pitch, pe = checked_midi_integer(n.pitch, "pitch", 0, 127)
+    if not pitch then return nil, "notes[" .. (i - 1) .. "]: " .. pe end
+    local vel, ve = checked_midi_integer(n.velocity or 100, "velocity", 1, 127)
+    if not vel then return nil, "notes[" .. (i - 1) .. "]: " .. ve end
+    local ch, che = checked_midi_integer(n.channel or 0, "channel", 0, 15)
+    if not ch then return nil, "notes[" .. (i - 1) .. "]: " .. che end
+    local ns_val = n.start
+    if ns_val == nil then ns_val = n.offset_beats or n.start_beats end
+    local nd_val = n.duration or n.length
+    local ne_val = n["end"] or n.end_beats
+    if nd_val == nil and ne_val == nil then
+      return nil, "notes[" .. (i - 1) .. "] needs duration (or end) along with start"
+    end
+    local ns_off, nsoe = checked_finite_number(ns_val or 0, "note.start")
+    if not ns_off then return nil, nsoe end
+    local ns_abs_sec, ne_abs_sec
+    if time_unit == "beats" then
+      local qn0 = reaper.TimeMap_timeToQN_abs(0, 0.0)
+      ns_abs_sec = reaper.TimeMap2_QNToTime(0, qn0 + sb + ns_off)
+      if nd_val ~= nil then
+        local d_b, dbe = checked_finite_number(nd_val, "note.duration")
+        if not d_b then return nil, dbe end
+        if d_b <= 0 then return nil, "note.duration must be > 0" end
+        ne_abs_sec = reaper.TimeMap2_QNToTime(0, qn0 + sb + ns_off + d_b)
+      else
+        local e_b, ebe2 = checked_finite_number(ne_val, "note.end")
+        if not e_b then return nil, ebe2 end
+        ne_abs_sec = reaper.TimeMap2_QNToTime(0, qn0 + sb + e_b)
+      end
+    else
+      ns_abs_sec = s_sec + ns_off
+      if nd_val ~= nil then
+        local d_s, dse = checked_finite_number(nd_val, "note.duration")
+        if not d_s then return nil, dse end
+        if d_s <= 0 then return nil, "note.duration must be > 0" end
+        ne_abs_sec = ns_abs_sec + d_s
+      else
+        local e_s, ese = checked_finite_number(ne_val, "note.end")
+        if not e_s then return nil, ese end
+        ne_abs_sec = s_sec + e_s
+      end
+    end
+    if ne_abs_sec <= ns_abs_sec then return nil, "notes[" .. (i - 1) .. "] end must be after start" end
+    prepared[#prepared + 1] = { pitch = pitch, velocity = vel, channel = ch, s_sec = ns_abs_sec, e_sec = ne_abs_sec }
+  end
+
+  local overlapping = {}
+  local planned_delete = 0
+  for j = 0, reaper.CountTrackMediaItems(track) - 1 do
+    local it = reaper.GetTrackMediaItem(track, j)
+    local ipos = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
+    local ilen = reaper.GetMediaItemInfo_Value(it, "D_LENGTH")
+    local iend = ipos + ilen
+    if ipos < e_sec and iend > s_sec then
+      local tk = reaper.GetActiveTake(it)
+      if tk and reaper.TakeIsMIDI(tk) then
+        local _, nc = reaper.MIDI_CountEvts(tk)
+        local del_idx = {}
+        for k = 0, nc - 1 do
+          local okn, _, _, spp, epp = reaper.MIDI_GetNote(tk, k)
+          if okn then
+            local ns = reaper.MIDI_GetProjTimeFromPPQPos(tk, spp)
+            local ne = reaper.MIDI_GetProjTimeFromPPQPos(tk, epp)
+            if (ns >= s_sec - 1e-6 and ns < e_sec - 1e-6) or (ns < s_sec and ne > s_sec) then
+              del_idx[#del_idx + 1] = k
+            end
+          end
+        end
+        planned_delete = planned_delete + #del_idx
+        overlapping[#overlapping + 1] = { item = it, take = tk, pos = ipos, iend = iend, del = del_idx }
+      end
+    end
+  end
+
+  local dest_item = nil
+  for _, o in ipairs(overlapping) do
+    if o.pos <= s_sec + 1e-6 and o.iend >= e_sec - 1e-6 then dest_item = o.item break end
+  end
+  local will_create_item = dest_item == nil and #prepared > 0
+  if request.dry_run then
+    return dry_run_result(request, {
+      track_index = track_index, start_beats = sb, end_beats = eb, time_unit = time_unit,
+      start_sec = s_sec, end_sec = e_sec,
+      deleted_notes_planned = planned_delete, inserted_notes_planned = #prepared,
+      create_item = will_create_item,
+    })
+  end
+
+  for _, o in ipairs(overlapping) do
+    table.sort(o.del, function(a, b) return a > b end)
+    reaper.MIDI_DisableSort(o.take)
+    for _, k in ipairs(o.del) do reaper.MIDI_DeleteNote(o.take, k) end
+    reaper.MIDI_Sort(o.take)
+    reaper.UpdateItemInProject(o.item)
+  end
+
+  local target_item_index = nil
+  local target_take = nil
+  local created_item = false
+  if #prepared > 0 then
+    if not dest_item then
+      dest_item = reaper.CreateNewMIDIItemInProj(track, s_sec, e_sec, false)
+      if not dest_item then return nil, "Failed to create MIDI item for replacement range" end
+      created_item = true
+    end
+    target_take = reaper.GetActiveTake(dest_item)
+    target_item_index = item_index_map()[dest_item]
+    reaper.MIDI_DisableSort(target_take)
+    for _, pn in ipairs(prepared) do
+      local spp = reaper.MIDI_GetPPQPosFromProjTime(target_take, pn.s_sec)
+      local epp = reaper.MIDI_GetPPQPosFromProjTime(target_take, pn.e_sec)
+      reaper.MIDI_InsertNote(target_take, false, false, spp, epp, pn.channel, pn.pitch, pn.velocity, true)
+    end
+    reaper.MIDI_Sort(target_take)
+    reaper.UpdateItemInProject(dest_item)
+  end
+
+  return {
+    ok = true, track_index = track_index, time_unit = time_unit,
+    start_beats = sb, end_beats = eb, start_sec = s_sec, end_sec = e_sec,
+    deleted_notes = planned_delete, inserted_notes = #prepared,
+    created_item = created_item, item_index = target_item_index,
+    items_touched = #overlapping,
+  }
+end, true, false)
+
+handlers["instrument.drum_map"] = function(request)
+  local track, track_index, terr = resolve_track(request.args)
+  if not track then return nil, terr end
+  local fx_index = reaper.TrackFX_GetInstrument and reaper.TrackFX_GetInstrument(track) or -1
+  if request.args.fx_index ~= nil and request.args.fx_index ~= json.null then
+    local fi, fe = checked_integer(request.args.fx_index, "fx_index", 0)
+    if not fi then return nil, fe end
+    fx_index = fi
+  end
+  local fx_name = nil
+  local hints = {}
+  if fx_index >= 0 and fx_index < reaper.TrackFX_GetCount(track) then
+    local _, n = reaper.TrackFX_GetFXName(track, fx_index, "")
+    fx_name = n
+    local keywords = {
+      { "kick", "kick" }, { "snare", "snare" }, { "hihat", "hihat_closed" }, { "hi-hat", "hihat_closed" },
+      { "hat", "hihat" }, { "tom", "tom" }, { "crash", "crash" }, { "ride", "ride" }, { "clap", "clap" },
+      { "rim", "rimshot" }, { "cowbell", "cowbell" }, { "shaker", "shaker" }, { "tamb", "tambourine" },
+      { "note", "midi_note_param" }, { "pitch", "midi_note_param" },
+    }
+    local np = reaper.TrackFX_GetNumParams(track, fx_index)
+    for p = 0, np - 1 do
+      local _, pname = reaper.TrackFX_GetParamName(track, fx_index, p, "")
+      local lower = (pname or ""):lower()
+      if not (pname == "-" or lower:find("midi cc", 1, true)) then
+        for _, kw in ipairs(keywords) do
+          if lower:find(kw[1], 1, true) and #hints < 40 then
+            local _, val = reaper.TrackFX_GetParam(track, fx_index, p)
+            local _, disp = reaper.TrackFX_FormatParamValue(track, fx_index, p, val, "")
+            hints[#hints + 1] = { role_hint = kw[2], param_index = p, param_name = pname, value = val, display = disp or "" }
+            break
+          end
+        end
+      end
+    end
+  end
+  local gm_roles = {
+    kick = 36, snare = 38, clap = 39, hihat_closed = 42, hihat_open = 46, pedal_hat = 44,
+    low_tom = 45, floor_tom_2 = 43, mid_tom = 47, high_tom = 50, floor_tom = 41,
+    crash_1 = 49, crash_2 = 57, ride = 51, china = 52, splash = 55, rimshot = 37, cowbell = 56,
+  }
+  local gm_notes = {}
+  for pitch = 35, 59 do
+    local names = {
+      [35]="Acoustic Bass Drum", [36]="Kick (Bass Drum 1)", [37]="Side Stick", [38]="Snare 1", [39]="Hand Clap",
+      [40]="Snare 2", [41]="Low Floor Tom", [42]="Closed Hi Hat", [43]="High Floor Tom", [44]="Pedal Hi Hat",
+      [45]="Low Tom", [46]="Open Hi Hat", [47]="Low Mid Tom", [48]="Hi Mid Tom", [49]="Crash Cymbal 1",
+      [50]="High Tom", [51]="Ride Cymbal 1", [52]="Chinese Cymbal", [53]="Ride Bell", [54]="Tambourine",
+      [55]="Splash Cymbal", [56]="Cowbell", [57]="Crash Cymbal 2", [58]="Vibraslap", [59]="Ride Cymbal 2",
+    }
+    gm_notes[#gm_notes + 1] = { pitch = pitch, name = names[pitch] }
+  end
+  return {
+    track_index = track_index,
+    instrument_fx_index = fx_index,
+    instrument_name = fx_name or "",
+    has_instrument = fx_index >= 0 and fx_index < reaper.TrackFX_GetCount(track),
+    gm_role_pitches = gm_roles,
+    gm_note_reference = gm_notes,
+    instrument_param_hints = hints,
+    note = "Most drum VSTi plugins (Addictive Drums 2, Kontakt, Superior Drummer) store their internal key mapping inside plugin state rather than exposing it via ReaScript. Use gm_role_pitches unless your kit remaps keys; instrument_param_hints lists FX parameters whose names mention drum roles (e.g. note-learn knobs).",
   }
 end
 
@@ -6686,7 +7096,8 @@ end
 function fxkit.parse_number(text)
   if type(text) == "number" then return text end
   if type(text) ~= "string" then return nil end
-  local lower = text:lower()
+  local s_norm = text:gsub("\226\136\146", "-"):gsub("\226\128\147", "-")
+  local lower = s_norm:lower()
   if lower:find("%-inf") then return -math.huge end
   if lower:find("inf") then return math.huge end
   local s, e = lower:find("[-+]?%d*%.?%d+")
@@ -6757,6 +7168,18 @@ end
 function fxkit.continuous_value(iface, p, value)
   local target = fxkit.parse_number(value)
   local wanted = fxkit.squash(value)
+  if target and math.abs(target) == math.huge then
+    local want_neg = target < 0
+    for k = 0, 200 do
+      local v = k / 200
+      local text = fxkit.display_at(iface, p, v)
+      if text then
+        local n = fxkit.parse_number(text)
+        if n and math.abs(n) == math.huge and ((n < 0) == want_neg) then return v end
+      end
+    end
+    return nil, "Parameter has no " .. (want_neg and "-inf" or "+inf") .. " position (current display: " .. fxkit.current_display(iface, p) .. ")"
+  end
   local points = {}
   for k = 0, 100 do
     local v = k / 100
@@ -6891,15 +7314,30 @@ function fxkit.plan_fx_param(iface, args)
     plan.display = after
     local target_num = type(target_norm) == "number" and target_norm or target_raw
     local want_num = fxkit.parse_number(is_present(args.formatted_value) and args.formatted_value or args.value)
-    if want_num and type(target_norm) == "number" then
-      local shown = fxkit.parse_number(after)
-      local decimals = fxkit.decimals(after)
-      plan.exact = shown ~= nil and (shown == want_num or math.abs(shown - want_num) <= 0.5 * 10 ^ (-decimals) + 1e-9)
+    if type(target_raw) == "number" then
+      local raw_landed = iface.param(p)
+      plan.exact = math.abs(raw_landed - target_raw) <= math.max(1e-6, math.abs(target_raw) * 1e-4)
+      plan.raw_value_after = raw_landed
+    elseif want_num and type(target_norm) == "number" then
+      if math.abs(want_num) == math.huge then
+        local shown_inf = fxkit.parse_number(after)
+        plan.exact = shown_inf ~= nil and math.abs(shown_inf) == math.huge and ((shown_inf < 0) == (want_num < 0))
+      else
+        local shown = fxkit.parse_number(after)
+        local decimals = fxkit.decimals(after)
+        plan.exact = shown ~= nil and (shown == want_num or math.abs(shown - want_num) <= 0.5 * 10 ^ (-decimals) + 1e-9)
+      end
     elseif type(args.normalized_value) == "number" or args.normalized == true or args.is_normalized == true then
       plan.exact = math.abs(landed - target_num) <= 1e-4
-    else
+    elseif type(target_norm) == "number" then
       plan.exact = math.abs(landed - target_norm) <= 1e-4 or fxkit.squash(after) == fxkit.squash(args.formatted_value or args.value)
+    else
+      plan.exact = false
     end
+    plan.success = true
+    plan.display_after = after
+    plan.normalized_after = round_to(landed, 6)
+    plan.verified = plan.exact == true
     return plan
   end
   return plan, apply
@@ -6934,8 +7372,9 @@ end
 function fxkit.ensure_reaeq(track, fx_index_opt)
   local fx_i = fx_index_opt
   if fx_i == nil or fx_i == -1 then
-    fx_i = reaper.TrackFX_GetEQ(track, false)
-    if fx_i < 0 then return nil, nil, "No ReaEQ found on track (pass fx_index or add ReaEQ via fx_add)" end
+    fx_i = reaper.TrackFX_GetEQ(track, true)
+    if fx_i < 0 and reaper.TrackFX_AddByName then fx_i = reaper.TrackFX_AddByName(track, "ReaEQ", false, -1) end
+    if fx_i < 0 then return nil, nil, "Could not find or add ReaEQ on target (pass fx_index of an existing ReaEQ)" end
   else
     local idx, err = checked_integer(fx_i, "fx_index", 0)
     if not idx then return nil, nil, err end
@@ -7929,11 +8368,39 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
   if not track then return nil, terr end
   local fx_index, _, ferr = fxkit.ensure_reaeq(track, args.fx_index)
   if not fx_index then return nil, ferr end
+
+  if is_present(args.band_index) then
+    if is_present(args.band) and args.band ~= args.band_index then
+      return nil, "Give only one of band or band_index (they are aliases)"
+    end
+    args.band = args.band_index
+  end
+
+  local physical_fields = { { key = "freq_hz", pt = 0 }, { key = "gain_db", pt = 1 }, { key = "bw_octaves", pt = 2 } }
+  local physical_count, physical_pt, physical_val = 0, nil, nil
+  for _, pf in ipairs(physical_fields) do
+    if is_present(args[pf.key]) then
+      physical_count = physical_count + 1
+      physical_pt, physical_val = pf.pt, args[pf.key]
+    end
+  end
+  if physical_count > 1 then return nil, "Provide at most one of freq_hz, gain_db, bw_octaves" end
+  if physical_count == 1 and is_present(args.value) then
+    return nil, "Give either freq_hz/gain_db/bw_octaves or paramtype + value, not both"
+  end
+  if physical_count == 1 then
+    args.value = physical_val
+    if is_present(args.paramtype) and args.paramtype ~= physical_pt then
+      return nil, "paramtype conflicts with the physical field used (" .. physical_fields[physical_pt + 1].key .. " implies paramtype=" .. physical_pt .. ")"
+    end
+    args.paramtype = physical_pt
+  end
+
   local has_value = is_present(args.value)
   local has_enabled = is_present(args.enabled)
   local has_type = is_present(args.band_type) and args.band_type ~= ""
   if not has_value and not has_enabled and not has_type then
-    return nil, "Provide at least one of value, enabled or band_type to change"
+    return nil, "Provide at least one of freq_hz/gain_db/bw_octaves, value, enabled or band_type to change"
   end
 
   local band_pos, bandidx, bandtype, paramtype
@@ -7948,11 +8415,11 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     band_pos, bandidx, bandtype = bp, st.bandidx, st.bandtype
   else
     if not is_present(args.bandtype) then
-      return nil, "Give band (0-based position) or bandtype (+ optional bandidx)"
+      return nil, "Give band / band_index (0-based position) or bandtype (+ optional bandidx)"
     end
     local bt, bte = checked_integer(args.bandtype, "bandtype", -1)
     if not bt then return nil, bte end
-    if bt > 7 then return nil, "bandtype must be -1..7 (or use band position with band_type)" end
+    if bt > 7 then return nil, "bandtype must be -1..7 (or use band with band_type)" end
     bandtype = bt
     local bi = 0
     if is_present(args.bandidx) then
@@ -7963,12 +8430,14 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     bandidx = bi
   end
 
+  local value_val
   if has_value then
     paramtype, ferr = checked_integer(args.paramtype, "paramtype", 0)
     if not paramtype then return nil, ferr end
-    if paramtype > 2 then return nil, "paramtype must be 0 (freq Hz), 1 (gain dB) or 2 (bandwidth octaves)" end
+    if paramtype < 0 or paramtype > 2 then return nil, "paramtype must be 0 (freq Hz), 1 (gain dB) or 2 (bandwidth octaves)" end
     local val, ve = checked_finite_number(args.value, "value")
     if not val then return nil, ve end
+    value_val = val
     if args.is_normalized ~= true then
       if paramtype == 0 and (val < 1 or val > 100000) then
         return nil, "frequency must be between 1 and 100000 Hz (or set is_normalized=true)"
@@ -7979,6 +8448,14 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     end
   end
   local type_code
+  local resolved_band_pos = band_pos
+  if not resolved_band_pos then
+    local count = reaper.TrackFX_GetNumParams(track, fx_index)
+    for b = 0, math.floor(count / 3) do
+      local st = fxkit.read_band(track, fx_index, b)
+      if st and st.bandtype == bandtype and st.bandidx == bandidx then resolved_band_pos = b break end
+    end
+  end
   if has_type then
     if type(args.band_type) == "number" then
       type_code = fxkit.band_type_names[args.band_type] and math.floor(args.band_type) or nil
@@ -7989,32 +8466,37 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
       return nil, "Unknown band_type '" .. tostring(args.band_type) .. "'. Use Low Shelf, High Shelf, Band, Low Pass, High Pass, Notch, Band Pass, etc."
     end
     -- band_type named config uses positional band index
-    if not band_pos then
-      local count = reaper.TrackFX_GetNumParams(track, fx_index)
-      for b = 0, math.floor(count / 3) do
-        local st = fxkit.read_band(track, fx_index, b)
-        if st and st.bandtype == bandtype and st.bandidx == bandidx then band_pos = b break end
-      end
-      if not band_pos then return nil, "Could not resolve positional band index for band_type change" end
-    end
+    if not band_pos then band_pos = resolved_band_pos end
+    if not band_pos then return nil, "Could not resolve positional band index for band_type change" end
   end
   if has_enabled and type(args.enabled) ~= "boolean" then
     return nil, "enabled must be a boolean"
   end
 
-  local write_val
+  local param_idx = resolved_band_pos and (resolved_band_pos * 3 + paramtype) or nil
+  local write_val, write_isnorm = nil, true
   if has_value then
-    if args.is_normalized == true then write_val = args.value
-    elseif paramtype == 1 then write_val = fxkit.db_to_eq_norm(args.value)
-    else write_val = args.value end
+    if args.is_normalized == true then
+      write_val = value_val
+      write_isnorm = true
+    elseif param_idx then
+      local iface = fxkit.fx_iface("track", track, fx_index)
+      local conv, cerr = fxkit.continuous_value(iface, param_idx, value_val)
+      if not conv then return nil, cerr end
+      write_val = conv
+      write_isnorm = true
+    else
+      write_val = value_val
+      write_isnorm = false
+    end
   end
-  local band_index_for_param = band_pos and (band_pos * 3) or nil
+  local band_index_for_param = resolved_band_pos and (resolved_band_pos * 3) or nil
   if request.dry_run then
     return dry_run_result(request, {
-      track_index = track_index, fx_index = fx_index, band = band_pos,
+      track_index = track_index, fx_index = fx_index, band = band_pos, band_index = resolved_band_pos,
       bandtype = bandtype, bandidx = bandidx, paramtype = paramtype,
-      value = args.value, normalized_value = write_val, enabled = args.enabled,
-      band_type = args.band_type, band_type_code = type_code,
+      value = has_value and value_val or nil, normalized_value = write_val, is_normalized_target = write_isnorm,
+      enabled = args.enabled, band_type = args.band_type, band_type_code = type_code,
     })
   end
 
@@ -8028,9 +8510,16 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     local _, cur_en = reaper.TrackFX_GetNamedConfigParm(track, fx_index, "BANDENABLED" .. band_pos)
     reaper.TrackFX_SetNamedConfigParm(track, fx_index, "BANDENABLED" .. band_pos, tonumber(cur_en) ~= 0 and "1" or "0")
   end
+  local set_norm_landed
   if has_value then
-    local ok = reaper.TrackFX_SetEQParam(track, fx_index, bandtype, bandidx, paramtype, write_val, true)
+    local ok = reaper.TrackFX_SetEQParam(track, fx_index, bandtype, bandidx, paramtype, write_val, write_isnorm)
     if not ok then return nil, "TrackFX_SetEQParam failed (check bandtype/bandidx/paramtype)" end
+    if param_idx and write_isnorm and reaper.TrackFX_SetParamNormalized then
+      reaper.TrackFX_SetParamNormalized(track, fx_index, param_idx, write_val)
+    end
+    if param_idx then
+      set_norm_landed = reaper.TrackFX_GetParamNormalized(track, fx_index, param_idx)
+    end
   end
   -- Refresh state chunk parameter write pattern to commit BANDTYPE change
   if has_type and band_index_for_param then
@@ -8040,14 +8529,39 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
   local bands = fxkit.eq_bands(track, fx_index)
   local matched = {}
   for _, b in ipairs(bands) do
-    if (band_pos and b.band == band_pos) or (not band_pos and b.bandtype == bandtype and b.bandidx == bandidx) then
+    if (resolved_band_pos and b.band == resolved_band_pos) or (not resolved_band_pos and b.bandtype == bandtype and b.bandidx == bandidx) then
       matched[#matched + 1] = b
     end
   end
-  return {
-    track_index = track_index, fx_index = fx_index, band = band_pos,
+
+  local out = {
+    track_index = track_index, fx_index = fx_index, band = band_pos, band_index = resolved_band_pos,
     bandtype = bandtype, bandidx = bandidx, updated = matched, bands = bands,
   }
+  if has_value then
+    local iface = fxkit.fx_iface("track", track, fx_index)
+    local landed_norm = param_idx and iface.get_norm(param_idx) or nil
+    local display_after = param_idx and fxkit.current_display(iface, param_idx) or nil
+    local parsed_after = display_after and fxkit.parse_number(display_after) or nil
+    local tol = paramtype == 0 and math.max(0.5, math.abs(value_val) * 0.01) or (paramtype == 1 and 0.1 or 0.05)
+    local verified = false
+    if args.is_normalized == true then
+      verified = landed_norm ~= nil and math.abs(landed_norm - value_val) <= 1e-3
+    elseif parsed_after ~= nil and math.abs(parsed_after) ~= math.huge then
+      verified = math.abs(parsed_after - value_val) <= tol
+    elseif landed_norm ~= nil and set_norm_landed ~= nil then
+      verified = math.abs(landed_norm - write_val) <= 1e-3
+    end
+    out.success = true
+    out.verified = verified
+    out.paramtype = paramtype
+    out.param_index = param_idx
+    out.value_requested = value_val
+    out.display_after = display_after
+    out.normalized_after = landed_norm and round_to(landed_norm, 6) or nil
+    out.units = args.is_normalized and "normalized" or (paramtype == 0 and "Hz" or (paramtype == 1 and "dB" or "octaves"))
+  end
+  return out
 end, true, false)
 
 local function build_effect_bus_plan(args, defaults)
@@ -17156,6 +17670,40 @@ end)()
     if not m then return nil, "meter must look like N/D (e.g. 4/4, 6/8)" end
     local bar_qn = m[1] * 4.0 / m[2]
     local follow_lead = args.follow_lead == true
+    local lane_offsets_ms = args.lane_offsets_ms
+    local pitch_lane_ms = {}
+    if lane_offsets_ms ~= nil and lane_offsets_ms ~= json.null then
+      if type(lane_offsets_ms) ~= "table" then return nil, "lane_offsets_ms must be an object mapping lane names or pitches to ms offsets (-200..200)" end
+      local role_to_pitches = {
+        kick = {36}, bass_drum = {36}, snare = {38}, clap = {39},
+        hihat_closed = {42}, closed_hat = {42}, hihat = {42}, hi_hat = {42}, hat = {42},
+        hihat_open = {46}, open_hat = {46}, pedal_hat = {44},
+        low_tom = {45}, floor_tom = {41}, mid_tom = {47}, high_tom = {50},
+        ride = {51}, ride_bell = {53}, crash = {49}, crash_2 = {57}, splash = {55}, china = {52},
+        rimshot = {37}, rim = {37}, side_stick = {37}, cowbell = {56}, tambourine = {54}, tamb = {54}, shaker = {70},
+      }
+      local norm_ms_map = {}
+      for lane, raw_ms in pairs(lane_offsets_ms) do
+        local ms_v, mse = checked_finite_number(raw_ms, "lane_offsets_ms." .. tostring(lane))
+        if not ms_v then return nil, mse end
+        if ms_v < -200 or ms_v > 200 then return nil, "lane_offsets_ms values must be in -200..200 ms" end
+        local nkey = tonumber(lane)
+        if nkey and nkey % 1 == 0 and nkey >= 0 and nkey <= 127 then
+          pitch_lane_ms[nkey] = (pitch_lane_ms[nkey] or 0) + ms_v
+        else
+          local lkey = tostring(lane):lower():gsub("[%-%s]", "_")
+          local pitches = role_to_pitches[lkey]
+          if not pitches then
+            return nil, "Unknown drum lane '" .. tostring(lane) .. "' in lane_offsets_ms. Use roles like kick, snare, hihat_closed, hihat_open, low_tom, mid_tom, high_tom, ride, crash, clap, or a MIDI pitch number."
+          end
+          for _, pp in ipairs(pitches) do pitch_lane_ms[pp] = (pitch_lane_ms[pp] or 0) + ms_v end
+        end
+        norm_ms_map[tostring(lane)] = ms_v
+      end
+      lane_offsets_ms = norm_ms_map
+    else
+      lane_offsets_ms = nil
+    end
 
     local it, take, gi, tidx, tname
     if is_present(args.item_index) then
@@ -17226,7 +17774,8 @@ end)()
         end
         off_qn = off_cache[key]
       end
-      local new_s_sec = math.max(0.0, nt.s_sec + off_qn)
+      local lane_sec = (pitch_lane_ms[nt.pitch] or 0) / 1000.0
+      local new_s_sec = math.max(0.0, nt.s_sec + off_qn + lane_sec)
       local ns_ppq = reaper.MIDI_GetPPQPosFromProjTime(take, new_s_sec)
       local ne_ppq = ns_ppq + (nt.e - nt.s)
       nt.ns, nt.ne = ns_ppq, ne_ppq
@@ -17251,7 +17800,7 @@ end)()
       end
       return dry_run_result(request, {
         item_index = gi, track_index = tidx, notes_total = #raw, notes_to_change = changed,
-        amount = am, seed = sd, meter = meter_s, sample_changes = sample,
+        amount = am, seed = sd, meter = meter_s, lane_offsets_ms = lane_offsets_ms, sample_changes = sample,
       })
     end
 
@@ -17267,7 +17816,7 @@ end)()
     return {
       ok = true, item_index = gi, track_index = tidx, track_name = tname,
       notes_total = n_orig, notes_changed = changed, notes_on_item = n_after,
-      amount = am, seed = sd, meter = meter_s, follow_lead = follow_lead,
+      amount = am, seed = sd, meter = meter_s, follow_lead = follow_lead, lane_offsets_ms = lane_offsets_ms,
     }
   end, true, true)
 

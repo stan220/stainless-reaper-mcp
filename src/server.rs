@@ -117,6 +117,33 @@ struct MidiNotesParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct MidiReplaceRangeParams {
+    /// Track index (0-based) whose MIDI notes inside the range should be replaced. Existing MIDI items/regions are kept; a new MIDI item is created only if no existing MIDI item covers the full range.
+    track_index: i64,
+    /// Range start: beats (quarter notes on project tempo map from project start — matches midi_get_notes start_project_beats) when time_unit="beats" (default), or seconds when time_unit="seconds".
+    start_beats: f64,
+    /// Range end in the same unit as start_beats (must be > start_beats).
+    end_beats: f64,
+    /// Replacement notes JSON array (or JSON-encoded string): objects with pitch, velocity?, channel?, start (offset from range start in time_unit), and duration (or end offset). Pass [] to only delete in range.
+    #[schemars(schema_with = "crate::any_json_schema")]
+    notes: Value,
+    /// "beats" (default, quarter notes) or "seconds".
+    #[serde(default)]
+    time_unit: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct InstrumentDrumMapParams {
+    /// Track index (0-based) with a drum VSTi instrument.
+    track_index: i64,
+    /// Optional FX chain index; defaults to the track's instrument slot.
+    #[serde(default)]
+    fx_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct EnvelopePointsParams {
     /// Zero-based track index, or -1 for the master track.
     track_index: i64,
@@ -529,8 +556,11 @@ struct FxIndexParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxRemoveBatchParams {
-    /// JSON array with track_index and exactly one of all, fx_index or fx_indices.
+    /// JSON array with track_index and exactly one of all, fx_index or fx_indices. Entries may set include_instrument=true to override instrument protection.
     entries: String,
+    /// Allow removing the track's VSTi instrument slot (default false: instrument is skipped and reported in skipped_instruments).
+    #[serde(default)]
+    include_instrument: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -961,6 +991,50 @@ struct ProjectPathParams {
     path: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectOpenParams {
+    /// Absolute .rpp project path to open.
+    path: String,
+    /// How to handle unsaved changes in the current project: "save" (save first, then open without prompt), "discard" (open via noprompt: without saving), or "cancel" (abort if dirty). Omit when project is clean; dirty project without this flag returns UNSAVED_CHANGES instead of blocking on a modal Save dialog.
+    #[serde(default)]
+    on_unsaved_changes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectNewParams {
+    /// How to handle unsaved changes in the current project: "save", "discard" or "cancel". Default avoids modal prompts by refusing when project is dirty.
+    #[serde(default)]
+    on_unsaved_changes: Option<String>,
+}
+
+fn validate_unsaved_mode(mode: Option<&str>) -> Result<(), String> {
+    match mode {
+        None | Some("save") | Some("discard") | Some("cancel") => Ok(()),
+        Some(other) => Err(format!(
+            "on_unsaved_changes must be 'save', 'discard' or 'cancel', got '{other}'"
+        )),
+    }
+}
+
+fn modal_dialog_block_error() -> Option<String> {
+    let dialogs = crate::win32::find_reaper_modal_dialogs();
+    if dialogs.is_empty() {
+        return None;
+    }
+    Some(
+        serde_json::to_string_pretty(&json!({
+            "success": false,
+            "error": {
+                "code": "REAPER_MODAL_DIALOG_OPEN",
+                "message": format!("REAPER currently has {} open modal dialog(s); bridge operations are likely blocked. Close them before opening or creating a project.", dialogs.len()),
+                "retryable": false,
+                "modal_dialogs": crate::win32::modal_dialogs_json(&dialogs),
+            }
+        }))
+        .unwrap_or_else(|e| format!("{{\"success\":false,\"error\":\"{e}\"}}")),
+    )
+}
+
 fn default_wav_format() -> String {
     "wav".into()
 }
@@ -1159,7 +1233,7 @@ struct FxListPresetsParams {
 struct FxEqBandsParams {
     /// Track index (0-based) or -1 for master.
     track_index: i64,
-    /// ReaEQ FX index (0-based). Omit or pass -1 to find ReaEQ automatically.
+    /// ReaEQ FX index (0-based). Omit or pass -1 to find ReaEQ automatically (or add a default ReaEQ if none).
     #[serde(default)]
     fx_index: Option<i64>,
 }
@@ -1168,25 +1242,37 @@ struct FxEqBandsParams {
 struct FxEqSetBandParams {
     /// Track index (0-based) or -1 for master.
     track_index: i64,
-    /// ReaEQ FX index (0-based). Omit or pass -1 to find ReaEQ automatically.
+    /// ReaEQ FX index (0-based). Omit or pass -1 to find ReaEQ automatically (or add a default ReaEQ if none).
     #[serde(default)]
     fx_index: Option<i64>,
-    /// Band position in ReaEQ (0-based). Give either `band` or `bandtype`.
+    /// Band position in ReaEQ (0-based). Give either `band`/`band_index` or `bandtype`.
     #[serde(default)]
     band: Option<i64>,
+    /// Clear alias for `band` (0-based band position 0..4).
+    #[serde(default)]
+    band_index: Option<i64>,
     /// ReaEQ band type for set_eq_band addressing: -1=master gain, 0=hipass, 1=loshelf, 2=band, 3=notch, 4=hishelf, 5=lopass, 6=bandpass, 7=parallel bandpass.
     #[serde(default)]
     bandtype: Option<i64>,
-    /// Band index within bandtype (default 0).
+    /// Band index within bandtype (default 0). Prefer `band`/`band_index` to address by band position.
     #[serde(default)]
     bandidx: Option<i64>,
-    /// Parameter type when setting value: 0=frequency (Hz), 1=gain (dB), 2=bandwidth (octaves). Required with value.
+    /// Parameter type when setting value: 0=frequency (Hz), 1=gain (dB), 2=bandwidth (octaves). Required with value (unless freq_hz/gain_db/bw_octaves is given).
     #[serde(default)]
     paramtype: Option<i64>,
     /// Value in real units (Hz, dB, octaves) unless is_normalized=true.
     #[serde(default)]
     value: Option<f64>,
-    /// Write value directly as raw normalized 0..1 (default false).
+    /// Frequency in Hz (alternative to paramtype=0 + value).
+    #[serde(default)]
+    freq_hz: Option<f64>,
+    /// Gain in dB (alternative to paramtype=1 + value).
+    #[serde(default)]
+    gain_db: Option<f64>,
+    /// Bandwidth in octaves (alternative to paramtype=2 + value).
+    #[serde(default)]
+    bw_octaves: Option<f64>,
+    /// Write value directly as normalized 0..1 (default false).
     #[serde(default)]
     is_normalized: bool,
     /// Enable or disable the band.
@@ -3016,6 +3102,10 @@ struct DrumHumanizeTakeParams {
     meter: Option<String>,
     /// Softer contour pull (follow performance dynamics more).
     follow_lead: Option<bool>,
+    /// Deterministic per-lane timing offsets in ms (-200..200), e.g. {"kick": -4, "snare": 10}. Keys are GM drum roles (kick, snare, hihat_closed, hihat_open, low_tom, mid_tom, high_tom, ride, crash, clap) or MIDI pitch numbers as strings. Shifts note start and end together (pocket/layback).
+    #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
+    lane_offsets_ms: Option<Value>,
     dry_run: Option<bool>,
 }
 
@@ -3213,6 +3303,15 @@ struct RenderProjectParams {
     format: Option<String>,
     #[serde(default)]
     sound_threshold_db: Option<f64>,
+    /// Render only these tracks mixed together through the master bus (other tracks are temporarily muted during render and restored after). Mutually exclusive with exclude_track_indices.
+    #[serde(default)]
+    track_indices: Option<Vec<i64>>,
+    /// Exclude these tracks (e.g. reference tracks) from the master render while keeping them unmuted in the project. Mutually exclusive with track_indices.
+    #[serde(default)]
+    exclude_track_indices: Option<Vec<i64>>,
+    /// Render bounds mode: "project" (default) or "time_selection" (uses REAPER time selection when start_time/end_time are omitted).
+    #[serde(default)]
+    render_bounds: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3429,22 +3528,56 @@ impl ReaperUnifiedServer {
                         "data": response.data,
                     })
                 } else {
+                    let mut err_body = response.error.map(|e| {
+                        let mut v = serde_json::to_value(&e).unwrap_or_else(|_| json!({}));
+                        if e.message.starts_with("UNSAVED_CHANGES") {
+                            v["code"] = json!("UNSAVED_CHANGES");
+                            v["retryable"] = json!(false);
+                        }
+                        v
+                    });
+                    if let Some(ref mut eb) = err_body {
+                        eb["modal_dialogs"] =
+                            crate::win32::modal_dialogs_json(&crate::win32::find_reaper_modal_dialogs());
+                    }
                     json!({
                         "success": false,
                         "id": response.id,
                         "engine": engine,
-                        "error": response.error,
+                        "error": err_body,
                     })
                 }
             }
-            Err(error) => json!({
-                "success": false,
-                "error": {
-                    "code": "BRIDGE_TRANSPORT_ERROR",
-                    "message": error.to_string(),
-                    "retryable": false,
+            Err(error) => {
+                let msg = error.to_string();
+                let modal = crate::win32::find_reaper_modal_dialogs();
+                if !modal.is_empty() {
+                    let first_title = modal[0].title.clone();
+                    let is_timeout = msg.contains("outcome unknown: true");
+                    json!({
+                        "success": false,
+                        "error": {
+                            "code": "REAPER_MODAL_DIALOG_OPEN",
+                            "message": format!(
+                                "REAPER modal dialog '{first_title}' is blocking the bridge. Bridge transport error: {msg}"
+                            ),
+                            "retryable": false,
+                            "outcome_unknown": is_timeout,
+                            "modal_dialogs": crate::win32::modal_dialogs_json(&modal),
+                            "hint": "Close the modal dialog in REAPER (or click one of its buttons). If it asked about saving changes, retry project_open with on_unsaved_changes='discard' or 'save'. Do not blindly retry mutating commands."
+                        }
+                    })
+                } else {
+                    json!({
+                        "success": false,
+                        "error": {
+                            "code": "BRIDGE_TRANSPORT_ERROR",
+                            "message": msg,
+                            "retryable": false,
+                        }
+                    })
                 }
-            }),
+            }
         };
         serde_json::to_string_pretty(&payload)
             .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#))
@@ -3902,7 +4035,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Remove FX from one or more chains in a single undoable batch. Entries are a JSON array with track_index and exactly one selector: all=true, fx_index or fx_indices."
+        description = "Remove FX from one or more chains in a single undoable batch. Entries are a JSON array with track_index and exactly one selector: all=true, fx_index or fx_indices. Protects the VSTi instrument slot by default (set include_instrument=true to remove it) and returns removed_names/removed_fx plus skipped_instruments."
     )]
     async fn fx_remove_batch(&self, Parameters(params): Parameters<FxRemoveBatchParams>) -> String {
         let entries = match host::normalize_fx_remove_entries(&params.entries) {
@@ -3911,7 +4044,7 @@ impl ReaperUnifiedServer {
         };
         self.execute_mutation(
             "fx.remove_batch",
-            json!({"entries": entries}),
+            json!({"entries": entries, "include_instrument": params.include_instrument}),
             "fx_remove_batch",
         )
         .await
@@ -4054,7 +4187,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Get MIDI notes with channel, pitch, velocity, project-time bounds, duration, selection and mute. Read-only."
+        description = "Get MIDI notes with channel, pitch, velocity, project-time seconds (start, end, duration) AND item-relative quarter-note beats (start_beats, end_beats, duration_beats), selection and mute. Beats round-trip directly into midi_insert_note / midi_insert_notes_batch with time_unit='beats'. Read-only."
     )]
     async fn midi_get_notes(&self, Parameters(params): Parameters<MidiNotesParams>) -> String {
         self.execute_read_only(
@@ -4848,7 +4981,7 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Insert one validated MIDI note using absolute project-time seconds.")]
+    #[tool(description = "Insert one validated MIDI note. time_unit defaults to 'seconds' (absolute project seconds); pass time_unit='beats' for item-relative quarter-note beats matching midi_get_notes start_beats.")]
     async fn midi_insert_note(
         &self,
         Parameters(params): Parameters<MidiInsertNoteParams>,
@@ -5045,22 +5178,43 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Create a new empty REAPER project. This replaces the current project; save any needed work first."
+        description = "Create a new empty REAPER project. Replaces the current project. If project has unsaved changes, pass on_unsaved_changes ('save' or 'discard') or it fails with UNSAVED_CHANGES instead of opening a blocking modal Save dialog."
     )]
-    async fn project_new(&self) -> String {
-        self.execute_mutation("project.new", json!({}), "project_new")
-            .await
+    async fn project_new(&self, Parameters(params): Parameters<ProjectNewParams>) -> String {
+        if let Err(e) = validate_unsaved_mode(params.on_unsaved_changes.as_deref()) {
+            return command_error("INVALID_PARAMETER", e);
+        }
+        if let Some(blocked) = modal_dialog_block_error() {
+            return blocked;
+        }
+        self.execute_mutation(
+            "project.new",
+            json!({"on_unsaved_changes": params.on_unsaved_changes}),
+            "project_new",
+        )
+        .await
     }
 
-    #[tool(description = "Open an absolute .rpp project path, replacing the current project.")]
-    async fn project_open(&self, Parameters(params): Parameters<ProjectPathParams>) -> String {
+    #[tool(
+        description = "Open an absolute .rpp project path without modal hangs: supports on_unsaved_changes ('save'|'discard'|'cancel'); dirty project with no flag returns UNSAVED_CHANGES, and an already open modal dialog returns REAPER_MODAL_DIALOG_OPEN with its title and buttons."
+    )]
+    async fn project_open(&self, Parameters(params): Parameters<ProjectOpenParams>) -> String {
+        if let Err(e) = validate_unsaved_mode(params.on_unsaved_changes.as_deref()) {
+            return command_error("INVALID_PARAMETER", e);
+        }
+        if let Some(blocked) = modal_dialog_block_error() {
+            return blocked;
+        }
         let path = match host::safe_path(&params.path) {
             Ok(path) => path,
             Err(error) => return command_error("INVALID_PATH", error),
         };
         self.execute_mutation(
             "project.open",
-            json!({"path": path.to_string_lossy()}),
+            json!({
+                "path": path.to_string_lossy(),
+                "on_unsaved_changes": params.on_unsaved_changes,
+            }),
             "project_open",
         )
         .await
@@ -5105,7 +5259,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Render the master mix to an audio file (wav, mp3, ogg, flac or aiff), over the project or a time range, with tail and optional async delay. Refuses to overwrite existing files unless overwrite=true and restores render settings afterwards."
+        description = "Render the master mix to an audio file (wav, mp3, ogg, flac or aiff), over the project, a time range, or time_selection, with optional track_indices / exclude_track_indices (render chosen tracks through master without reference contamination). Temporarily adjusts mute states during render and restores render/mute settings afterwards."
     )]
     async fn render_project(&self, Parameters(params): Parameters<RenderProjectParams>) -> String {
         let path = match host::safe_path(&params.output_path) {
@@ -5144,6 +5298,35 @@ impl ReaperUnifiedServer {
         if delay > 0.0 {
             tokio::time::sleep(Duration::from_secs_f64(delay)).await;
         }
+        if params.track_indices.is_some() && params.exclude_track_indices.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give either track_indices or exclude_track_indices, not both",
+            );
+        }
+        for list in [params.track_indices.as_ref(), params.exclude_track_indices.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if list.iter().any(|i| *i < 0) {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    "track indices must be non-negative",
+                );
+            }
+        }
+        if params.track_indices.as_ref().is_some_and(|v| v.is_empty()) {
+            return command_error("INVALID_PARAMETER", "track_indices must be non-empty");
+        }
+        if let Some(rb) = &params.render_bounds
+            && rb != "project"
+            && rb != "time_selection"
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "render_bounds must be 'project' or 'time_selection'",
+            );
+        }
         self.execute_bridge_with_timeout(
             "render.project",
             json!({
@@ -5156,6 +5339,9 @@ impl ReaperUnifiedServer {
                 "delay_seconds": delay,
                 "format_code": format_code,
                 "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
+                "track_indices": params.track_indices,
+                "exclude_track_indices": params.exclude_track_indices,
+                "render_bounds": params.render_bounds,
             }),
             Some("MCP: render_project".into()),
             Duration::from_secs(600),
@@ -6092,7 +6278,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Change ReaEQ band parameter (freq Hz / gain dB / bandwidth octaves with ReaEQ gain curve conversion), enabled state and/or filter type in one undoable operation with band readback."
+        description = "Change ReaEQ band parameter by physical units: prefer band (or band_index) plus freq_hz, gain_db or bw_octaves. Legacy paramtype + value also works and converts Hz/dB/octaves to ReaEQ's scale via readback-calibrated search (is_normalized=true writes 0..1 directly). Returns verified, display_after and updated bands."
     )]
     async fn fx_eq_set_band(&self, Parameters(params): Parameters<FxEqSetBandParams>) -> String {
         if params.track_index < -1 || params.fx_index.is_some_and(|i| i < -1) {
@@ -6101,16 +6287,37 @@ impl ReaperUnifiedServer {
                 "track_index >= -1 and fx_index >= -1 required",
             );
         }
-        if params.band.is_none() && params.bandtype.is_none() {
-            return command_error("INVALID_PARAMETER", "Give band (position) or bandtype");
+        if params.band.is_some() && params.band_index.is_some() && params.band != params.band_index {
+            return command_error("INVALID_PARAMETER", "band and band_index disagree");
         }
-        if params.band.is_some_and(|b| b < 0)
+        let effective_band = params.band.or(params.band_index);
+        if effective_band.is_none() && params.bandtype.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give band / band_index (position) or bandtype",
+            );
+        }
+        if effective_band.is_some_and(|b| b < 0)
             || params.bandtype.is_some_and(|b| !(-1..=7).contains(&b))
         {
             return command_error("VALUE_OUT_OF_RANGE", "Invalid band or bandtype (-1..7)");
         }
         if params.bandidx.is_some_and(|b| b < 0) {
             return command_error("VALUE_OUT_OF_RANGE", "bandidx must be >= 0");
+        }
+        let physical = [params.freq_hz, params.gain_db, params.bw_octaves];
+        let physical_count = physical.iter().filter(|v| v.is_some()).count();
+        if physical_count > 1 {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Provide at most one of freq_hz, gain_db, bw_octaves",
+            );
+        }
+        if physical_count == 1 && params.value.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Provide either freq_hz/gain_db/bw_octaves or paramtype + value, not both",
+            );
         }
         if params.value.is_some() && params.paramtype.is_none() {
             return command_error(
@@ -6121,15 +6328,22 @@ impl ReaperUnifiedServer {
         if params.paramtype.is_some_and(|pt| !(0..=2).contains(&pt)) {
             return command_error("VALUE_OUT_OF_RANGE", "paramtype must be 0, 1 or 2");
         }
-        if params.value.is_some_and(|v| !v.is_finite()) {
+        if physical
+            .iter()
+            .flatten()
+            .chain(params.value.as_ref())
+            .any(|v| !v.is_finite())
+        {
             return command_error("VALUE_OUT_OF_RANGE", "value must be finite");
         }
         self.execute_mutation(
             "fx.eq_set_band",
             json!({
                 "track_index": params.track_index, "fx_index": params.fx_index,
-                "band": params.band, "bandtype": params.bandtype, "bandidx": params.bandidx,
+                "band": effective_band, "band_index": effective_band,
+                "bandtype": params.bandtype, "bandidx": params.bandidx,
                 "paramtype": params.paramtype, "value": params.value,
+                "freq_hz": params.freq_hz, "gain_db": params.gain_db, "bw_octaves": params.bw_octaves,
                 "is_normalized": params.is_normalized, "enabled": params.enabled,
                 "band_type": params.band_type,
             }),
@@ -7672,6 +7886,67 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
+        description = "Atomically replace MIDI notes within a beat/second range on a track without wiping unrelated items or regions. Deletes notes starting/overlapping the range on overlapping MIDI items, then inserts the provided notes (offsets relative to range start in notes[].start/duration). Safer alternative to midi_wipe_all for rebuilding a drum section. Supports dry_run and one undo block."
+    )]
+    async fn midi_replace_range(&self, Parameters(params): Parameters<MidiReplaceRangeParams>) -> String {
+        if params.track_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
+        }
+        if !params.start_beats.is_finite()
+            || !params.end_beats.is_finite()
+            || params.start_beats < 0.0
+            || params.end_beats <= params.start_beats
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "Require 0 <= start_beats < end_beats (finite)",
+            );
+        }
+        if let Some(u) = params.time_unit.as_deref()
+            && u != "beats"
+            && u != "seconds"
+        {
+            return command_error("INVALID_PARAMETER", "time_unit must be 'beats' or 'seconds'");
+        }
+        if !params.notes.is_array() && !params.notes.is_string() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "notes must be a JSON array (or JSON-encoded array string)",
+            );
+        }
+        self.execute_mutation(
+            "midi.replace_range",
+            json!({
+                "track_index": params.track_index,
+                "start_beats": params.start_beats,
+                "end_beats": params.end_beats,
+                "notes": params.notes,
+                "time_unit": params.time_unit.unwrap_or_else(|| "beats".into()),
+                "dry_run": params.dry_run,
+            }),
+            "midi_replace_range",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Inspect the drum MIDI note mapping context for a track's drum VSTi: returns standard GM role->pitch reference (kick=36, snare=38, hat=42, toms, cymbals), instrument FX info and matching drum-related FX parameter hints. Notes: AD2/Kontakt internal note maps live inside plugin state and are not exposed to ReaScript, so GM pitches are the baseline unless remapped. Read-only."
+    )]
+    async fn instrument_drum_map(&self, Parameters(params): Parameters<InstrumentDrumMapParams>) -> String {
+        if params.track_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
+        }
+        if params.fx_index.is_some_and(|i| i < 0) {
+            return command_error("VALUE_OUT_OF_RANGE", "fx_index must be >= 0 when given");
+        }
+        self.execute_read_only(
+            "instrument.drum_map",
+            json!({"track_index": params.track_index, "fx_index": params.fx_index}),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Delete MIDI items (active take MIDI only; audio items untouched) on given track_indices or all tracks when omitted. Optional clear_markers=true also clears markers/regions. Full pre-validation and undo."
     )]
     async fn midi_wipe_all(&self, Parameters(params): Parameters<MidiWipeAllParams>) -> String {
@@ -8292,7 +8567,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Pure-Rust tally of loop BPMs parsed from an array of filenames, returning the most common BPM and confidence. No REAPER round trip."
+        description = "Filename-only loop BPM tally: parses BPM numbers from file names (no audio signal analysis). For real tempo detection from audio content use audio_detect_bpm_file."
     )]
     async fn audio_detect_bpm(
         &self,
@@ -8305,6 +8580,68 @@ impl ReaperUnifiedServer {
             .unwrap_or_default(),
             Err(e) => command_error("INVALID_PARAMETER", e),
         }
+    }
+
+    #[tool(
+        description = "Accurately named alias of audio_detect_bpm: tallies loop BPM numbers parsed from file names only (does NOT analyze audio). Use audio_detect_bpm_file for audio signal BPM detection."
+    )]
+    async fn loop_bpm_from_filenames(
+        &self,
+        Parameters(params): Parameters<AudioDetectBpmParams>,
+    ) -> String {
+        match crate::file_tools::detect_common_bpm(&params.file_paths) {
+            Ok(data) => serde_json::to_string_pretty(
+                &json!({"success": true, "engine": "rust", "data": data}),
+            )
+            .unwrap_or_default(),
+            Err(e) => command_error("INVALID_PARAMETER", e),
+        }
+    }
+
+    #[tool(
+        description = "Real audio BPM detection (and key estimate) from an audio file path (WAV/FLAC/MP3/OGG) via native Rust onset-envelope autocorrelation. Decodes directly from disk without touching REAPER tracks."
+    )]
+    async fn audio_detect_bpm_file(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::DetectAudioBpmParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::detect_bpm_for_file(params).await,
+        )
+    }
+
+    #[tool(
+        description = "Analyze an external audio file (WAV/FLAC/MP3/OGG) directly from disk in native Rust — no track added to the REAPER project. Returns ITU-R LUFS/LRA/true peak, flat_top_ratio, spectrum (1/1, 1/3 or 1/6 octave resolution) with power-weighted centroid and 5 perceptual zones, narrow resonance detector (freq, excess dB, Q), harmonic/pitch analysis (f0, H1..H8 rel levels, HNR), time-windowed L/R correlation drops, musical key and audio BPM."
+    )]
+    async fn analyze_file(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::AnalyzeFileParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(crate::analysis_tools::analyze_file(params).await)
+    }
+
+    #[tool(
+        description = "Compare mix output (master with optional exclude_track_indices, or a track via isolated stem render) against an external reference audio file decoded outside the project. Returns LUFS delta and suggested master offset dB, LRA/crest comparison, 5 perceptual-zone tonal deltas (loudness-compensated), and concrete ReaEQ settings with ready-to-call fx_eq_set_band argument lists."
+    )]
+    async fn compare_to_reference(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::CompareReferenceParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::compare_to_reference(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        description = "Render a log-frequency spectrogram PNG natively in Rust (no Python/matplotlib) from an audio file path (path) or an isolated REAPER track render (track_index). Writes PNG to output_path (or a temp file) and returns its path plus summary metrics."
+    )]
+    async fn render_spectrogram(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::RenderSpectrogramParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::render_spectrogram(&self.bridge, params).await,
+        )
     }
 
     #[tool(
@@ -8474,7 +8811,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Closed-loop FX parameter tuning toward an audio metric target (lufs_i, rms_db, peak_db, true_peak, centroid_hz, or short_term max) using isolated renders, secant/bracket search and native Rust LUFS/FFT, with final FX readback. Sets are recorded under undo label MCP: fx_tune_param. dry_run=true measures baseline and plan without setting parameters."
+        description = "Closed-loop FX parameter tuning toward an audio metric target (lufs_i, rms_db, peak_db, true_peak, centroid_hz, short-term max, lra, or band_db with target.freq_hz) using isolated renders, secant/bracket search and native Rust LUFS/FFT, with final FX readback. Sets are recorded under undo label MCP: fx_tune_param. dry_run=true measures baseline and plan without setting parameters."
     )]
     async fn fx_tune_param(
         &self,
@@ -8825,7 +9162,25 @@ mod tests {
         assert!(router.get("reaper_setup").is_some());
         assert!(router.get("get_operation_log").is_some());
         assert!(router.get("get_bridge_logs").is_some());
-        assert_eq!(router.list_all().len(), 280);
+        assert_eq!(router.list_all().len(), 287);
+        assert!(router.get("midi_replace_range").is_some());
+        assert!(router.get("instrument_drum_map").is_some());
+        for new_tool in [
+            "analyze_file",
+            "compare_to_reference",
+            "render_spectrogram",
+            "audio_detect_bpm_file",
+            "loop_bpm_from_filenames",
+        ] {
+            assert!(router.get(new_tool).is_some(), "missing {new_tool}");
+        }
+        let eq_tool = router.get("fx_eq_set_band").unwrap();
+        for field in ["band_index", "freq_hz", "gain_db", "bw_octaves"] {
+            assert!(
+                eq_tool.input_schema["properties"].get(field).is_some(),
+                "{field}"
+            );
+        }
 
         for cfg_tool in [
             "config_list_keys",

@@ -617,7 +617,7 @@ local(sr bpm bpi mc m_cnt r_cnt)
   GetProjectName(0, #pi_name);
   GetProjectPath(#pi_path);
   EnumProjects(-1, #pi_file);
-  sr = GetSetProjectInfo(0, "PROJECT_SRATE", 0, false);
+  sr = GetSetProjectInfo(0, "PROJECT_SRATE", 0, 0);
   GetProjectTimeSignature2(0, bpm, bpi);
   mc = CountProjectMarkers(0, m_cnt, r_cnt);
   emit_lit("{\"name\":");
@@ -920,15 +920,15 @@ local(ok pos_v bar_v name_p color_v num_n before_c after_c v_node)
   // Execute real (non-dry-run) mutations after all validation passed.
   ok == 1 && g_dry == 0 ? (
     hid == 7 ? (
-      SetEditCurPos(g_s_pos, true, true);
+      SetEditCurPos(g_s_pos, 1, 1);
       ok = (abs(GetCursorPosition() - g_s_pos) < 0.0001 ? 1 : 0);
       ok == 0 ? ( set_err("Cursor position readback mismatch"); );
     ) : hid == 8 ? (
-      SetCurrentBPM(0, g_s_bpm, true);
+      SetCurrentBPM(0, g_s_bpm, 1);
       apply_undo_label("MCP: transport_set_bpm");
       ok = 1;
     ) : hid == 9 ? (
-      num_n = AddProjectMarker2(0, false, g_s_pos, 0, #s_name, -1, g_s_color);
+      num_n = AddProjectMarker2(0, 0, g_s_pos, 0, #s_name, -1, g_s_color);
       idx_n = find_marker_idx_by_num(num_n, 0);
       idx_n < 0 ? (
         ok = 0; set_err("Created marker not found in readback");
@@ -1448,7 +1448,7 @@ local(pos, len, vol, tk, ism, pitch, rate, tr, tnum, src)
   ism = 0; pitch = 0.0; rate = 1.0; tk = 0;
   CountTakes(it) > 0 ? (
     tk = GetActiveTake(it);
-    GetSetMediaItemTakeInfo_String(tk, "P_NAME", #it_nm_b, false);
+    GetSetMediaItemTakeInfo_String(tk, "P_NAME", #it_nm_b, 0);
     ism = TakeIsMIDI(tk) != 0 ? 1 : 0;
     pitch = GetMediaItemTakeInfo_Value(tk, "D_PITCH");
     rate = GetMediaItemTakeInfo_Value(tk, "D_PLAYRATE");
@@ -1629,7 +1629,7 @@ function set_track_name_chunk(tr name_src)
 local(ch_n, p, eol)
 (
   strcpy(#snt_ch, "");
-  GetTrackStateChunk(tr, #snt_ch, false);
+  GetTrackStateChunk(tr, #snt_ch, 0);
   ch_n = strlen(#snt_ch);
   p = find_name_line(#snt_ch, 0);
   (p >= 0 && ch_n > 0) ? (
@@ -1641,7 +1641,7 @@ local(ch_n, p, eol)
     while (eol < ch_n && str_getchar(#snt_ch, eol, 'cu') != 10) ( eol += 1 );
     strcpy_substr(#snt_tail, #snt_ch, eol, ch_n - eol);
     strcat(#snt_out, #snt_tail);
-    SetTrackStateChunk(tr, #snt_out, false);
+    SetTrackStateChunk(tr, #snt_out, 0);
   );
 );
 
@@ -1649,7 +1649,7 @@ function set_take_name_chunk(it tidx name_src)
 local(ch_n, p, eol)
 (
   strcpy(#tnk_ch, "");
-  GetItemStateChunk(it, #tnk_ch, false);
+  GetItemStateChunk(it, #tnk_ch, 0);
   ch_n = strlen(#tnk_ch);
   p = find_name_line(#tnk_ch, tidx);
   (p >= 0 && ch_n > 0) ? (
@@ -1661,7 +1661,7 @@ local(ch_n, p, eol)
     while (eol < ch_n && str_getchar(#tnk_ch, eol, 'cu') != 10) ( eol += 1 );
     strcpy_substr(#tnk_tail, #tnk_ch, eol, ch_n - eol);
     strcat(#tnk_out, #tnk_tail);
-    SetItemStateChunk(it, #tnk_out, false);
+    SetItemStateChunk(it, #tnk_out, 0);
   );
 );
 
@@ -27220,7 +27220,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err == 0) ? ( g_s_i1 = (idx == -1 ? CountTracks(0) : idx) ) : ( set_err("track.create invalid index/name"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    InsertTrackAtIndex(g_s_i1, true); tr = GetTrack(0, g_s_i1); (strlen(#s_nm) > 0 && tr != 0) ? ( set_track_name_chunk(tr, #s_nm) ); g_rb_tr = tr;
+    InsertTrackAtIndex(g_s_i1, 1); tr = GetTrack(0, g_s_i1); (strlen(#s_nm) > 0 && tr != 0) ? ( set_track_name_chunk(tr, #s_nm) ); g_rb_tr = tr;
         (ok == 1) ? ( apply_undo_label("MCP: track_create"); UpdateArrange(); );
   ) : (0);
   ok;
@@ -27301,8 +27301,8 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err == 0) ? (
       g_s_num1 = Track_GetPeakInfo(g_tr_res, 0);
       g_s_num2 = Track_GetPeakInfo(g_tr_res, 1);
-      g_s_num3 = Track_GetPeakHoldDB(g_tr_res, 0, false);
-      g_s_num4 = Track_GetPeakHoldDB(g_tr_res, 1, false);
+      g_s_num3 = Track_GetPeakHoldDB(g_tr_res, 0, 0);
+      g_s_num4 = Track_GetPeakHoldDB(g_tr_res, 1, 0);
     ) : ( set_err("track.get_peak: track_index must be >= 0"); ok = 0 );
   );
   ok;
@@ -27333,7 +27333,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   ok == 1 ? (
     resolve_track_i(args, 0);
     (g_arg_err != 0) ? ( set_err("track.get_state_chunk: invalid track_index"); ok = 0 );
-    g_arg_err == 0 ? ( v = GetTrackStateChunk(g_tr_res, #chunk_buf, false); (v == 0) ? ( set_err("GetTrackStateChunk failed"); ok = 0 ); );
+    g_arg_err == 0 ? ( v = GetTrackStateChunk(g_tr_res, #chunk_buf, 0); (v == 0) ? ( set_err("GetTrackStateChunk failed"); ok = 0 ); );
   );
   ok;
 );
@@ -27815,11 +27815,11 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   );
   (ok == 1 && g_dry == 0) ? (
     mst = GetMasterTrack(0);
-    Track_GetPeakHoldDB(mst, 0, true); Track_GetPeakHoldDB(mst, 1, true);
+    Track_GetPeakHoldDB(mst, 0, 1); Track_GetPeakHoldDB(mst, 1, 1);
     i = 0;
     while (i < g_s_i1) (
       tr = GetTrack(0, i);
-      Track_GetPeakHoldDB(tr, 0, true); Track_GetPeakHoldDB(tr, 1, true);
+      Track_GetPeakHoldDB(tr, 0, 1); Track_GetPeakHoldDB(tr, 1, 1);
       i += 1;
     );
   ) : (0);
@@ -27959,7 +27959,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     g_s_i1 = CountTracks(0);
   );
   (ok == 1 && g_dry == 0) ? (
-    SelectAllMediaItems(0, true);
+    SelectAllMediaItems(0, 1);
   ) : (0);
   ok;
 );
@@ -27985,7 +27985,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     g_s_i1 = CountTracks(0);
   );
   (ok == 1 && g_dry == 0) ? (
-    SelectAllMediaItems(0, false);
+    SelectAllMediaItems(0, 0);
   ) : (0);
   ok;
 );
@@ -28018,13 +28018,13 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
 (
 obj_begin();
 z_v = 0.0; en_t = 0.0;
-st_t = GetSet_LoopTimeRange(false, false, z_v, en_t, false);
+st_t = GetSet_LoopTimeRange(0, 0, z_v, en_t, 0);
 kv_num("start", st_t); kv_num("end", en_t); kv_num("length", en_t - st_t);
 obj_end();
 );
 
 function ext1_1031(args)
-local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
+local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb z_v en_t)
 (
   ok = 1;
   (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
@@ -28035,7 +28035,11 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err == 0) ? ( g_s_num1 = s_t; g_s_num2 = e_t ) : ( set_err("start/end must be finite with 0 <= start < end"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    z_v = 0.0; en_t = 0.0; GetSet_LoopTimeRange(true, false, g_s_num1, g_s_num2, false); a_s = GetSet_LoopTimeRange(false, false, z_v, en_t, false);
+    z_v = s_t; en_t = e_t;
+    GetSet_LoopTimeRange(1, 0, z_v, en_t, 0);
+    z_v = 0.0; en_t = 0.0;
+    GetSet_LoopTimeRange(0, 0, z_v, en_t, 0);
+    g_sel_rb_s = z_v; g_sel_rb_e = en_t;
   ) : (0);
   ok;
 );
@@ -28047,13 +28051,13 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   g_dry == 1 ? (
     kv_num("start", g_s_num1); kv_num("end", g_s_num2); kv_num("length", g_s_num2 - g_s_num1);
   ) : (
-    kv_num("start", a_s); kv_num("end", en_t); kv_num("length", en_t - a_s);
+    kv_num("start", g_sel_rb_s); kv_num("end", g_sel_rb_e); kv_num("length", g_sel_rb_e - g_sel_rb_s);
   );
   finish_obj();
 );
 
 function ext1_1032(args)
-local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
+local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb z_v en_t)
 (
   ok = 1;
   (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
@@ -28064,7 +28068,11 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err == 0) ? ( g_s_num1 = s_t; g_s_num2 = e_t ) : ( set_err("start/end must be finite with 0 <= start < end"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    z_v = 0.0; en_t = 0.0; GetSet_LoopTimeRange(true, true, g_s_num1, g_s_num2, false); a_s = GetSet_LoopTimeRange(false, true, z_v, en_t, false);
+    z_v = s_t; en_t = e_t;
+    GetSet_LoopTimeRange(1, 1, z_v, en_t, 0);
+    z_v = 0.0; en_t = 0.0;
+    GetSet_LoopTimeRange(0, 1, z_v, en_t, 0);
+    g_loop_rb_s = z_v; g_loop_rb_e = en_t;
   ) : (0);
   ok;
 );
@@ -28076,7 +28084,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   g_dry == 1 ? (
     kv_num("loop_start", g_s_num1); kv_num("loop_end", g_s_num2); kv_num("length", g_s_num2 - g_s_num1);
   ) : (
-    kv_num("loop_start", a_s); kv_num("loop_end", en_t); kv_num("length", en_t - a_s);
+    kv_num("loop_start", g_loop_rb_s); kv_num("loop_end", g_loop_rb_e); kv_num("length", g_loop_rb_e - g_loop_rb_s);
   );
   finish_obj();
 );
@@ -28270,7 +28278,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err == 0) ? ( g_s_i1 = n_v; g_s_i2 = d_v ) : ( set_err("Invalid time signature"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    SetTempoTimeSigMarker(0, -1, 0, -1, -1, Master_GetTempo(), g_s_i1, g_s_i2, false); UpdateTimeline();
+    SetTempoTimeSigMarker(0, -1, 0, -1, -1, Master_GetTempo(), g_s_i1, g_s_i2, 0); UpdateTimeline();
         (ok == 1) ? ( apply_undo_label("MCP: transport_set_time_signature"); UpdateArrange(); );
   ) : (0);
   ok;
@@ -28303,7 +28311,7 @@ function ext2_1041()
 local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
 (
 obj_begin();
-GetSetProjectNotes(0, false, #notes_buf); kv_str("notes", #notes_buf);
+GetSetProjectNotes(0, 0, #notes_buf); kv_str("notes", #notes_buf);
 obj_end();
 );
 
@@ -28461,7 +28469,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     : ( set_err("item.create_midi needs valid track_index, position >= 0 and length > 0"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    g_rb_item = CreateNewMIDIItemInProj(g_tr_res, g_s_pos1, g_s_pos1 + g_s_num1, false); g_rb_item_gi = global_item_index_of(g_rb_item);
+    g_rb_item = CreateNewMIDIItemInProj(g_tr_res, g_s_pos1, g_s_pos1 + g_s_num1, 0); g_rb_item_gi = global_item_index_of(g_rb_item);
         (ok == 1) ? ( apply_undo_label("MCP: item_create_midi"); UpdateArrange(); );
   ) : (0);
   ok;
@@ -28682,7 +28690,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err != 0) ? ( set_err("item.select invalid args"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    (g_s_i2 != 0) ? ( SelectAllMediaItems(0, false) ); SetMediaItemSelected(g_it_res, g_s_i1 != 0); g_rb_item = g_it_res;
+    (g_s_i2 != 0) ? ( SelectAllMediaItems(0, 0) ); SetMediaItemSelected(g_it_res, g_s_i1 != 0); g_rb_item = g_it_res;
   ) : (0);
   ok;
 );
@@ -28723,7 +28731,7 @@ i = 0;
 while (i < tc_n) (
   i > 0 ? ( emit_lit(",") );
   tk_i = GetTake(g_it_res, i);
-  GetSetMediaItemTakeInfo_String(tk_i, "P_NAME", #tk_nm_b, false);
+  GetSetMediaItemTakeInfo_String(tk_i, "P_NAME", #tk_nm_b, 0);
   obj_begin();
   kv_int("index", i); kv_str("name", #tk_nm_b);
   kv_bool("is_active", tk_i == act_t); kv_bool("is_midi", TakeIsMIDI(tk_i) != 0);
@@ -28778,7 +28786,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err == 0) ? (
       t_ix = has_ti ? t_ix : -1;
       (t_ix >= 0) ? ( tk_r = GetTake(g_it_res, t_ix) ) : ( tk_r = GetActiveTake(g_it_res); t_ix = 0 );
-      GetSetMediaItemTakeInfo_String(tk_r, "P_NAME", #name_old_b, false);
+      GetSetMediaItemTakeInfo_String(tk_r, "P_NAME", #name_old_b, 0);
       g_tk_res = tk_r; g_s_i1 = t_ix; g_s_i2 = g_it_idx;
     ) : ( set_err("Invalid item_index or take_index"); ok = 0 );
   );
@@ -29273,13 +29281,13 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err == 0) ? ( arg_str(args, "fx_name", 0, 0, #s_fxn); (strlen(#s_fxn) == 0) ? ( strcpy(#s_fxn, "ReaEQ") ) );
     (g_arg_err == 0) ? ( arg_bool(args, "instantiate", 0, 0); ins_v = g_val_bool; g_s_i1 = ins_v );
     (g_arg_err != 0) ? ( set_err("fx.find invalid args"); ok = 0 );
-    found_i0 = TrackFX_AddByName(g_tr_res, #s_fxn, false, 0);
+    found_i0 = TrackFX_AddByName(g_tr_res, #s_fxn, 0, 0);
   );
   (ok == 1 && g_dry == 0) ? (
-    g_rb_fx_found = TrackFX_AddByName(g_tr_res, #s_fxn, false, 0);
+    g_rb_fx_found = TrackFX_AddByName(g_tr_res, #s_fxn, 0, 0);
     g_rb_fx_added = 0;
     (g_rb_fx_found < 0 && g_s_i1 != 0) ? (
-      g_rb_fx_found = TrackFX_AddByName(g_tr_res, #s_fxn, false, -1);
+      g_rb_fx_found = TrackFX_AddByName(g_tr_res, #s_fxn, 0, -1);
       (g_rb_fx_found >= 0) ? ( TrackFX_SetPresetByIndex(g_tr_res, g_rb_fx_found, -2); g_rb_fx_added = 1 );
     );
     strcpy(#s_fxn, ""); TrackFX_GetFXName(g_tr_res, g_rb_fx_found, #s_fxn);
@@ -29310,7 +29318,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     resolve_track_fx_i(args); (g_arg_err != 0) ? ( set_err("invalid fx"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    TrackFX_SetEnabled(g_tr_res, g_fx_res, true); g_rb_tr = g_tr_res;
+    TrackFX_SetEnabled(g_tr_res, g_fx_res, 1); g_rb_tr = g_tr_res;
         (ok == 1) ? ( apply_undo_label("MCP: fx_enable"); UpdateArrange(); );
   ) : (0);
   ok;
@@ -29321,7 +29329,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
 (
   obj_begin();
   g_dry == 1 ? (
-    kv_int("fx_index", g_fx_res); kv_bool("enabled", true);
+    kv_int("fx_index", g_fx_res); kv_bool("enabled", 1);
   ) : (
     cnt_fx = TrackFX_GetCount(g_rb_tr);
     kv_int("fx_count", cnt_fx); kv_int("instrument_index", TrackFX_GetInstrument(g_rb_tr));
@@ -29342,7 +29350,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     resolve_track_fx_i(args); (g_arg_err != 0) ? ( set_err("invalid fx"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    TrackFX_SetEnabled(g_tr_res, g_fx_res, false); g_rb_tr = g_tr_res;
+    TrackFX_SetEnabled(g_tr_res, g_fx_res, 0); g_rb_tr = g_tr_res;
         (ok == 1) ? ( apply_undo_label("MCP: fx_disable"); UpdateArrange(); );
   ) : (0);
   ok;
@@ -29353,7 +29361,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
 (
   obj_begin();
   g_dry == 1 ? (
-    kv_int("fx_index", g_fx_res); kv_bool("enabled", false);
+    kv_int("fx_index", g_fx_res); kv_bool("enabled", 0);
   ) : (
     cnt_fx = TrackFX_GetCount(g_rb_tr);
     kv_int("fx_count", cnt_fx); kv_int("instrument_index", TrackFX_GetInstrument(g_rb_tr));
@@ -29471,7 +29479,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     g_s_i2 = g_arg_err == 0 ? ni_v : 0;
   );
   (ok == 1 && g_dry == 0) ? (
-    TrackFX_CopyToTrack(g_tr_res, g_s_i1, g_tr_res, g_s_i2, true); g_rb_tr = g_tr_res;
+    TrackFX_CopyToTrack(g_tr_res, g_s_i1, g_tr_res, g_s_i2, 1); g_rb_tr = g_tr_res;
         (ok == 1) ? ( apply_undo_label("MCP: fx_move"); UpdateArrange(); );
   ) : (0);
   ok;
@@ -29563,47 +29571,327 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   finish_obj();
 );
 
+function fxp_squash_lower(src, dst)
+local(i n c out_i)
+(
+  n = strlen(src);
+  strcpy(dst, "");
+  out_i = 0;
+  i = 0;
+  while (i < n) (
+    c = str_getchar(src, i, 'cu');
+    ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 45) ? (
+      (c >= 65 && c <= 90) ? ( c += 32 );
+      str_setchar(dst, out_i, c, 'cu');
+      str_setchar(dst, out_i + 1, 0, 'cu');
+      out_i += 1;
+    ) : (0);
+    i += 1;
+  );
+  dst;
+);
+
+// Parses a formatted FX parameter string. Returns numeric value; for +/-inf returns -1e9/+1e9 and sets g_fxp_inf (-1/+1).
+function fxp_parse_disp(s_h)
+local(n i j c c2 c3 out_i start_i val scale exp_v exp_sign sign_v dot_v found_s inf_pos)
+(
+  n = strlen(s_h);
+  strcpy(#fxp_clean, "");
+  out_i = 0;
+  i = 0;
+  while (i < n) (
+    c = str_getchar(s_h, i, 'cu');
+    (c == 226 && i + 2 < n) ? (
+      c2 = str_getchar(s_h, i + 1, 'cu');
+      c3 = str_getchar(s_h, i + 2, 'cu');
+      ((c2 == 136 && c3 == 146) || (c2 == 128 && c3 == 147)) ? (
+        str_setchar(#fxp_clean, out_i, 45, 'cu');
+        str_setchar(#fxp_clean, out_i + 1, 0, 'cu');
+        out_i += 1;
+        i += 3;
+      ) : (
+        str_setchar(#fxp_clean, out_i, c, 'cu');
+        str_setchar(#fxp_clean, out_i + 1, 0, 'cu');
+        out_i += 1;
+        i += 1;
+      );
+    ) : (
+      str_setchar(#fxp_clean, out_i, c, 'cu');
+      str_setchar(#fxp_clean, out_i + 1, 0, 'cu');
+      out_i += 1;
+      i += 1;
+    );
+  );
+  str_lower_ascii(#fxp_clean, #fxp_low);
+  n = strlen(#fxp_low);
+  g_fxp_inf = 0; g_fxp_num_ok = 0; val = 0;
+  inf_pos = -1; i = 0;
+  while (i < n && inf_pos < 0) (
+    c = str_getchar(#fxp_low, i, 'cu');
+    (c == 105 && i + 2 < n && str_getchar(#fxp_low, i + 1, 'cu') == 110 && str_getchar(#fxp_low, i + 2, 'cu') == 102) ? ( inf_pos = i ) : (0);
+    (c == 226 && i + 2 < n && str_getchar(#fxp_low, i + 1, 'cu') == 136 && str_getchar(#fxp_low, i + 2, 'cu') == 158) ? ( inf_pos = i ) : (0);
+    inf_pos < 0 ? ( i += 1 ) : (0);
+  );
+  (inf_pos >= 0) ? (
+    sign_v = 1; j = 0;
+    while (j < inf_pos) (
+      (str_getchar(#fxp_low, j, 'cu') == 45) ? ( sign_v = -1 ) : (0);
+      j += 1;
+    );
+    g_fxp_inf = sign_v; g_fxp_num_ok = 1;
+    val = sign_v * 1000000000.0;
+  ) : (
+    start_i = -1; i = 0;
+    while (i < n && start_i < 0) (
+      c = str_getchar(#fxp_low, i, 'cu');
+      (c >= 48 && c <= 57) ? ( start_i = i ) : (0);
+      (c == 46 && i + 1 < n && str_getchar(#fxp_low, i + 1, 'cu') >= 48 && str_getchar(#fxp_low, i + 1, 'cu') <= 57) ? ( start_i = i ) : (0);
+      ((c == 45 || c == 43) && i + 1 < n && str_getchar(#fxp_low, i + 1, 'cu') >= 48 && str_getchar(#fxp_low, i + 1, 'cu') <= 57) ? ( start_i = i ) : (0);
+      start_i < 0 ? ( i += 1 ) : (0);
+    );
+    (start_i >= 0) ? (
+      i = start_i; sign_v = 1;
+      (str_getchar(#fxp_low, i, 'cu') == 45) ? ( sign_v = -1; i += 1 ) : (0);
+      (str_getchar(#fxp_low, i, 'cu') == 43) ? ( i += 1 ) : (0);
+      val = 0; scale = 1; dot_v = 0; found_s = 1;
+      while (i < n && found_s == 1) (
+        c = str_getchar(#fxp_low, i, 'cu');
+        (c >= 48 && c <= 57) ? (
+          val = val * 10.0 + (c - 48);
+          dot_v == 1 ? ( scale = scale * 10.0 ) : (0);
+          i += 1;
+        ) : (
+          (c == 46 && dot_v == 0) ? ( dot_v = 1; i += 1 ) : ( found_s = 0 );
+        );
+      );
+      exp_sign = 1.0; exp_v = 0.0;
+      (i < n && (str_getchar(#fxp_low, i, 'cu') == 101 || str_getchar(#fxp_low, i, 'cu') == 69)) ? (
+        i += 1;
+        (i < n && str_getchar(#fxp_low, i, 'cu') == 45) ? ( exp_sign = -1.0; i += 1 ) : (0);
+        (i < n && str_getchar(#fxp_low, i, 'cu') == 43) ? ( i += 1 ) : (0);
+        while (i < n) (
+          c = str_getchar(#fxp_low, i, 'cu');
+          (c >= 48 && c <= 57) ? ( exp_v = exp_v * 10.0 + (c - 48); i += 1 ) : ( i = n );
+        );
+      );
+      val = val * sign_v * pow(10.0, exp_sign * exp_v) / scale;
+      j = i;
+      while (j < n && str_getchar(#fxp_low, j, 'cu') == 32) ( j += 1 );
+      (j < n && str_getchar(#fxp_low, j, 'cu') == 107) ? (
+        (j + 1 >= n || ((str_getchar(#fxp_low, j + 1, 'cu') >= 97 && str_getchar(#fxp_low, j + 1, 'cu') <= 122))) ? ( val = val * 1000.0 ) : (0);
+      ) : (0);
+      g_fxp_num_ok = 1;
+    ) : (0);
+  );
+  val;
+);
+
+function fxp_norm_display_num(tr fx p norm buf_h)
+local(nv)
+(
+  TrackFX_FormatParamValueNormalized(tr, fx, p, norm, buf_h);
+  fxp_parse_disp(buf_h);
+);
+
+// Non-destructively finds the normalized value for a display target; returns -1 if out of range / unmatched.
+function fxp_find_display_norm(tr fx p target target_inf has_tn)
+local(i k v nv res found_b lo_v hi_v lo_n hi_n best_v best_diff mid nm rising n0 exact_v has_exact tmp_n diff_v nl_v nh_v)
+(
+  res = -1; found_b = 0; has_exact = 0; exact_v = 0; best_diff = 1000000000000000000000000000000.0; best_v = 0;
+  fxp_norm_display_num(tr, fx, p, 0.0, #fxp_lo_disp);
+  strcpy(#fxp_lo_txt, #fxp_lo_disp);
+  fxp_norm_display_num(tr, fx, p, 1.0, #fxp_hi_disp);
+  strcpy(#fxp_hi_txt, #fxp_hi_disp);
+  (target_inf != 0) ? (
+    i = 0;
+    while (i <= 200 && res < 0) (
+      v = i / 200.0;
+      tmp_n = fxp_norm_display_num(tr, fx, p, v, #fxp_tmp_d);
+      (g_fxp_inf == target_inf) ? ( res = v ) : (0);
+      i += 1;
+    );
+  ) : ((has_tn == 1) ? (
+    lo_v = 0; hi_v = 0; lo_n = 0; hi_n = 0;
+    i = 0;
+    while (i <= 200) (
+      v = i / 200.0;
+      nv = fxp_norm_display_num(tr, fx, p, v, #fxp_tmp_d);
+      (g_fxp_inf != 0) ? ( nv = g_fxp_inf * 1000000000.0 ) : (0);
+      (i > 0) ? (
+        lo_n = n0; lo_v = (i - 1) / 200.0; hi_n = nv; hi_v = v;
+        (n0 == target) ? ( has_exact = 1; exact_v = lo_v ) : (0);
+        (target >= lo_n && target <= hi_n) || (target <= lo_n && target >= hi_n) ? (
+          (found_b == 0 || (hi_v - lo_v) < (g_fxp_hib - g_fxp_lub)) ? (
+            found_b = 1; g_fxp_lub = lo_v; g_fxp_hib = hi_v;
+          ) : (0);
+        ) : (0);
+      ) : (0);
+      n0 = nv;
+      diff_v = abs(nv - target); (diff_v < best_diff) ? ( best_diff = diff_v; best_v = v ) : (0);
+      i += 1;
+    );
+    (res < 0 && has_exact == 1) ? ( res = exact_v ) : (0);
+    (res < 0 && found_b == 1) ? (
+      lo_v = g_fxp_lub; hi_v = g_fxp_hib;
+      lo_n = fxp_norm_display_num(tr, fx, p, lo_v, #fxp_tmp_d); (g_fxp_inf != 0) ? ( lo_n = g_fxp_inf * 1000000000.0 ) : (0);
+      hi_n = fxp_norm_display_num(tr, fx, p, hi_v, #fxp_tmp_d); (g_fxp_inf != 0) ? ( hi_n = g_fxp_inf * 1000000000.0 ) : (0);
+      rising = (hi_n >= lo_n) ? 1 : 0;
+      k = 0;
+      while (k < 48) (
+        mid = (lo_v + hi_v) / 2.0;
+        nm = fxp_norm_display_num(tr, fx, p, mid, #fxp_tmp_d);
+        (g_fxp_inf != 0) ? ( nm = g_fxp_inf * 1000000000.0 ) : (0);
+        (rising == 1) ? (
+          (nm < target) ? ( lo_v = mid ) : ( hi_v = mid );
+        ) : (
+          (nm > target) ? ( lo_v = mid ) : ( hi_v = mid );
+        );
+        k += 1;
+      );
+      nl_v = fxp_norm_display_num(tr, fx, p, lo_v, #fxp_tmp_d); (g_fxp_inf != 0) ? ( nl_v = g_fxp_inf * 1000000000.0 ) : (0);
+      nh_v = fxp_norm_display_num(tr, fx, p, hi_v, #fxp_tmp_d); (g_fxp_inf != 0) ? ( nh_v = g_fxp_inf * 1000000000.0 ) : (0);
+      res = (abs(nl_v - target) <= abs(nh_v - target)) ? lo_v : hi_v;
+    ) : (0);
+    (res < 0 && best_diff <= ((abs(target) * 0.0005 > 0.005) ? (abs(target) * 0.0005) : 0.005)) ? ( res = best_v ) : (0);
+  ) : (
+    fxp_squash_lower(#fxp_want_str, #fxp_wsq);
+    i = 0;
+    while (i <= 200 && res < 0) (
+      v = i / 200.0;
+      TrackFX_FormatParamValueNormalized(tr, fx, p, v, #fxp_tmp_d);
+      fxp_squash_lower(#fxp_tmp_d, #fxp_dsq);
+      (strcmp(#fxp_wsq, #fxp_dsq) == 0) ? ( res = v ) : (0);
+      i += 1;
+    );
+  ));
+  res;
+);
+
 function ext1_1081(args)
-local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
+local(pn_node p_idx nv_node fv_node has_nv has_v has_fv has_rel has_vnum has_vstr nv_v v_v2 rel_v modes_c before_n target_n target_raw wmode want_num want_inf has_tn found_n landed_n landed_v tol verified diff_raw is_norm_v raw_v parse_err)
 (
   ok = 1;
+  parse_err = 0;
   (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
   ok == 1 ? (
     resolve_track_fx_i(args);
-    (g_arg_err == 0) ? (
+    (g_arg_err != 0) ? ( parse_err = 1 ) : (0);
+    (parse_err == 0) ? (
       pn_node = json_get(args, "param");
       (pn_node == 0) ? ( pn_node = json_get(args, "param_index") );
       p_idx = -1;
       (pn_node != 0 && node_type(pn_node) == 4) ? ( p_idx = floor(node_num(pn_node)) )
       : (pn_node != 0 && node_type(pn_node) == 5) ? (
         arg_str(args, "param", 1, 1, #s_pname);
+        (g_arg_err != 0) ? ( parse_err = 1 ) : (0);
         p_idx = find_param_index_by_name(g_tr_res, g_fx_res, #s_pname);
       );
-      (p_idx < 0 || p_idx >= TrackFX_GetNumParams(g_tr_res, g_fx_res)) ? ( g_arg_err = 1 );
-      has_nv = 0; has_v = 0; has_rel = 0; nv_v = 0; v_v2 = 0; rel_v = 0;
-      (g_arg_err == 0) ? ( arg_num(args, "normalized_value", 0, 0.0, 1.0); has_nv = g_val_found; nv_v = g_val_num );
-      (g_arg_err == 0) ? ( arg_num(args, "value", 0, -100000.0, 100000.0); has_v = g_val_found; v_v2 = g_val_num );
-      (g_arg_err == 0) ? ( arg_num(args, "relative", 0, -10.0, 10.0); has_rel = g_val_found; rel_v = g_val_num );
-      modes_c = has_nv + has_v + has_rel;
-      (modes_c != 1) ? ( g_arg_err = 1 );
-    );
-    (g_arg_err == 0) ? (
-      g_s_i1 = g_tr_idx; g_s_i2 = g_fx_res; g_s_i3 = p_idx;
-      g_s_i4 = has_nv; g_s_i5 = has_v; g_s_i6 = has_rel;
-      g_s_num1 = nv_v; g_s_num2 = v_v2; g_s_num3 = rel_v;
+      (parse_err == 0 && (p_idx < 0 || p_idx >= TrackFX_GetNumParams(g_tr_res, g_fx_res))) ? ( parse_err = 1; set_err("fx.set_param parameter not found") );
+
+      has_nv = 0; has_v = 0; has_fv = 0; has_rel = 0; has_vnum = 0; has_vstr = 0;
+      arg_num(args, "normalized_value", 0, 0.0, 1.0); has_nv = g_val_found; nv_v = g_val_num;
+      (g_arg_err != 0) ? ( parse_err = 1; set_err("normalized_value must be in 0..1") );
+      nv_node = json_get(args, "value");
+      (nv_node != 0 && node_type(nv_node) != 1) ? (
+        has_v = 1;
+        (node_type(nv_node) == 4) ? ( has_vnum = 1; v_v2 = node_num(nv_node); (finite_val(v_v2) == 0) ? ( parse_err = 1 ) : (0) )
+        : (node_type(nv_node) == 5) ? ( has_vstr = 1; strcpy(#fxp_v_str, node_str(nv_node)); (strlen(#fxp_v_str) == 0) ? ( parse_err = 1 ) : (0) )
+        : ( parse_err = 1 );
+      ) : (0);
+      fv_node = json_get(args, "formatted_value");
+      (fv_node != 0 && node_type(fv_node) != 1) ? (
+        has_fv = 1;
+        (node_type(fv_node) == 5) ? ( strcpy(#fxp_fv_str, node_str(fv_node)); (strlen(#fxp_fv_str) == 0) ? ( parse_err = 1 ) : (0) ) : ( parse_err = 1 );
+      ) : (0);
+      arg_num(args, "relative", 0, -10.0, 10.0); has_rel = g_val_found; rel_v = g_val_num;
+      (g_arg_err != 0) ? ( parse_err = 1; set_err("relative must be finite and between -10 and 10") );
+
+      arg_bool(args, "normalized", 0, 0); is_norm_v = g_val_bool;
+      (g_arg_err != 0) ? ( parse_err = 1 ) : (0);
+      (is_norm_v == 0) ? (
+        arg_bool(args, "is_normalized", 0, 0); is_norm_v = g_val_bool;
+        (g_arg_err != 0) ? ( parse_err = 1 ) : (0);
+      ) : (0);
+      arg_bool(args, "raw", 0, 0); raw_v = g_val_bool;
+      (g_arg_err != 0) ? ( parse_err = 1 ) : (0);
+
       before_n = TrackFX_GetParamNormalized(g_tr_res, g_fx_res, p_idx);
-      g_s_num4 = before_n;
-    ) : ( set_err("fx.set_param invalid param selector or provide exactly one of normalized_value/value/relative"); ok = 0 );
+      TrackFX_FormatParamValueNormalized(g_tr_res, g_fx_res, p_idx, before_n, #fxp_before_d);
+
+      modes_c = has_nv + has_v + has_fv + has_rel;
+      (parse_err != 0) ? (
+        ok = 0;
+        (strcmp(#err_msg, "Command failed") == 0) ? ( set_err("fx.set_param invalid argument type or value") ) : (0);
+      ) : (0);
+      (ok == 1 && modes_c != 1) ? (
+        set_err("fx.set_param provide exactly one of value, normalized_value, formatted_value or relative"); ok = 0;
+      ) : (0);
+      wmode = 1; target_n = 0; target_raw = 0; want_num = 0; want_inf = 0; has_tn = 0;
+
+      (ok == 1 && modes_c == 1) ? (
+        (has_nv == 1) ? (
+          wmode = 1; target_n = nv_v;
+        ) : (has_rel == 1) ? (
+          wmode = 1; target_n = before_n + rel_v; (target_n < 0) ? ( target_n = 0 ) : (0); (target_n > 1) ? ( target_n = 1 ) : (0);
+        ) : (raw_v == 1 && has_vnum == 1) ? (
+          wmode = 2; target_raw = v_v2;
+        ) : (is_norm_v == 1 && has_vnum == 1) ? (
+          (v_v2 < 0 || v_v2 > 1) ? ( set_err("fx.set_param normalized value must be in 0..1"); ok = 0 ) : ( wmode = 1; target_n = v_v2 );
+        ) : (
+          wmode = 1;
+          (has_fv == 1) ? ( strcpy(#fxp_want_str, #fxp_fv_str) )
+          : (has_vstr == 1) ? ( strcpy(#fxp_want_str, #fxp_v_str) )
+          : ( sprintf(#fxp_want_str, "%.6f", v_v2) );
+          want_num = fxp_parse_disp(#fxp_want_str);
+          want_inf = g_fxp_inf; has_tn = g_fxp_num_ok;
+          found_n = fxp_find_display_norm(g_tr_res, g_fx_res, p_idx, want_num, want_inf, has_tn);
+          (found_n < 0) ? (
+            strcpy(#fxp_err_s, "fx.set_param value not found in parameter display range (range: ");
+            strcat(#fxp_err_s, #fxp_lo_txt); strcat(#fxp_err_s, " to "); strcat(#fxp_err_s, #fxp_hi_txt);
+            strcat(#fxp_err_s, "); got '"); strcat(#fxp_err_s, #fxp_want_str); strcat(#fxp_err_s, "'");
+            set_err(#fxp_err_s); ok = 0;
+          ) : ( target_n = found_n );
+        );
+      ) : (0);
+
+      (ok == 1) ? (
+        g_fxp_w_tr = g_tr_idx; g_fxp_w_fx = g_fx_res; g_fxp_w_p = p_idx;
+        g_fxp_w_tn = target_n; g_fxp_w_traw = target_raw; g_fxp_w_mode = wmode;
+        g_fxp_w_before_n = before_n; strcpy(#fxp_w_before_d, #fxp_before_d);
+        g_fxp_w_want_num = want_num; g_fxp_w_want_inf = want_inf;
+        (has_nv == 1 || has_rel == 1 || (has_vnum == 1 && is_norm_v == 1)) ? ( g_fxp_w_is_norm_mode = 1 ) : ( g_fxp_w_is_norm_mode = 0 );
+      ) : (0);
+    );
   );
   (ok == 1 && g_dry == 0) ? (
-    target_n = g_s_num1;
-    (g_s_i5 != 0) ? ( target_n = g_s_num2 );
-    (g_s_i6 != 0) ? ( target_n = before_n + g_s_num3; target_n < 0 ? (target_n = 0) : (target_n > 1 ? (target_n = 1) : (0)) );
-    target_n < 0 ? ( target_n = 0 ) : (target_n > 1 ? ( target_n = 1 ) : (0));
-    (g_s_i5 != 0) ? ( TrackFX_SetParam(g_tr_res, g_s_i2, g_s_i3, g_s_num2) ) : ( TrackFX_SetParamNormalized(g_tr_res, g_s_i2, g_s_i3, target_n) );
-    landed_n = TrackFX_GetParamNormalized(g_tr_res, g_s_i2, g_s_i3);
-    landed_v = TrackFX_GetParam(g_tr_res, g_s_i2, g_s_i3);
-        (ok == 1) ? ( apply_undo_label("MCP: fx_set_param"); UpdateArrange(); );
+    (g_fxp_w_mode == 2) ? (
+      TrackFX_SetParam(g_tr_res, g_fx_res, g_fxp_w_p, g_fxp_w_traw);
+    ) : (
+      TrackFX_SetParamNormalized(g_tr_res, g_fx_res, g_fxp_w_p, g_fxp_w_tn);
+    );
+    landed_n = TrackFX_GetParamNormalized(g_tr_res, g_fx_res, g_fxp_w_p);
+    landed_v = TrackFX_GetParam(g_tr_res, g_fx_res, g_fxp_w_p);
+    TrackFX_FormatParamValueNormalized(g_tr_res, g_fx_res, g_fxp_w_p, landed_n, #fxp_after_d);
+    verified = 0;
+    (g_fxp_w_mode == 2) ? (
+      diff_raw = abs(landed_v - g_fxp_w_traw); tol = abs(g_fxp_w_traw) * 0.0001; (tol < 0.000001) ? ( tol = 0.000001 );
+      (diff_raw <= tol) ? ( verified = 1 ) : (0);
+    ) : (g_fxp_w_is_norm_mode == 1) ? (
+      (abs(landed_n - g_fxp_w_tn) <= 0.0001) ? ( verified = 1 ) : (0);
+    ) : (
+      (g_fxp_w_want_inf != 0) ? (
+        nv_v = fxp_parse_disp(#fxp_after_d);
+        (g_fxp_inf == g_fxp_w_want_inf) ? ( verified = 1 ) : (0);
+      ) : (
+        want_num = fxp_parse_disp(#fxp_after_d);
+        (g_fxp_inf == 0) ? (
+          tol = abs(g_fxp_w_want_num) * 0.001; (tol < 0.005) ? ( tol = 0.005 );
+          (abs(want_num - g_fxp_w_want_num) <= tol) ? ( verified = 1 ) : (0);
+        ) : (0);
+      );
+    );
+    g_fxp_r_landed_n = landed_n; g_fxp_r_landed_v = landed_v; g_fxp_r_verified = verified;
+    apply_undo_label("MCP: fx_set_param"); UpdateArrange();
   ) : (0);
   ok;
 );
@@ -29613,9 +29901,21 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
 (
   obj_begin();
   g_dry == 1 ? (
-    kv_int("track_index", g_s_i1); kv_int("fx_index", g_s_i2); kv_int("param_index", g_s_i3);
+    kv_int("track_index", g_fxp_w_tr); kv_int("fx_index", g_fxp_w_fx); kv_int("param_index", g_fxp_w_p);
+    kv_str("display_before", #fxp_w_before_d);
+    (g_fxp_w_mode != 2) ? ( kv_num("target_normalized", g_fxp_w_tn) ) : ( kv_num("target_raw", g_fxp_w_traw) );
   ) : (
-    kv_int("track_index", g_s_i1); kv_int("fx_index", g_s_i2); kv_int("param_index", g_s_i3); kv_num("normalized", landed_n); kv_num("value", landed_v);
+    kv_int("track_index", g_fxp_w_tr); kv_int("fx_index", g_fxp_w_fx); kv_int("param_index", g_fxp_w_p);
+    kv_bool("success", 1);
+    kv_str("display_before", #fxp_w_before_d);
+    kv_str("display_after", #fxp_after_d);
+    kv_str("display", #fxp_after_d);
+    kv_num("normalized_before", g_fxp_w_before_n);
+    kv_num("normalized_after", g_fxp_r_landed_n);
+    kv_num("normalized", g_fxp_r_landed_n);
+    kv_num("value", g_fxp_r_landed_v);
+    kv_bool("verified", g_fxp_r_verified != 0);
+    kv_bool("exact", g_fxp_r_verified != 0);
   );
   finish_obj();
 );
@@ -29646,6 +29946,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
 function ext2_1082()
 local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
 (
+item_qn = TimeMap_timeToQN_abs(0, GetMediaItemInfo_Value(g_it_res, "D_POSITION"));
 obj_begin();
 kv_int("note_count", g_rb_notes_tot);
 kv_int("matched_count", g_s_matched);
@@ -29660,9 +29961,12 @@ while (i < g_rb_notes_tot && emitted < g_s_i1) (
     emitted > 0 ? ( emit_lit(",") );
     st_s = MIDI_GetProjTimeFromPPQPos(g_tk_res, v_ns);
     en_s = MIDI_GetProjTimeFromPPQPos(g_tk_res, v_ne);
+    qn_s = TimeMap_timeToQN_abs(0, st_s);
+    qn_e = TimeMap_timeToQN_abs(0, en_s);
     obj_begin();
     kv_int("index", i); kv_int("channel", v_nc); kv_int("pitch", v_np); kv_int("velocity", v_nv);
     kv_num("start", st_s); kv_num("end", en_s); kv_num("duration", en_s - st_s);
+    kv_num("start_beats", qn_s - item_qn); kv_num("end_beats", qn_e - item_qn); kv_num("duration_beats", qn_e - qn_s);
     kv_bool("selected", v_nsel != 0); kv_bool("muted", v_nmut != 0);
     obj_end();
     emitted += 1;
@@ -29784,7 +30088,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   (ok == 1 && g_dry == 0) ? (
     v4 = MIDI_GetPPQPosFromProjTime(g_tk_res, g_s_num1);
     v5 = MIDI_GetPPQPosFromProjTime(g_tk_res, g_s_num2);
-    ins_ok = MIDI_InsertNote(g_tk_res, false, false, v4, v5, g_s_i1, g_s_i2, g_s_i3, true);
+    ins_ok = MIDI_InsertNote(g_tk_res, 0, 0, v4, v5, g_s_i1, g_s_i2, g_s_i3, 1);
     (ins_ok == 0) ? ( set_err("MIDI_InsertNote failed"); ok = 0 ) : ( MIDI_Sort(g_tk_res) );
         (ok == 1) ? ( apply_undo_label("MCP: midi_insert_note"); UpdateArrange(); );
   ) : (0);
@@ -29856,7 +30160,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     while (i < g_s_i1) (
       sppq = MIDI_GetPPQPosFromProjTime(g_tk_res, NB_ARR[i*5 + 0]);
       eppq = MIDI_GetPPQPosFromProjTime(g_tk_res, NB_ARR[i*5 + 1]);
-      MIDI_InsertNote(g_tk_res, false, false, sppq, eppq, floor(NB_ARR[i*5+3]), floor(NB_ARR[i*5+2]), floor(NB_ARR[i*5+4]), true);
+      MIDI_InsertNote(g_tk_res, 0, 0, sppq, eppq, floor(NB_ARR[i*5+3]), floor(NB_ARR[i*5+2]), floor(NB_ARR[i*5+4]), 1);
       i += 1;
     );
     MIDI_Sort(g_tk_res);
@@ -29895,7 +30199,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   );
   (ok == 1 && g_dry == 0) ? (
     ppq = MIDI_GetPPQPosFromProjTime(g_tk_res, g_s_num1);
-    ok_cc = MIDI_InsertCC(g_tk_res, false, false, ppq, 176, g_s_i1, g_s_i2, g_s_i3);
+    ok_cc = MIDI_InsertCC(g_tk_res, 0, 0, ppq, 176, g_s_i1, g_s_i2, g_s_i3);
     MIDI_Sort(g_tk_res);
     (ok_cc == 0) ? ( set_err("MIDI_InsertCC failed"); ok = 0 );
         (ok == 1) ? ( apply_undo_label("MCP: midi_insert_cc"); UpdateArrange(); );
@@ -29957,7 +30261,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     ) : ( set_err("Invalid midi.set_note parameters or note_index"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    MIDI_SetNote(g_tk_res, g_s_i1, g_n_sel != 0, g_n_mut != 0, g_s_num3, g_s_num4, g_s_i2, g_s_i3, g_s_i4, true);
+    MIDI_SetNote(g_tk_res, g_s_i1, g_n_sel != 0, g_n_mut != 0, g_s_num3, g_s_num4, g_s_i2, g_s_i3, g_s_i4, 1);
     MIDI_Sort(g_tk_res);
         (ok == 1) ? ( apply_undo_label("MCP: midi_set_note"); UpdateArrange(); );
   ) : (0);
@@ -30129,9 +30433,9 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   (ok == 1 && g_dry == 0) ? (
     ppq = MIDI_GetPPQPosFromProjTime(g_tk_res, g_s_num1);
     tk_off = 0;
-    (g_s_i3 >= 0) ? ( MIDI_InsertCC(g_tk_res, false, false, ppq + tk_off, 176, g_s_i1, 0, g_s_i3); tk_off += 1 );
-    (g_s_i4 >= 0) ? ( MIDI_InsertCC(g_tk_res, false, false, ppq + tk_off, 176, g_s_i1, 32, g_s_i4); tk_off += 1 );
-    MIDI_InsertCC(g_tk_res, false, false, ppq + tk_off, 192, g_s_i1, g_s_i2, 0);
+    (g_s_i3 >= 0) ? ( MIDI_InsertCC(g_tk_res, 0, 0, ppq + tk_off, 176, g_s_i1, 0, g_s_i3); tk_off += 1 );
+    (g_s_i4 >= 0) ? ( MIDI_InsertCC(g_tk_res, 0, 0, ppq + tk_off, 176, g_s_i1, 32, g_s_i4); tk_off += 1 );
+    MIDI_InsertCC(g_tk_res, 0, 0, ppq + tk_off, 192, g_s_i1, g_s_i2, 0);
     MIDI_Sort(g_tk_res);
         (ok == 1) ? ( apply_undo_label("MCP: midi_insert_program_change"); UpdateArrange(); );
   ) : (0);
@@ -30174,7 +30478,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   );
   (ok == 1 && g_dry == 0) ? (
     EnumProjectMarkers3(0, g_tgt_index, isr_g, pos_g, rend_g, #mk_nm_g, num_g, col_g);
-    SetEditCurPos(pos_g, true, false);
+    SetEditCurPos(pos_g, 1, 0);
     g_cur_rb = GetCursorPosition();
   ) : (0);
   ok;
@@ -30210,7 +30514,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     : ( set_err("Region requires 0 <= start < end, optional name and color"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
-    r_num = AddProjectMarker2(0, true, g_s_num1, g_s_num2, #s_nm, -1, g_s_i1);
+    r_num = AddProjectMarker2(0, 1, g_s_num1, g_s_num2, #s_nm, -1, g_s_i1);
     r_idx = find_marker_idx_by_num(r_num, 1);
     r_idx < 0 ? ( set_err("Created region not found in readback"); ok = 0 ) : ( g_s_i3 = r_idx; );
 
@@ -30265,7 +30569,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
 );
 
 function ext1_1098(args)
-local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
+local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb z_s en_z)
 (
   ok = 1;
   (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
@@ -30273,7 +30577,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     arg_str(args, "mode", 0, 0, #s_mode);
     (strlen(#s_mode) == 0) ? ( strcpy(#s_mode, "project") );
     z_s = 0.0; en_z = 0.0;
-    (strcmp(#s_mode, "selection") == 0) ? ( GetSet_LoopTimeRange(false, false, z_s, en_z, false); (en_z <= z_s) ? ( g_arg_err = 1 ); );
+    (strcmp(#s_mode, "selection") == 0) ? ( GetSet_LoopTimeRange(0, 0, z_s, en_z, 0); (en_z <= z_s) ? ( g_arg_err = 1 ); );
     (strcmp(#s_mode, "project") != 0 && strcmp(#s_mode, "selection") != 0) ? ( g_arg_err = 1 );
     (g_arg_err != 0) ? ( set_err("mode must be project or selection with non-empty selection"); ok = 0 );
   );
@@ -30530,7 +30834,7 @@ while (i < cnt_a && v_nsel < g_s_i2) (
   obj_begin();
   kv_int("i", i); kv_int("track_index", i);
   GetTrackName(tr, #tr_nm_b); kv_str("name", #tr_nm_b);
-  strcpy(#tmx_guid, ""); GetSetMediaTrackInfo_String(tr, "GUID", #tmx_guid, false); kv_str("guid", #tmx_guid);
+  strcpy(#tmx_guid, ""); GetSetMediaTrackInfo_String(tr, "GUID", #tmx_guid, 0); kv_str("guid", #tmx_guid);
   vv = GetMediaTrackInfo_Value(tr, "D_VOL");
   kv_num("vol_db", db_from_vol_e(vv)); kv_num("volume_db", db_from_vol_e(vv)); kv_num("volume", vv);
   kv_num("pan", GetMediaTrackInfo_Value(tr, "D_PAN"));

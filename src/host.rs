@@ -293,9 +293,21 @@ pub fn normalize_fx_remove_entries(encoded: &str) -> Result<String, String> {
                 "{context} needs exactly one of: all, fx_index, fx_indices"
             ));
         }
+        let allow_inst = object
+            .get("include_instrument")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut extra = serde_json::Map::new();
+        if allow_inst {
+            extra.insert("include_instrument".into(), Value::Bool(true));
+        }
         match selectors[0] {
             "all" if object.get("all") == Some(&Value::Bool(true)) => {
-                normalized.push(json!({"track_index": track_index, "all": true}));
+                let mut obj = serde_json::Map::new();
+                obj.insert("track_index".into(), json!(track_index));
+                obj.insert("all".into(), json!(true));
+                obj.extend(extra);
+                normalized.push(Value::Object(obj));
             }
             "all" => return Err(format!("{context}: all must be true")),
             "fx_index" => {
@@ -304,7 +316,11 @@ pub fn normalize_fx_remove_entries(encoded: &str) -> Result<String, String> {
                     .and_then(Value::as_i64)
                     .filter(|value| *value >= 0)
                     .ok_or_else(|| format!("{context}: fx_index must be an int >= 0"))?;
-                normalized.push(json!({"track_index": track_index, "fx_indices": [fx_index]}));
+                let mut obj = serde_json::Map::new();
+                obj.insert("track_index".into(), json!(track_index));
+                obj.insert("fx_indices".into(), json!([fx_index]));
+                obj.extend(extra);
+                normalized.push(Value::Object(obj));
             }
             _ => {
                 let values = object
@@ -324,7 +340,11 @@ pub fn normalize_fx_remove_entries(encoded: &str) -> Result<String, String> {
                     .collect::<Result<Vec<_>, _>>()?;
                 indices.sort_unstable_by(|left, right| right.cmp(left));
                 indices.dedup();
-                normalized.push(json!({"track_index": track_index, "fx_indices": indices}));
+                let mut obj = serde_json::Map::new();
+                obj.insert("track_index".into(), json!(track_index));
+                obj.insert("fx_indices".into(), json!(indices));
+                obj.extend(extra);
+                normalized.push(Value::Object(obj));
             }
         }
     }

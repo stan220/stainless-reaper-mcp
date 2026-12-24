@@ -2413,6 +2413,83 @@ fn lua_file_operations_export_and_freeze_avoid_extra_undo_steps() {
 }
 
 #[test]
+fn lua_project_open_avoids_unsaved_changes_modal_dialogs() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _undo_log, command_log) = mutation_lua(temp.path()).unwrap();
+    lua.load("reaper.IsProjectDirty = function() return 1 end")
+        .exec()
+        .unwrap();
+
+    let no_flag = call_lua(
+        &lua,
+        temp.path(),
+        "project.open",
+        json!({"path": "C:\\next.rpp"}),
+    );
+    assert_eq!(no_flag["ok"], false, "{no_flag}");
+    assert!(
+        no_flag["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("UNSAVED_CHANGES"),
+        "{no_flag}"
+    );
+
+    let cancel = call_lua(
+        &lua,
+        temp.path(),
+        "project.open",
+        json!({"path": "C:\\next.rpp", "on_unsaved_changes": "cancel"}),
+    );
+    assert_eq!(cancel["ok"], false, "{cancel}");
+    assert!(
+        !command_log
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("open:")),
+        "blocked project.open must not call Main_openProject"
+    );
+
+    let discard = call_lua(
+        &lua,
+        temp.path(),
+        "project.open",
+        json!({"path": "C:\\next.rpp", "on_unsaved_changes": "discard"}),
+    );
+    assert_eq!(discard["ok"], true, "{discard}");
+    assert!(
+        command_log
+            .borrow()
+            .iter()
+            .any(|c| c == "open:noprompt:C:\\next.rpp"),
+        "discard must use Main_openProject noprompt:"
+    );
+
+    let save = call_lua(
+        &lua,
+        temp.path(),
+        "project.open",
+        json!({"path": "C:\\next.rpp", "on_unsaved_changes": "save"}),
+    );
+    assert_eq!(save["ok"], true, "{save}");
+    assert!(
+        command_log
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("save_ex:8:")),
+        "save on untitled project must write a safety copy without dialog"
+    );
+
+    let bad_mode = call_lua(
+        &lua,
+        temp.path(),
+        "project.open",
+        json!({"path": "C:\\next.rpp", "on_unsaved_changes": "bogus"}),
+    );
+    assert_eq!(bad_mode["ok"], false);
+}
+
+#[test]
 fn lua_track_delete_batch_resolves_original_indices_and_records_one_undo_step() {
     let temp = tempfile::tempdir().unwrap();
     let (lua, undo_log, _command_log) = mutation_lua(temp.path()).unwrap();
@@ -3543,15 +3620,41 @@ fn lua_fx_mutations_restore_scans_cache_results_and_read_back_changes() {
         )["data"]["new_name"],
         "Fixture EQ"
     );
-    let removed = call_lua(&lua, temp.path(), "fx.remove_batch", requests[0].1.clone());
+    // Track 0 (id 101) has its instrument at FX slot 0; all=true protects it and reports skipped instrument + removed names.
+    let removed = call_lua(
+        &lua,
+        temp.path(),
+        "fx.remove_batch",
+        json!({"entries": r#"[{"track_index":0,"all":true}]"#}),
+    );
     assert_eq!(removed["ok"], true, "{removed}");
-    assert_eq!(removed["data"]["removed"], 2);
+    assert_eq!(removed["data"]["removed"], 2, "{removed}");
+    assert_eq!(removed["data"]["instrument_protected"], true, "{removed}");
+    assert_eq!(
+        removed["data"]["skipped_instruments"][0]["fx_index"], 0,
+        "{removed}"
+    );
     assert_eq!(removed["data"]["tracks"][0]["fx_count"], 1);
     assert_eq!(
         call_lua(&lua, temp.path(), "fx.get_chain", json!({"track_index":0}))["data"]["fx_chain"]
             [0]["name"],
-        "VST3: Test Verb"
+        removed["data"]["skipped_instruments"][0]["name"]
     );
+    assert_eq!(
+        removed["data"]["removed_names"].as_array().map(|a| a.len()),
+        Some(2),
+        "{removed}"
+    );
+
+    let removed_inst = call_lua(
+        &lua,
+        temp.path(),
+        "fx.remove_batch",
+        json!({"entries": r#"[{"track_index":0,"all":true}]"#,"include_instrument":true}),
+    );
+    assert_eq!(removed_inst["ok"], true, "{removed_inst}");
+    assert_eq!(removed_inst["data"]["removed"], 1, "{removed_inst}");
+    assert_eq!(removed_inst["data"]["tracks"][0]["fx_count"], 0);
 
     let failed_direction = call_lua(
         &lua,
@@ -4927,6 +5030,72 @@ fn lua_render_handlers_dry_run_restore_settings_and_read_back_outputs() {
     );
     assert!(render_cfg_restored(&lua));
 
+    // Reference track exclusion during master render + mute restoration + time_selection bounds.
+    lua.load(
+        r#"
+        local state = __test_state
+        reaper.GetSet_LoopTimeRange2 = function() return 2.0, 9.0 end
+        local orig_main_cmd = reaper.Main_OnCommand
+        reaper.Main_OnCommand = function(cmd, flg)
+          if cmd == 42230 then
+            local snap = {}
+            for i = 0, #state.tracks - 1 do
+              local tr = reaper.GetTrack(0, i)
+              snap[i + 1] = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE")
+            end
+            state.mutes_during_render = snap
+          end
+          return orig_main_cmd(cmd, flg)
+        end
+        for i = 0, #state.tracks - 1 do
+          reaper.SetMediaTrackInfo_Value(reaper.GetTrack(0, i), "B_MUTE", 0)
+        end
+        reaper.SetMediaTrackInfo_Value(reaper.GetTrack(0, 0), "B_MUTE", 1)
+        "#
+    )
+    .exec()
+    .unwrap();
+    let out_excl = format!("{root_str}/mix_no_ref.wav");
+    let excl_res = call_lua(
+        &lua,
+        temp.path(),
+        "render.project",
+        json!({
+            "output_path": out_excl,
+            "start_time": 0.0, "end_time": 4.0, "overwrite": true,
+            "exclude_track_indices": [1]
+        }),
+    );
+    assert_eq!(excl_res["ok"], true, "{excl_res}");
+    let excl_snap: Vec<f64> = lua
+        .load("return __test_state.mutes_during_render")
+        .eval()
+        .unwrap();
+    let m1 = lua
+        .load("local m = reaper.GetMediaTrackInfo_Value; return m(reaper.GetTrack(0, 0), 'B_MUTE'), m(reaper.GetTrack(0, 1), 'B_MUTE')")
+        .eval::<(f64, f64)>()
+        .unwrap();
+    assert!(excl_snap[1] > 0.5, "excluded track 1 should be muted during render: {excl_snap:?}");
+    assert_eq!(m1.0, 1.0, "track 0 original mute state should be restored: {m1:?}");
+    assert_eq!(m1.1, 0.0, "track 1 original mute state should be restored: {m1:?}");
+
+    let ts_res = call_lua(
+        &lua,
+        temp.path(),
+        "render.project",
+        json!({
+            "output_path": format!("{root_str}/mix_ts.wav"),
+            "render_bounds": "time_selection", "overwrite": true,
+            "track_indices": [0]
+        }),
+    );
+    assert_eq!(ts_res["ok"], true, "{ts_res}");
+    let ts_bounds: (f64, f64) = lua
+        .load("local b = __test_state.last_bounds; return b[1], b[2]")
+        .eval()
+        .unwrap();
+    assert!((ts_bounds.0 - 2.0).abs() < 1e-6 && (ts_bounds.1 - 9.0).abs() < 1e-6, "{ts_bounds:?}");
+
     // Stems render: explicit two tracks and pattern mismatch validation.
     let stems_out = format!("{root_str}/stems_real");
     let stems = call_lua(
@@ -5575,7 +5744,7 @@ fn lua_fx_extended_and_take_fx_handlers_validate_dry_run_and_readback() {
           local bands = {}
           for b = 0, 4 do
             local bt = ({[0]="0", "8", "8", "1", "4"})[b] or "8"
-            bands[b] = { type_code = bt, enabled = b < 4, freq_norm = 0.25, gain_norm = 0.5, bw_norm = 0.3, bandidx = b }
+            bands[b] = { type_code = bt, enabled = b < 4, freq_norm = 0.25, gain_norm = 0.5, bw_norm = 0.3, bandidx = (b == 0 and 0 or (b - 1)) }
           end
           return {
             name = "ReaEQ", is_eq = true, enabled = true, preset = "", preset_index = 0,
@@ -5646,6 +5815,18 @@ fn lua_fx_extended_and_take_fx_handlers_validate_dry_run_and_readback() {
           end
           reaper[prefix .. "FormatParamValueNormalized"] = function(owner, fx, p, v)
             local f = fx_entry(owner, fx, kind)
+            if f.is_eq then
+              local pt = p % 3
+              local vc = math.max(0, math.min(1, v))
+              if pt == 0 then return true, string.format("%.1f Hz", 20 * (1200 ^ vc)) end
+              if pt == 1 then
+                local max_amp = 10 ^ (12 / 20)
+                local amp = vc <= 0.5 and (2 * vc) or (1 + (vc - 0.5) * 2 * (max_amp - 1))
+                if amp <= 1e-6 then return true, "-inf dB" end
+                return true, string.format("%.2f dB", 20 * math.log(amp, 10))
+              end
+              return true, string.format("%.2f oct", vc * 4)
+            end
             if f.step_kind and f.step_kind[p] == "enum" then
               return true, ({"Off", "Low", "High"})[math.floor(v * 2 + 0.5) + 1]
             end
@@ -5655,6 +5836,10 @@ fn lua_fx_extended_and_take_fx_handlers_validate_dry_run_and_readback() {
             return true, string.format("%.2f dB", v * 60 - 60)
           end
           reaper[prefix .. "FormatParamValue"] = function(owner, fx, p, v)
+            local f = fx_entry(owner, fx, kind)
+            if f.is_eq then
+              return reaper[prefix .. "FormatParamValueNormalized"](owner, fx, p, v)
+            end
             return true, string.format("%.2f", v)
           end
           reaper[prefix .. "GetParameterStepSizes"] = function(owner, fx, p)
@@ -5795,10 +5980,25 @@ fn lua_fx_extended_and_take_fx_handlers_validate_dry_run_and_readback() {
         end
         reaper.TrackFX_SetEQParam = function(track, fx, bandtype, bandidx, paramtype, val, isnorm)
           local f = fx_entry(track, fx, "track")
+          local norm = val
+          if not isnorm then
+            if paramtype == 0 then
+              norm = math.log(math.max(20, math.min(24000, val)) / 20) / math.log(1200)
+            elseif paramtype == 1 then
+              local amp = 10 ^ (val / 20)
+              local max_amp = 10 ^ (12 / 20)
+              norm = amp <= 1 and (amp / 2) or (0.5 + (amp - 1) / (2 * (max_amp - 1)))
+            else
+              norm = val / 4
+            end
+          end
           for b = 0, 4 do
             local bb = f.bands[b]
-            if bb.bandidx == bandidx then
-              if paramtype == 0 then bb.freq_norm = val elseif paramtype == 1 then bb.gain_norm = val else bb.bw_norm = val end
+            local bt_cur = (b == 0 and 1 or 2)
+            if bb and bb.bandidx == bandidx and (bandtype == -1 or bt_cur == bandtype) then
+              if paramtype == 0 then bb.freq_norm = norm elseif paramtype == 1 then bb.gain_norm = norm else bb.bw_norm = norm end
+              f.params[b * 3 + paramtype] = norm
+              break
             end
           end
           f.last_eq_set = { bandtype = bandtype, bandidx = bandidx, paramtype = paramtype, val = val, isnorm = isnorm }
@@ -6254,6 +6454,94 @@ fn lua_fx_extended_and_take_fx_handlers_validate_dry_run_and_readback() {
     let matched = &eq_set["data"]["updated"];
     assert!(!matched.as_array().unwrap().is_empty(), "{eq_set}");
     assert_eq!(matched[0]["enabled"], false, "{eq_set}");
+
+    // Repro from v0.1.1 field report: bandtype=2 bandidx=0 freq 450 Hz and BW 1.2 octaves must not clamp to norm 1.0.
+    let eq_freq = call_lua(
+        &lua,
+        temp.path(),
+        "fx.eq_set_band",
+        json!({"track_index":1,"bandtype":2,"bandidx":0,"paramtype":0,"value":450}),
+    );
+    assert_eq!(eq_freq["ok"], true, "{eq_freq}");
+    assert_eq!(eq_freq["data"]["verified"], true, "{eq_freq}");
+    let freq_after = eq_freq["data"]["display_after"].as_str().unwrap_or("");
+    let freq_hz_shown: f64 = freq_after
+        .trim_end_matches(" Hz")
+        .parse()
+        .unwrap_or_else(|e| panic!("unexpected freq display {freq_after}: {e}"));
+    assert!((freq_hz_shown - 450.0).abs() < 1.0, "{eq_freq}");
+
+    let eq_bw = call_lua(
+        &lua,
+        temp.path(),
+        "fx.eq_set_band",
+        json!({"track_index":1,"band_index":1,"bw_octaves":1.2}),
+    );
+    assert_eq!(eq_bw["ok"], true, "{eq_bw}");
+    assert_eq!(eq_bw["data"]["verified"], true, "{eq_bw}");
+    let bw_after = eq_bw["data"]["display_after"].as_str().unwrap_or("");
+    let bw_shown: f64 = bw_after
+        .trim_end_matches(" oct")
+        .parse()
+        .unwrap_or_else(|e| panic!("unexpected bw display {bw_after}: {e}"));
+    assert!((bw_shown - 1.2).abs() < 0.01, "{eq_bw}");
+
+    let eq_gain = call_lua(
+        &lua,
+        temp.path(),
+        "fx.eq_set_band",
+        json!({"track_index":1,"band":1,"gain_db":-2.0}),
+    );
+    assert_eq!(eq_gain["ok"], true, "{eq_gain}");
+    assert_eq!(eq_gain["data"]["verified"], true, "{eq_gain}");
+
+    // fx.set_param physical-unit value, formatted_value, raw and unicode minus / -inf display parsing.
+    let found_eq_late = call_lua(
+        &lua,
+        temp.path(),
+        "fx.find",
+        json!({"track_index":1,"fx_name":"ReaEQ"}),
+    );
+    let eq_fx_idx = found_eq_late["data"]["fx_index"].as_i64().unwrap_or(1);
+    let sp_hz = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index":1,"fx_index":eq_fx_idx,"param":3,"value":35.0}),
+    );
+    assert_eq!(sp_hz["ok"], true, "{sp_hz}");
+    assert_eq!(sp_hz["data"]["success"], true, "{sp_hz}");
+    assert_eq!(sp_hz["data"]["verified"], true, "{sp_hz}");
+    assert!(sp_hz["data"]["display_after"].as_str().unwrap_or("").contains("35.0 Hz"), "{sp_hz}");
+
+    let sp_uni_minus = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index":1,"fx_index":eq_fx_idx,"param":4,"formatted_value":"\u{2212}6.0 dB"}),
+    );
+    assert_eq!(sp_uni_minus["ok"], true, "{sp_uni_minus}");
+    assert_eq!(sp_uni_minus["data"]["verified"], true, "{sp_uni_minus}");
+    assert!(sp_uni_minus["data"]["display_after"].as_str().unwrap_or("").contains("-6"), "{sp_uni_minus}");
+
+    let sp_neg_inf = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index":1,"fx_index":eq_fx_idx,"param":4,"formatted_value":"-inf dB"}),
+    );
+    assert_eq!(sp_neg_inf["ok"], true, "{sp_neg_inf}");
+    assert_eq!(sp_neg_inf["data"]["verified"], true, "{sp_neg_inf}");
+    assert_eq!(sp_neg_inf["data"]["display_after"], "-inf dB", "{sp_neg_inf}");
+
+    let sp_raw = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index":0,"fx_index":0,"param":0,"value":0.32,"raw":true}),
+    );
+    assert_eq!(sp_raw["ok"], true, "{sp_raw}");
+    assert_eq!(sp_raw["data"]["verified"], true, "{sp_raw}");
 
     // 8. Parallel compression, sidechain setup, bus creation, setup_chain recipe
     let par = call_lua(
@@ -7837,6 +8125,62 @@ fn lua_midi_extended_handlers_validate_dry_run_atomicity_and_transforms() {
     );
     assert_eq!(bb["ok"], true, "{bb}");
 
+    // midi.get_notes returns item-relative beats and project beats for round-trip.
+    let notes_b = call_lua(&lua, temp.path(), "midi.get_notes", json!({"item_index":0,"max_results":100}));
+    assert_eq!(notes_b["ok"], true, "{notes_b}");
+    for n in notes_b["data"]["notes"].as_array().unwrap() {
+        let st = n["start"].as_f64().unwrap();
+        let sb = n["start_beats"].as_f64().expect("start_beats missing");
+        let db = n["duration_beats"].as_f64().expect("duration_beats missing");
+        assert!(close_f64(sb, (st - 2.0) * 2.0), "start_beats mismatch: {n}");
+        assert!(db > 0.0, "duration_beats must be positive: {n}");
+        assert!(n["start_project_beats"].is_number(), "{n}");
+    }
+
+    // Atomic midi_replace_range in beats preserves the MIDI item and replaces only notes in range.
+    let before_outside: usize = lua
+        .load("local c=0 for _,n in ipairs(__test_state.midi_notes) do local t=(n.sppq-3840)/1920+2.0 if t < 1.999 or t >= 2.999 then c=c+1 end end return c")
+        .eval()
+        .unwrap();
+    let rr_dry = dry_run_lua(
+        &lua,
+        temp.path(),
+        "midi.replace_range",
+        json!({"track_index":0,"start_beats":4.0,"end_beats":6.0,"notes":[{"pitch":60,"velocity":100,"start":0.0,"duration":0.5}]}),
+        "MCP: midi_replace_range",
+    );
+    assert_eq!(rr_dry["ok"], true, "{rr_dry}");
+    assert_eq!(rr_dry["data"]["create_item"], false, "{rr_dry}");
+    let rr = call_lua(
+        &lua,
+        temp.path(),
+        "midi.replace_range",
+        json!({
+            "track_index":0, "start_beats":4.0, "end_beats":6.0, "time_unit":"beats",
+            "notes":[
+                {"pitch":60,"velocity":100,"start":0.0,"duration":0.5},
+                {"pitch":64,"velocity":90,"start":0.5,"duration":0.5}
+            ]
+        }),
+    );
+    assert_eq!(rr["ok"], true, "{rr}");
+    assert_eq!(rr["data"]["inserted_notes"], 2, "{rr}");
+    assert_eq!(rr["data"]["created_item"], false, "{rr}");
+    let after_outside: usize = lua
+        .load("local c=0 for _,n in ipairs(__test_state.midi_notes) do local t=(n.sppq-3840)/1920+2.0 if t < 1.999 or t >= 2.999 then c=c+1 end end return c")
+        .eval()
+        .unwrap();
+    assert_eq!(before_outside, after_outside, "notes outside range must be preserved");
+    let new_note_times: Vec<f64> = lua
+        .load("local t={} for _,n in ipairs(__test_state.midi_notes) do if n.pitch==60 or n.pitch==64 then t[#t+1]=(n.sppq-3840)/1920+2.0 end end table.sort(t) return t")
+        .eval()
+        .unwrap();
+    assert!(new_note_times.contains(&2.0) && new_note_times.iter().any(|v| (v - 2.25).abs() < 1e-6), "{new_note_times:?}");
+
+    let drum_map = call_lua(&lua, temp.path(), "instrument.drum_map", json!({"track_index":0}));
+    assert_eq!(drum_map["ok"], true, "{drum_map}");
+    assert_eq!(drum_map["data"]["gm_role_pitches"]["kick"], 36);
+
     // wipe_all deletes only MIDI items on selected tracks and validates bad track indices.
     let wa_bad = call_lua(
         &lua,
@@ -8980,6 +9324,53 @@ fn lua_block11_drums_riffs_and_humanize() {
     assert_eq!(hum["data"]["notes_on_item"], 16);
     let hum_vel_ok: bool = lua.load("for _,n in ipairs(__test_notes_by_take[__test_hum_item.take]) do if n.vel < 1 or n.vel > 127 then return false end end return true").eval().unwrap();
     assert!(hum_vel_ok);
+
+    // Deterministic pocket lane_offsets_ms on fresh clean notes (amount=0 disables random jitter).
+    let fresh_setup = lua
+        .load(r#"
+          local it = __test_add_item(__test_comp_tracks[2], 40, 4, true)
+          __test_pocket_it = it
+          local tk = it.take
+          __test_notes_by_take[tk] = {
+            { s = 38400, e = 38480, ch = 9, pitch = 36, vel = 100 },
+            { s = 38880, e = 38960, ch = 9, pitch = 38, vel = 100 },
+          }
+          for i = 0, 200 do if reaper.GetMediaItem(0, i) == it then return i end end
+          return -1
+        "#)
+        .eval::<i64>()
+        .unwrap();
+    let fp = call_lua(
+        &lua,
+        root,
+        "drum.humanize_take",
+        json!({"item_index": fresh_setup, "amount": 0, "lane_offsets_ms": {"kick": 10.0, "snare": -10.0}}),
+    );
+    assert_eq!(fp["ok"], true, "{fp}");
+    let shifts_ms: (f64, f64) = lua
+        .load(r#"
+          local tk = __test_pocket_it.take
+          local arr = __test_notes_by_take[tk]
+          local ks, ss
+          for _, n in ipairs(arr) do
+            if n.pitch == 36 then ks = reaper.MIDI_GetProjTimeFromPPQPos(tk, n.s) end
+            if n.pitch == 38 then ss = reaper.MIDI_GetProjTimeFromPPQPos(tk, n.s) end
+          end
+          local ok0 = reaper.MIDI_GetProjTimeFromPPQPos(tk, 38400)
+          local os0 = reaper.MIDI_GetProjTimeFromPPQPos(tk, 38880)
+          return (ks - ok0) * 1000, (ss - os0) * 1000
+        "#)
+        .eval()
+        .unwrap();
+    assert!((shifts_ms.0 - 10.0).abs() < 0.2, "kick should shift +10ms: {shifts_ms:?}");
+    assert!((shifts_ms.1 + 10.0).abs() < 0.2, "snare should shift -10ms: {shifts_ms:?}");
+    let bad_lane = call_lua(
+        &lua,
+        root,
+        "drum.humanize_take",
+        json!({"item_index": hum_gi, "amount": 0, "lane_offsets_ms": {"not_a_drum_lane": 5.0}}),
+    );
+    assert_eq!(bad_lane["ok"], false, "unknown lane should fail cleanly: {bad_lane}");
 
     // Riff insert: demo guitar preset, bass key interpretation, keys arp, and validation failure.
     let r_gtr = call_lua(

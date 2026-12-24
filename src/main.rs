@@ -16,7 +16,11 @@ async fn run_mcp_server() -> Result<()> {
     if setup::auto_setup_enabled_from_env() {
         // Non-blocking: initialize/tools/list answer immediately while bridges bootstrap in background.
         tokio::task::spawn_blocking(|| {
-            match setup::run_auto_setup(&setup::SetupOptions::default()) {
+            let opts = setup::SetupOptions {
+                min_interval_seconds: 120,
+                ..Default::default()
+            };
+            match setup::run_auto_setup(&opts) {
                 Ok(report) => {
                     if report.ok {
                         tracing::info!(

@@ -368,6 +368,24 @@ pub fn loudness(channels: &[Vec<f32>], sr: u32) -> Value {
         }
     };
 
+    let flat_thresh = sample_peak * 10f64.powf(-0.1 / 20.0);
+    let mut flat_samples = 0usize;
+    if sample_peak > 1e-5 {
+        for ch in channels {
+            for &v in ch {
+                if (v as f64).abs() >= flat_thresh {
+                    flat_samples += 1;
+                }
+            }
+        }
+    }
+    let total_samples = n * channels.len().max(1);
+    let flat_top_ratio = if total_samples > 0 && sample_peak > 1e-5 {
+        flat_samples as f64 / total_samples as f64
+    } else {
+        0.0
+    };
+
     let duration = n as f64 / sr_f;
     let silent = sample_peak < 1e-5 || integrated < -69.0;
     let mut out = json!({
@@ -380,6 +398,8 @@ pub fn loudness(channels: &[Vec<f32>], sr: u32) -> Value {
         "sample_peak_dbfs": r2(db20(sample_peak)),
         "true_peak_dbtp": r2(db20(true_peak)),
         "samples_over_0dbfs": over_0,
+        "flat_top_ratio": (flat_top_ratio * 10000.0).round() / 10000.0,
+        "flat_top_sample_count": flat_samples,
         "silent": silent,
         "method": "ITU-R BS.1770-4 K-weighted loudness with 4x windowed-sinc true peak in native Rust",
     });
@@ -416,8 +436,95 @@ const OCTAVE_CENTERS: [f64; 10] = [
     31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
 
-#[allow(clippy::needless_range_loop)]
+const THIRD_OCTAVE_CENTERS: [f64; 31] = [
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0,
+    630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0,
+    10000.0, 12500.0, 16000.0, 20000.0,
+];
+
+fn band_power(psd: &[f64], bin_hz: f64, lo: f64, hi: f64) -> f64 {
+    let bins = psd.len();
+    let k0 = ((lo / bin_hz).ceil() as usize).max(1);
+    let k1 = ((hi / bin_hz).floor() as usize).min(bins.saturating_sub(2));
+    if k1 < k0 || k0 >= bins {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for &p in &psd[k0..=k1] {
+        if p.is_finite() && p > 0.0 {
+            sum += p;
+        }
+    }
+    sum
+}
+
+fn compute_psd(channels: &[Vec<f32>], sr: u32, n_fft: usize, max_frames: usize) -> (Vec<f64>, f64) {
+    let sr_f = sr.max(1) as f64;
+    let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
+    let n_fft = n_fft.max(256);
+    let bins = n_fft / 2;
+    if n < 256 {
+        return (vec![0.0; bins], sr_f / n_fft as f64);
+    }
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n_fft);
+    let win: Vec<f64> = (0..n_fft)
+        .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (n_fft - 1) as f64).cos())
+        .collect();
+    let wsum2: f64 = win.iter().map(|w| w * w).sum();
+    let mut psd = vec![0.0f64; bins];
+    let frame_span = n.saturating_sub(n_fft);
+    let max_frames = max_frames.max(1);
+    let mut frames = 0usize;
+    for idx in 0..max_frames {
+        let start = if max_frames == 1 || frame_span == 0 {
+            0
+        } else {
+            idx * frame_span / (max_frames - 1)
+        };
+        let actual_start = start.min(frame_span);
+        let mut l_buf = vec![Complex::new(0.0, 0.0); n_fft];
+        let mut r_buf = vec![Complex::new(0.0, 0.0); n_fft];
+        for j in 0..n_fft {
+            let lv = channels
+                .first()
+                .and_then(|c| c.get(actual_start + j))
+                .copied()
+                .unwrap_or(0.0) as f64;
+            let rv = if channels.len() >= 2 {
+                channels[1].get(actual_start + j).copied().unwrap_or(0.0) as f64
+            } else {
+                lv
+            };
+            l_buf[j] = Complex::new(lv * win[j], 0.0);
+            r_buf[j] = Complex::new(rv * win[j], 0.0);
+        }
+        fft.process(&mut l_buf);
+        fft.process(&mut r_buf);
+        for k in 1..bins {
+            let pl = l_buf[k].re * l_buf[k].re + l_buf[k].im * l_buf[k].im;
+            let pr = r_buf[k].re * r_buf[k].re + r_buf[k].im * r_buf[k].im;
+            psd[k] += 2.0 * 0.5 * (pl + pr) / (n_fft as f64 * wsum2);
+        }
+        frames += 1;
+        if frame_span == 0 {
+            break;
+        }
+    }
+    if frames > 1 {
+        for v in &mut psd {
+            *v /= frames as f64;
+        }
+    }
+    (psd, sr_f / n_fft as f64)
+}
+
 pub fn spectrum(channels: &[Vec<f32>], sr: u32) -> Value {
+    spectrum_with_resolution(channels, sr, "1/1")
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn spectrum_with_resolution(channels: &[Vec<f32>], sr: u32, resolution: &str) -> Value {
     let sr_f = sr.max(1) as f64;
     let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
     let mut sum_l = 0.0f64;
@@ -474,7 +581,6 @@ pub fn spectrum(channels: &[Vec<f32>], sr: u32) -> Value {
     let low_corr = pearson(&ll, &lr);
     let rms = (sum_sq / n.max(1) as f64).sqrt();
 
-    let n_fft = 4096usize;
     let mut out = json!({
         "ok": true,
         "duration": r3(n as f64 / sr_f),
@@ -494,72 +600,43 @@ pub fn spectrum(channels: &[Vec<f32>], sr: u32) -> Value {
         return out;
     }
 
-    let mut planner = FftPlanner::<f64>::new();
-    let fft = planner.plan_fft_forward(n_fft);
-    let win: Vec<f64> = (0..n_fft)
-        .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (n_fft - 1) as f64).cos())
-        .collect();
-    let wsum2: f64 = win.iter().map(|w| w * w).sum();
-    let bins = n_fft / 2;
-    let mut psd = vec![0.0f64; bins];
-    let max_frames = 64usize;
-    let step = ((n - n_fft).max(1) / max_frames).max(1);
-    let mut frames = 0usize;
-    let mut start = 0usize;
-    while start + n_fft <= n && frames < max_frames {
-        let mut l_buf = vec![Complex::new(0.0, 0.0); n_fft];
-        let mut r_buf = vec![Complex::new(0.0, 0.0); n_fft];
-        for j in 0..n_fft {
-            let lv = channels
-                .first()
-                .and_then(|c| c.get(start + j))
-                .copied()
-                .unwrap_or(0.0) as f64;
-            let rv = if channels.len() >= 2 {
-                channels[1].get(start + j).copied().unwrap_or(0.0) as f64
-            } else {
-                lv
-            };
-            l_buf[j] = Complex::new(lv * win[j], 0.0);
-            r_buf[j] = Complex::new(rv * win[j], 0.0);
-        }
-        fft.process(&mut l_buf);
-        fft.process(&mut r_buf);
-        for k in 1..bins {
-            let pl = l_buf[k].re * l_buf[k].re + l_buf[k].im * l_buf[k].im;
-            let pr = r_buf[k].re * r_buf[k].re + r_buf[k].im * r_buf[k].im;
-            let p = 2.0 * 0.5 * (pl + pr) / (n_fft as f64 * wsum2);
-            psd[k] += p;
-        }
-        frames += 1;
-        start += step;
-    }
-    if frames > 1 {
-        for v in &mut psd {
-            *v /= frames as f64;
-        }
-    }
+    let (psd, bin_hz) = compute_psd(channels, sr, 4096, 96);
+    let bins = psd.len();
 
-    let bin_hz = sr_f / n_fft as f64;
+    let centers: Vec<f64> = match resolution {
+        "1/3" => THIRD_OCTAVE_CENTERS.to_vec(),
+        "1/6" => {
+            let mut v = Vec::new();
+            for k in 0..=64 {
+                let c = 20.0 * 2f64.powf(k as f64 / 6.0);
+                if c > 20_000.0 {
+                    break;
+                }
+                v.push((c * 10.0).round() / 10.0);
+            }
+            v
+        }
+        _ => OCTAVE_CENTERS.to_vec(),
+    };
+    let half_edge = if resolution == "1/3" {
+        2f64.powf(1.0 / 6.0)
+    } else if resolution == "1/6" {
+        2f64.powf(1.0 / 12.0)
+    } else {
+        2.0f64.sqrt()
+    };
     let mut bands = Vec::new();
     let mut xs = Vec::new();
     let mut ys = Vec::new();
-    for &c in &OCTAVE_CENTERS {
-        let lo = c / 2.0f64.sqrt();
-        let hi = c * 2.0f64.sqrt();
+    for &c in &centers {
+        let lo = c / half_edge;
+        let hi = c * half_edge;
         if lo >= sr_f / 2.0 {
             continue;
         }
-        let k0 = ((lo / bin_hz).ceil() as usize).max(1);
-        let k1 = ((hi / bin_hz).floor() as usize).min(bins - 2);
-        let mut sum = 0.0;
-        for k in k0..=k1.max(k0) {
-            if k < bins && (k as f64 * bin_hz) < hi {
-                sum += psd[k];
-            }
-        }
+        let sum = band_power(&psd, bin_hz, lo, hi);
         let level = db10(sum);
-        bands.push(json!({ "hz": c, "center_hz": c, "dbfs": r1(level) }));
+        bands.push(json!({ "hz": c, "center_hz": c, "dbfs": r1(level), "lo_hz": r1(lo), "hi_hz": r1(hi) }));
         if (63.0..=8000.0).contains(&c) && sum > 1e-20 {
             xs.push((c / 1000.0).log2());
             ys.push(level);
@@ -573,15 +650,39 @@ pub fn spectrum(channels: &[Vec<f32>], sr: u32) -> Value {
         if f < 20.0 || f > 20_000.0 {
             continue;
         }
-        let mag = psd[k].max(0.0).sqrt();
-        centroid_num += f * mag;
-        centroid_den += mag;
+        let power = psd[k].max(0.0);
+        centroid_num += f * power;
+        centroid_den += power;
     }
     let centroid = if centroid_den > 1e-20 {
         centroid_num / centroid_den
     } else {
         0.0
     };
+
+    let zone_defs: [(&str, f64, f64); 5] = [
+        ("sub", 20.0, 120.0),
+        ("low_mid", 120.0, 400.0),
+        ("mid", 400.0, 2000.0),
+        ("presence", 2000.0, 5000.0),
+        ("air", 5000.0, 20000.0),
+    ];
+    let total_zone_power = band_power(&psd, bin_hz, 20.0, (20_000.0f64).min(sr_f / 2.0)).max(1e-20);
+    let mut zones = serde_json::Map::new();
+    for (name, lo, hi) in zone_defs {
+        if lo >= sr_f / 2.0 {
+            continue;
+        }
+        let p = band_power(&psd, bin_hz, lo, hi.min(sr_f / 2.0));
+        zones.insert(
+            name.to_string(),
+            json!({
+                "range_hz": [lo, hi],
+                "dbfs": r1(db10(p)),
+                "share_pct": r1(100.0 * p / total_zone_power),
+            }),
+        );
+    }
 
     let tilt = if xs.len() >= 2 {
         let mx = xs.iter().sum::<f64>() / xs.len() as f64;
@@ -598,8 +699,10 @@ pub fn spectrum(channels: &[Vec<f32>], sr: u32) -> Value {
     };
 
     out["bands"] = json!(bands);
+    out["resolution"] = json!(if matches!(resolution, "1/3" | "1/6") { resolution } else { "1/1" });
     out["centroid_hz"] = json!((centroid * 10.0).round() / 10.0);
     out["tilt_db_per_octave"] = json!(r1(tilt));
+    out["perceptual_zones"] = Value::Object(zones);
     out
 }
 
@@ -1625,6 +1728,827 @@ pub fn transcribe_drums(
         merged.push(h);
     }
     Ok(merged)
+}
+
+pub fn read_audio_file(path: &str) -> Result<WavData, String> {
+    let magic = std::fs::read(path)
+        .map_err(|e| format!("Cannot read audio file {path}: {e}"))?;
+    if magic.len() >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
+        return read_wav(path);
+    }
+    drop(magic);
+    decode_with_symphonia(path)
+}
+
+fn decode_with_symphonia(path: &str) -> Result<WavData, String> {
+    use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+    use symphonia::core::errors::Error as SymphError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let file = std::fs::File::open(path).map_err(|e| format!("Cannot open {path}: {e}"))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| format!("Unsupported audio container/codec in {path}: {e}"))?;
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| format!("No supported audio track in {path}"))?;
+    let track_id = track.id;
+    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("Unsupported audio codec in {path}: {e}"))?;
+
+    let mut channels: Vec<Vec<f32>> = Vec::new();
+    let mut sample_buf: Option<symphonia::core::audio::SampleBuffer<f32>> = None;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphError::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphError::ResetRequired) => break,
+            Err(e) => return Err(format!("Error reading packets from {path}: {e}")),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphError::IoError(_)) | Err(SymphError::DecodeError(_)) => continue,
+            Err(e) => return Err(format!("Audio decode error in {path}: {e}")),
+        };
+        let spec = *decoded.spec();
+        let nch = spec.channels.count().max(1);
+        if sample_rate == 0 || channels.is_empty() {
+            sample_rate = spec.rate;
+            channels = vec![Vec::new(); nch];
+        }
+        if channels.len() != nch {
+            continue;
+        }
+        let sb = sample_buf.get_or_insert_with(|| {
+            symphonia::core::audio::SampleBuffer::<f32>::new(
+                (decoded.capacity() * nch) as u64,
+                spec,
+            )
+        });
+        sb.copy_interleaved_ref(decoded);
+        let inter = sb.samples();
+        let frames = inter.len() / nch;
+        for f in 0..frames {
+            for c in 0..nch {
+                channels[c].push(inter[f * nch + c]);
+            }
+        }
+    }
+    if channels.is_empty() || channels[0].is_empty() {
+        return Err(format!("Decoded zero samples from {path}"));
+    }
+    Ok(WavData {
+        sample_rate: sample_rate.max(1),
+        channels,
+    })
+}
+
+pub fn trim_wav(wav: &WavData, start: Option<f64>, end: Option<f64>) -> Result<WavData, String> {
+    if start.is_none() && end.is_none() {
+        return Ok(WavData {
+            sample_rate: wav.sample_rate,
+            channels: wav.channels.clone(),
+        });
+    }
+    let sr_f = wav.sample_rate.max(1) as f64;
+    let total = wav.channels.iter().map(|c| c.len()).max().unwrap_or(0);
+    let s = start.unwrap_or(0.0);
+    let e = end.unwrap_or(total as f64 / sr_f);
+    if !s.is_finite() || !e.is_finite() || s < 0.0 || e <= s {
+        return Err(format!("Invalid trim bounds: start={s}, end={e}"));
+    }
+    let s_idx = ((s * sr_f).round() as usize).min(total);
+    let e_idx = ((e * sr_f).round() as usize).min(total);
+    if e_idx <= s_idx {
+        return Err(format!(
+            "Requested range [{s}, {e}] is outside audio length {:.3}s",
+            total as f64 / sr_f
+        ));
+    }
+    Ok(WavData {
+        sample_rate: wav.sample_rate,
+        channels: wav.channels.iter().map(|ch| ch[s_idx..e_idx].to_vec()).collect(),
+    })
+}
+
+pub fn detect_resonances(channels: &[Vec<f32>], sr: u32, top_n: usize) -> Value {
+    let sr_f = sr.max(1) as f64;
+    let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
+    if n < 512 {
+        return json!([]);
+    }
+    let n_fft = if n >= 8192 { 8192 } else { 4096 };
+    let (psd, bin_hz) = compute_psd(channels, sr, n_fft, 128);
+    let bins = psd.len();
+    let max_hz = (sr_f / 2.0 - 100.0).min(20_000.0);
+    let min_hz = 30.0f64.max(bin_hz);
+    let mut cands: Vec<(usize, f64, f64)> = Vec::new();
+    let k_max = ((max_hz / bin_hz).floor() as usize).min(bins.saturating_sub(2));
+    for k in 2..k_max {
+        let f = k as f64 * bin_hz;
+        if f < min_hz {
+            continue;
+        }
+        let db = db10(psd[k]);
+        if db < db10(psd[k - 1]) || db < db10(psd[k + 1]) {
+            continue;
+        }
+        let lo_hz = f / 2f64.powf(0.35);
+        let hi_hz = f * 2f64.powf(0.35);
+        let b0 = ((lo_hz / bin_hz).ceil() as usize).max(1);
+        let b1 = ((hi_hz / bin_hz).floor() as usize).min(bins.saturating_sub(2));
+        if b1 <= b0 + 4 {
+            continue;
+        }
+        let mut win_vals: Vec<f64> = (b0..=b1).map(|j| db10(psd[j])).collect();
+        win_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_db = win_vals[win_vals.len() / 2];
+        let excess = db - median_db;
+        if excess >= 4.0 {
+            cands.push((k, db, excess));
+        }
+    }
+    cands.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    let top_n = top_n.clamp(1, 50);
+    let mut picked: Vec<(usize, f64, f64)> = Vec::new();
+    for cand in cands {
+        let f_c = cand.0 as f64 * bin_hz;
+        if picked
+            .iter()
+            .any(|p| ((p.0 as f64 * bin_hz) - f_c).abs() / f_c < 0.06)
+        {
+            continue;
+        }
+        picked.push(cand);
+        if picked.len() >= top_n {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for (k, peak_db, excess_db) in picked {
+        let f0 = k as f64 * bin_hz;
+        let half_prom = (excess_db * 0.5).max(3.0);
+        let target_db = peak_db - half_prom;
+        let mut left = k;
+        while left > 2 && db10(psd[left]) > target_db {
+            left -= 1;
+        }
+        let mut right = k;
+        while right < bins - 2 && db10(psd[right]) > target_db {
+            right += 1;
+        }
+        let width_hz = ((right - left).max(1) as f64) * bin_hz;
+        let q = (f0 / width_hz).clamp(0.3, 50.0);
+        out.push(json!({
+            "freq_hz": (f0 * 10.0).round() / 10.0,
+            "excess_db": r1(excess_db),
+            "estimated_q": (q * 100.0).round() / 100.0,
+        }));
+    }
+    Value::Array(out)
+}
+
+const NOTE_NAMES: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+];
+
+fn note_name_for_freq(f0: f64) -> String {
+    if f0 <= 0.0 {
+        return String::new();
+    }
+    let midi = (69.0 + 12.0 * (f0 / 440.0).log2()).round() as i32;
+    let name = NOTE_NAMES[(midi.rem_euclid(12)) as usize];
+    let octave = midi.div_euclid(12) - 1;
+    format!("{name}{octave}")
+}
+
+pub fn analyze_harmonics(channels: &[Vec<f32>], sr: u32) -> Value {
+    let sr_f = sr.max(1) as f64;
+    let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
+    if n < 512 {
+        return json!({"voiced": false, "f0_hz": 0.0, "note": "", "harmonics_rel_db": [], "harmonics_to_noise_db": 0.0});
+    }
+    let mono: Vec<f32> = (0..n)
+        .map(|i| {
+            let mut s = 0.0f32;
+            let mut cnt = 0usize;
+            for ch in channels {
+                if let Some(&v) = ch.get(i) {
+                    s += v;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 { s / cnt as f32 } else { 0.0 }
+        })
+        .collect();
+    let win_len = 8192usize.min(n);
+    let mut best_start = 0usize;
+    let mut best_energy = -1.0f64;
+    let step = (win_len / 8).max(1);
+    let mut s = 0usize;
+    while s + win_len <= n {
+        let e: f64 = mono[s..s + win_len].iter().map(|&v| (v as f64) * (v as f64)).sum();
+        if e > best_energy {
+            best_energy = e;
+            best_start = s;
+        }
+        s += step;
+    }
+    if best_energy < 1e-6 {
+        return json!({"voiced": false, "f0_hz": 0.0, "note": "", "harmonics_rel_db": [], "harmonics_to_noise_db": 0.0});
+    }
+    let n_fft = 16384usize;
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n_fft);
+    let mut buf = vec![Complex::new(0.0, 0.0); n_fft];
+    for i in 0..win_len {
+        let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / (win_len - 1) as f64).cos();
+        buf[i] = Complex::new(mono[best_start + i] as f64 * w, 0.0);
+    }
+    fft.process(&mut buf);
+    let bins = n_fft / 2;
+    let mut mag = vec![0.0f64; bins];
+    for k in 1..bins {
+        mag[k] = buf[k].norm();
+    }
+    let bin_hz = sr_f / n_fft as f64;
+    let hps_at = |b: usize| -> f64 { mag[b] * mag[2 * b] * mag[3 * b] };
+    let b_min = ((30.0 / bin_hz).ceil() as usize).max(4);
+    let b_max = ((1600.0 / bin_hz).floor() as usize).min(bins / 4 - 2);
+    if b_max <= b_min + 1 {
+        return json!({"voiced": false, "f0_hz": 0.0, "note": "", "harmonics_rel_db": [], "harmonics_to_noise_db": 0.0});
+    }
+    let mut best_b = b_min;
+    let mut best_hps = -1.0f64;
+    for b in b_min..=b_max {
+        let h = hps_at(b);
+        if h > best_hps {
+            best_hps = h;
+            best_b = b;
+        }
+    }
+    let refine_b = if best_b * 2 <= b_min { best_b } else { best_b };
+    let b = refine_b.clamp(2, bins - 3);
+    let y0 = mag[b];
+    let y1 = mag[b - 1];
+    let y2 = mag[b + 1];
+    let denom = y1 - 2.0 * y0 + y2;
+    let delta = if denom.abs() > 1e-12 { 0.5 * (y1 - y2) / denom } else { 0.0 };
+    let f0 = ((b as f64 + delta.clamp(-0.5, 0.5)) * bin_hz).clamp(25.0, 5000.0);
+
+    let psd: Vec<f64> = mag.iter().map(|m| m * m).collect();
+    let mut levels_abs = Vec::new();
+    let mut harm_power_sum = 0.0f64;
+    for h in 1..=8 {
+        let hf = f0 * h as f64;
+        if hf >= sr_f / 2.0 - 100.0 {
+            levels_abs.push(-120.0f64);
+            continue;
+        }
+        let tol = (hf * 0.03).max(2.5 * bin_hz);
+        let p = band_power(&psd, bin_hz, hf - tol, hf + tol);
+        harm_power_sum += p;
+        levels_abs.push(db10(p));
+    }
+    let h1_db = levels_abs[0];
+    let rel: Vec<f64> = levels_abs
+        .iter()
+        .map(|&l| r1((l - h1_db).max(-120.0)))
+        .collect();
+    let mut all_p: Vec<f64> = Vec::new();
+    let k_lo = ((30.0 / bin_hz).floor() as usize).max(1);
+    let k_hi = ((sr_f / 2.0 - 50.0).min(12_000.0) / bin_hz) as usize;
+    for &p in psd.iter().take(k_hi.min(psd.len())).skip(k_lo) {
+        if p > 0.0 {
+            all_p.push(p);
+        }
+    }
+    all_p.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_p = if all_p.is_empty() { 1e-20 } else { all_p[all_p.len() / 2] };
+    let noise_est = (median_p * all_p.len().max(1) as f64 * 0.15).max(1e-20);
+    let hnr = (10.0 * (harm_power_sum.max(1e-20) / noise_est).log10()).clamp(-20.0, 60.0);
+
+    json!({
+        "voiced": true,
+        "f0_hz": (f0 * 10.0).round() / 10.0,
+        "note": note_name_for_freq(f0),
+        "harmonics_rel_db": rel,
+        "harmonics_abs_db": levels_abs.iter().map(|&v| r1(v)).collect::<Vec<_>>(),
+        "harmonics_to_noise_db": r1(hnr),
+    })
+}
+
+pub fn correlation_over_time(channels: &[Vec<f32>], sr: u32) -> Value {
+    if channels.len() < 2 {
+        return json!({"min_correlation": 1.0, "negative_segments": [], "windows_below_zero": 0});
+    }
+    let sr_f = sr.max(1) as f64;
+    let n = channels[0].len().min(channels[1].len());
+    let win = ((0.2 * sr_f).round() as usize).max(64);
+    let hop = ((0.1 * sr_f).round() as usize).max(32);
+    let mut min_corr = 1.0f64;
+    let mut below_zero = 0usize;
+    let mut segs: Vec<Value> = Vec::new();
+    let mut cur: Option<(usize, usize, f64)> = None;
+    if n >= win {
+        let mut k = 0usize;
+        while k + win <= n {
+            let a: Vec<f64> = channels[0][k..k + win].iter().map(|&v| v as f64).collect();
+            let b: Vec<f64> = channels[1][k..k + win].iter().map(|&v| v as f64).collect();
+            let corr = pearson(&a, &b);
+            if corr < min_corr {
+                min_corr = corr;
+            }
+            let t0 = k as f64 / sr_f;
+            let t1 = (k + win) as f64 / sr_f;
+            if corr < 0.0 {
+                below_zero += 1;
+                match cur {
+                    Some((s0, _, ref mut mn)) => {
+                        *mn = mn.min(corr);
+                        cur = Some((s0, k + win, *mn));
+                    }
+                    None => cur = Some((k, k + win, corr)),
+                }
+            } else if let Some((s0, _, mn)) = cur.take() {
+                segs.push(json!({
+                    "start": r3(s0 as f64 / sr_f),
+                    "end": r3((k) as f64 / sr_f),
+                    "min_correlation": r3(mn),
+                }));
+            }
+            let _ = (t0, t1);
+            k += hop;
+        }
+    }
+    if let Some((s0, e0, mn)) = cur.take() {
+        segs.push(json!({
+            "start": r3(s0 as f64 / sr_f),
+            "end": r3(e0 as f64 / sr_f),
+            "min_correlation": r3(mn),
+        }));
+    }
+    json!({
+        "min_correlation": r3(min_corr),
+        "windows_below_zero": below_zero,
+        "negative_segments": segs.into_iter().take(50).collect::<Vec<_>>(),
+    })
+}
+
+pub fn detect_audio_bpm(wav: &WavData) -> Value {
+    let sr = wav.sample_rate.max(1);
+    let mono = wav.mono();
+    if mono.len() < sr as usize {
+        return json!({"bpm": Value::Null, "confidence": 0.0, "note": "Audio shorter than 1 second"});
+    }
+    let hop = 512usize;
+    let env_sr = sr as f64 / hop as f64;
+    let mut flux: Vec<f64> = Vec::new();
+    let nh = mono.len() / hop;
+    let mut prev_e = 0.0f64;
+    for k in 0..nh {
+        let mut e = 0.0f64;
+        for &v in &mono[k * hop..(k + 1) * hop] {
+            e += (v as f64) * (v as f64);
+        }
+        e /= hop as f64;
+        let le = (e + 1e-9).ln();
+        let lprev = (prev_e + 1e-9).ln();
+        flux.push((le - lprev).max(0.0));
+        prev_e = e;
+    }
+    if flux.len() < 32 {
+        return json!({"bpm": Value::Null, "confidence": 0.0});
+    }
+    let mean = flux.iter().sum::<f64>() / flux.len() as f64;
+    let centered: Vec<f64> = flux.iter().map(|&v| v - mean).collect();
+    let total_energy: f64 = centered.iter().map(|v| v * v).sum();
+    if total_energy <= 1e-12 {
+        return json!({"bpm": Value::Null, "confidence": 0.0, "note": "No rhythmic onsets detected"});
+    }
+    let min_lag = ((60.0f64 * env_sr) / 200.0).floor() as usize;
+    let max_lag = ((60.0f64 * env_sr) / 60.0).ceil() as usize;
+    let mut scores = Vec::new();
+    for lag in min_lag..=max_lag.min(centered.len() - 1) {
+        let mut ac = 0.0f64;
+        for i in 0..(centered.len() - lag) {
+            ac += centered[i] * centered[i + lag];
+        }
+        scores.push((lag, ac / total_energy));
+    }
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut peaks: Vec<(usize, f64)> = Vec::new();
+    for (lag, sc) in scores {
+        if peaks.iter().all(|(l, _)| (*l as f64 - lag as f64).abs() > lag as f64 * 0.03) {
+            peaks.push((lag, sc));
+            if peaks.len() == 4 {
+                break;
+            }
+        }
+    }
+    peaks.sort_by_key(|(l, _)| *l);
+    let candidates: Vec<Value> = peaks
+        .iter()
+        .map(|(lag, sc)| {
+            json!({
+                "bpm": r1(60.0 * env_sr / *lag as f64),
+                "score": (sc * 1000.0).round() / 1000.0,
+            })
+        })
+        .collect();
+    let best_lag = peaks.first().map(|p| p.0).unwrap_or(min_lag);
+    let bpm = 60.0 * env_sr / best_lag as f64;
+    json!({
+        "bpm": r1(bpm),
+        "confidence": (peaks.first().map(|p| p.1).unwrap_or(0.0).max(0.0).min(1.0) * 1000.0).round() / 1000.0,
+        "candidates": candidates,
+        "method": "native onset-envelope autocorrelation (60-200 BPM)",
+    })
+}
+
+pub fn detect_key(channels: &[Vec<f32>], sr: u32) -> Value {
+    let (psd, bin_hz) = compute_psd(channels, sr, 8192, 64);
+    let mut chroma = [0.0f64; 12];
+    for (k, &p) in psd.iter().enumerate().skip(1) {
+        let f = k as f64 * bin_hz;
+        if f < 30.0 || f > 4000.0 || p <= 0.0 {
+            continue;
+        }
+        let midi = (69.0 + 12.0 * (f / 440.0).log2()).round() as i64;
+        let pc = midi.rem_euclid(12) as usize;
+        chroma[pc] += p;
+    }
+    let sum: f64 = chroma.iter().sum();
+    if sum <= 1e-20 {
+        return json!({"key": Value::Null, "confidence": 0.0});
+    }
+    for c in &mut chroma {
+        *c /= sum;
+    }
+    const MAJ: [f64; 12] = [
+        6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+    ];
+    const MIN: [f64; 12] = [
+        6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+    ];
+    let pearson12 = |a: &[f64; 12], b: &[f64; 12]| -> f64 {
+        let ma = a.iter().sum::<f64>() / 12.0;
+        let mb = b.iter().sum::<f64>() / 12.0;
+        let mut num = 0.0;
+        let mut va = 0.0;
+        let mut vb = 0.0;
+        for i in 0..12 {
+            let da = a[i] - ma;
+            let db = b[i] - mb;
+            num += da * db;
+            va += da * da;
+            vb += db * db;
+        }
+        if va > 0.0 && vb > 0.0 { num / (va * vb).sqrt() } else { 0.0 }
+    };
+    let mut matches = Vec::new();
+    for tonic in 0..12 {
+        let mut rot_maj = [0.0f64; 12];
+        let mut rot_min = [0.0f64; 12];
+        for i in 0..12 {
+            rot_maj[i] = MAJ[(i + 12 - tonic) % 12];
+            rot_min[i] = MIN[(i + 12 - tonic) % 12];
+        }
+        matches.push((tonic, "major", pearson12(&chroma, &rot_maj)));
+        matches.push((tonic, "minor", pearson12(&chroma, &rot_min)));
+    }
+    matches.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    let (tonic, mode, conf) = matches[0];
+    let alts: Vec<Value> = matches
+        .iter()
+        .take(3)
+        .map(|(t, m, c)| json!({"key": format!("{} {}", NOTE_NAMES[*t], m), "confidence": r3(*c)}))
+        .collect();
+    json!({
+        "key": format!("{} {}", NOTE_NAMES[tonic], mode),
+        "tonic": NOTE_NAMES[tonic],
+        "mode": mode,
+        "confidence": r3(conf),
+        "alternatives": alts,
+    })
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn zlib_adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    let crc = png_crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn heat_color(t: f64) -> (u8, u8, u8) {
+    let stops = [
+        (0.0, (8.0, 6.0, 24.0)),
+        (0.25, (55.0, 18.0, 105.0)),
+        (0.5, (155.0, 32.0, 92.0)),
+        (0.75, (235.0, 105.0, 38.0)),
+        (0.9, (252.0, 205.0, 70.0)),
+        (1.0, (255.0, 255.0, 225.0)),
+    ];
+    let tc = t.clamp(0.0, 1.0);
+    for i in 0..stops.len() - 1 {
+        let (t0, c0) = stops[i];
+        let (t1, c1) = stops[i + 1];
+        if tc <= t1 {
+            let u = (tc - t0) / (t1 - t0);
+            return (
+                (c0.0 + u * (c1.0 - c0.0)).round() as u8,
+                (c0.1 + u * (c1.1 - c0.1)).round() as u8,
+                (c0.2 + u * (c1.2 - c0.2)).round() as u8,
+            );
+        }
+    }
+    (255, 255, 225)
+}
+
+pub fn render_spectrogram_png(
+    channels: &[Vec<f32>],
+    sr: u32,
+    f_min: f64,
+    f_max: f64,
+    width: usize,
+    height: usize,
+    out_path: &str,
+) -> Result<Value, String> {
+    let sr_f = sr.max(1) as f64;
+    let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
+    if n < 256 {
+        return Err("Audio segment is too short to render a spectrogram (need >= 256 samples)".into());
+    }
+    let width = width.clamp(128, 4096);
+    let height = height.clamp(128, 2048);
+    let f_min = f_min.max(5.0).min(sr_f / 2.0 - 50.0);
+    let f_max = f_max.min(sr_f / 2.0).max(f_min * 2.0).min(sr_f / 2.0);
+    let n_fft = 4096usize;
+    let bin_hz = sr_f / n_fft as f64;
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n_fft);
+    let win: Vec<f64> = (0..n_fft)
+        .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (n_fft - 1) as f64).cos())
+        .collect();
+    let mut col_db = vec![vec![-120.0f64; height]; width];
+    let mut global_max_db = -120.0f64;
+    let mono: Vec<f32> = (0..n)
+        .map(|i| {
+            channels
+                .iter()
+                .map(|c| c.get(i).copied().unwrap_or(0.0))
+                .sum::<f32>()
+                / channels.len().max(1) as f32
+        })
+        .collect();
+    let step = if width > 1 { n.saturating_sub(n_fft) / (width - 1).max(1) } else { 0 };
+    for x in 0..width {
+        let start = (if width > 1 { x * step } else { 0 }).min(n.saturating_sub(n_fft));
+        let mut buf = vec![Complex::new(0.0, 0.0); n_fft];
+        for j in 0..n_fft {
+            let v = mono.get(start + j).copied().unwrap_or(0.0) as f64;
+            buf[j] = Complex::new(v * win[j], 0.0);
+        }
+        fft.process(&mut buf);
+        for y in 0..height {
+            let frac = 1.0 - y as f64 / (height - 1).max(1) as f64;
+            let fc = f_min * (f_max / f_min).powf(frac);
+            let lo_hz = fc * 0.97;
+            let hi_hz = fc * 1.03;
+            let mut e = 0.0;
+            let k0 = ((lo_hz / bin_hz).floor() as usize).max(1);
+            let k1 = ((hi_hz / bin_hz).ceil() as usize).min(n_fft / 2 - 1);
+            for k in k0..=k1.max(k0).min(n_fft / 2 - 1) {
+                e += buf[k].norm_sqr();
+            }
+            let db = db10(e.max(1e-24));
+            col_db[x][y] = db;
+            if db > global_max_db {
+                global_max_db = db;
+            }
+        }
+    }
+    let floor_db = global_max_db - 80.0;
+    let mut raw = Vec::with_capacity(height * (1 + width * 3));
+    for y in 0..height {
+        raw.push(0u8);
+        for x in 0..width {
+            let v = ((col_db[x][y] - floor_db) / (global_max_db - floor_db).max(1.0)).clamp(0.0, 1.0);
+            let (r, g, b) = heat_color(v);
+            raw.push(r);
+            raw.push(g);
+            raw.push(b);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let chunk = (raw.len() - pos).min(65_535);
+        let last = pos + chunk >= raw.len();
+        zlib.push(if last { 1 } else { 0 });
+        let len16 = chunk as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + chunk]);
+        pos += chunk;
+    }
+    zlib.extend_from_slice(&zlib_adler32(&raw).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    std::fs::write(out_path, &png).map_err(|e| format!("Cannot write spectrogram PNG {out_path}: {e}"))?;
+
+    let lufs = loudness(channels, sr)["integrated_lufs"].clone();
+    Ok(json!({
+        "png_path": out_path,
+        "width": width,
+        "height": height,
+        "f_min_hz": r1(f_min),
+        "f_max_hz": r1(f_max),
+        "duration_seconds": r3(n as f64 / sr_f),
+        "sample_rate": sr,
+        "max_bin_db": r1(global_max_db),
+        "integrated_lufs": lufs,
+        "scale": "log frequency (high at top), color normalized to loudest band within -80 dB window",
+    }))
+}
+
+#[cfg(test)]
+mod extended_dsp_tests {
+    use super::*;
+
+    #[test]
+    fn centroid_uses_power_weights_for_falling_spectrum() {
+        let sr = 48_000u32;
+        let n = sr as usize * 2;
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let v = (0.5 * (2.0 * PI * 250.0 * t).sin()
+                + 0.3 * (2.0 * PI * 500.0 * t).sin()
+                + 0.05 * (2.0 * PI * 4000.0 * t).sin()) as f32;
+            l[i] = v;
+            r[i] = v;
+        }
+        let sp = spectrum_with_resolution(&[l, r], sr, "1/3");
+        let c = sp["centroid_hz"].as_f64().unwrap();
+        assert!(c > 200.0 && c < 600.0, "unexpected centroid {c}");
+        assert_eq!(sp["resolution"], "1/3");
+        assert!(sp["perceptual_zones"]["low_mid"]["share_pct"].as_f64().unwrap() > 30.0);
+    }
+
+    #[test]
+    fn resonance_and_harmonic_and_key_detectors_find_known_signals() {
+        let sr = 44_100u32;
+        let n = sr as usize * 2;
+        let mut x = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let harm = (2.0 * PI * 220.0 * t).sin()
+                + 0.5 * (2.0 * PI * 440.0 * t).sin()
+                + 0.25 * (2.0 * PI * 660.0 * t).sin();
+            let narrow = 0.6 * (2.0 * PI * 850.0 * t).sin();
+            x[i] = (harm * 0.3 + narrow) as f32;
+        }
+        let res = detect_resonances(&[x.clone()], sr, 5);
+        let arr = res.as_array().unwrap();
+        assert!(!arr.is_empty(), "no resonances found");
+        let top_f = arr[0]["freq_hz"].as_f64().unwrap();
+        assert!((top_f - 850.0).abs() < 40.0, "unexpected top resonance {top_f}");
+
+        let h = analyze_harmonics(&[x], sr);
+        let f0 = h["f0_hz"].as_f64().unwrap();
+        assert!((f0 - 220.0).abs() < 8.0, "unexpected f0 {f0} (hps picked 2nd harmonic?) {h}");
+    }
+
+    #[test]
+    fn flat_top_ratio_detects_clamped_waveform_and_bpm_key_work() {
+        let sr = 48_000u32;
+        let n = sr as usize * 4;
+        let mut flat = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            flat[i] = (2.0 * (2.0 * PI * 200.0 * t).sin()).clamp(-0.7, 0.7) as f32;
+        }
+        let l = loudness(&[flat], sr);
+        assert!(l["flat_top_ratio"].as_f64().unwrap() > 0.5, "{l}");
+
+        let mut clicks = vec![0.0f32; sr as usize * 6];
+        let period = sr as usize / 2;
+        for start in (0..clicks.len()).step_by(period) {
+            for j in 0..600 {
+                if start + j < clicks.len() {
+                    let jj = j as f64;
+                    let tj = jj / sr as f64;
+                    clicks[start + j] = ((1.0 - jj / 600.0) * (2.0 * PI * 1800.0 * tj).sin()) as f32;
+                }
+            }
+        }
+        let bpm = detect_audio_bpm(&WavData { sample_rate: sr, channels: vec![clicks] });
+        let got = bpm["bpm"].as_f64().unwrap();
+        assert!((got - 120.0).abs() < 3.0, "expected ~120 BPM got {bpm}");
+
+        let mut cmaj = vec![0.0f32; sr as usize * 2];
+        for i in 0..cmaj.len() {
+            let t = i as f64 / sr as f64;
+            cmaj[i] = (0.3 * (2.0 * PI * 261.63 * t).sin()
+                + 0.3 * (2.0 * PI * 329.63 * t).sin()
+                + 0.3 * (2.0 * PI * 392.0 * t).sin()) as f32;
+        }
+        let key = detect_key(&[cmaj], sr);
+        assert_eq!(key["key"].as_str().unwrap(), "C major", "{key}");
+    }
+
+    #[test]
+    fn symphonia_reads_wav_and_png_writer_writes_valid_signature() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("t.wav");
+        let samples_l = vec![0.25f32; 4096];
+        let samples_r = vec![-0.25f32; 4096];
+        let mut raw = Vec::new();
+        for i in 0..samples_l.len() {
+            raw.extend_from_slice(&((samples_l[i] * 32767.0) as i16).to_le_bytes());
+            raw.extend_from_slice(&((samples_r[i] * 32767.0) as i16).to_le_bytes());
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + raw.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00");
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&176_400u32.to_le_bytes());
+        wav.extend_from_slice(b"\x04\x00\x10\x00data");
+        wav.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&raw);
+        std::fs::write(&p, &wav).unwrap();
+
+        let w = read_audio_file(p.to_str().unwrap()).unwrap();
+        assert_eq!(w.sample_rate, 44_100);
+        assert_eq!(w.channels.len(), 2);
+        let decoded_via_symphonia = decode_with_symphonia(p.to_str().unwrap()).unwrap();
+        assert_eq!(decoded_via_symphonia.channels.len(), 2);
+        assert_eq!(decoded_via_symphonia.channels[0].len(), 4096);
+        let trimmed = trim_wav(&w, Some(0.01), Some(0.02)).unwrap();
+        assert_eq!(trimmed.channels[0].len(), 441);
+        let out = tmp.path().join("spec.png");
+        let info = render_spectrogram_png(&w.channels, w.sample_rate, 20.0, 20_000.0, 320, 200, out.to_str().unwrap()).unwrap();
+        assert_eq!(info["width"], 320);
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        assert!(bytes.len() > 1000);
+    }
 }
 
 #[cfg(test)]

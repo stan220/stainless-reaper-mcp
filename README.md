@@ -9,9 +9,9 @@
 
 Unified Model Context Protocol (MCP) server for **REAPER** written in **Rust**, paired with self-contained **Lua** and **EEL2** ReaScript bridges running inside REAPER.
 
-- **280 tools**: 273 canonical domain tools covering project/transport, tracks, sends and routing, global REAPER Preferences, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 7 agent/bridge tools (`reaper_guide`, `reaper_setup`, `reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`, `get_operation_log`, `get_bridge_logs`).
+- **287 tools**: 280 domain tools covering project/transport, tracks, sends and routing, global REAPER Preferences, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, native file/reference analysis (`analyze_file`, `compare_to_reference`, `render_spectrogram`, `audio_detect_bpm_file`), closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 7 agent/bridge tools (`reaper_guide`, `reaper_setup`, `reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`, `get_operation_log`, `get_bridge_logs`).
 - **127 native EEL2 bridge commands** (tracks, items, sends, FX, MIDI, selection, transport, markers, take FX, global Preferences `config.*`, capabilities and the ReaScript API catalog), with Lua fallback for the rest.
-- **One canonical tool set** with no duplicate aliases and consistent native parameter types (arrays and objects are native JSON, not double-encoded strings where supported).
+- **Canonical tool set** with native parameter types (arrays and objects are native JSON where supported; legacy JSON-string `entries`/`notes` fields also validated by the Rust server). `loop_bpm_from_filenames` is the accurately named alias for legacy `audio_detect_bpm` (which only parses filenames, not audio).
 - **Zero Python at runtime**: the server and bridges never spawn a Python interpreter, worker, or CLI.
 - **No network listeners, proxies or background services**: communication between the Rust process and REAPER uses an atomic local file-based JSON protocol (`version: 4`).
 

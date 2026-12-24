@@ -1,0 +1,259 @@
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ModalDialogInfo {
+    pub title: String,
+    pub class_name: String,
+    pub buttons: Vec<String>,
+    pub pid: u32,
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::ModalDialogInfo;
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    type Hwnd = *mut c_void;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
+        fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            lp_enum_func: Option<extern "system" fn(Hwnd, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn EnumChildWindows(
+            h_wnd_parent: Hwnd,
+            lp_enum_func: Option<extern "system" fn(Hwnd, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn IsWindowVisible(h_wnd: Hwnd) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowTextW(h_wnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetClassNameW(h_wnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowLongW(h_wnd: Hwnd, n_index: i32) -> i32;
+    }
+
+    fn wide_to_string(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    pub fn process_ids_by_name(exe_name: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap as isize == -1 {
+                return ids;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let want = exe_name.to_ascii_lowercase();
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let name = wide_to_string(&entry.sz_exe_file).to_ascii_lowercase();
+                    if name == want {
+                        ids.push(entry.th32_process_id);
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        ids
+    }
+
+    struct ChildButtons {
+        labels: Vec<String>,
+    }
+
+    extern "system" fn child_cb(hwnd: Hwnd, lparam: isize) -> i32 {
+        if hwnd.is_null() || lparam == 0 {
+            return 1;
+        }
+        let ctx = unsafe { &mut *(lparam as *mut ChildButtons) };
+        if ctx.labels.len() >= 24 {
+            return 0;
+        }
+        let mut cls = [0u16; 64];
+        let ncls = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
+        if ncls <= 0 || !wide_to_string(&cls[..ncls as usize]).eq_ignore_ascii_case("Button") {
+            return 1;
+        }
+        let mut txt = [0u16; 256];
+        let ntxt = unsafe { GetWindowTextW(hwnd, txt.as_mut_ptr(), txt.len() as i32) };
+        if ntxt > 0 {
+            let s = wide_to_string(&txt[..ntxt as usize])
+                .trim()
+                .replace('&', "");
+            if !s.is_empty() {
+                ctx.labels.push(s);
+            }
+        }
+        1
+    }
+
+    struct TopDialogs<'a> {
+        pids: &'a [u32],
+        dialogs: Vec<ModalDialogInfo>,
+    }
+
+    extern "system" fn top_cb(hwnd: Hwnd, lparam: isize) -> i32 {
+        if hwnd.is_null() || lparam == 0 {
+            return 1;
+        }
+        let ctx = unsafe { &mut *(lparam as *mut TopDialogs<'_>) };
+        if ctx.dialogs.len() >= 10 {
+            return 0;
+        }
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if !ctx.pids.contains(&pid) {
+            return 1;
+        }
+        let mut cls = [0u16; 128];
+        let ncls = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
+        if ncls <= 0 {
+            return 1;
+        }
+        let class_name = wide_to_string(&cls[..ncls as usize]);
+        if class_name != "#32770" {
+            return 1;
+        }
+        let mut buttons = ChildButtons { labels: Vec::new() };
+        unsafe {
+            EnumChildWindows(
+                hwnd,
+                Some(child_cb),
+                (&mut buttons as *mut ChildButtons) as isize,
+            );
+        }
+        if buttons.labels.is_empty() {
+            return 1;
+        }
+        // DS_MODALFRAME marks true modal dialogs; otherwise require standard modal response buttons
+        // so non-modal utility dialogs (e.g. the REAPER About/evaluation splash) are not flagged.
+        let style = unsafe { GetWindowLongW(hwnd, -16) };
+        let has_modal_caption = buttons.labels.iter().any(|b| {
+            let bl = b.to_ascii_lowercase();
+            bl.starts_with("ok") || bl == "cancel" || bl == "close" || bl == "yes" || bl == "no"
+                || bl == "save" || bl.contains("don't save") || bl == "end script" || bl == "abort"
+                || bl == "ignore" || bl == "retry"
+        });
+        if (style & 0x0020_0000) == 0 && !has_modal_caption {
+            return 1;
+        }
+        let mut txt = [0u16; 512];
+        let ntxt = unsafe { GetWindowTextW(hwnd, txt.as_mut_ptr(), txt.len() as i32) };
+        let title = if ntxt > 0 {
+            wide_to_string(&txt[..ntxt as usize])
+        } else {
+            "(untitled dialog)".to_string()
+        };
+        let title_lower = title.to_ascii_lowercase();
+        if title_lower.contains("building peaks")
+            || title_lower.starts_with("about reaper")
+            || buttons.labels.iter().any(|b| b.eq_ignore_ascii_case("Hide Window"))
+        {
+            return 1;
+        }
+        ctx.dialogs.push(ModalDialogInfo {
+            title,
+            class_name,
+            buttons: buttons.labels,
+            pid,
+        });
+        1
+    }
+
+    pub fn find_modal_dialogs(exe_name: &str) -> Vec<ModalDialogInfo> {
+        let pids = process_ids_by_name(exe_name);
+        if pids.is_empty() {
+            return Vec::new();
+        }
+        let mut ctx = TopDialogs {
+            pids: &pids,
+            dialogs: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(Some(top_cb), (&mut ctx as *mut TopDialogs<'_>) as isize);
+        }
+        ctx.dialogs
+    }
+
+    pub fn serialize_dialogs(dialogs: &[ModalDialogInfo]) -> serde_json::Value {
+        serde_json::to_value(dialogs).unwrap_or_else(|_| serde_json::json!([]))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod imp {
+    use super::ModalDialogInfo;
+
+    pub fn process_ids_by_name(_exe_name: &str) -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn find_modal_dialogs(_exe_name: &str) -> Vec<ModalDialogInfo> {
+        Vec::new()
+    }
+
+    pub fn serialize_dialogs(dialogs: &[ModalDialogInfo]) -> serde_json::Value {
+        serde_json::to_value(dialogs).unwrap_or_else(|_| serde_json::json!([]))
+    }
+}
+
+pub fn process_ids_for_reaper() -> Vec<u32> {
+    imp::process_ids_by_name("reaper.exe")
+}
+
+pub fn find_reaper_modal_dialogs() -> Vec<ModalDialogInfo> {
+    imp::find_modal_dialogs("reaper.exe")
+}
+
+pub fn modal_dialogs_json(dialogs: &[ModalDialogInfo]) -> serde_json::Value {
+    imp::serialize_dialogs(dialogs)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn process_and_modal_enumeration_are_safe_and_serializable() {
+        let _pids = super::process_ids_for_reaper();
+        let dialogs = super::find_reaper_modal_dialogs();
+        let v = super::modal_dialogs_json(&dialogs);
+        assert!(v.is_array());
+    }
+}

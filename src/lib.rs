@@ -10,6 +10,7 @@ pub mod logging;
 pub mod logs;
 pub mod server;
 pub mod setup;
+pub mod win32;
 
 pub fn any_json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::Schema::from(serde_json::Map::new())

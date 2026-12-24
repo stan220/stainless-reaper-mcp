@@ -38,6 +38,8 @@ pub struct SetupOptions {
     pub reaper_exe: Option<PathBuf>,
     pub dry_run: bool,
     pub wait_timeout: Duration,
+    /// Minimum interval between automatic setup attempts across all MCP server processes on this machine (0 = no rate limit, used by explicit reaper_setup calls).
+    pub min_interval_seconds: u64,
 }
 
 impl Default for SetupOptions {
@@ -50,6 +52,7 @@ impl Default for SetupOptions {
             reaper_exe: None,
             dry_run: false,
             wait_timeout: Duration::from_secs(DEFAULT_WAIT_TIMEOUT_SECS),
+            min_interval_seconds: 0,
         }
     }
 }
@@ -238,6 +241,10 @@ fn silence_command(cmd: &mut Command) {
 
 pub fn reaper_process_running() -> bool {
     if cfg!(target_os = "windows") {
+        let pids = crate::win32::process_ids_for_reaper();
+        if !pids.is_empty() {
+            return true;
+        }
         let mut cmd = Command::new("tasklist");
         cmd.args(["/FI", "IMAGENAME eq reaper.exe", "/FO", "CSV", "/NH"]);
         silence_command(&mut cmd);
@@ -494,17 +501,141 @@ pub fn auto_setup_enabled_from_env() -> bool {
     }
 }
 
+struct CrossProcessLock {
+    path: PathBuf,
+}
+
+impl Drop for CrossProcessLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn bridge_root_for_opts(opts: &SetupOptions) -> PathBuf {
+    if let Some(p) = &opts.bridge_root {
+        return p.clone();
+    }
+    let scripts_dir = opts.scripts_dir.clone().unwrap_or_else(|| {
+        install::default_reaper_scripts_dir().unwrap_or_else(|_| PathBuf::from("."))
+    });
+    default_bridge_root_for(&scripts_dir)
+}
+
+fn acquire_cross_process_lock(bridge_root: &Path) -> Option<CrossProcessLock> {
+    use std::io::Write as _;
+    fs::create_dir_all(bridge_root).ok()?;
+    let lock_path = bridge_root.join("auto_setup.lock");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let _ = write!(f, "{{\"pid\":{},\"unix_ms\":{}}}", std::process::id(), now_ms);
+                return Some(CrossProcessLock { path: lock_path });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let stale = fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|age| age > Duration::from_secs(120))
+                    .unwrap_or(false);
+                if stale {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn run_auto_setup_inner(opts: &SetupOptions, bridge_root: &Path) -> Result<SetupReport> {
+    if !opts.dry_run && opts.min_interval_seconds > 0 {
+        let dir = bridge_root.join("logs");
+        let marker = dir.join("last_auto_setup_attempt_ms.txt");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Ok(txt) = fs::read_to_string(&marker)
+            && let Ok(prev_ms) = txt.trim().parse::<u64>()
+            && now_ms >= prev_ms
+            && now_ms - prev_ms < opts.min_interval_seconds * 1000
+        {
+            let lua_alive = heartbeat_fresh(bridge_root);
+            let eel_alive = heartbeat_fresh(&bridge_root.join("adapters").join("eel2"));
+            return Ok(SetupReport {
+                ok: lua_alive && eel_alive,
+                dry_run: false,
+                reaper_running_before: reaper_process_running(),
+                reaper_launched: false,
+                reaper_exe: find_reaper_executable(opts.reaper_exe.as_deref())
+                    .map(|p| p.to_string_lossy().replace('\\', "/")),
+                scripts_dir: bridge_root.to_string_lossy().replace('\\', "/"),
+                lua_bridge_alive_before: lua_alive,
+                eel2_bridge_alive_before: eel_alive,
+                lua_bridge_alive: lua_alive,
+                eel2_bridge_alive: eel_alive,
+                lua_bridge_started: false,
+                eel2_bridge_started: false,
+                autostart_ensured: opts.ensure_autostart,
+                messages: vec![format!(
+                    "Auto-setup rate-limited: another MCP server ran setup {}s ago (limit {}s); skipped to avoid duplicate REAPER windows.",
+                    (now_ms - prev_ms) / 1000,
+                    opts.min_interval_seconds
+                )],
+            });
+        }
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(&marker, now_ms.to_string());
+    }
+    run_inner(opts, &real_spawn, &reaper_process_running)
+}
+
 pub fn run_auto_setup(opts: &SetupOptions) -> Result<SetupReport> {
     let _guard = setup_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let report = run_inner(opts, &real_spawn, &reaper_process_running)?;
-    if !opts.dry_run {
-        let scripts_dir = opts.scripts_dir.clone().unwrap_or_else(|| {
-            install::default_reaper_scripts_dir().unwrap_or_else(|_| PathBuf::from("."))
+    let bridge_root = bridge_root_for_opts(opts);
+    let cross_lock = if opts.dry_run {
+        None
+    } else {
+        acquire_cross_process_lock(&bridge_root)
+    };
+    if !opts.dry_run && cross_lock.is_none() {
+        let lua_alive = heartbeat_fresh(&bridge_root);
+        let eel_alive = heartbeat_fresh(&bridge_root.join("adapters").join("eel2"));
+        return Ok(SetupReport {
+            ok: lua_alive && eel_alive,
+            dry_run: false,
+            reaper_running_before: reaper_process_running(),
+            reaper_launched: false,
+            reaper_exe: find_reaper_executable(opts.reaper_exe.as_deref())
+                .map(|p| p.to_string_lossy().replace('\\', "/")),
+            scripts_dir: bridge_root.to_string_lossy().replace('\\', "/"),
+            lua_bridge_alive_before: lua_alive,
+            eel2_bridge_alive_before: eel_alive,
+            lua_bridge_alive: lua_alive,
+            eel2_bridge_alive: eel_alive,
+            lua_bridge_started: false,
+            eel2_bridge_started: false,
+            autostart_ensured: opts.ensure_autostart,
+            messages: vec!["Another process holds the cross-process auto-setup lock; skipped spawning REAPER or bootstrap to avoid duplicate instances.".into()],
         });
-        let bridge_root = opts
-            .bridge_root
-            .clone()
-            .unwrap_or_else(|| default_bridge_root_for(&scripts_dir));
+    }
+    let report = run_auto_setup_inner(opts, &bridge_root)?;
+    drop(cross_lock);
+    if !opts.dry_run {
         let dir = bridge_root.join("logs");
         if fs::create_dir_all(&dir).is_ok()
             && let Ok(bytes) = serde_json::to_vec_pretty(&report)
@@ -800,5 +931,30 @@ mod tests {
         let boot_code = fs::read_to_string(&log[0].1[0]).unwrap();
         assert!(boot_code.contains(install::LUA_BRIDGE_NAME));
         assert!(!boot_code.contains(install::EEL2_BRIDGE_NAME));
+    }
+
+    #[test]
+    fn auto_setup_rate_limit_and_cross_process_lock_skip_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bridge_root = tmp.path().join("bridge_data");
+        let logs_dir = bridge_root.join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            .to_string();
+        fs::write(logs_dir.join("last_auto_setup_attempt_ms.txt"), &now_ms).unwrap();
+
+        let opts = SetupOptions {
+            scripts_dir: Some(tmp.path().join("Scripts")),
+            bridge_root: Some(bridge_root.clone()),
+            min_interval_seconds: 120,
+            ..Default::default()
+        };
+        let report = run_auto_setup(&opts).unwrap();
+        assert!(!report.reaper_launched);
+        assert!(report.messages.iter().any(|m| m.contains("rate-limited")), "{:?}", report.messages);
+        assert!(!bridge_root.join("auto_setup.lock").exists(), "cross-process lock not released");
     }
 }

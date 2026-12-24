@@ -199,6 +199,9 @@ pub struct BridgeStatus {
     pub heartbeat_present: bool,
     pub alive: bool,
     pub lua_adapter_alive: Option<bool>,
+    pub eel2_adapter_alive: Option<bool>,
+    pub reaper_pids: Vec<u32>,
+    pub reaper_process_count: usize,
     pub heartbeat_age_ms: Option<u64>,
     pub bridge_version: Option<String>,
     pub bridge_protocol_version: Option<u16>,
@@ -318,6 +321,17 @@ impl BridgeClient {
         }
     }
 
+    fn route_root_for_request(&self, command: &str, args: &Value) -> &Path {
+        if command == "fx.set_param"
+            && args.get("item_index").is_some_and(|v| !v.is_null())
+            && self.adapter == BridgeAdapterMode::Eel2
+            && self.eel2_fallback
+        {
+            return &self.root;
+        }
+        self.route_root(command)
+    }
+
     pub async fn status(&self) -> BridgeStatus {
         let active_root = self.active_root().to_path_buf();
         let heartbeat_path = active_root.join(HEARTBEAT_FILE);
@@ -343,16 +357,18 @@ impl BridgeClient {
                 break;
             }
         }
-        let lua_adapter_alive = if self.adapter == BridgeAdapterMode::Eel2 {
-            match tokio::fs::read_to_string(self.root.join(HEARTBEAT_FILE)).await {
+        let read_hb_alive = |path: std::path::PathBuf| async move {
+            match tokio::fs::read_to_string(path).await {
                 Ok(raw) => serde_json::from_str::<Heartbeat>(&raw).ok().map(|hb| {
                     unix_time_ms().saturating_sub(hb.alive_at_unix_ms) <= HEARTBEAT_STALE_MS
                 }),
                 Err(_) => Some(false),
             }
-        } else {
-            None
         };
+        let lua_adapter_alive = read_hb_alive(self.root.join(HEARTBEAT_FILE)).await;
+        let eel2_adapter_alive = read_hb_alive(self.eel2_root.join(HEARTBEAT_FILE)).await;
+        let reaper_pids = crate::win32::process_ids_for_reaper();
+        let reaper_process_count = reaper_pids.len();
 
         let now_ms = unix_time_ms();
         let mut status = BridgeStatus {
@@ -366,6 +382,9 @@ impl BridgeClient {
             heartbeat_present: heartbeat_raw.is_ok(),
             alive: false,
             lua_adapter_alive,
+            eel2_adapter_alive,
+            reaper_pids,
+            reaper_process_count,
             heartbeat_age_ms: None,
             bridge_version: None,
             bridge_protocol_version: None,
@@ -428,7 +447,7 @@ impl BridgeClient {
         request: BridgeRequest,
         request_timeout: Duration,
     ) -> Result<BridgeResponse, BridgeError> {
-        let target_root = self.route_root(&request.command).to_path_buf();
+        let target_root = self.route_root_for_request(&request.command, &request.args).to_path_buf();
         let inbox = target_root.join("inbox");
         let outbox = target_root.join("outbox");
         tokio::fs::create_dir_all(&inbox).await?;

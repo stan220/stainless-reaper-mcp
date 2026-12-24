@@ -18,6 +18,8 @@ pub struct MeasureAudioParams {
     pub start_time: Option<f64>,
     /// Optional range end in seconds.
     pub end_time: Option<f64>,
+    /// Only for master measurement: track indices temporarily muted during the master render (e.g. reference tracks).
+    pub exclude_track_indices: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -123,6 +125,64 @@ pub struct TranscribeDrumsParams {
     pub dry_run: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AnalyzeFileParams {
+    /// Path to an audio file (WAV, FLAC, MP3, OGG) on disk. Decoded natively without adding tracks to the REAPER project.
+    pub path: String,
+    /// Optional analysis start offset in seconds (default 0).
+    pub start_time: Option<f64>,
+    /// Optional analysis end offset in seconds (default end of file).
+    pub end_time: Option<f64>,
+    /// Octave resolution: "1/1" (10 bands, default), "1/3" (31 IEC bands) or "1/6" (~61 bands).
+    pub resolution: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CompareReferenceParams {
+    /// Track to render for the mix side; omit or -1 renders master through the master bus (default -1).
+    pub mix_track_index: Option<i64>,
+    /// Path to the external reference audio file (decoded natively, never inserted into the project).
+    pub reference_path: String,
+    pub reference_start_time: Option<f64>,
+    pub reference_end_time: Option<f64>,
+    pub mix_start_time: Option<f64>,
+    pub mix_end_time: Option<f64>,
+    /// Tracks temporarily excluded from the master render (e.g. reference tracks still present in the session). Only used when mix_track_index is -1/omitted.
+    pub exclude_track_indices: Option<Vec<i64>>,
+    /// Mix capture length in seconds when mix_start_time/mix_end_time are omitted (default 60, clamped 5..300).
+    pub seconds: Option<f64>,
+    /// Spectrum resolution for comparison bands: "1/1" (default) or "1/3".
+    pub resolution: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RenderSpectrogramParams {
+    /// Path to an audio file on disk (WAV/FLAC/MP3/OGG). Exclusive with track_index.
+    pub path: Option<String>,
+    /// Track index on a REAPER track to render isolated for spectrogram. Exclusive with path.
+    pub track_index: Option<i64>,
+    pub start_time: Option<f64>,
+    pub end_time: Option<f64>,
+    /// Lowest frequency in Hz (default 20).
+    pub f_min: Option<f64>,
+    /// Highest frequency in Hz (default min(20000, Nyquist)).
+    pub f_max: Option<f64>,
+    /// Image width in pixels (default 960, 128..4096).
+    pub width: Option<i64>,
+    /// Image height in pixels (default 480, 128..2048).
+    pub height: Option<i64>,
+    /// Destination PNG file path. Defaults to a new file in the system temp folder.
+    pub output_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DetectAudioBpmParams {
+    /// Path to an audio file (WAV, FLAC, MP3, OGG) for true signal-based tempo analysis.
+    pub path: String,
+    pub start_time: Option<f64>,
+    pub end_time: Option<f64>,
+}
+
 pub fn to_pretty_result(res: Result<Value, String>) -> String {
     match res {
         Ok(data) => {
@@ -182,6 +242,14 @@ async fn bridge_call(
             .unwrap_or_else(|| "unknown bridge error".into());
         Err(format!("{command} failed: {msg}"))
     }
+}
+
+fn r1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
 }
 
 fn finite_opt(v: Option<f64>, name: &str) -> Result<(), String> {
@@ -348,6 +416,7 @@ async fn render_master(
     s: f64,
     e: f64,
     dir: &TempDirGuard,
+    exclude: Option<&[i64]>,
 ) -> Result<WavHolder, String> {
     let out_path = dir.join("master.wav");
     let res = bridge_call(
@@ -356,7 +425,8 @@ async fn render_master(
         json!({
             "output_path": out_path, "start_time": s, "end_time": e,
             "tail_seconds": 0, "overwrite": true, "format_code": "evaw",
-            "skip_postprocessing": true, "delay_seconds": 0
+            "skip_postprocessing": true, "delay_seconds": 0,
+            "exclude_track_indices": exclude,
         }),
         None,
         false,
@@ -461,7 +531,15 @@ async fn measure_inner(
 
     let win = compute_window(bridge, ti, p.item_index, p.start_time, p.end_time, None).await?;
     let wav = if is_master {
-        render_master(bridge, win.start, win.end, &dir).await?.0
+        render_master(
+            bridge,
+            win.start,
+            win.end,
+            &dir,
+            p.exclude_track_indices.as_deref(),
+        )
+        .await?
+        .0
     } else {
         let res = render_stems(bridge, &[ti], win.start, win.end, &dir, false).await?;
         let stems = res
@@ -668,30 +746,135 @@ pub async fn analyze_track(bridge: &BridgeClient, p: AnalyzeTrackParams) -> Resu
         .get("sample_peak_dbfs")
         .and_then(Value::as_f64)
         .unwrap_or(-120.0);
-    let lufs = l
-        .get("integrated_lufs")
-        .and_then(Value::as_f64)
-        .unwrap_or(-70.0);
     let lra = l
         .get("loudness_range_lu")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
     let centroid = sp.get("centroid_hz").and_then(Value::as_f64).unwrap_or(0.0);
-    let corr = sp.get("correlation").and_then(Value::as_f64).unwrap_or(1.0);
-    let sub = band_db_at(&sp, 31.5).max(band_db_at(&sp, 63.0));
-    let mid = band_db_at(&sp, 250.0)
-        .max(band_db_at(&sp, 500.0))
-        .max(band_db_at(&sp, 1000.0));
     let crest = peak_db - rms_db;
+    let harm = audio_dsp::analyze_harmonics(&wav.channels, wav.sample_rate);
+    let corr_time = audio_dsp::correlation_over_time(&wav.channels, wav.sample_rate);
+    let resonances = audio_dsp::detect_resonances(&wav.channels, wav.sample_rate, 6);
+    let zones = sp.get("perceptual_zones").cloned().unwrap_or(json!({}));
+    let recs = mix_recommendations(&l, &sp, &resonances, &zones);
+
+    Ok(json!({
+        "ok": true, "engine": "rust_native_dsp",
+        "track_index": ti, "track_name": tname,
+        "window": {"start": win.start, "end": win.end, "seconds": win.end - win.start},
+        "loudness": l, "spectrum": sp,
+        "perceptual_zones": zones,
+        "resonances": resonances,
+        "dynamics": {"crest_factor_db": (crest * 10.0).round() / 10.0, "loudness_range_lu": lra},
+        "tonal_indicators": tonal_block(&sp, &harm),
+        "harmonics": harm,
+        "stereo_phase_over_time": corr_time,
+        "musical_key": audio_dsp::detect_key(&wav.channels, wav.sample_rate),
+        "recommendations": recs,
+        "note": "Native Rust BS.1770 LUFS and FFT spectrum analysis of an isolated track render (no external processes). tonal_indicators includes real pitch/harmonic estimates alongside legacy band peaks.",
+        "centroid_hz": centroid,
+    }))
+}
+
+fn tonal_block(sp: &Value, harm: &Value) -> Value {
+    let mut tonal = spectrum_summary_extras(sp);
+    if let Some(obj) = tonal.as_object_mut()
+        && let Some(ho) = harm.as_object()
+    {
+        for k in [
+            "voiced",
+            "f0_hz",
+            "note",
+            "harmonics_rel_db",
+            "harmonics_to_noise_db",
+        ] {
+            if let Some(v) = ho.get(k) {
+                obj.insert(k.to_string(), v.clone());
+            }
+        }
+        obj.insert("field_guide".into(), json!(
+            "f0_hz, note, harmonics_rel_db (H1..H8 in dB relative to H1) and harmonics_to_noise_db describe pitch & overtones; low/mid/high_band_max_dbfs are legacy peak octave-band levels."
+        ));
+    }
+    tonal
+}
+
+fn zone_share(zones: &Value, key: &str) -> f64 {
+    zones
+        .get(key)
+        .and_then(|z| z.get("share_pct"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+}
+
+fn mix_recommendations(l: &Value, sp: &Value, resonances: &Value, zones: &Value) -> Vec<String> {
+    let sub = band_db_at(sp, 31.5).max(band_db_at(sp, 63.0));
+    let mid = band_db_at(sp, 250.0)
+        .max(band_db_at(sp, 500.0))
+        .max(band_db_at(sp, 1000.0));
+    let peak_db = l.get("sample_peak_dbfs").and_then(Value::as_f64).unwrap_or(-120.0);
+    let lufs = l.get("integrated_lufs").and_then(Value::as_f64).unwrap_or(-70.0);
+    let lra = l.get("loudness_range_lu").and_then(Value::as_f64).unwrap_or(0.0);
+    let corr = sp.get("correlation").and_then(Value::as_f64).unwrap_or(1.0);
+    let low_corr = sp.get("low_correlation").and_then(Value::as_f64).unwrap_or(1.0);
+    let flat_top = l.get("flat_top_ratio").and_then(Value::as_f64).unwrap_or(0.0);
+
+    let sub_share = zone_share(zones, "sub");
+    let low_mid_share = zone_share(zones, "low_mid");
+    let mid_share = zone_share(zones, "mid");
+    let presence_share = zone_share(zones, "presence");
+    let air_share = zone_share(zones, "air");
 
     let mut recs: Vec<String> = Vec::new();
-    if sub > mid + 6.0 {
-        recs.push("Low end dominates the midrange by >6 dB in the loudest octave bands; check sub/bass balance or a high-pass filter.".into());
+    if sub > mid + 6.0 || (sub_share > 45.0 && low_mid_share < 15.0) {
+        recs.push("Low end dominates the mix balance; check sub/bass level or apply a gentle high-pass filter on non-bass tracks.".into());
+    }
+    if low_mid_share > mid_share + 8.0 && low_mid_share > 25.0 {
+        recs.push(format!(
+            "Low-mid mud risk: 120-400 Hz zone holds {:.1}% of energy vs {:.1}% in 400 Hz-2 kHz. Try a wide cut around 200-300 Hz (-2 to -4 dB, ~1-1.5 octaves wide).",
+            low_mid_share, mid_share
+        ));
+    }
+    if presence_share > mid_share * 0.8 && presence_share > 22.0 {
+        recs.push(format!(
+            "Harshness / presence excess: 2-5 kHz zone holds {:.1}% of energy. Check 2.5-5 kHz bite on leads/drums with a narrow cut (-1.5 to -3 dB).",
+            presence_share
+        ));
+    }
+    if air_share < 2.0 && mid_share > 20.0 && lufs > -30.0 {
+        recs.push(format!(
+            "Air band (5-20 kHz) is very quiet ({:.1}% share): if the mix sounds dark, consider a gentle high shelf +1 to +2.5 dB around 8-10 kHz and compare with reference.",
+            air_share
+        ));
+    }
+    if low_corr < 0.95 {
+        recs.push(format!(
+            "Bass mono-safety check: stereo correlation below 150 Hz is {:.2} (< 0.95). Mono-check sub/bass layers and keep low-end below ~120 Hz mono or polarity-aligned.",
+            low_corr
+        ));
+    }
+    if let Some(top) = resonances.as_array().and_then(|a| a.first())
+        && let (Some(f_hz), Some(ex_db)) = (
+            top.get("freq_hz").and_then(Value::as_f64),
+            top.get("excess_db").and_then(Value::as_f64),
+        )
+        && ex_db >= 6.0
+    {
+        let q = top.get("estimated_q").and_then(Value::as_f64).unwrap_or(4.0);
+        let bw_oct = (2.0 / std::f64::consts::LN_2) * ((1.0 / (2.0 * q)) + ((1.0 / (2.0 * q)).powi(2) + 1.0).sqrt()).ln();
+        recs.push(format!(
+            "Narrow resonance candidate: {:.0} Hz stands +{:.1} dB above local spectrum median (Q≈{:.1}). Consider a notch/band cut around {:.0} Hz (-{:.1} dB, ~{:.2} octaves BW).",
+            f_hz, ex_db, q, f_hz, (ex_db * 0.4).clamp(1.5, 6.0), bw_oct.clamp(0.15, 2.0)
+        ));
     }
     if peak_db > -0.5 {
-        recs.push(
-            "Sample peak is very close to or above 0 dBFS; check headroom before limiting.".into(),
-        );
+        recs.push("Sample peak is very close to or above 0 dBFS; check headroom before limiting.".into());
+    }
+    if flat_top > 0.35 && peak_db < -0.5 {
+        recs.push(format!(
+            "Waveform peaks look flat-topped ({:.1}% of samples within 0.1 dB of peak at {:.1} dBFS) without exceeding 0 dBFS — typical of a brickwall limiter ceiling or clipping downstream.",
+            flat_top * 100.0, peak_db
+        ));
     }
     if corr < 0.3 {
         recs.push("Overall stereo correlation is low; check phase or excessive stereo widening on mono-relevant sources.".into());
@@ -703,20 +886,406 @@ pub async fn analyze_track(bridge: &BridgeClient, p: AnalyzeTrackParams) -> Resu
         recs.push("Integrated loudness in this window is very hot (> -9 LUFS).".into());
     }
     if recs.is_empty() {
-        recs.push("Measured loudness, dynamics and spectral balance look unremarkable on standard thresholds; compare with mix target reference.".into());
+        recs.push("Loudness, dynamics, stereo phase and 5-zone spectral balance are within standard mix thresholds; for finer EQ targeting compare directly against a reference with compare_to_reference.".into());
     }
+    recs
+}
+
+fn analyze_wav_all(wav: &audio_dsp::WavData, resolution: &str) -> Value {
+    let l = audio_dsp::loudness(&wav.channels, wav.sample_rate);
+    let sp = audio_dsp::spectrum_with_resolution(&wav.channels, wav.sample_rate, resolution);
+    let harm = audio_dsp::analyze_harmonics(&wav.channels, wav.sample_rate);
+    let corr_time = audio_dsp::correlation_over_time(&wav.channels, wav.sample_rate);
+    let resonances = audio_dsp::detect_resonances(&wav.channels, wav.sample_rate, 8);
+    let zones = sp.get("perceptual_zones").cloned().unwrap_or(json!({}));
+    let recs = mix_recommendations(&l, &sp, &resonances, &zones);
+    let key = audio_dsp::detect_key(&wav.channels, wav.sample_rate);
+    let rms_db = sp.get("rms_dbfs").and_then(Value::as_f64).unwrap_or(-120.0);
+    let peak_db = l.get("sample_peak_dbfs").and_then(Value::as_f64).unwrap_or(-120.0);
+    json!({
+        "ok": true, "engine": "rust_native_dsp",
+        "loudness": l, "spectrum": sp,
+        "perceptual_zones": zones,
+        "resonances": resonances,
+        "dynamics": {"crest_factor_db": ((peak_db - rms_db) * 10.0).round() / 10.0, "loudness_range_lu": l["loudness_range_lu"]},
+        "tonal_indicators": tonal_block(&sp, &harm),
+        "harmonics": harm,
+        "stereo_phase_over_time": corr_time,
+        "musical_key": key,
+        "recommendations": recs,
+    })
+}
+
+fn validate_resolution(res: Option<&str>) -> Result<String, String> {
+    let r = res.unwrap_or("1/1");
+    if !matches!(r, "1/1" | "1/3" | "1/6") {
+        return Err("resolution must be '1/1', '1/3' or '1/6'".into());
+    }
+    Ok(r.to_string())
+}
+
+pub async fn analyze_file(p: AnalyzeFileParams) -> Result<Value, String> {
+    let path = p.path.trim().to_string();
+    if path.is_empty() {
+        return Err("path must be a non-empty audio file path".into());
+    }
+    if !std::path::Path::new(&path).is_file() {
+        return Err(format!("Audio file not found: {path}"));
+    }
+    let res = validate_resolution(p.resolution.as_deref())?;
+    let joined = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let raw = audio_dsp::read_audio_file(&path)?;
+        let wav = audio_dsp::trim_wav(&raw, p.start_time, p.end_time)?;
+        let mut out = analyze_wav_all(&wav, &res);
+        let bpm = audio_dsp::detect_audio_bpm(&wav);
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("path".into(), json!(path));
+            obj.insert("sample_rate".into(), json!(wav.sample_rate));
+            obj.insert("channels".into(), json!(wav.channels.len()));
+            obj.insert("audio_bpm".into(), bpm);
+            obj.insert(
+                "window".into(),
+                json!({
+                    "start": p.start_time.unwrap_or(0.0),
+                    "end": p.start_time.unwrap_or(0.0) + wav.channels.first().map(|c| c.len()).unwrap_or(0) as f64 / wav.sample_rate.max(1) as f64,
+                    "seconds": wav.channels.first().map(|c| c.len()).unwrap_or(0) as f64 / wav.sample_rate.max(1) as f64,
+                }),
+            );
+            obj.insert("note".into(), json!("Analyzed directly from disk in native Rust (symphonia decode + Rust DSP). No REAPER track was created or touched."));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("analyze_file worker failed: {e}"))?;
+    joined
+}
+
+fn octaves_from_q(q: f64) -> f64 {
+    let q = q.max(0.1);
+    let u = 1.0 / (2.0 * q);
+    (2.0 / std::f64::consts::LN_2) * (u + (u * u + 1.0).sqrt()).ln()
+}
+
+pub async fn compare_to_reference(
+    bridge: &BridgeClient,
+    p: CompareReferenceParams,
+) -> Result<Value, String> {
+    let ref_path = p.reference_path.trim().to_string();
+    if ref_path.is_empty() || !std::path::Path::new(&ref_path).is_file() {
+        return Err(format!("Reference audio file not found: {ref_path}"));
+    }
+    let mix_ti = p.mix_track_index.unwrap_or(-1);
+    if mix_ti < -1 {
+        return Err("mix_track_index must be >= -1 (-1 = master)".into());
+    }
+    if let (Some(s), Some(e)) = (p.mix_start_time, p.mix_end_time)
+        && (s < 0.0 || e <= s)
+    {
+        return Err("mix_end_time must be later than mix_start_time and both >= 0".into());
+    }
+    if p.mix_start_time.is_some() != p.mix_end_time.is_some() {
+        return Err("Give mix_start_time and mix_end_time together (or neither)".into());
+    }
+    let resolution = match p.resolution.as_deref() {
+        Some("1/3") => "1/3".to_string(),
+        _ => "1/1".to_string(),
+    };
+
+    let ref_clone = ref_path.clone();
+    let ref_an = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let raw = audio_dsp::read_audio_file(&ref_clone)?;
+        let wav = audio_dsp::trim_wav(&raw, p.reference_start_time, p.reference_end_time)?;
+        Ok(analyze_wav_all(&wav, "1/3"))
+    })
+    .await
+    .map_err(|e| format!("Reference analysis task failed: {e}"))??;
+
+    let dir = TempDirGuard::new("compare_ref")?;
+    let (mix_wav, mix_win, mix_target_label) = if mix_ti == -1 {
+        let win = compute_window(
+            bridge,
+            -1,
+            None,
+            p.mix_start_time,
+            p.mix_end_time,
+            Some(p.seconds.unwrap_or(60.0).clamp(5.0, 300.0)),
+        )
+        .await?;
+        let out_path = dir.join("mix_master.wav");
+        let mut args = json!({
+            "output_path": out_path, "start_time": win.start, "end_time": win.end,
+            "tail_seconds": 0, "overwrite": true, "format_code": "evaw",
+            "skip_postprocessing": true, "delay_seconds": 0
+        });
+        if let Some(excl) = &p.exclude_track_indices {
+            args["exclude_track_indices"] = json!(excl);
+        }
+        bridge_call(bridge, "render.project", args, None, false, 300).await?;
+        (audio_dsp::read_wav(&out_path)?, win, "master".to_string())
+    } else {
+        let win = compute_window(
+            bridge,
+            mix_ti,
+            None,
+            p.mix_start_time,
+            p.mix_end_time,
+            Some(p.seconds.unwrap_or(60.0).clamp(5.0, 300.0)),
+        )
+        .await?;
+        let res = render_stems(bridge, &[mix_ti], win.start, win.end, &dir, false).await?;
+        let stems = res
+            .get("stems")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let file = stems
+            .iter()
+            .find_map(|s| s.get("file").and_then(Value::as_str))
+            .ok_or("Stem render returned no file for mix track")?;
+        let wav = audio_dsp::read_wav(file)?;
+        (wav, win, format!("track {mix_ti}"))
+    };
+
+    let mix_ti_for_eq = mix_ti;
+    let mix_an_owned = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let w = audio_dsp::WavData {
+            sample_rate: mix_wav.sample_rate,
+            channels: mix_wav.channels,
+        };
+        Ok(analyze_wav_all(&w, &resolution))
+    })
+    .await
+    .map_err(|e| format!("Mix analysis task failed: {e}"))??;
+
+    let ref_lufs = ref_an["loudness"]["integrated_lufs"].as_f64().unwrap_or(-70.0);
+    let mix_lufs = mix_an_owned["loudness"]["integrated_lufs"].as_f64().unwrap_or(-70.0);
+    let ref_lra = ref_an["loudness"]["loudness_range_lu"].as_f64().unwrap_or(0.0);
+    let mix_lra = mix_an_owned["loudness"]["loudness_range_lu"].as_f64().unwrap_or(0.0);
+    let ref_crest = ref_an["dynamics"]["crest_factor_db"].as_f64().unwrap_or(0.0);
+    let mix_crest = mix_an_owned["dynamics"]["crest_factor_db"].as_f64().unwrap_or(0.0);
+    let lufs_delta = mix_lufs - ref_lufs;
+    let suggested_offset = ref_lufs - mix_lufs;
+
+    let zone_meta = [
+        ("sub", 60.0, 1.0),
+        ("low_mid", 250.0, 1.0),
+        ("mid", 1000.0, 1.4),
+        ("presence", 3500.0, 1.0),
+        ("air", 8000.0, 1.0),
+    ];
+    let mut zones_cmp = serde_json::Map::new();
+    let mut zone_diffs: Vec<(f64, String, f64, f64, f64, f64)> = Vec::new();
+    for (name, freq_hz, bw_oct) in zone_meta {
+        let rz = &ref_an["perceptual_zones"][name];
+        let mz = &mix_an_owned["perceptual_zones"][name];
+        let ref_db = rz.get("dbfs").and_then(Value::as_f64).unwrap_or(-120.0);
+        let mix_db = mz.get("dbfs").and_then(Value::as_f64).unwrap_or(-120.0);
+        let ref_sh = rz.get("share_pct").and_then(Value::as_f64).unwrap_or(0.0);
+        let mix_sh = mz.get("share_pct").and_then(Value::as_f64).unwrap_or(0.0);
+        let tonal_delta = (mix_db - mix_lufs) - (ref_db - ref_lufs);
+        zones_cmp.insert(name.to_string(), json!({
+            "range_hz": rz.get("range_hz"),
+            "mix_share_pct": r1(mix_sh), "reference_share_pct": r1(ref_sh),
+            "share_delta_pp": r1(mix_sh - ref_sh),
+            "tonal_delta_db_vs_ref_loudness": r1(tonal_delta),
+        }));
+        zone_diffs.push((tonal_delta.abs(), name.to_string(), freq_hz, bw_oct, tonal_delta, mix_sh));
+    }
+    zone_diffs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut eq_suggestions: Vec<Value> = Vec::new();
+    let mut slot = 0i64;
+    for (_, name, freq_hz, bw_oct, delta, _) in zone_diffs {
+        if eq_suggestions.len() >= 4 {
+            break;
+        }
+        if delta.abs() < 2.5 {
+            continue;
+        }
+        let gain = (-0.5 * delta).clamp(-6.0, 6.0);
+        let gain = (gain * 10.0).round() / 10.0;
+        let bw = (bw_oct * 100.0).round() / 100.0;
+        let action = if gain < 0.0 { "reduce excess" } else { "add missing" };
+        let mut calls = vec![
+            json!({"track_index": mix_ti_for_eq, "band": slot, "freq_hz": freq_hz}),
+            json!({"track_index": mix_ti_for_eq, "band": slot, "gain_db": gain}),
+            json!({"track_index": mix_ti_for_eq, "band": slot, "bw_octaves": bw}),
+        ];
+        for c in &mut calls {
+            c["fx_index"] = json!(-1);
+        }
+        eq_suggestions.push(json!({
+            "zone": name,
+            "band_position": slot,
+            "freq_hz": freq_hz,
+            "gain_db": gain,
+            "bw_octaves": bw,
+            "reason": format!("{action} {name} zone energy: tonal delta vs reference is {:+.1} dB (loudness-compensated)", delta),
+            "fx_eq_set_band_calls": calls,
+        }));
+        slot += 1;
+    }
+    // Add narrow resonance candidates present in the mix but stronger than in reference.
+    if let Some(mres) = mix_an_owned["resonances"].as_array() {
+        for r in mres.iter().take(4) {
+            if eq_suggestions.len() >= 6 || slot > 5 {
+                break;
+            }
+            let ex = r.get("excess_db").and_then(Value::as_f64).unwrap_or(0.0);
+            let f_hz = r.get("freq_hz").and_then(Value::as_f64).unwrap_or(1000.0);
+            if ex < 7.0 || eq_suggestions.iter().any(|s| {
+                (s["freq_hz"].as_f64().unwrap_or(0.0) - f_hz).abs() / f_hz < 0.2
+            }) {
+                continue;
+            }
+            let q = r.get("estimated_q").and_then(Value::as_f64).unwrap_or(5.0);
+            let bw = (octaves_from_q(q)).clamp(0.15, 1.5);
+            let bw = (bw * 100.0).round() / 100.0;
+            let gain = (-0.45 * ex).clamp(-6.0, -2.0);
+            let gain = (gain * 10.0).round() / 10.0;
+            let calls = vec![
+                json!({"track_index": mix_ti_for_eq, "fx_index": -1, "band": slot, "freq_hz": f_hz}),
+                json!({"track_index": mix_ti_for_eq, "fx_index": -1, "band": slot, "gain_db": gain}),
+                json!({"track_index": mix_ti_for_eq, "fx_index": -1, "band": slot, "bw_octaves": bw}),
+            ];
+            eq_suggestions.push(json!({
+                "zone": "narrow_resonance",
+                "band_position": slot,
+                "freq_hz": f_hz,
+                "gain_db": gain,
+                "bw_octaves": bw,
+                "reason": format!("Mix has a narrow resonance at {:.0} Hz (+{:.1} dB above local median, Q≈{:.1}); narrow cut candidate", f_hz, ex, q),
+                "fx_eq_set_band_calls": calls,
+            }));
+            slot += 1;
+        }
+    }
+
+    let dynamics_note = if mix_crest < ref_crest - 2.0 {
+        "Mix crest factor is >2 dB lower than the reference: mix appears more compressed / peak-limited than reference."
+    } else if mix_lra < ref_lra - 3.0 {
+        "Mix loudness range (LRA) is narrower than the reference: check bus compression amount."
+    } else {
+        "Dynamics (crest factor and LRA) are broadly comparable to reference."
+    };
 
     Ok(json!({
         "ok": true, "engine": "rust_native_dsp",
-        "track_index": ti, "track_name": tname,
-        "window": {"start": win.start, "end": win.end, "seconds": win.end - win.start},
-        "loudness": l, "spectrum": sp,
-        "dynamics": {"crest_factor_db": (crest * 10.0).round() / 10.0, "loudness_range_lu": lra},
-        "tonal_indicators": spectrum_summary_extras(&sp),
-        "recommendations": recs,
-        "note": "Native Rust BS.1770 LUFS and FFT spectrum analysis of an isolated track render (native Rust DSP, no external processes).",
-        "centroid_hz": centroid,
+        "reference_path": ref_path,
+        "mix_target": mix_target_label,
+        "mix_track_index": mix_ti,
+        "mix_window": {"start": mix_win.start, "end": mix_win.end},
+        "loudness": {
+            "mix_lufs": mix_lufs, "reference_lufs": ref_lufs,
+            "delta_lufs_mix_minus_ref": r2(lufs_delta),
+            "suggested_master_offset_db": r2(suggested_offset),
+        },
+        "dynamics_comparison": {
+            "mix_lra": mix_lra, "reference_lra": ref_lra, "lra_delta": r1(mix_lra - ref_lra),
+            "mix_crest_factor_db": mix_crest, "reference_crest_factor_db": ref_crest,
+            "crest_delta_db": r1(mix_crest - ref_crest),
+            "note": dynamics_note,
+        },
+        "perceptual_zones_comparison": Value::Object(zones_cmp),
+        "recommendations": {
+            "master_gain_offset_db": r2(suggested_offset),
+            "reaeq_suggestions_on_master": eq_suggestions,
+            "application_note": "Apply gain via master volume (track_set_volume on track_index -1 or master fader) and apply each fx_eq_set_band_calls list sequentially with fx_eq_set_band. fx_index=-1 auto-finds ReaEQ on the track (or master track_index -1) and adds a default ReaEQ if none is present.",
+        },
+        "reference_metrics": ref_an,
+        "mix_metrics": mix_an_owned,
     }))
+}
+
+pub async fn render_spectrogram(
+    bridge: &BridgeClient,
+    p: RenderSpectrogramParams,
+) -> Result<Value, String> {
+    if p.path.is_some() && p.track_index.is_some() {
+        return Err("Provide either path or track_index, not both".into());
+    }
+    let (wav, label) = if let Some(path) = &p.path {
+        let path_c = path.clone();
+        let s = p.start_time;
+        let e = p.end_time;
+        let raw = tokio::task::spawn_blocking(move || {
+            let w = audio_dsp::read_audio_file(&path_c)?;
+            audio_dsp::trim_wav(&w, s, e)
+        })
+        .await
+        .map_err(|e| format!("Audio load worker failed: {e}"))??;
+        (raw, format!("file {path}"))
+    } else {
+        let ti = p.track_index.ok_or("Give either path or track_index")?;
+        if ti < 0 {
+            return Err("track_index must be >= 0 (or provide path for file analysis)".into());
+        }
+        let win = compute_window(bridge, ti, None, p.start_time, p.end_time, Some(120.0)).await?;
+        let dir = TempDirGuard::new("spec")?;
+        let res = render_stems(bridge, &[ti], win.start, win.end, &dir, false).await?;
+        let stems = res
+            .get("stems")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let file = stems
+            .iter()
+            .find_map(|s| s.get("file").and_then(Value::as_str))
+            .ok_or("Stem render returned no file")?;
+        let w = audio_dsp::read_wav(file)?;
+        (w, format!("track {ti}"))
+    };
+    let sr = wav.sample_rate;
+    let f_min = p.f_min.unwrap_or(20.0);
+    let f_max = p.f_max.unwrap_or(20_000.0).min(sr as f64 / 2.0);
+    if !f_min.is_finite() || !f_max.is_finite() || f_min <= 0.0 || f_max <= f_min {
+        return Err("Require 0 < f_min < f_max".into());
+    }
+    let width = p.width.unwrap_or(960).clamp(128, 4096) as usize;
+    let height = p.height.unwrap_or(480).clamp(128, 2048) as usize;
+    let out_path = match &p.output_path {
+        Some(op) if !op.trim().is_empty() => op.clone(),
+        _ => std::env::temp_dir()
+            .join(format!("spectrogram_{}.png", Uuid::new_v4().simple()))
+            .to_string_lossy()
+            .replace('\\', "/"),
+    };
+    if let Some(parent) = std::path::Path::new(&out_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create output folder: {e}"))?;
+    }
+    let info = tokio::task::spawn_blocking(move || {
+        audio_dsp::render_spectrogram_png(&wav.channels, sr, f_min, f_max, width, height, &out_path)
+    })
+    .await
+    .map_err(|e| format!("Spectrogram worker failed: {e}"))??;
+    let mut out = info;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("source".into(), json!(label));
+    }
+    Ok(out)
+}
+
+pub async fn detect_bpm_for_file(p: DetectAudioBpmParams) -> Result<Value, String> {
+    let path = p.path.trim().to_string();
+    if path.is_empty() || !std::path::Path::new(&path).is_file() {
+        return Err(format!("Audio file not found: {path}"));
+    }
+    tokio::task::spawn_blocking(move || {
+        let raw = audio_dsp::read_audio_file(&path)?;
+        let wav = audio_dsp::trim_wav(&raw, p.start_time, p.end_time)?;
+        let mut res = audio_dsp::detect_audio_bpm(&wav);
+        let key = audio_dsp::detect_key(&wav.channels, wav.sample_rate);
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("path".into(), json!(path));
+            obj.insert("key".into(), key["key"].clone());
+            obj.insert("key_confidence".into(), key["confidence"].clone());
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("BPM worker failed: {e}"))?
 }
 
 pub async fn compare_tracks(
@@ -907,6 +1476,7 @@ fn render_metrics_for_track_file(file: &str) -> Result<Value, String> {
         "centroid_hz": sp["centroid_hz"],
         "tilt_db_per_octave": sp["tilt_db_per_octave"],
         "correlation": sp["correlation"],
+        "bands": sp["bands"],
         "silent": l["silent"],
     }))
 }
@@ -1168,9 +1738,17 @@ pub async fn fx_tune_param(bridge: &BridgeClient, p: TuneParamParams) -> Result<
         .unwrap_or("lufs_i");
     if !matches!(
         metric,
-        "lufs_i" | "lufs_s_max" | "rms_db" | "peak_db" | "true_peak" | "centroid_hz"
+        "lufs_i" | "lufs_s_max" | "rms_db" | "peak_db" | "true_peak" | "centroid_hz" | "lra" | "band_db"
     ) {
-        return Err("target.metric must be one of lufs_i, lufs_s_max, rms_db, peak_db, true_peak, centroid_hz".into());
+        return Err("target.metric must be one of lufs_i, lufs_s_max, rms_db, peak_db, true_peak, centroid_hz, lra, band_db".into());
+    }
+    let band_freq = target_obj
+        .get("freq_hz")
+        .or_else(|| target_obj.get("band_hz"))
+        .and_then(Value::as_f64)
+        .unwrap_or(250.0);
+    if metric == "band_db" && (!band_freq.is_finite() || band_freq <= 0.0) {
+        return Err("band_db target requires a positive freq_hz".into());
     }
     let tolerance = target_obj
         .get("tolerance")
@@ -1182,12 +1760,31 @@ pub async fn fx_tune_param(bridge: &BridgeClient, p: TuneParamParams) -> Result<
     let seconds = p.seconds.unwrap_or(10.0).clamp(1.0, 60.0);
     let win = compute_window(bridge, ti, None, None, None, Some(seconds)).await?;
     let metric_of = |m: &Value| -> f64 {
+        if metric == "band_db" {
+            return m
+                .get("bands")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .min_by(|a, b| {
+                    let fa = a.get("hz").and_then(Value::as_f64).unwrap_or(0.0);
+                    let fb = b.get("hz").and_then(Value::as_f64).unwrap_or(0.0);
+                    (fa - band_freq)
+                        .abs()
+                        .partial_cmp(&(fb - band_freq).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .and_then(|b| b.get("dbfs"))
+                .and_then(Value::as_f64)
+                .unwrap_or(-120.0);
+        }
         let key = match metric {
             "lufs_i" => "lufs_i",
             "lufs_s_max" => "lufs_s_max",
             "rms_db" => "rms_db",
             "peak_db" => "peak_db",
             "true_peak" => "true_peak",
+            "lra" => "lra",
             _ => "centroid_hz",
         };
         m[key].as_f64().unwrap_or(0.0)
@@ -1742,5 +2339,82 @@ mod tests {
         assert_eq!(out["low_band_max_dbfs"], -20.0);
         assert_eq!(out["mid_band_max_dbfs"], -18.0);
         assert_eq!(out["high_band_max_dbfs"], -45.0);
+    }
+
+    fn write_pcm16_stereo_wav(path: &std::path::Path, sr: u32, chans: &[Vec<f32>]) {
+        let n = chans[0].len();
+        let mut data = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            for ch in chans {
+                let v = (ch[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00");
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav.extend_from_slice(b"\x04\x00\x10\x00data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[tokio::test]
+    async fn analyze_file_and_spectrogram_png_work_without_project_tracks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wav_path = tmp.path().join("ext_ref.wav");
+        let sr = 48_000u32;
+        let n = sr as usize * 3;
+        let mut l = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            l[i] = (0.25 * (2.0 * std::f64::consts::PI * 261.63 * t).sin()
+                + 0.25 * (2.0 * std::f64::consts::PI * 329.63 * t).sin()
+                + 0.25 * (2.0 * std::f64::consts::PI * 392.0 * t).sin()) as f32;
+        }
+        write_pcm16_stereo_wav(&wav_path, sr, &[l.clone(), l]);
+
+        let res = analyze_file(AnalyzeFileParams {
+            path: wav_path.to_string_lossy().to_string(),
+            start_time: Some(0.2),
+            end_time: Some(2.2),
+            resolution: Some("1/3".into()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["spectrum"]["resolution"], "1/3");
+        assert_eq!(res["spectrum"]["bands"].as_array().unwrap().len(), 31);
+        assert!(res["loudness"]["integrated_lufs"].as_f64().unwrap() > -30.0, "{res}");
+        assert!(res["loudness"]["flat_top_ratio"].is_number());
+        assert_eq!(res["perceptual_zones"]["sub"]["range_hz"][0], 20.0);
+        assert!(res["harmonics"]["f0_hz"].is_number());
+        assert!(res["stereo_phase_over_time"]["min_correlation"].is_number());
+        assert!(res["musical_key"]["key"].is_string());
+        assert!(res["recommendations"].as_array().unwrap().len() >= 1);
+        assert!((res["window"]["seconds"].as_f64().unwrap() - 2.0).abs() < 1e-3);
+
+        let png_path = tmp.path().join("out_spec.png");
+        let sp = render_spectrogram(
+            &BridgeClient::default(),
+            RenderSpectrogramParams {
+                path: Some(wav_path.to_string_lossy().to_string()),
+                track_index: None,
+                start_time: None,
+                end_time: Some(2.0),
+                f_min: Some(20.0),
+                f_max: Some(16_000.0),
+                width: Some(320),
+                height: Some(200),
+                output_path: Some(png_path.to_string_lossy().to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sp["width"], 320, "{sp}");
+        let bytes = std::fs::read(&png_path).unwrap();
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
     }
 }
