@@ -3696,16 +3696,14 @@ impl ReaperUnifiedServer {
             .await
     }
 
-    #[tool(
-        description = "Get project info: name, paths, sample rate, BPM, time signature, counts and length. Read-only."
-    )]
+    #[tool(name = "project_get_info",
+        description = r#"Primary project summary: name, file paths, sample rate, BPM, time signature, track/item counts and length. Call this first for project identity and tempo metadata. For region list, change counter and lightweight selection use project_get_overview. Read-only."#)]
     async fn project_get_info(&self) -> String {
         self.execute_read_only("project.get_info", json!({})).await
     }
 
-    #[tool(
-        description = "Get project counts, regions, change count and a lightweight selection summary. Read-only."
-    )]
+    #[tool(name = "project_get_overview",
+        description = r#"Compact edit-session snapshot: counts, regions list, change counter and lightweight selection summary. For file paths, sample rate, BPM and time signature use project_get_info. Read-only."#)]
     async fn project_get_overview(&self) -> String {
         self.execute_read_only("project.get_overview", json!({}))
             .await
@@ -3750,9 +3748,8 @@ impl ReaperUnifiedServer {
             .await
     }
 
-    #[tool(
-        description = "Get media items with position, length, gain, take name, source path, fades and state. Optionally filter by track and cap results. Read-only."
-    )]
+    #[tool(name = "item_get_all",
+        description = r#"List media items across the whole project (track_index=-1 default) or on one track (track_index>=0) with position, length, gain, take name, source path and fades, capped by max_results. For full detail on one known item use item_get_info; for only selected items use selection_get_selected_items. Read-only."#)]
     async fn item_get_all(&self, Parameters(params): Parameters<ItemListParams>) -> String {
         self.execute_read_only(
             "item.get_all",
@@ -3761,9 +3758,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Get detailed properties and the audio source path for one global item index. Read-only."
-    )]
+    #[tool(name = "item_get_info",
+        description = r#"Get full detail and audio source path for ONE media item by global item_index. Use item_get_all to list and discover item indices, or selection_get_selected_items for currently selected items. Read-only."#)]
     async fn item_get_info(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
         self.execute_read_only("item.get_info", json!({"item_index": params.item_index}))
             .await
@@ -3889,10 +3885,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Atomically apply a batch of marker/region add, edit and delete entries in one undo step. Every entry is validated before any write; edits/adds run before deletes so indices cannot shift under deletes."
-    )]
-    async fn markers_apply(&self, Parameters(params): Parameters<MarkersApplyParams>) -> String {
+    #[tool(description = r#"Atomically apply a batch of marker/region add, edit and delete entries in one undo step. Every entry is validated before any write; edits/adds run before deletes so indices cannot shift under deletes. Prefer this over individual marker_add/marker_edit/marker_delete or bridge_batch_execute for multi-marker changes."#)]
+    async fn marker_batch_apply(&self, Parameters(params): Parameters<MarkersApplyParams>) -> String {
         if params.entries.is_empty() {
             return command_error("INVALID_PARAMETER", "entries must be non-empty");
         }
@@ -4000,17 +3994,15 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Get a track FX chain with names, enabled state, presets, parameter counts and instrument index. Supports -1 for master. Read-only."
-    )]
+    #[tool(name = "fx_get_chain",
+        description = r#"List insert FX plugins on a track's FX chain with names, enabled state, presets, parameter counts and instrument index (track_index=-1 for master). For FX attached to a media item's take use take_fx_get_list. Read-only."#)]
     async fn fx_get_chain(&self, Parameters(params): Parameters<FxTrackParams>) -> String {
         self.execute_read_only("fx.get_chain", json!({"track_index": params.track_index}))
             .await
     }
 
-    #[tool(
-        description = "Get FX parameter names, normalized values and formatted displays, filtering MIDI/junk parameters and capping results. Read-only."
-    )]
+    #[tool(name = "fx_get_params",
+        description = r#"Get parameter names, normalized values and formatted displays for one TRACK insert FX (track_index + fx_index, -1 = master), filtering MIDI/junk parameters and capping results. For FX on a media item's take use take_fx_get_params. Read-only."#)]
     async fn fx_get_params(&self, Parameters(params): Parameters<FxParamsParams>) -> String {
         self.execute_read_only(
             "fx.get_params",
@@ -4180,8 +4172,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "List tracks with detected instrument names and item counts. Read-only.")]
-    async fn get_track_instruments(&self) -> String {
+    #[tool(description = r#"List tracks that have detected instrument plugins, with instrument names and item counts. Read-only. For one track's full FX chain use fx_get_chain; for all tracks' mixer properties use track_get_all."#)]
+    async fn track_get_instruments(&self) -> String {
         self.execute_read_only("track.get_instruments", json!({}))
             .await
     }
@@ -4543,10 +4535,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Atomically apply automation point writes to one or more envelopes in one named undo step. Declared ranges mean inclusive replacement; no ranges mean append. Any failure rolls back all mutated envelopes and creates no undo step."
-    )]
-    async fn automation_apply(
+    #[tool(description = r#"Atomically apply automation point writes to one or more envelopes in one named undo step. Declared ranges mean inclusive replacement; no ranges mean append. Any failure rolls back all mutated envelopes and creates no undo step. For a single envelope's simple point add or clear use envelope_add_points or envelope_clear."#)]
+    async fn envelope_batch_apply(
         &self,
         Parameters(params): Parameters<AutomationApplyParams>,
     ) -> String {
@@ -4608,22 +4598,21 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Get the project notes/description text. Read-only.")]
+    #[tool(name = "project_get_notes",
+        description = r#"Get the project notes/description body text. For Title/Author fields use project_get_notes_info; for render metadata tags use project_get_metadata. Read-only."#)]
     async fn project_get_notes(&self) -> String {
         self.execute_read_only("project.get_notes", json!({})).await
     }
 
-    #[tool(
-        description = "Get the render metadata tags currently set and their logical fields. REAPER does not expose stored tag values. Read-only."
-    )]
+    #[tool(name = "project_get_metadata",
+        description = r#"Get render metadata tags currently set and their logical fields (render tags, NOT project notes). REAPER does not expose stored tag values. For project notes text use project_get_notes; for Title/Author fields use project_get_notes_info. Read-only."#)]
     async fn project_get_metadata(&self) -> String {
         self.execute_read_only("project.get_metadata", json!({}))
             .await
     }
 
-    #[tool(
-        description = "Get the Title and Author fields from Project Settings > Notes. Read-only."
-    )]
+    #[tool(name = "project_get_notes_info",
+        description = r#"Get the Title and Author fields from Project Settings > Notes. For the full notes body text use project_get_notes. Read-only."#)]
     async fn project_get_notes_info(&self) -> String {
         self.execute_read_only("project.get_notes_info", json!({}))
             .await
@@ -4643,15 +4632,15 @@ impl ReaperUnifiedServer {
             .await
     }
 
-    #[tool(description = "Get all selected media items with their full properties. Read-only.")]
+    #[tool(name = "selection_get_selected_items",
+        description = r#"Get full properties of ONLY the media items currently selected in REAPER. For all project items or one track's items use item_get_all; for one item by index use item_get_info. Read-only."#)]
     async fn selection_get_selected_items(&self) -> String {
         self.execute_read_only("selection.get_selected_items", json!({}))
             .await
     }
 
-    #[tool(
-        description = "List track templates saved by the legacy MCP-compatible template store. Read-only."
-    )]
+    #[tool(name = "track_template_list",
+        description = r#"List track templates saved in the MCP server's track template store. Read-only."#)]
     async fn track_template_list(&self) -> String {
         let path = match host::ensure_track_template_dir() {
             Ok(path) => path,
@@ -4875,10 +4864,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Apply up to 200 item edits/deletes in one batch; deletes run last in descending index order."
-    )]
-    async fn items_apply(&self, Parameters(params): Parameters<ItemsApplyParams>) -> String {
+    #[tool(description = r#"Atomically apply up to 200 item edits/deletes across the project in one batch undo step; deletes run last in descending index order. Prefer this over bridge_batch_execute or script_run for multi-item edits."#)]
+    async fn item_batch_apply(&self, Parameters(params): Parameters<ItemsApplyParams>) -> String {
         let entries = match host::normalize_items_apply_entries(&params.entries) {
             Ok(entries) => entries,
             Err(error) => return command_error("INVALID_PARAMETER", error),
@@ -5678,9 +5665,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Undo all steps in the most recent legacy-compatible multi-command group."
-    )]
+    #[tool(name = "project_undo_group",
+        description = r#"Undo all steps in the most recent multi-command batch group. For a single standard undo step use project_undo."#)]
     async fn project_undo_group(&self) -> String {
         self.execute_mutation("project.undo_group", json!({}), "project_undo_group")
             .await
@@ -6004,9 +5990,8 @@ impl ReaperUnifiedServer {
         }
     }
 
-    #[tool(
-        description = "Set one FX parameter by index or name: formatted string ('-16 dB', '80 Hz', 'Bell', 'on'), display-unit number, normalized_value 0..1, relative delta, or raw SetParam value. Works on track FX or take FX (with item_index). Validates via formatted readback before writing and verifies landed value."
-    )]
+    #[tool(name = "fx_set_param",
+        description = r#"Primary tool for setting FX parameter values with readback verification: accepts parameter name or index, formatted strings ('-16 dB', 'Bell', 'on'), display-unit numbers, normalized_value 0..1 or relative delta. Targets track insert FX (track_index + fx_index, -1 = master) or take FX when item_index is given. Use take_fx_set_param only for raw numeric TakeFX_SetParam writes."#)]
     async fn fx_set_param(&self, Parameters(params): Parameters<FxSetParamParams>) -> String {
         if params.track_index < -1 {
             return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1");
@@ -6278,7 +6263,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Change ReaEQ band parameter by physical units: prefer band (or band_index) plus freq_hz, gain_db or bw_octaves. Legacy paramtype + value also works and converts Hz/dB/octaves to ReaEQ's scale via readback-calibrated search (is_normalized=true writes 0..1 directly). Returns verified, display_after and updated bands."
+        description = "Change ReaEQ band parameter by physical units: prefer band (or band_index) plus freq_hz, gain_db or bw_octaves. paramtype + value also works and converts Hz/dB/octaves to ReaEQ's scale via readback-calibrated search (is_normalized=true writes 0..1 directly). Returns verified, display_after and updated bands."
     )]
     async fn fx_eq_set_band(&self, Parameters(params): Parameters<FxEqSetBandParams>) -> String {
         if params.track_index < -1 || params.fx_index.is_some_and(|i| i < -1) {
@@ -6394,10 +6379,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Set up sidechain routing and/or compressor tuning: mode full (ch3/4 send + pin mapping + pump parameters), send_only, compress (ReaComp aux detector + send), or reacomp_detector."
-    )]
-    async fn sidechain_setup(
+    #[tool(description = r#"Set up sidechain compressor routing and tuning: mode full (ch3/4 send + pin mapping + pump parameters), send_only, compress (ReaComp aux detector + send), or reacomp_detector. For ordinary audio/MIDI sends use send_create; for non-sidechain FX parameters use fx_set_param."#)]
+    async fn fx_sidechain_setup(
         &self,
         Parameters(params): Parameters<SidechainSetupParams>,
     ) -> String {
@@ -6572,9 +6555,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "List all take FX plugins with index, name, enabled state and parameter count (covers count/list/name/enabled getters). Read-only."
-    )]
+    #[tool(name = "take_fx_get_list",
+        description = r#"List all take FX plugins attached to a specific media item's take (item_index, optional take_index) with index, name, enabled state and parameter count. For track insert FX use fx_get_chain. Read-only."#)]
     async fn take_fx_get_list(&self, Parameters(params): Parameters<TakeFxTargetParams>) -> String {
         if params.item_index < 0 || params.take_index < -1 {
             return command_error(
@@ -6611,9 +6593,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Get take FX parameters (names, values, min/max, formatted display, normalized) for all parameters or one param_index. Read-only."
-    )]
+    #[tool(name = "take_fx_get_params",
+        description = r#"Get parameters (names, values, min/max, formatted display, normalized) for one TAKE FX on a media item (item_index + fx_index, optional take_index and param_index). For track insert FX use fx_get_params. Read-only."#)]
     async fn take_fx_get_params(
         &self,
         Parameters(params): Parameters<TakeFxGetParamsParams>,
@@ -6640,9 +6621,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Set one take FX parameter by fx_index and param_index via raw TakeFX_SetParam with value/min/max/formatted readback."
-    )]
+    #[tool(name = "take_fx_set_param",
+        description = r#"Low-level raw numeric write to one take FX parameter on a media item take (item_index + integer fx_index + integer param_index via raw TakeFX_SetParam, with value/min/max/formatted readback). For parameter names, formatted strings ('-16 dB', 'Bell') or normalized values use fx_set_param (with item_index). For track insert FX use fx_set_param without item_index."#)]
     async fn take_fx_set_param(
         &self,
         Parameters(params): Parameters<TakeFxSetParamParams>,
@@ -6672,9 +6652,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Delete a specific take (by zero-based take_index) or the active take (default / -1) from an item with remaining-take readback. Canonical replacement for item_take_delete_active. item_index is global."
-    )]
+    #[tool(name = "item_take_delete",
+        description = r#"Delete one take from a media item: pass take_index (zero-based) or omit / -1 for the active take. Returns remaining-take readback. item_index is the global item index."#)]
     async fn item_take_delete(
         &self,
         Parameters(params): Parameters<ItemTakeDeleteParams>,
@@ -7361,10 +7340,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Batch create multiple sends with volume_db, pan and MIDI channels in one named undo step. All tracks, values and pairs validated before any send is created. Native sends array."
-    )]
-    async fn routing_apply(&self, Parameters(params): Parameters<RoutingApplyParams>) -> String {
+    #[tool(description = r#"Batch create multiple track sends (sends array with source/dest tracks, volume_db, pan and MIDI channels) in one named undo step. All tracks, values and pairs validated before any send is created. Prefer this over repeated send_create or bridge_batch_execute for multi-send setup."#)]
+    async fn send_batch_create(&self, Parameters(params): Parameters<RoutingApplyParams>) -> String {
         if params.sends.is_empty() {
             return command_error("INVALID_PARAMETER", "sends must be a non-empty array");
         }
@@ -7409,10 +7386,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Configure multiple tracks (name, volume_db, pan, mute, solo, color RGB/hex, folder_depth, master_send) in one named undo with full track info readback. All tracks validated before writing unless create_missing=true."
-    )]
-    async fn tracks_configure(
+    #[tool(description = r#"Configure multiple tracks at once (name, volume_db, pan, mute, solo, color RGB/hex, folder_depth, master_send) in one named undo with full track info readback. All tracks validated before writing unless create_missing=true. Prefer this over repeated track_set_* calls or bridge_batch_execute for multi-track setup."#)]
+    async fn track_batch_configure(
         &self,
         Parameters(params): Parameters<TracksConfigureParams>,
     ) -> String {
@@ -7633,9 +7608,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Delete matching MIDI CC/bend/program/aftertouch events (never notes) by type/cc/channel/beat filter, or delete one event by event_index (covers legacy midi_delete_cc)."
-    )]
+    #[tool(name = "midi_delete_events",
+        description = r#"Delete matching MIDI CC/bend/program/aftertouch events (never notes) by type/cc/channel/beat filter, or delete one event by event_index. To delete MIDI notes use midi_delete_note or midi_delete_all_notes."#)]
     async fn midi_delete_events(
         &self,
         Parameters(params): Parameters<MidiDeleteEventsParams>,
@@ -8041,9 +8015,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Explicitly set metronome on/off via actions 41745/41746 (or omit enabled to read current state) with GetToggleCommandState readback. Replaces transport_toggle_metronome."
-    )]
+    #[tool(name = "transport_set_metronome",
+        description = r#"Explicitly set metronome on or off via actions 41745/41746 (or omit enabled to read current state) with GetToggleCommandState readback. Never blindly toggles."#)]
     async fn transport_set_metronome(
         &self,
         Parameters(params): Parameters<TransportToggleSettingParams>,
@@ -8056,9 +8029,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Explicitly set repeat/loop mode on/off via GetSetRepeat (or omit enabled to read current state) with readback. Replaces transport_toggle_repeat."
-    )]
+    #[tool(name = "transport_set_repeat",
+        description = r#"Explicitly set repeat/loop mode on or off via GetSetRepeat (or omit enabled to read current state) with readback. Never blindly toggles."#)]
     async fn transport_set_repeat(
         &self,
         Parameters(params): Parameters<TransportToggleSettingParams>,
@@ -8071,10 +8043,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Execute a native array of bridge commands in ONE undo block labeled MCP: batch_execute, or one raw command via command/args (or type/payload). All entries and target commands are validated before any execution; dry_run runs every step in dry-run mode without undo."
-    )]
-    async fn batch_execute(&self, Parameters(params): Parameters<BatchExecuteParams>) -> String {
+    #[tool(description = r#"Low-level batch of raw bridge command names (e.g. item.apply_batch, markers.apply — bridge command names, NOT MCP tool names) executed in one undo block labeled MCP: bridge_batch_execute. Validates all entries before execution; supports dry_run. Prefer dedicated MCP tools when one exists (item_batch_apply, marker_batch_apply, track_batch_configure)."#)]
+    async fn bridge_batch_execute(&self, Parameters(params): Parameters<BatchExecuteParams>) -> String {
         let single = params.command.is_some();
         if let Some(list) = &params.commands
             && (list.is_empty() || list.len() > 100)
@@ -8118,10 +8088,8 @@ impl ReaperUnifiedServer {
             .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
     }
 
-    #[tool(
-        description = "Read and aggregate the local operation journal (operations.jsonl) directly from disk — works even when REAPER or bridges are hung or offline. Pairs operation_started/finished by operation_id, classifies succeeded/failed/unfinished, extracts error_code/error_message/outcome_unknown and attaches a diagnosis_hint. Supports only_errors, tool substring filter, operation_kind, time filter and pagination."
-    )]
-    async fn get_operation_log(
+    #[tool(description = r#"Read and aggregate the MCP server operation journal (operations.jsonl) directly from disk — works even when REAPER or bridges are hung or offline. Classifies succeeded/failed/unfinished tool calls with error_code, outcome_unknown and diagnosis_hint. Use bridge_get_logs for raw bridge text logs and queue state. Read-only."#)]
+    async fn bridge_get_operation_log(
         &self,
         Parameters(params): Parameters<GetOperationLogParams>,
     ) -> String {
@@ -8144,10 +8112,8 @@ impl ReaperUnifiedServer {
         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
     }
 
-    #[tool(
-        description = "Read bridge logs and live bridge file state directly from disk without talking to REAPER (works even when bridges/REAPER are unresponsive): Lua bridge.log tail with optional error-only filter, heartbeat age/alive, lock owner, pending inbox queue, currently processing commands in processing/ (helps spot modal-dialog blocks), outbox counts, EEL2 bridge files and last automatic setup report."
-    )]
-    async fn get_bridge_logs(&self, Parameters(params): Parameters<GetBridgeLogsParams>) -> String {
+    #[tool(description = r#"Read bridge logs and live bridge file state directly from disk without talking to REAPER (works even when bridges or REAPER are unresponsive): Lua bridge.log tail with optional error-only filter, heartbeat age/alive, pending inbox queue and stuck processing commands. Use bridge_get_operation_log for failed MCP tool call history. Read-only."#)]
+    async fn bridge_get_logs(&self, Parameters(params): Parameters<GetBridgeLogsParams>) -> String {
         let bridge_root = self.bridge.root().to_path_buf();
         let source = match params.source.as_deref() {
             Some("lua") => "lua",
@@ -8192,17 +8158,15 @@ impl ReaperUnifiedServer {
             .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
     }
 
-    #[tool(
-        description = "List the built-in catalog of verified ReaScript API methods (names, categories, mutating flags, positional input kinds, EEL2 and Lua signatures). Read-only, implemented natively in both Lua and EEL2 bridges."
-    )]
+    #[tool(name = "reaper_api_list",
+        description = r#"List the built-in catalog of verified ReaScript API methods (names, categories, mutating flags, positional input kinds, EEL2 and Lua signatures). Use to find a method for reaper_api_call only when no dedicated domain tool exists. Read-only."#)]
     async fn reaper_api_list(&self, Parameters(params): Parameters<ReaperApiListParams>) -> String {
         let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
         self.execute_read_only("reaper.api_list", args).await
     }
 
-    #[tool(
-        description = "Call a ReaScript API method from the catalog by name with positional args (native in Lua and EEL2). Validates all inputs before execution; read-only methods never create undo steps; mutating methods support dry_run and undo label MCP: reaper_api_call. Result shape: {method, ret, out}."
-    )]
+    #[tool(name = "reaper_api_call",
+        description = r#"Escape hatch: call a single ReaScript API method from the verified catalog by name with positional args (native in Lua and EEL2). Use ONLY when no dedicated domain tool covers the operation — prefer dedicated tools, which validate units, wrap undo and read back results. Validates all inputs before execution; read-only methods never create undo steps; mutating methods support dry_run. Result shape: {method, ret, out}. Discover methods via reaper_api_list."#)]
     async fn reaper_api_call(&self, Parameters(params): Parameters<ReaperApiCallParams>) -> String {
         if params.method.trim().is_empty() {
             return command_error("INVALID_PARAMETER", "method must be a non-empty string");
@@ -8328,9 +8292,8 @@ impl ReaperUnifiedServer {
             .unwrap_or_else(|err| format!("{{\"success\":false,\"error\":\"{err}\"}}"))
     }
 
-    #[tool(
-        description = "Run Lua script source (code) or a .lua file (path/script_path relative to REAPER Scripts) synchronously with full ReaScript API. Captures print and ShowConsoleMsg output and return value, blocks nested reaper.defer/atexit, enforces timeout via debug hook, supports dry_run."
-    )]
+    #[tool(name = "script_run",
+        description = r#"Escape hatch: run Lua script source (code) or a .lua file under REAPER Scripts (path) synchronously with full ReaScript API. Use ONLY for custom multi-step logic that no dedicated domain tool or single reaper_api_call covers; prefer dedicated tools for normal edits. Captures print and ShowConsoleMsg output and return value, blocks nested reaper.defer/atexit, enforces timeout via debug hook, supports dry_run."#)]
     async fn script_run(&self, Parameters(params): Parameters<ScriptRunParams>) -> String {
         let path = params.path.or(params.script_path);
         if params.code.is_some() == path.is_some() {
@@ -8566,25 +8529,9 @@ impl ReaperUnifiedServer {
         }
     }
 
-    #[tool(
-        description = "Filename-only loop BPM tally: parses BPM numbers from file names (no audio signal analysis). For real tempo detection from audio content use audio_detect_bpm_file."
-    )]
-    async fn audio_detect_bpm(
-        &self,
-        Parameters(params): Parameters<AudioDetectBpmParams>,
-    ) -> String {
-        match crate::file_tools::detect_common_bpm(&params.file_paths) {
-            Ok(data) => serde_json::to_string_pretty(
-                &json!({"success": true, "engine": "rust", "data": data}),
-            )
-            .unwrap_or_default(),
-            Err(e) => command_error("INVALID_PARAMETER", e),
-        }
-    }
 
-    #[tool(
-        description = "Accurately named alias of audio_detect_bpm: tallies loop BPM numbers parsed from file names only (does NOT analyze audio). Use audio_detect_bpm_file for audio signal BPM detection."
-    )]
+    #[tool(name = "loop_bpm_from_filenames",
+        description = r#"Tally common loop BPM numbers parsed from file names only (does NOT analyze audio content). For real tempo detection from an audio file's signal use audio_detect_bpm_file."#)]
     async fn loop_bpm_from_filenames(
         &self,
         Parameters(params): Parameters<AudioDetectBpmParams>,
@@ -8620,10 +8567,8 @@ impl ReaperUnifiedServer {
         crate::analysis_tools::to_pretty_result(crate::analysis_tools::analyze_file(params).await)
     }
 
-    #[tool(
-        description = "Compare mix output (master with optional exclude_track_indices, or a track via isolated stem render) against an external reference audio file decoded outside the project. Returns LUFS delta and suggested master offset dB, LRA/crest comparison, 5 perceptual-zone tonal deltas (loudness-compensated), and concrete ReaEQ settings with ready-to-call fx_eq_set_band argument lists."
-    )]
-    async fn compare_to_reference(
+    #[tool(name = "measure_compare_to_reference", description = "Compare mix output (master with optional exclude_track_indices, or a track via isolated stem render) against an external reference audio file decoded outside the project. Returns LUFS delta and suggested master offset dB, LRA/crest comparison, 5 perceptual-zone tonal deltas (loudness-compensated), and concrete ReaEQ settings with ready-to-call fx_eq_set_band argument lists.")]
+    async fn measure_compare_to_reference(
         &self,
         Parameters(params): Parameters<crate::analysis_tools::CompareReferenceParams>,
     ) -> String {
@@ -8743,10 +8688,8 @@ impl ReaperUnifiedServer {
         )
     }
 
-    #[tool(
-        description = "Compare two or more tracks on loudness and octave-band spectrum from one isolated stem render, reporting pairwise band-level dominance gaps (>6 dB) and balance recommendations natively in Rust."
-    )]
-    async fn compare_tracks(
+    #[tool(description = r#"Compare two or more tracks on loudness and octave-band spectrum from one isolated stem render, reporting pairwise band-level dominance gaps (>6 dB) and balance recommendations natively in Rust. For mix vs external reference file use measure_compare_to_reference; for loudness of master/one track use measure_loudness."#)]
+    async fn measure_compare_tracks(
         &self,
         Parameters(params): Parameters<crate::analysis_tools::CompareTracksParams>,
     ) -> String {
@@ -8798,10 +8741,8 @@ impl ReaperUnifiedServer {
         )
     }
 
-    #[tool(
-        description = "Verify a project change by isolated before/after stem renders and native Rust metric deltas. Executes command_type (bridge command or MCP tool name) on payload with named undo MCP: verify_change. Pass dry_run=true to measure baseline without mutating. Never auto-retries failed mutations."
-    )]
-    async fn verify_change(
+    #[tool(name = "measure_verify_change", description = "Verify a project change by isolated before/after stem renders and native Rust metric deltas. Executes command_type (bridge command or MCP tool name) on payload with named undo MCP: measure_verify_change. Pass dry_run=true to measure baseline without mutating. Never auto-retries failed mutations.")]
+    async fn measure_verify_change(
         &self,
         Parameters(params): Parameters<crate::analysis_tools::VerifyChangeParams>,
     ) -> String {
@@ -8864,10 +8805,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Insert a guitar, bass or keys part from 16-step riff bars (demo/dropcs presets or bars_text/bars_file over the full token alphabet with ties, slides, chord chart, key scale degrees and optional keyswitch articulation map) or keys chord patterns (pad, block, arp, broken, stabs, strings). Native Lua generator with dry_run, readback and named undo."
-    )]
-    async fn riff_insert(&self, Parameters(params): Parameters<RiffInsertParams>) -> String {
+    #[tool(name = "compose_riff_insert", description = "Insert a guitar, bass or keys part from 16-step riff bars (demo/dropcs presets or bars_text/bars_file over the full token alphabet with ties, slides, chord chart, key scale degrees and optional keyswitch articulation map) or keys chord patterns (pad, block, arp, broken, stabs, strings). Native Lua generator with dry_run, readback and named undo.")]
+    async fn compose_riff_insert(&self, Parameters(params): Parameters<RiffInsertParams>) -> String {
         if params.bars_text.is_some() && params.bars_file.is_some() {
             return command_error(
                 "INVALID_PARAMETER",
@@ -8954,10 +8893,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Automated mix/master/fix engine using 35 built-in style profiles and REAPER stock plugins (ReaEQ, ReaComp, ReaVerbate, ReaLimit, JS Stereo Enhancer) on native Lua ReaScript. mode=mix applies role-matched volume/pan/EQ/comp (and optional MIX: reverb buses and sidechains); mode=master applies HP/glue/shelf/width/limiter chain on master; mode=fix applies corrective EQ. All engine FX tagged [MIX] so clean=true removes only engine FX. dry_run and named undo MCP: mix_engine."
-    )]
-    async fn mix_engine(&self, Parameters(params): Parameters<MixEngineParams>) -> String {
+    #[tool(name = "mix_apply", description = "Automated mix/master/fix engine using 35 built-in style profiles and REAPER stock plugins (ReaEQ, ReaComp, ReaVerbate, ReaLimit, JS Stereo Enhancer) on native Lua ReaScript. mode=mix applies role-matched volume/pan/EQ/comp (and optional MIX: reverb buses and sidechains); mode=master applies HP/glue/shelf/width/limiter chain on master; mode=fix applies corrective EQ. All engine FX tagged [MIX] so clean=true removes only engine FX. dry_run and named undo MCP: mix_apply.")]
+    async fn mix_apply(&self, Parameters(params): Parameters<MixEngineParams>) -> String {
         if let Some(m) = &params.mode
             && !matches!(m.as_str(), "mix" | "master" | "fix")
         {
@@ -8996,10 +8933,8 @@ impl ReaperUnifiedServer {
         self.execute_read_only("midi.list_inputs", json!({})).await
     }
 
-    #[tool(
-        description = "Check the full Rust to Lua to Rust round trip without changing the REAPER project."
-    )]
-    async fn ping(&self) -> String {
+    #[tool(description = r#"Lightweight round-trip liveness check from Rust through the active REAPER bridge and back (bridge.bridge_ping). Does not change the REAPER project. Use bridge_get_status for full health, adapter and version details. Read-only."#)]
+    async fn bridge_ping(&self) -> String {
         use serde_json::json;
 
         let request = self.bridge.new_request("bridge.ping", json!({}));
@@ -9029,10 +8964,8 @@ impl ReaperUnifiedServer {
             .unwrap_or_else(|error| format!(r#"{{"ok":false,"error":"{error}"}}"#))
     }
 
-    #[tool(
-        description = "Read the unified Rust server and Lua bridge status. Does not change the REAPER project."
-    )]
-    async fn get_status(&self) -> String {
+    #[tool(description = r#"Read unified Rust server and bridge health status (adapter, alive flags, heartbeat ages, server/bridge versions, REAPER process count and operation log summary). Does not change the REAPER project. Use bridge_ping for a minimal round-trip check. Read-only."#)]
+    async fn bridge_get_status(&self) -> String {
         let mut status = match serde_json::to_value(self.bridge.status().await) {
             Ok(status) => status,
             Err(error) => {
@@ -9160,14 +9093,14 @@ mod tests {
         assert!(router.get("bridge_get_capabilities").is_some());
         assert!(router.get("reaper_guide").is_some());
         assert!(router.get("reaper_setup").is_some());
-        assert!(router.get("get_operation_log").is_some());
-        assert!(router.get("get_bridge_logs").is_some());
-        assert_eq!(router.list_all().len(), 287);
+        assert!(router.get("bridge_get_operation_log").is_some());
+        assert!(router.get("bridge_get_logs").is_some());
+        assert_eq!(router.list_all().len(), 286);
         assert!(router.get("midi_replace_range").is_some());
         assert!(router.get("instrument_drum_map").is_some());
         for new_tool in [
             "analyze_file",
-            "compare_to_reference",
+            "measure_compare_to_reference",
             "render_spectrogram",
             "audio_detect_bpm_file",
             "loop_bpm_from_filenames",
@@ -9285,7 +9218,7 @@ mod tests {
             "marker_edit",
             "marker_delete",
             "marker_go_to",
-            "markers_apply",
+            "marker_batch_apply",
             "tempo_list_markers",
             "tempo_add_marker",
             "tempo_edit_marker",
@@ -9295,7 +9228,7 @@ mod tests {
         ] {
             assert!(router.get(name).is_some(), "missing canonical tool {name}");
         }
-        let apply = router.get("markers_apply").unwrap();
+        let apply = router.get("marker_batch_apply").unwrap();
         assert_eq!(apply.input_schema["properties"]["entries"]["type"], "array");
         assert_eq!(
             apply.input_schema["required"],
@@ -9348,11 +9281,11 @@ mod tests {
             "envelope_clear",
             "envelope_arm",
             "track_set_automation_mode",
-            "automation_apply",
+            "envelope_batch_apply",
         ] {
             assert!(router.get(name).is_some(), "missing tool {name}");
         }
-        let ap = router.get("automation_apply").unwrap();
+        let ap = router.get("envelope_batch_apply").unwrap();
         assert_eq!(ap.input_schema["properties"]["writes"]["type"], "array");
         assert_eq!(ap.input_schema["required"], serde_json::json!(["writes"]));
     }
@@ -9380,7 +9313,7 @@ mod fx_ext_tests {
             "fx_eq_get_bands",
             "fx_eq_set_band",
             "fx_parallel_compression",
-            "sidechain_setup",
+            "fx_sidechain_setup",
             "fx_setup_chain",
             "track_create_bus",
             "fx_set_preferences",
@@ -9460,8 +9393,8 @@ mod ir_ext_tests {
             "track_create_click",
             "send_set_channels",
             "send_edit",
-            "routing_apply",
-            "tracks_configure",
+            "send_batch_create",
+            "track_batch_configure",
         ] {
             assert!(router.get(name).is_some(), "missing tool {name}");
         }
@@ -9472,7 +9405,7 @@ mod ir_ext_tests {
             tm.input_schema["properties"]["track_indices"]["type"],
             "array"
         );
-        let ra = router.get("routing_apply").unwrap();
+        let ra = router.get("send_batch_create").unwrap();
         assert_eq!(ra.input_schema["properties"]["sends"]["type"], "array");
     }
 }
@@ -9534,14 +9467,14 @@ mod b10_tests {
             "view_zoom",
             "transport_set_metronome",
             "transport_set_repeat",
-            "batch_execute",
+            "bridge_batch_execute",
             "script_run",
         ] {
             assert!(router.get(name).is_some(), "missing tool {name}");
         }
         assert!(router.get("transport_toggle_metronome").is_none());
         assert!(router.get("transport_toggle_repeat").is_none());
-        let be = router.get("batch_execute").unwrap();
+        let be = router.get("bridge_batch_execute").unwrap();
         let cmds_ty = &be.input_schema["properties"]["commands"]["type"];
         assert!(cmds_ty == "array" || cmds_ty == &serde_json::json!(["array", "null"]));
     }
@@ -9566,7 +9499,7 @@ mod block09_tests {
             "loop_load",
             "audio_scan_folder",
             "audio_list_subfolders",
-            "audio_detect_bpm",
+            "loop_bpm_from_filenames",
             "instrument_inventory",
             "instrument_insert_audition",
         ] {
@@ -9600,18 +9533,18 @@ mod block11_tests {
             "measure_spectrum",
             "measure_tracks",
             "analyze_track",
-            "compare_tracks",
+            "measure_compare_tracks",
             "analyze_profile_track",
             "drum_riff_grid",
             "drum_insert_groove",
             "drum_humanize_take",
-            "riff_insert",
+            "compose_riff_insert",
             "compose_band_jam",
             "compose_song_plan",
             "mix_recipe",
-            "mix_engine",
+            "mix_apply",
             "fx_tune_param",
-            "verify_change",
+            "measure_verify_change",
             "fx_link_midi_cc",
             "midi_list_inputs",
             "audio_transcribe_drums",
@@ -9620,5 +9553,39 @@ mod block11_tests {
         for name in names {
             assert!(router.get(name).is_some(), "missing canonical tool {name}");
         }
+    }
+    #[test]
+    fn retired_tool_names_are_not_registered() {
+        let server = ReaperUnifiedServer::new();
+        let router = ReaperUnifiedServer::tool_router();
+        for retired in [
+            "get_status",
+            "ping",
+            "get_bridge_logs",
+            "get_operation_log",
+            "batch_execute",
+            "get_track_instruments",
+            "items_apply",
+            "markers_apply",
+            "tracks_configure",
+            "routing_apply",
+            "automation_apply",
+            "compare_tracks",
+            "compare_to_reference",
+            "verify_change",
+            "sidechain_setup",
+            "riff_insert",
+            "mix_engine",
+            "audio_detect_bpm",
+        ] {
+            assert!(router.get(retired).is_none(), "{retired} must not be listed");
+            assert!(server.get_tool(retired).is_none(), "{retired} must not resolve");
+        }
+        let listed = router.list_all();
+        assert_eq!(listed.len(), 286);
+        let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), listed.len(), "tool names must be unique");
     }
 }

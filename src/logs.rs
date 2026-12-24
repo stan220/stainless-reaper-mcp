@@ -176,11 +176,11 @@ fn diagnosis_hint(entry: &OpEntry, age_ms: i64) -> Option<&'static str> {
     if entry.status == "unfinished" {
         if age_ms > 30_000 {
             return Some(
-                "Operation started but never produced operation_finished (older than 30s): server was killed/crashed mid-call or command is still hanging inside REAPER. Check get_bridge_logs processing queue and heartbeat age.",
+                "Operation started but never produced operation_finished (older than 30s): server was killed/crashed mid-call or command is still hanging inside REAPER. Check bridge_get_logs processing queue and heartbeat age.",
             );
         }
         return Some(
-            "Operation currently in-flight or recently started (no operation_finished event yet). Re-check shortly with get_operation_log.",
+            "Operation currently in-flight or recently started (no operation_finished event yet). Re-check shortly with bridge_get_operation_log.",
         );
     }
     if entry.status != "failed" {
@@ -208,11 +208,11 @@ fn diagnosis_hint(entry: &OpEntry, age_ms: i64) -> Option<&'static str> {
         || code == "BRIDGE_TRANSPORT_ERROR"
     {
         return Some(
-            "Bridge timeout: REAPER main thread may be blocked by a modal dialog, project/plugin load, or heavy render, OR bridges are not running. Inspect get_bridge_logs (heartbeat age and processing/inbox commands) and get_status.",
+            "Bridge timeout: REAPER main thread may be blocked by a modal dialog, project/plugin load, or heavy render, OR bridges are not running. Inspect bridge_get_logs (heartbeat age and processing/inbox commands) and bridge_get_status.",
         );
     }
     Some(
-        "Command failed: inspect error_code and error_message here, then check bridge health via get_bridge_logs and get_status.",
+        "Command failed: inspect error_code and error_message here, then check bridge health via bridge_get_logs and bridge_get_status.",
     )
 }
 
@@ -505,7 +505,7 @@ pub fn query_operation_log(log_path: &Path, query: &OperationLogQuery) -> Value 
         "offset": query.offset,
         "limit": limit,
         "order": "newest_first",
-        "note": "Entries are newest-first. The currently executing get_operation_log call itself appears as 'unfinished' until its response is written. outcome_unknown=true means a mutation may already have executed in REAPER (never blind-retry); outcome_unknown=false on a bridge timeout means the bridge did not confirm starting it, but still verify state before retrying mutations.",
+        "note": "Entries are newest-first. The currently executing bridge_get_operation_log call itself appears as 'unfinished' until its response is written. outcome_unknown=true means a mutation may already have executed in REAPER (never blind-retry); outcome_unknown=false on a bridge timeout means the bridge did not confirm starting it, but still verify state before retrying mutations.",
         "filters": {
             "only_errors": query.only_errors,
             "tool_filter": query.tool_filter,

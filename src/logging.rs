@@ -340,7 +340,7 @@ fn scan_journal_state(active_path: &Path) -> (u64, u64) {
 
 fn operation_kind(tool: &str) -> &'static str {
     match tool {
-        "ping" | "get_status" => "diagnostic",
+        "bridge_ping" | "bridge_get_status" => "diagnostic",
         "project_get_info"
         | "project_get_overview"
         | "project_get_change_count"
@@ -368,12 +368,12 @@ fn operation_kind(tool: &str) -> &'static str {
         | "reaper_api_list"
         | "bridge_get_capabilities"
         | "reaper_guide"
-        | "get_operation_log"
-        | "get_bridge_logs"
+        | "bridge_get_operation_log"
+        | "bridge_get_logs"
         | "fx_get_instrument"
         | "fx_get_pin_mappings"
         | "fx_list_installed"
-        | "get_track_instruments"
+        | "track_get_instruments"
         | "midi_get_notes"
         | "midi_get_note_names"
         | "midi_count_events"
@@ -399,12 +399,12 @@ fn operation_kind(tool: &str) -> &'static str {
         | "action_list"
         | "audio_scan_folder"
         | "audio_list_subfolders"
-        | "audio_detect_bpm"
+        | "loop_bpm_from_filenames"
         | "measure_loudness"
         | "measure_spectrum"
         | "measure_tracks"
         | "analyze_track"
-        | "compare_tracks"
+        | "measure_compare_tracks"
         | "analyze_profile_track"
         | "drum_riff_grid"
         | "midi_list_inputs"
@@ -464,7 +464,7 @@ fn operation_kind(tool: &str) -> &'static str {
         | "item_set_fade"
         | "item_insert_media"
         | "item_create_midi"
-        | "items_apply"
+        | "item_batch_apply"
         | "item_take_set_active"
         | "item_take_add"
         | "selection_set_time"
@@ -505,7 +505,7 @@ fn operation_kind(tool: &str) -> &'static str {
         | "marker_edit"
         | "marker_delete"
         | "marker_go_to"
-        | "markers_apply"
+        | "marker_batch_apply"
         | "tempo_add_marker"
         | "tempo_edit_marker"
         | "tempo_delete_marker"
@@ -521,7 +521,7 @@ fn operation_kind(tool: &str) -> &'static str {
         | "envelope_clear"
         | "envelope_arm"
         | "track_set_automation_mode"
-        | "automation_apply"
+        | "envelope_batch_apply"
         | "fx_add"
         | "fx_find"
         | "fx_set_param"
@@ -532,7 +532,7 @@ fn operation_kind(tool: &str) -> &'static str {
         | "fx_import_from_project"
         | "fx_eq_set_band"
         | "fx_parallel_compression"
-        | "sidechain_setup"
+        | "fx_sidechain_setup"
         | "fx_setup_chain"
         | "track_create_bus"
         | "fx_set_preferences"
@@ -566,8 +566,8 @@ fn operation_kind(tool: &str) -> &'static str {
         | "track_create_click"
         | "send_set_channels"
         | "send_edit"
-        | "routing_apply"
-        | "tracks_configure"
+        | "send_batch_create"
+        | "track_batch_configure"
         | "midi_insert_cc_ramp"
         | "midi_insert_pitch_bend"
         | "midi_insert_pitch_bend_ramp"
@@ -590,7 +590,7 @@ fn operation_kind(tool: &str) -> &'static str {
         | "view_zoom"
         | "transport_set_metronome"
         | "transport_set_repeat"
-        | "batch_execute"
+        | "bridge_batch_execute"
         | "chop_pipeline"
         | "chop_to_chord_tones"
         | "chop_stack"
@@ -603,13 +603,13 @@ fn operation_kind(tool: &str) -> &'static str {
         | "loop_load"
         | "instrument_inventory"
         | "instrument_insert_audition"
-        | "verify_change"
+        | "measure_verify_change"
         | "fx_tune_param"
         | "mix_recipe"
-        | "mix_engine"
+        | "mix_apply"
         | "drum_insert_groove"
         | "drum_humanize_take"
-        | "riff_insert"
+        | "compose_riff_insert"
         | "compose_band_jam"
         | "compose_song_plan"
         | "fx_link_midi_cc"
@@ -696,8 +696,8 @@ mod tests {
         assert_eq!(operation_kind("reaper_api_list"), "read_only");
         assert_eq!(operation_kind("bridge_get_capabilities"), "read_only");
         assert_eq!(operation_kind("reaper_guide"), "read_only");
-        assert_eq!(operation_kind("get_operation_log"), "read_only");
-        assert_eq!(operation_kind("get_bridge_logs"), "read_only");
+        assert_eq!(operation_kind("bridge_get_operation_log"), "read_only");
+        assert_eq!(operation_kind("bridge_get_logs"), "read_only");
         assert_eq!(operation_kind("reaper_api_call"), "mutation");
         assert_eq!(operation_kind("reaper_setup"), "mutation");
         assert_eq!(operation_kind("config_list_keys"), "read_only");

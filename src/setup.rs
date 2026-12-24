@@ -472,7 +472,7 @@ fn run_inner(
         messages.push("Both Lua and EEL2 bridges confirmed alive via heartbeat.".into());
     } else {
         messages.push(
-            "Setup ran, but not all bridges reported a fresh heartbeat yet (check REAPER ReaScript error dialogs or call get_status).".into(),
+            "Setup ran, but not all bridges reported a fresh heartbeat yet (check REAPER ReaScript error dialogs or call bridge_get_status).".into(),
         );
     }
 

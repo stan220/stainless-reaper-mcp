@@ -9,9 +9,9 @@
 
 Unified Model Context Protocol (MCP) server for **REAPER** written in **Rust**, paired with self-contained **Lua** and **EEL2** ReaScript bridges running inside REAPER.
 
-- **287 tools**: 280 domain tools covering project/transport, tracks, sends and routing, global REAPER Preferences, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, native file/reference analysis (`analyze_file`, `compare_to_reference`, `render_spectrogram`, `audio_detect_bpm_file`), closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 7 agent/bridge tools (`reaper_guide`, `reaper_setup`, `reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`, `get_operation_log`, `get_bridge_logs`).
+- **286 tools**: 279 domain tools covering project/transport, tracks, sends and routing, global REAPER Preferences, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, native file/reference analysis (`analyze_file`, `measure_compare_to_reference`, `render_spectrogram`, `audio_detect_bpm_file`), closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 7 agent/bridge tools (`reaper_guide`, `reaper_setup`, `reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`, `bridge_get_operation_log`, `bridge_get_logs`).
 - **127 native EEL2 bridge commands** (tracks, items, sends, FX, MIDI, selection, transport, markers, take FX, global Preferences `config.*`, capabilities and the ReaScript API catalog), with Lua fallback for the rest.
-- **Canonical tool set** with native parameter types (arrays and objects are native JSON where supported; legacy JSON-string `entries`/`notes` fields also validated by the Rust server). `loop_bpm_from_filenames` is the accurately named alias for legacy `audio_detect_bpm` (which only parses filenames, not audio).
+- **Canonical tool set** with native parameter types (arrays and objects are native JSON where supported; legacy JSON-string `entries`/`notes` fields also validated by the Rust server). `loop_bpm_from_filenames` parses loop BPM numbers from filenames only (not audio; use `audio_detect_bpm_file` for tempo detection from audio content).
 - **Zero Python at runtime**: the server and bridges never spawn a Python interpreter, worker, or CLI.
 - **No network listeners, proxies or background services**: communication between the Rust process and REAPER uses an atomic local file-based JSON protocol (`version: 4`).
 
@@ -152,15 +152,15 @@ Once the client is configured to launch the binary as an MCP stdio server (no ar
 ### 4. Verify installation inside the AI agent
 
 After the client connects to `stainless-reaper-mcp`:
-1. (Optional, if tools load on demand in your client such as Kimi Code) use `select_tools` to load schemas for `reaper_setup`, `get_status` and any domain tools you need.
+1. (Optional, if tools load on demand in your client such as Kimi Code) use `select_tools` to load schemas for `reaper_setup`, `bridge_get_status` and any domain tools you need.
 2. Call **`reaper_setup`** — expect `ok: true` and `success: true` with `lua_bridge_alive: true` and `eel2_bridge_alive: true` (safe to call when already running; it never restarts live bridges).
-3. Call **`get_status`** — expect `alive: true` and `lua_adapter_alive: true`.
+3. Call **`bridge_get_status`** — expect `alive: true` and `lua_adapter_alive: true`.
 4. Read **`reaper_guide`** for the full REAPER concepts and workflows manual (or `reaper_api_list` to discover methods in the ReaScript API catalog).
 
 ### 5. Bug reporting for AI agents
 
 Agent `instructions` and `reaper_guide` instruct agents to report suspected bugs and unexpected errors to **https://github.com/stan220/stainless-reaper-mcp** (open a new issue: `https://github.com/stan220/stainless-reaper-mcp/issues/new`). Agents are guided to:
-- gather read-only context first with `get_operation_log` (`only_errors: true`) and `get_bridge_logs`;
+- gather read-only context first with `bridge_get_operation_log` (`only_errors: true`) and `bridge_get_logs`;
 - include server/bridge versions, adapter (`lua`/`eel2`), tool + arguments, expected vs actual result and `outcome_unknown` state;
 - **ask the user's consent before filing an issue** (the server itself makes zero network connections) and redact personal paths, project names and file contents unless the user approves.
 
@@ -196,7 +196,7 @@ By default, commands supported natively by the EEL2 bridge (127 bridge commands)
 | Markers & regions | add/edit/delete/go-to, batch region operations |
 | Render & measurement | project/region/regions/stems/item-FX renders, metadata read/write; native ITU-R BS.1770-4 LUFS, true peak and FFT spectrum measures on isolated renders with automatic temp cleanup |
 | Envelopes & automation | read/write/add/clear envelope points, arm envelopes, automation mode, transactional automation apply |
-| Mixing | 35 built-in style profiles for track mixing, mastering chains and corrective `fix` mode, local mix recipes (capture/diff/rebuild), closed-loop `fx_tune_param` and `verify_change` |
+| Mixing | 35 built-in style profiles for track mixing, mastering chains and corrective `fix` mode, local mix recipes (capture/diff/rebuild), closed-loop `fx_tune_param` and `measure_verify_change` |
 | Global REAPER Preferences | `config_list_keys`, `config_get`, `config_set`, `config_restore`, `config_backups` — verified global Preferences dictionary (79 keys, 10 categories), snapshots (last 50) + per-session `reaper.ini` backup, `dry_run` and `CONFIRM_REQUIRED` gates, `config_restore` rollback instead of project undo |
 | Composition & drums | drum step-grid DSL engine (humanization, swing, meters, kick L/R alternation, golden-rule velocity spacing), guitar/bass/keys riff engine, band jam builder, song sheet planner (`check`/`show`/`approve`/`draft`), chops, chord progressions, loop loading |
 | Instruments & tools | named instrument chain library and plugin-cache discovery, performance audition MIDI, audio folder loop scanning, sandboxed Lua script runner, batch command execution, action list/run |
@@ -277,7 +277,7 @@ Manual alternative:
 1. Copy both files into your REAPER Scripts directory (typically `%APPDATA%\REAPER\Scripts\`), or reference them in place.
 2. In REAPER open **Actions → Show action list…**, click **New action → Load ReaScript…** and load both files. Assign a shortcut or toolbar button.
 3. Run both scripts so the deferred loops are active (for automatic start on REAPER launch either use `install --autostart` or REAPER's native `__startup.lua`).
-4. Verify heartbeat: call the `get_status` MCP tool — it reports `alive: true` and `lua_adapter_alive: true`.
+4. Verify heartbeat: call the `bridge_get_status` MCP tool — it reports `alive: true` and `lua_adapter_alive: true`.
 
 Default bridge data root:
 
@@ -300,7 +300,7 @@ Default bridge data root:
 ### Bug reporting for AI agents
 
 Agent `instructions` and `reaper_guide` instruct agents to report suspected bugs and unexpected errors to **https://github.com/stan220/stainless-reaper-mcp** (open a new issue: `https://github.com/stan220/stainless-reaper-mcp/issues/new`). Agents are guided to:
-- gather read-only context first with `get_operation_log` (`only_errors: true`) and `get_bridge_logs`;
+- gather read-only context first with `bridge_get_operation_log` (`only_errors: true`) and `bridge_get_logs`;
 - include server/bridge versions, adapter (`lua`/`eel2`), tool + arguments, expected vs actual result and `outcome_unknown` state;
 - **ask the user's consent before filing an issue** (the server itself makes zero network connections) and redact personal paths, project names and file contents unless the user approves.
 
@@ -308,9 +308,9 @@ Agent `instructions` and `reaper_guide` instruct agents to report suspected bugs
 
 AI agents can inspect what happened and why a call failed **without asking the user to open logs**, and even when REAPER or bridges are hung:
 
-- **`get_operation_log`** — reads and aggregates `logs/operations.jsonl` directly from disk (bounded tail read from the end of the file, ordered newest-first). Pairs `operation_started`/`operation_finished` by `operation_id` and classifies each operation as `succeeded`, `failed` or `unfinished` (in-flight, crashed, or hung >30s). Returns `error_code`, `error_message`, `outcome_unknown`, duration and a ready `diagnosis_hint` explaining how to recover.
+- **`bridge_get_operation_log`** — reads and aggregates `logs/operations.jsonl` directly from disk (bounded tail read from the end of the file, ordered newest-first). Pairs `operation_started`/`operation_finished` by `operation_id` and classifies each operation as `succeeded`, `failed` or `unfinished` (in-flight, crashed, or hung >30s). Returns `error_code`, `error_message`, `outcome_unknown`, duration and a ready `diagnosis_hint` explaining how to recover.
   - Common usage: `{"only_errors": true, "limit": 20}` for recent errors; `{"tool": "midi", "only_errors": true}` for one domain; `include_arguments: true` or `include_results: true` for full payloads.
-- **`get_bridge_logs`** — reads bridge state and logs from files without talking to REAPER: Lua `bridge.log` tail (`only_error_lines: true` filters error/timeout lines), Lua and EEL2 `heartbeat` age/alive, pending `inbox` requests, commands currently in `processing/` (if non-empty and heartbeat is stale, the bridge is likely blocked on a modal dialog inside that command), outbox leftovers and `last_auto_setup_report`.
+- **`bridge_get_logs`** — reads bridge state and logs from files without talking to REAPER: Lua `bridge.log` tail (`only_error_lines: true` filters error/timeout lines), Lua and EEL2 `heartbeat` age/alive, pending `inbox` requests, commands currently in `processing/` (if non-empty and heartbeat is stale, the bridge is likely blocked on a modal dialog inside that command), outbox leftovers and `last_auto_setup_report`.
 
 ### Log rotation (≤ 1 GB cap)
 

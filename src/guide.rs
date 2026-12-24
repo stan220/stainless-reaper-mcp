@@ -1,8 +1,8 @@
 //! Agent-facing documentation served via MCP server `instructions` and the `reaper_guide` tool.
 
-pub const MCP_SERVER_INSTRUCTIONS: &str = r#"stainless-reaper-mcp controls REAPER (Cockos Digital Audio Workstation) running locally: tracks, takes, MIDI/audio, FX, routing, markers and rendering. Golden rules: read state before edits; prefer `dry_run: true`; NEVER blindly retry after timeout/outcome_unknown; avoid modal dialogs (no freeze on empty tracks); never touch user files/tracks without consent. Bridges auto-setup on server start (tool `reaper_setup` re-runs/checks it). Read error history via `get_operation_log` (`only_errors: true`) and `get_bridge_logs` — direct file reads that work even when REAPER hangs. Global Preferences (`config_*` tools) are NOT covered by project_undo: use dry_run and revert via config_restore with backup_id. Full manual: `reaper_guide`.
+pub const MCP_SERVER_INSTRUCTIONS: &str = r#"stainless-reaper-mcp controls REAPER (Cockos Digital Audio Workstation) running locally: tracks, takes, MIDI/audio, FX, routing, markers and rendering. Golden rules: read state before edits; prefer `dry_run: true`; NEVER blindly retry after timeout/outcome_unknown; avoid modal dialogs (no freeze on empty tracks); never touch user files/tracks without consent. Bridges auto-setup on server start (tool `reaper_setup` re-runs/checks it). Read error history via `bridge_get_operation_log` (`only_errors: true`) and `bridge_get_logs` — direct file reads that work even when REAPER hangs. Global Preferences (`config_*` tools) are NOT covered by project_undo: use dry_run and revert via config_restore with backup_id. Full manual: `reaper_guide`.
 
-Architecture: MCP client -> Rust MCP server (stdio) -> atomic file JSON protocol v4 -> deferred Lua and EEL2 ReaScript bridges inside REAPER. Commands supported natively by EEL2 (127 bridge commands) run in EEL2 by default; the rest fall back to the Lua adapter. Inspect `engine` in tool responses ("eel2" or "lua"), `get_status` for health and `bridge_get_capabilities` for adapter command lists.
+Architecture: MCP client -> Rust MCP server (stdio) -> atomic file JSON protocol v4 -> deferred Lua and EEL2 ReaScript bridges inside REAPER. Commands supported natively by EEL2 (127 bridge commands) run in EEL2 by default; the rest fall back to the Lua adapter. Inspect `engine` in tool responses ("eel2" or "lua"), `bridge_get_status` for health and `bridge_get_capabilities` for adapter command lists.
 
 Before complex work call `reaper_guide` (full REAPER concepts, units, safety rules and recipes) and use `tools/list` inputSchema for exact parameter names.
 
@@ -15,9 +15,9 @@ Golden rules:
 
 Extended ReaScript access: `reaper_api_list` discovers 569 cross-checked ReaScript API methods (filter by category/search/mutating); `reaper_api_call` executes them natively in Lua or EEL2 with positional `args` and returns `{method, ret, out}` (mutating methods support `dry_run` and named undo). For custom Lua automation `script_run` runs Lua source inside REAPER.
 
-Install without compiling: for prebuilt release download, SHA-256 verification and one-command install see reaper_guide section "Installing and connecting to AI agents without compiling from source". If you can read this guide via reaper_guide in a session, the server binary is already running — verify or repair REAPER bridges with reaper_setup and get_status rather than reinstalling.
+Install without compiling: for prebuilt release download, SHA-256 verification and one-command install see reaper_guide section "Installing and connecting to AI agents without compiling from source". If you can read this guide via reaper_guide in a session, the server binary is already running — verify or repair REAPER bridges with reaper_setup and bridge_get_status rather than reinstalling.
 
-Bug reporting: if you notice bugs, wrong/unexpected tool results, schema mismatches, bridge error dialogs, or repeated unexplained errors/timeouts, report them at https://github.com/stan220/stainless-reaper-mcp (new issue: https://github.com/stan220/stainless-reaper-mcp/issues/new). First collect context via get_operation_log (only_errors=true) and get_bridge_logs. Never post a GitHub issue automatically without the user's consent; redact personal paths, project names and file contents unless the user approves sharing them."#;
+Bug reporting: if you notice bugs, wrong/unexpected tool results, schema mismatches, bridge error dialogs, or repeated unexplained errors/timeouts, report them at https://github.com/stan220/stainless-reaper-mcp (new issue: https://github.com/stan220/stainless-reaper-mcp/issues/new). First collect context via bridge_get_operation_log (only_errors=true) and bridge_get_logs. Never post a GitHub issue automatically without the user's consent; redact personal paths, project names and file contents unless the user approves sharing them."#;
 
 pub const REAPER_USAGE_GUIDE: &str = r#"# Working with REAPER via stainless-reaper-mcp — Agent Guide
 
@@ -30,9 +30,9 @@ pub const REAPER_USAGE_GUIDE: &str = r#"# Working with REAPER via stainless-reap
 The server binary is **already installed and running** — you do **not** need to download a binary, compile anything or reinstall. Your job is only to make sure REAPER bridges are running:
 
 1. Call **`reaper_setup`** (parameters: `launch_reaper` default `true`, `ensure_autostart` default `true`, `dry_run` default `false`). Use `dry_run: true` to preview without writing anything. When bridges are already alive it returns `ok: true` and restarts **nothing**.
-2. Call **`get_status`** and confirm `alive: true` and `lua_adapter_alive: true`.
+2. Call **`bridge_get_status`** and confirm `alive: true` and `lua_adapter_alive: true`.
 3. In clients that defer tool schemas (for example Kimi Code), load schemas for tools you need with `select_tools` (Kimi loads MCP tools on demand by default).
-4. Only if the user explicitly asks to write MCP client configs or REAPER `__startup.lua` autostart from the CLI, run the binary's `install` flags below (with the absolute path to the already running server binary, which you can find via `reaper_setup` or `get_status` executable metadata / client config).
+4. Only if the user explicitly asks to write MCP client configs or REAPER `__startup.lua` autostart from the CLI, run the binary's `install` flags below (with the absolute path to the already running server binary, which you can find via `reaper_setup` or `bridge_get_status` executable metadata / client config).
 
 Skip the download steps below unless you are setting up a machine that has **no** server binary yet.
 
@@ -153,14 +153,14 @@ Once the client launches the binary as an MCP server (no arguments), setup is au
 
 #### 4. Verify installation inside the agent
 
-1. If your client defers MCP tool schemas (like Kimi Code), use `select_tools` to load the tools you need (e.g. `reaper_setup`, `get_status`, `track_get_all`).
+1. If your client defers MCP tool schemas (like Kimi Code), use `select_tools` to load the tools you need (e.g. `reaper_setup`, `bridge_get_status`, `track_get_all`).
 2. Call `reaper_setup` → expect `ok: true` (and `lua_bridge_alive: true`, `eel2_bridge_alive: true`). Safe to call again on a healthy session — it restarts nothing.
-3. Call `get_status` → expect `alive: true` and `lua_adapter_alive: true`.
+3. Call `bridge_get_status` → expect `alive: true` and `lua_adapter_alive: true`.
 4. Continue using `reaper_guide` (this document) for project concepts, units and safety rules.
 
 #### 5. Bug reporting for AI agents
 
-Report bugs to **https://github.com/stan220/stainless-reaper-mcp** (`https://github.com/stan220/stainless-reaper-mcp/issues/new`), first collecting read-only diagnostics via `get_operation_log` and `get_bridge_logs`, and create issues **only with user consent** and without personal paths or files. Full rules are in the single canonical section **"Reporting bugs and suspected tool errors"** near the end of this guide (no separate duplicate rules).
+Report bugs to **https://github.com/stan220/stainless-reaper-mcp** (`https://github.com/stan220/stainless-reaper-mcp/issues/new`), first collecting read-only diagnostics via `bridge_get_operation_log` and `bridge_get_logs`, and create issues **only with user consent** and without personal paths or files. Full rules are in the single canonical section **"Reporting bugs and suspected tool errors"** near the end of this guide (no separate duplicate rules).
 
 ---
 
@@ -194,7 +194,7 @@ Always check `tools/list` for the exact `inputSchema` of a tool before calling a
 
 | Domain | Useful tools |
 |---|---|
-| Health / guidance | `get_status`, `ping`, `bridge_get_capabilities`, `reaper_guide` |
+| Health / guidance | `bridge_get_status`, `bridge_ping`, `bridge_get_capabilities`, `reaper_guide` |
 | Project inspection | `project_get_info`, `project_get_overview`, `project_get_change_count`, `project_get_notes` |
 | Project mutation | `project_new`, `project_open`, `project_save`, `project_save_as`, `project_backup`, `project_set_notes`, `project_set_grid`, `project_set_ripple_mode` |
 | Tracks | `track_get_all`, `track_get_info`, `track_get_mixer_state`, `track_get_peak`, `track_create`, `track_rename`, `track_set_volume` (`volume_db`), `track_set_pan`, `track_set_mute`, `track_set_solo`, `track_set_color`, `track_set_input`, `track_set_monitor`, `track_set_folder`, `track_move`, `track_delete_batch` (`entries` is a JSON string like `"[{\"track_index\":2}]"`), `track_delete_batch` with `{"all":true}` |
@@ -208,8 +208,8 @@ Always check `tools/list` for the exact `inputSchema` of a tool before calling a
 | Markers, regions, tempo | `marker_get_all`, `marker_add` (`position` seconds or `bar`, `name`), `marker_add_region`, `marker_edit`, `marker_delete`, `tempo_list_markers`, `tempo_add_marker`, `tempo_edit_marker`, `tempo_delete_marker`, `transport_set_bpm`, `transport_set_time_signature` |
 | Transport | `transport_play`, `transport_pause`, `transport_stop`, `transport_record`, `transport_get_state`, `transport_set_position`, `transport_set_playrate`, `transport_set_repeat`, `transport_set_metronome` |
 | Render & measurement | `render_project` (`output_path`, optional `track_indices` / `exclude_track_indices` / `render_bounds: "project"|"time_selection"`), `render_region`, `render_stems` (`track_indices`, `through_master`), `measure_loudness` (LUFS/true peak/`flat_top_ratio`, optional `exclude_track_indices` on master), `measure_spectrum` |
-| Mixing & analysis | `analyze_file` (analyze WAV/FLAC/MP3/OGG from disk WITHOUT adding a track), `compare_to_reference` (mix vs external reference LUFS/LRA/crest/5-zone deltas + ReaEQ calls), `render_spectrogram` (native PNG), `audio_detect_bpm_file` (real audio BPM + key), `loop_bpm_from_filenames` (filename tally only), `measure_tracks`, `compare_tracks`, `fx_tune_param` (supports `band_db` with `freq_hz` and `lra`) |
-| Composition | `compose_chords`, `compose_drum_pattern`, `compose_arrangement`, `compose_song_plan`, `compose_band_jam`, `riff_insert`, `drum_insert_groove`, `chop_pipeline` |
+| Mixing & analysis | `analyze_file` (analyze WAV/FLAC/MP3/OGG from disk WITHOUT adding a track), `measure_compare_to_reference` (mix vs external reference LUFS/LRA/crest/5-zone deltas + ReaEQ calls), `render_spectrogram` (native PNG), `audio_detect_bpm_file` (real audio BPM + key), `loop_bpm_from_filenames` (filename tally only), `measure_tracks`, `measure_compare_tracks`, `fx_tune_param` (supports `band_db` with `freq_hz` and `lra`) |
+| Composition | `compose_chords`, `compose_drum_pattern`, `compose_arrangement`, `compose_song_plan`, `compose_band_jam`, `compose_riff_insert`, `drum_insert_groove`, `chop_pipeline` |
 | Escape hatches | `reaper_api_list`, `reaper_api_call`, `action_run`, `action_run_by_name`, `script_run` |
 
 ## 3. Units, indices and value conventions
@@ -228,7 +228,7 @@ Always check `tools/list` for the exact `inputSchema` of a tool before calling a
 
 ## 4. Adapters: EEL2 vs Lua and strict EEL2 mode
 
-- `get_status` reports `adapter` (configured primary adapter), `alive` (primary bridge heartbeat alive) and `lua_adapter_alive`.
+- `bridge_get_status` reports `adapter` (configured primary adapter), `alive` (primary bridge heartbeat alive) and `lua_adapter_alive`.
 - Default primary adapter is **`eel2`** with Lua fallback enabled. **127 bridge commands run natively in EEL2** (track/item/send/FX/MIDI/selection/transport basics, capabilities and the ReaScript API catalog); remaining commands run in Lua. Check `engine` inside tool result JSON: `"eel2"` or `"lua"`.
 - Setting `STAINLESS_REAPER_MCP_EEL2_FALLBACK=false` enforces strict native-only EEL2 routing: non-native commands return `UNKNOWN_COMMAND` instead of silently executing in Lua. Do not enable strict mode mid-task unless you intend that behavior.
 - Setting `STAINLESS_REAPER_MCP_BRIDGE_ADAPTER=lua` forces all bridge commands through Lua. This is also the right choice on REAPER versions older than 7.86 (the full native EEL2 bridge compiles 569 catalog calls statically and requires 7.86+).
@@ -312,7 +312,7 @@ How to use them safely:
 
 ### A. Understand a project safely (read-only)
 
-1. `get_status` → confirm `alive: true` and note `adapter` / `track_count` / `item_count`.
+1. `bridge_get_status` → confirm `alive: true` and note `adapter` / `track_count` / `item_count`.
 2. `project_get_info` and `project_get_overview` → name, BPM, sample rate, length, regions, selection summary.
 3. `track_get_all` → indices, names, volume_db, pan, mute/solo, `fx_count`, `send_count`, `item_count`.
 4. For interesting tracks call `fx_get_chain` (`track_index`) and `item_get_all` (optionally filter by `track_index`).
@@ -350,24 +350,24 @@ How to use them safely:
 
 1. **Best path — keep the reference OUT of the project entirely:**
    - Call `analyze_file` with `{"path": "C:/path/reference.mp3", "resolution": "1/3"}` — decodes WAV/FLAC/MP3/OGG natively in Rust and returns LUFS, LRA, true peak, `flat_top_ratio`, spectrum, 5 perceptual zones (sub/low_mid/mid/presence/air), narrow resonances (`excess_db`, `estimated_q`), harmonic pitch (`f0_hz`, `harmonics_rel_db`), time-windowed L/R correlation dips, musical key and audio BPM. No track is created.
-   - Call `compare_to_reference` with `{"mix_track_index": -1, "reference_path": "..."}` (or a specific `mix_track_index` for an isolated stem). It renders the mix via an isolated master render and compares it to the reference file: LUFS delta + `suggested_master_offset_db`, LRA/crest factor comparison, loudness-compensated 5-zone tonal deltas, and `reaeq_suggestions_on_master` containing ready-to-run `fx_eq_set_band_calls` arrays.
+   - Call `measure_compare_to_reference` with `{"mix_track_index": -1, "reference_path": "..."}` (or a specific `mix_track_index` for an isolated stem). It renders the mix via an isolated master render and compares it to the reference file: LUFS delta + `suggested_master_offset_db`, LRA/crest factor comparison, loudness-compensated 5-zone tonal deltas, and `reaeq_suggestions_on_master` containing ready-to-run `fx_eq_set_band_calls` arrays.
    - Visual check when helpful: `render_spectrogram` with `{"path": ...}` or `{"track_index": ...}` writes a PNG natively (no Python/matplotlib) and returns its path.
 2. **If you DO have a reference track inside the project:** never run plain `render_project` while it is unmuted — it renders every unmuted track into the master (and extends length to the longest item). Instead pass `exclude_track_indices: [<ref_track_index>]` or `track_indices: [...]` to `render_project` (or `exclude_track_indices` to `measure_loudness`/`measure_spectrum`), or use `render_stems` with `track_indices` and `through_master: true` for selected-track mastering. `render_project` temporarily changes mutes for the offline render and restores them immediately afterwards.
 3. **True peak / limiter ceiling:** watch `true_peak_dbtp` (target e.g. `-1.0` dBTP) and `flat_top_ratio` (flat-topped waveform peaks even below 0 dBFS indicate limiter clamping). Use `fx_tune_param` with `target: {"metric": "true_peak", "value": -1.0, "tolerance": 0.2}` or `band_db` with `freq_hz` for closed-loop tuning.
 
 ### G. Which composition and mix path to choose
 
-- **Authored score for specific instruments & harmony (your own notes/rhythm):** go straight to `tracks_configure` (batch track creation, names, colors, pans) → `fx_add` by VSTi name → `midi_insert_events_batch` with `time_unit: "beats"`. Skip `compose_*` plan/SHA approval ceremony — it is unnecessary overhead for a fixed score. Use `midi_replace_range` for targeted revisions.
-- **Demo / jam from a style or DSL:** `compose_*` tools (`compose_song_plan`, `compose_band_jam`, `drum_insert_groove`, `riff_insert`) and `mix_engine` presets give fast structured starting points.
-- **Transparent, controllable mix:** balance with `measure_tracks` (single-pass stem loudness per track — dead tracks show ~-70 LUFS) and `compare_tracks` (masking between tracks), then apply precise `fx_eq_set_band` / `fx_set_param` and verify with `analyze_track` / `compare_to_reference`. This gives exact control over EQ targets instead of treating auto-mix as a black box.
-- **Tempo and key:** `audio_detect_bpm` and `loop_bpm_from_filenames` ONLY parse BPM numbers out of filenames (loop libraries). For actual tempo/key estimation from audio content use `audio_detect_bpm_file` or `analyze_file` on a path.
+- **Authored score for specific instruments & harmony (your own notes/rhythm):** go straight to `track_batch_configure` (batch track creation, names, colors, pans) → `fx_add` by VSTi name → `midi_insert_events_batch` with `time_unit: "beats"`. Skip `compose_*` plan/SHA approval ceremony — it is unnecessary overhead for a fixed score. Use `midi_replace_range` for targeted revisions.
+- **Demo / jam from a style or DSL:** `compose_*` tools (`compose_song_plan`, `compose_band_jam`, `drum_insert_groove`, `compose_riff_insert`) and `mix_apply` presets give fast structured starting points.
+- **Transparent, controllable mix:** balance with `measure_tracks` (single-pass stem loudness per track — dead tracks show ~-70 LUFS) and `measure_compare_tracks` (masking between tracks), then apply precise `fx_eq_set_band` / `fx_set_param` and verify with `analyze_track` / `measure_compare_to_reference`. This gives exact control over EQ targets instead of treating auto-mix as a black box.
+- **Tempo and key:** `loop_bpm_from_filenames` parses BPM numbers out of loop filenames only. For actual tempo/key estimation from audio content use `audio_detect_bpm_file` or `analyze_file` on a path.
 
 ## 8. Quick troubleshooting
 
-- **`alive: false` / bridge timeout at startup**: the Lua and/or EEL2 script is not running in REAPER. Start `stainless_reaper_mcp_bridge.lua` and/or `stainless_reaper_mcp_bridge.eel` in REAPER's Actions list (or run REAPER startup setup). Check `get_status` `lua_adapter_alive` and `heartbeat_error`.
+- **`alive: false` / bridge timeout at startup**: the Lua and/or EEL2 script is not running in REAPER. Start `stainless_reaper_mcp_bridge.lua` and/or `stainless_reaper_mcp_bridge.eel` in REAPER's Actions list (or run REAPER startup setup). Check `bridge_get_status` `lua_adapter_alive` and `heartbeat_error`.
 - **All calls timing out while heartbeat stays stale**: a modal dialog or plugin UI prompt may be blocking REAPER's main thread. Check `error.code == "REAPER_MODAL_DIALOG_OPEN"` and `error.modal_dialogs` (title + buttons); close dialogs on the REAPER window before issuing more commands. Never blindly retry the blocked mutating call — verify project state with `project_get_info` afterwards.
 - **`REAPER_MODAL_DIALOG_OPEN` from `project_open` / `project_new`**: REAPER already has a modal dialog open (or the project is dirty — then the error code is `UNSAVED_CHANGES`). Close existing dialogs first; for dirty projects pass `on_unsaved_changes` and consider `project_backup` first.
-- **Unexpected extra REAPER windows**: `get_status` now includes `reaper_pids` and `reaper_process_count`, `lua_adapter_alive` and `eel2_adapter_alive` read from separate per-adapter heartbeat files. Automatic background setup uses a cross-process lock file, a 120-second attempt rate limit and OS process enumeration so multiple MCP stdio clients will not each spawn their own REAPER. Close duplicate REAPER windows manually and leave one open; bridges attach to the existing instance.
+- **Unexpected extra REAPER windows**: `bridge_get_status` now includes `reaper_pids` and `reaper_process_count`, `lua_adapter_alive` and `eel2_adapter_alive` read from separate per-adapter heartbeat files. Automatic background setup uses a cross-process lock file, a 120-second attempt rate limit and OS process enumeration so multiple MCP stdio clients will not each spawn their own REAPER. Close duplicate REAPER windows manually and leave one open; bridges attach to the existing instance.
 - **Responses show `engine: "lua"` when you expected EEL2**: that bridge command is not in the 127 native EEL2 set, so fallback routed it to Lua — this is expected and produces compatible data. Use `bridge_get_capabilities` to compare both command lists.
 - **`project_set_notes` returns `UNKNOWN_COMMAND`**: you enabled strict EEL2 mode (`STAINLESS_REAPER_MCP_EEL2_FALLBACK=false`); notes setting intentionally runs on Lua because EEL2 cannot write `GetSetProjectNotes`. Re-enable fallback or use Lua adapter for that call.
 
@@ -375,28 +375,28 @@ How to use them safely:
 
 Both tools read local files directly from Rust and **never send a command to REAPER**, so they still respond when REAPER or a bridge is frozen by a modal dialog or heavy render:
 
-- **`get_operation_log`** — aggregated history from `<bridge_root>/logs/operations.jsonl` (bounded tail read, newest first):
+- **`bridge_get_operation_log`** — aggregated history from `<bridge_root>/logs/operations.jsonl` (bounded tail read, newest first):
   - `only_errors: true` returns failed (`status: "failed"`) and unfinished (`status: "unfinished"`) operations.
   - Each entry gives `tool`, `status`, `error_code`, `error_message`, `duration_ms`, `outcome_unknown`, `started_unix_ms`, `mcp_request_id` and a concrete `diagnosis_hint`. Failed/unfinished entries also include `arguments_preview` (set `include_arguments: true` for full arguments, `include_results: true` for full result).
   - Filters: `tool` (substring, e.g. `"track"`), `operation_kind` (`read_only` / `mutation`), `since_unix_ms`, `limit` (1..500, default 50) and `offset` for pagination.
   - Understanding `status` and `outcome_unknown`:
     - `failed` + `outcome_unknown: true` (`timed out; outcome unknown: true`): mutation may already have executed — never blind-retry; inspect actual project state.
     - `failed` + `outcome_unknown: false` (bridge transport timeout where bridge never confirmed starting it): still safer to verify state once before retrying a mutation.
-    - `unfinished`: `operation_started` has no matching `operation_finished`. The current `get_operation_log` call itself appears here (its finish line is written after responding); other entries with large `unfinished_age_ms` (>30s, counted in `window_stats.unfinished_over_30s`) mean the server was killed/crashed mid-call or a call is still hanging. Check `recent_server_events` (`server_started`) to correlate restarts.
-- **`get_bridge_logs`** — bridge text logs and live file-queue diagnostics (`source`: `all` | `lua` | `eel2`, `tail_lines` default 80, `only_error_lines: true` to filter error/timeout lines from `bridge.log`):
+    - `unfinished`: `operation_started` has no matching `operation_finished`. The current `bridge_get_operation_log` call itself appears here (its finish line is written after responding); other entries with large `unfinished_age_ms` (>30s, counted in `window_stats.unfinished_over_30s`) mean the server was killed/crashed mid-call or a call is still hanging. Check `recent_server_events` (`server_started`) to correlate restarts.
+- **`bridge_get_logs`** — bridge text logs and live file-queue diagnostics (`source`: `all` | `lua` | `eel2`, `tail_lines` default 80, `only_error_lines: true` to filter error/timeout lines from `bridge.log`):
   - Per bridge: `heartbeat` (`alive`, `age_ms`, project/track/item counts), `lock_owner`, `queue.inbox_pending` (queued commands not yet picked up, with command name and age), `queue.processing_commands` (commands the bridge moved into `processing/` — either executing right now or stranded from a crashed run) and `outbox_unread_files` (leftover responses from timed-out callers are harmless).
   - **Modal block signature**: `processing_commands` is non-empty AND `heartbeat.age_ms` grows/stale (>4s, `suspected_blocker_hint` set) → bridge is likely stuck inside the listed `command` waiting on a modal dialog in REAPER. Check REAPER window and dismiss dialog on the machine rather than sending more tool calls.
   - `last_auto_setup_report` shows the latest automatic bridge setup result/errors (written after non-dry auto-setup runs).
-- **Log rotation and 1 GiB cap:** active `operations.jsonl` rotates at `max_file_bytes` (default 64 MiB) into `operations-<timestamp>-<n>.jsonl` inside `<bridge_root>/logs/`. Oldest rotated segments are deleted automatically so all `operations*.jsonl` files stay within `max_total_bytes` (default **1 GiB = 1,073,741,824 bytes**), including a startup sweep when the server starts. `get_operation_log` also works while rotation archives accumulate (reads active segment tail). Configure via `REAPER_UNIFIED_LOG_MAX_FILE_BYTES` and `REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES`.
+- **Log rotation and 1 GiB cap:** active `operations.jsonl` rotates at `max_file_bytes` (default 64 MiB) into `operations-<timestamp>-<n>.jsonl` inside `<bridge_root>/logs/`. Oldest rotated segments are deleted automatically so all `operations*.jsonl` files stay within `max_total_bytes` (default **1 GiB = 1,073,741,824 bytes**), including a startup sweep when the server starts. `bridge_get_operation_log` also works while rotation archives accumulate (reads active segment tail). Configure via `REAPER_UNIFIED_LOG_MAX_FILE_BYTES` and `REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES`.
 
 ## 10. Reporting bugs and suspected tool errors
 
 If you notice a bug in this MCP server or its bridges — wrong return values, state readback contradicting what a tool reported, schema mismatches, bridge error dialogs, repeated unexplained timeouts (`outcome_unknown: true`), or behavior that contradicts this guide — **report it to the project repository: https://github.com/stan220/stainless-reaper-mcp** (open an issue at **https://github.com/stan220/stainless-reaper-mcp/issues/new**).
 
 **Before reporting, gather read-only diagnostics** (these tools never touch project state and work even if REAPER is unresponsive):
-1. `get_status` → `server_version`, `bridge_version`, `adapter`, `alive`, `lua_adapter_alive`, `protocol_version`.
-2. `get_operation_log` with `{"only_errors": true, "limit": 15, "include_arguments": true}` → recent failed/unfinished operations with `error_code`, `error_message`, `outcome_unknown` and `diagnosis_hint`. Note: do not confuse the current `get_operation_log` call's own `unfinished` entry with a real hang.
-3. `get_bridge_logs` with `{"tail_lines": 60, "only_error_lines": true}` → Lua `bridge.log` errors, bridge heartbeat age and any commands stuck in `processing/`.
+1. `bridge_get_status` → `server_version`, `bridge_version`, `adapter`, `alive`, `lua_adapter_alive`, `protocol_version`.
+2. `bridge_get_operation_log` with `{"only_errors": true, "limit": 15, "include_arguments": true}` → recent failed/unfinished operations with `error_code`, `error_message`, `outcome_unknown` and `diagnosis_hint`. Note: do not confuse the current `bridge_get_operation_log` call's own `unfinished` entry with a real hang.
+3. `bridge_get_logs` with `{"tail_lines": 60, "only_error_lines": true}` → Lua `bridge.log` errors, bridge heartbeat age and any commands stuck in `processing/`.
 
 **What a good bug report contains:**
 - Clear title and short summary of the problem.

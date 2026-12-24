@@ -669,7 +669,7 @@ pub fn format_human_summary(report: &InstallReport) -> String {
         report.snippets["codex_cli"].as_str().unwrap_or("")
     ));
     out.push_str("  Kimi Code:    add the mcpServers JSON block to ~/.kimi-code/mcp.json (or run install --client kimi), then check with /mcp in Kimi.\n");
-    out.push_str("  Verify inside your agent: call `get_status` and expect `alive: true`.\n");
+    out.push_str("  Verify inside your agent: call `bridge_get_status` and expect `alive: true`.\n");
     out
 }
 
