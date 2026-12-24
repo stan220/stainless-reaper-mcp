@@ -3,7 +3,7 @@
   "name": "io.github.stan220/stainless-reaper-mcp",
   "title": "Stainless REAPER MCP",
   "description": "Fast Rust MCP server for REAPER with full ReaScript API access and native audio analysis",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "repository": {
     "url": "https://github.com/stan220/stainless-reaper-mcp",
     "source": "github"
@@ -11,24 +11,24 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.3.0/stainless-reaper-mcp-linux-x86_64.mcpb",
-      "fileSha256": "3d0e82115dd33235f0a6d9b027e43aad65f6288cfbe780bbb2cf4cb5b6c96653",
+      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.4.0/stainless-reaper-mcp-linux-x86_64.mcpb",
+      "fileSha256": "3f3ef44d821bf90ecc8bbc6ea503b5bafa4e89d06fd4c3b479607f816704a4f8",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.3.0/stainless-reaper-mcp-windows-x86_64.mcpb",
-      "fileSha256": "d7d1db7a39948449ed0a230042f81a06fca54b19c9f5f484488f4ea3280b9a60",
+      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.4.0/stainless-reaper-mcp-windows-x86_64.mcpb",
+      "fileSha256": "943b6bb4de93d24245efd24a7b1757fc33b3b426c2589bd111b61430bd137536",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.3.0/stainless-reaper-mcp-macos.mcpb",
-      "fileSha256": "0962aaff8ac5494d922ddd5314f76d57124374632e1cc33f2f1fc8bf08e7f77e",
+      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.4.0/stainless-reaper-mcp-macos.mcpb",
+      "fileSha256": "b963f7f9457238b326c962810127307b88967302d78c68a008c8f296b6ae0e5f",
       "transport": {
         "type": "stdio"
       }
