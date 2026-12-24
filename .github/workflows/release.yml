@@ -90,12 +90,22 @@ jobs:
       actions: read
 
     steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
           pattern: stainless-reaper-mcp-*
           path: dist
           merge-multiple: true
+
+      - name: Build .mcpb bundles
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 ./scripts/mcpb_release.py build --version "$VERSION" --dist dist
 
       - name: Create SHA256 checksums
         working-directory: dist
@@ -113,3 +123,59 @@ jobs:
             --verify-tag \
             --latest \
             dist/*
+
+  registry:
+    name: Update server.json and publish to MCP Registry
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Sync server.json from released .mcpb assets
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mcpb_sync
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "*.mcpb" --dir /tmp/mcpb_sync --clobber
+          python3 ./scripts/mcpb_release.py sync --version "$VERSION" --mcpb-dir /tmp/mcpb_sync
+
+      - name: Commit server.json to default branch
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add server.json
+          if git diff --cached --quiet; then
+            echo "server.json already up to date"
+          else
+            git commit -m "Update MCP Registry server.json to v$VERSION"
+            branch="${{ github.event.repository.default_branch }}"
+            for attempt in 1 2 3; do
+              if git push origin "HEAD:$branch"; then exit 0; fi
+              git pull --rebase origin "$branch"
+            done
+            exit 1
+          fi
+
+      - name: Publish to Official MCP Registry
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mcp-publisher
+          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz | tar -xz -C /tmp/mcp-publisher
+          chmod +x /tmp/mcp-publisher/mcp-publisher
+          /tmp/mcp-publisher/mcp-publisher login github-oidc
+          /tmp/mcp-publisher/mcp-publisher publish

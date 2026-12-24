@@ -2,17 +2,70 @@ name: Publish MCP Registry
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version to publish (X.Y.Z, without leading v; default: latest non-prerelease release)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   id-token: write
-  contents: read
+  contents: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Resolve release version
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName,isPrerelease \
+              --jq '[.[] | select(.isPrerelease == false)][0].tagName | sub("^v"; "")')
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release version '$VERSION'" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Publishing registry metadata for version $VERSION"
+
+      - name: Download .mcpb assets and update server.json
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mcpb_sync
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "*.mcpb" --dir /tmp/mcpb_sync --clobber
+          python3 ./scripts/mcpb_release.py sync --version "$VERSION" --mcpb-dir /tmp/mcpb_sync
+
+      - name: Commit server.json to default branch
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add server.json
+          if git diff --cached --quiet; then
+            echo "server.json already up to date"
+          else
+            git commit -m "Update MCP Registry server.json to v$VERSION"
+            branch="${{ github.event.repository.default_branch }}"
+            for attempt in 1 2 3; do
+              if git push origin "HEAD:$branch"; then exit 0; fi
+              git pull --rebase origin "$branch"
+            done
+            exit 1
+          fi
 
       - name: Download mcp-publisher CLI
         run: |
