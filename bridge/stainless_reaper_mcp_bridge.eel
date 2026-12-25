@@ -31787,7 +31787,9 @@ local(fp saved)
     g_out_fp = fp;
     emit_lit("{\"adapter\":\"eel2\",\"alive_at_unix_ms\":");
     emit_num(time() * 1000);
-    emit_lit(",\"protocol_version\":4,\"bridge_version\":\"0.1.0\",\"project_name\":");
+    emit_lit(",\"protocol_version\":4,\"bridge_version\":\"0.1.0\"");
+    emit_lit(",\"build_version\":\"__BRIDGE_BUILD_VERSION__\",\"script_sha256_prefix\":\"__BRIDGE_SCRIPT_SHA256__\"");
+    emit_lit(",\"project_name\":");
     GetProjectName(0, #hb_pn);
     strlen(#hb_pn) == 0 ? ( strcpy(#hb_pn, "Untitled"); );
     emit_jstr(#hb_pn);
@@ -31908,6 +31910,13 @@ local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node)
   );
 );
 
+function mark_lock_stopped_eel()
+local(fp)
+(
+  fp = fopen(#lock_p, "wb");
+  fp != 0 ? ( fprintf(fp, "%s", "{}"); fclose(fp); );
+);
+
 function on_exit_cleanup_eel()
 local(fp, n_l)
 (
@@ -31929,6 +31938,7 @@ local(now keep_running n_lock idx n_files j t0 flen)
     (n_lock < 0 || contains_substr(31008, "STOP") == 1 || contains_substr(31008, #owner_s) == 0) ? (
       keep_running = 0;
       on_exit_cleanup_eel();
+      mark_lock_stopped_eel();
     ) : ( keep_running = 1 );
   );
   keep_running == 1 ? (

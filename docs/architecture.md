@@ -27,6 +27,14 @@ MCP client ──(stdio, MCP JSON-RPC)──> stainless-reaper-mcp (Rust)
 
 By default, commands supported natively by the EEL2 bridge (127 bridge commands) run there; the remaining commands automatically fall back to the Lua bridge. Both bridges run inside REAPER using the deferred script model. Set `STAINLESS_REAPER_MCP_EEL2_FALLBACK=false` to enforce strict native-only EEL2 routing (commands without an EEL2 native handler then return `UNKNOWN_COMMAND` instead of running in Lua).
 
+## Bridge build identity, stale bridge detection and safe reload
+
+Running bridge scripts keep executing the code loaded into REAPER memory, even after `install` replaces `.lua`/`.eel` files on disk. Server and bridge heartbeats now carry build identity:
+
+- Bridge heartbeat adds `build_version` (package version stamped into the installed script copy) and `script_sha256_prefix` (12-hex SHA-256 prefix of the embedded script template, computed deterministically from the placeholder template and stamped into installed copies).
+- `bridge_get_status` exposes `server_version`, `lua_bridge_build_version` / `eel2_bridge_build_version`, running `lua_script_sha256_prefix` / `eel2_script_sha256_prefix`, `expected_lua_sha256_prefix` / `expected_eel2_sha256_prefix`, `stale_lua_bridge` / `stale_eel2_bridge` and per-bridge identities (`matched`, `hash_mismatch`, `legacy_unversioned` for older bridges without hash field, `not_running`).
+- `reaper_setup` (and `stainless-reaper-mcp setup`) never restarts REAPER or closes its project automatically. If live bridges are stale it returns `restart_required: true`, `stale_*_bridge: true` and clear instructions instead of only "already alive". Pass `reload_stale_bridges: true` (`--reload-stale-bridges` on CLI) to perform cooperative in-place reload: Lua loop consumes `stop.flag`, EEL2 loop exits on lock stop signal (writing `{}` marker), server confirms the old loop stopped before delegating a bootstrap `.lua` script for only the stale bridges. If old loop does not confirm stop in time (e.g. modal dialog), no second copy is started. `allow_reaper_restart` (default false) is accepted as an explicit intent flag, but full REAPER process restarts are never forced in order to protect open projects.
+
 ## Environment variables
 
 | Variable | Default | Meaning |

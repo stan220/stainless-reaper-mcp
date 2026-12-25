@@ -1047,6 +1047,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "symphonia",
  "tempfile",
  "thiserror",

@@ -204,6 +204,17 @@ pub struct BridgeStatus {
     pub reaper_process_count: usize,
     pub heartbeat_age_ms: Option<u64>,
     pub bridge_version: Option<String>,
+    pub lua_bridge_build_version: Option<String>,
+    pub lua_script_sha256_prefix: Option<String>,
+    pub eel2_bridge_build_version: Option<String>,
+    pub eel2_script_sha256_prefix: Option<String>,
+    pub expected_lua_sha256_prefix: String,
+    pub expected_eel2_sha256_prefix: String,
+    pub stale_lua_bridge: bool,
+    pub stale_eel2_bridge: bool,
+    pub lua_bridge_identity: String,
+    pub eel2_bridge_identity: String,
+    pub bridge_identity: String,
     pub bridge_protocol_version: Option<u16>,
     pub project_name: Option<String>,
     pub project_file_path: Option<String>,
@@ -222,6 +233,10 @@ struct Heartbeat {
     alive_at_unix_ms: u64,
     #[serde(default)]
     bridge_version: Option<String>,
+    #[serde(default)]
+    build_version: Option<String>,
+    #[serde(default)]
+    script_sha256_prefix: Option<String>,
     #[serde(default)]
     protocol_version: Option<u16>,
     #[serde(default)]
@@ -257,6 +272,47 @@ impl Default for BridgeClient {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn apply_bridge_build_identity(
+    status: &mut BridgeStatus,
+    lua_hb: Option<&Heartbeat>,
+    lua_alive: bool,
+    eel_hb: Option<&Heartbeat>,
+    eel_alive: bool,
+) {
+    use crate::bridge_identity::{classify_bridge, expected_eel2_sha256_prefix, expected_lua_sha256_prefix};
+
+    let expected_lua = expected_lua_sha256_prefix();
+    let expected_eel = expected_eel2_sha256_prefix();
+    let (lua_identity, lua_stale) = classify_bridge(
+        lua_hb.and_then(|h| h.script_sha256_prefix.as_deref()),
+        expected_lua,
+        lua_alive,
+    );
+    let (eel_identity, eel_stale) = classify_bridge(
+        eel_hb.and_then(|h| h.script_sha256_prefix.as_deref()),
+        expected_eel,
+        eel_alive,
+    );
+
+    status.lua_bridge_build_version = lua_hb.and_then(|h| h.build_version.clone());
+    status.lua_script_sha256_prefix = lua_hb.and_then(|h| h.script_sha256_prefix.clone());
+    status.eel2_bridge_build_version = eel_hb.and_then(|h| h.build_version.clone());
+    status.eel2_script_sha256_prefix = eel_hb.and_then(|h| h.script_sha256_prefix.clone());
+    status.expected_lua_sha256_prefix = expected_lua.to_string();
+    status.expected_eel2_sha256_prefix = expected_eel.to_string();
+    status.stale_lua_bridge = lua_stale;
+    status.stale_eel2_bridge = eel_stale;
+    status.lua_bridge_identity = lua_identity.to_string();
+    status.eel2_bridge_identity = eel_identity.to_string();
+    status.bridge_identity = if lua_stale || eel_stale {
+        "stale".to_string()
+    } else if lua_alive || eel_alive {
+        "matched".to_string()
+    } else {
+        "not_running".to_string()
+    };
 }
 
 impl BridgeClient {
@@ -357,16 +413,22 @@ impl BridgeClient {
                 break;
             }
         }
-        let read_hb_alive = |path: std::path::PathBuf| async move {
+        let read_hb_full = |path: std::path::PathBuf| async move {
             match tokio::fs::read_to_string(path).await {
-                Ok(raw) => serde_json::from_str::<Heartbeat>(&raw).ok().map(|hb| {
-                    unix_time_ms().saturating_sub(hb.alive_at_unix_ms) <= HEARTBEAT_STALE_MS
-                }),
-                Err(_) => Some(false),
+                Ok(raw) => match serde_json::from_str::<Heartbeat>(&raw) {
+                    Ok(hb) => {
+                        let alive = unix_time_ms().saturating_sub(hb.alive_at_unix_ms) <= HEARTBEAT_STALE_MS;
+                        (Some(hb), alive)
+                    }
+                    Err(_) => (None, false),
+                },
+                Err(_) => (None, false),
             }
         };
-        let lua_adapter_alive = read_hb_alive(self.root.join(HEARTBEAT_FILE)).await;
-        let eel2_adapter_alive = read_hb_alive(self.eel2_root.join(HEARTBEAT_FILE)).await;
+        let (lua_hb, lua_alive) = read_hb_full(self.root.join(HEARTBEAT_FILE)).await;
+        let (eel_hb, eel_alive) = read_hb_full(self.eel2_root.join(HEARTBEAT_FILE)).await;
+        let lua_adapter_alive = Some(lua_alive);
+        let eel2_adapter_alive = Some(eel_alive);
         let reaper_pids = crate::win32::process_ids_for_reaper();
         let reaper_process_count = reaper_pids.len();
 
@@ -388,6 +450,17 @@ impl BridgeClient {
             heartbeat_age_ms: None,
             bridge_version: None,
             bridge_protocol_version: None,
+            lua_bridge_build_version: None,
+            lua_script_sha256_prefix: None,
+            eel2_bridge_build_version: None,
+            eel2_script_sha256_prefix: None,
+            expected_lua_sha256_prefix: String::new(),
+            expected_eel2_sha256_prefix: String::new(),
+            stale_lua_bridge: false,
+            stale_eel2_bridge: false,
+            lua_bridge_identity: String::new(),
+            eel2_bridge_identity: String::new(),
+            bridge_identity: String::new(),
             project_name: None,
             project_file_path: None,
             project_path: None,
@@ -434,6 +507,7 @@ impl BridgeClient {
             }
             Err(error) => status.heartbeat_error = Some(error.to_string()),
         }
+        apply_bridge_build_identity(&mut status, lua_hb.as_ref(), lua_alive, eel_hb.as_ref(), eel_alive);
         status
     }
 
@@ -775,5 +849,59 @@ mod tests {
         let mode = BridgeAdapterMode::Eel2;
         assert_eq!(mode.as_str(), "eel2");
         assert_eq!(EEL2_NATIVE_COMMANDS.len(), 127);
+    }
+}
+
+
+#[cfg(test)]
+mod bridge_identity_status_tests {
+    use super::*;
+
+    fn hb(sha: Option<&str>, build_version: Option<&str>) -> Heartbeat {
+        let mut v = serde_json::json!({"alive_at_unix_ms": unix_time_ms()});
+        if let Some(s) = sha {
+            v["script_sha256_prefix"] = serde_json::json!(s);
+        }
+        if let Some(b) = build_version {
+            v["build_version"] = serde_json::json!(b);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_reports_expected_hashes_and_stale_flags_per_adapter() {
+        let client = BridgeClient::new();
+        let mut status = client.status().await;
+        let exp_lua = expected_lua_for_test();
+        let exp_eel = expected_eel_for_test();
+        let l = hb(Some(&exp_lua), Some("1.4.2"));
+        let e = hb(Some(&exp_eel), Some("1.4.2"));
+        apply_bridge_build_identity(&mut status, Some(&l), true, Some(&e), true);
+        assert!(!status.stale_lua_bridge && !status.stale_eel2_bridge);
+        assert_eq!(status.bridge_identity, "matched");
+        assert_eq!(status.lua_bridge_build_version.as_deref(), Some("1.4.2"));
+        assert_eq!(status.expected_lua_sha256_prefix, exp_lua);
+
+        // Legacy running Lua bridge without sha field is reported as legacy_unversioned and stale, EEL2 stays matched.
+        let legacy_l = hb(None, None);
+        apply_bridge_build_identity(&mut status, Some(&legacy_l), true, Some(&e), true);
+        assert!(status.stale_lua_bridge);
+        assert!(!status.stale_eel2_bridge);
+        assert_eq!(status.lua_bridge_identity, "legacy_unversioned");
+        assert_eq!(status.lua_bridge_build_version, None);
+        assert_eq!(status.bridge_identity, "stale");
+
+        // Dead bridge is not marked stale.
+        apply_bridge_build_identity(&mut status, Some(&legacy_l), false, Some(&e), true);
+        assert!(!status.stale_lua_bridge);
+        assert_eq!(status.lua_bridge_identity, "not_running");
+        assert_eq!(status.bridge_identity, "matched");
+    }
+
+    fn expected_lua_for_test() -> String {
+        crate::bridge_identity::expected_lua_sha256_prefix().to_string()
+    }
+    fn expected_eel_for_test() -> String {
+        crate::bridge_identity::expected_eel2_sha256_prefix().to_string()
     }
 }

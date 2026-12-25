@@ -294,6 +294,8 @@ end
 -- Bridge runtime. Everything above is the embedded JSON codec.
 local PROTOCOL_VERSION = 4
 local BRIDGE_VERSION = "0.1.0"
+local BRIDGE_BUILD_VERSION = "__BRIDGE_BUILD_VERSION__"
+local BRIDGE_SCRIPT_SHA256 = "__BRIDGE_SCRIPT_SHA256__"
 local HEARTBEAT_INTERVAL = 0.5
 local LOCK_CONFIRM_DELAY = 0.75
 local LOCK_STALE_MS = 5000
@@ -424,6 +426,8 @@ local function write_heartbeat()
     alive_at_unix_ms = unix_ms(),
     protocol_version = PROTOCOL_VERSION,
     bridge_version = BRIDGE_VERSION,
+    build_version = BRIDGE_BUILD_VERSION,
+    script_sha256_prefix = BRIDGE_SCRIPT_SHA256,
     project_name = project_name(),
     project_file_path = file_path or "",
     project_path = reaper.GetProjectPath(""),

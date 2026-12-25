@@ -32,6 +32,8 @@ Options:
   --json              Print machine-readable JSON SetupReport
   --no-autostart      Do not add managed bridge block to Scripts/__startup.lua
   --scripts-dir <dir> Override REAPER Scripts directory
+  --reload-stale-bridges   Cooperatively stop and re-run stale bridge scripts in place (never restarts REAPER)
+  --allow-reaper-restart   Explicit intent flag; server never force-closes REAPER to protect open projects
   -h, --help          Show this help and exit
 
 Server surface flags may also be passed alongside setup: --profile <list>, --surface compact|typed, --read-only.
@@ -56,6 +58,10 @@ pub struct SetupOptions {
     pub wait_timeout: Duration,
     /// Minimum interval between automatic setup attempts across all MCP server processes on this machine (0 = no rate limit, used by explicit reaper_setup calls).
     pub min_interval_seconds: u64,
+    /// Opt-in permission for full REAPER restart (never performed automatically to protect open projects).
+    pub allow_reaper_restart: bool,
+    /// Opt-in cooperative in-place reload of stale running bridge scripts without restarting REAPER.
+    pub reload_stale_bridges: bool,
 }
 
 impl Default for SetupOptions {
@@ -69,6 +75,8 @@ impl Default for SetupOptions {
             dry_run: false,
             wait_timeout: Duration::from_secs(DEFAULT_WAIT_TIMEOUT_SECS),
             min_interval_seconds: 0,
+            allow_reaper_restart: false,
+            reload_stale_bridges: false,
         }
     }
 }
@@ -88,12 +96,18 @@ pub struct SetupReport {
     pub lua_bridge_started: bool,
     pub eel2_bridge_started: bool,
     pub autostart_ensured: bool,
+    pub restart_required: bool,
+    pub stale_lua_bridge: bool,
+    pub stale_eel2_bridge: bool,
+    pub bridges_reloaded: bool,
     pub messages: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct MinimalHeartbeat {
     alive_at_unix_ms: u64,
+    #[serde(default)]
+    script_sha256_prefix: Option<String>,
 }
 
 fn unix_now_ms() -> u64 {
@@ -111,6 +125,71 @@ fn heartbeat_fresh(root: &Path) -> bool {
         return false;
     };
     unix_now_ms().saturating_sub(hb.alive_at_unix_ms) <= STALE_MS
+}
+
+fn read_heartbeat_script_sha(root: &Path) -> Option<String> {
+    let raw = fs::read_to_string(root.join("heartbeat.json")).ok()?;
+    serde_json::from_str::<MinimalHeartbeat>(&raw).ok()?.script_sha256_prefix
+}
+
+fn stale_alive_flags(bridge_root: &Path) -> (bool, bool) {
+    let eel_root = bridge_root.join("adapters").join("eel2");
+    let lua_stale = crate::bridge_identity::classify_bridge(
+        read_heartbeat_script_sha(bridge_root).as_deref(),
+        crate::bridge_identity::expected_lua_sha256_prefix(),
+        heartbeat_fresh(bridge_root),
+    )
+    .1;
+    let eel_stale = crate::bridge_identity::classify_bridge(
+        read_heartbeat_script_sha(&eel_root).as_deref(),
+        crate::bridge_identity::expected_eel2_sha256_prefix(),
+        heartbeat_fresh(&eel_root),
+    )
+    .1;
+    (lua_stale, eel_stale)
+}
+
+fn stop_confirm_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(120)
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_secs(3)
+    }
+}
+
+fn stop_lua_bridge_cooperative(bridge_root: &Path, timeout: Duration) -> std::result::Result<(), String> {
+    let stop_path = bridge_root.join("stop.flag");
+    fs::create_dir_all(bridge_root).map_err(|e| format!("creating bridge root: {e}"))?;
+    fs::write(&stop_path, b"stop\n").map_err(|e| format!("writing stop.flag: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !stop_path.exists() {
+            thread::sleep(Duration::from_millis(20));
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    Err("stop.flag was not consumed by the Lua bridge in time (loop may be blocked by a modal dialog)".into())
+}
+
+fn stop_eel2_bridge_cooperative(eel2_root: &Path, timeout: Duration) -> std::result::Result<(), String> {
+    let lock_path = eel2_root.join("bridge.lock");
+    fs::create_dir_all(eel2_root).map_err(|e| format!("creating EEL2 bridge root: {e}"))?;
+    fs::write(&lock_path, b"STOP").map_err(|e| format!("writing STOP to bridge.lock: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(&lock_path)
+            && raw.trim() == "{}"
+        {
+            thread::sleep(Duration::from_millis(20));
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    Err("EEL2 bridge lock was not reset to '{}' in time (loop may be blocked by a modal dialog)".into())
 }
 
 pub fn default_bridge_root_for(scripts_dir: &Path) -> PathBuf {
@@ -295,6 +374,27 @@ pub fn reaper_process_running() -> bool {
 
 #[cfg(test)]
 fn write_fresh_heartbeat_for_test(root: &Path) {
+    let sha = if root.file_name().and_then(|n| n.to_str()) == Some("eel2") {
+        crate::bridge_identity::expected_eel2_sha256_prefix()
+    } else {
+        crate::bridge_identity::expected_lua_sha256_prefix()
+    };
+    write_heartbeat_for_test(root, sha);
+}
+
+#[cfg(test)]
+fn write_heartbeat_for_test(root: &Path, sha: &str) {
+    fs::create_dir_all(root).unwrap();
+    let body = format!(
+        "{{\"alive_at_unix_ms\":{},\"script_sha256_prefix\":\"{}\"}}",
+        unix_now_ms(),
+        sha
+    );
+    fs::write(root.join("heartbeat.json"), body).unwrap();
+}
+
+#[cfg(test)]
+fn write_legacy_heartbeat_for_test(root: &Path) {
     fs::create_dir_all(root).unwrap();
     fs::write(
         root.join("heartbeat.json"),
@@ -368,9 +468,17 @@ fn run_inner(
     let lua_dest = scripts_dir.join(install::LUA_BRIDGE_NAME);
     let eel_dest = scripts_dir.join(install::EEL2_BRIDGE_NAME);
 
-    let start_lua = !lua_before;
-    let start_eel = !eel_before;
+    let mut start_lua = !lua_before;
+    let mut start_eel = !eel_before;
     let running_before = running_fn();
+    let (mut lua_stale_flag, mut eel_stale_flag) = stale_alive_flags(&bridge_root);
+    let mut restart_required = lua_stale_flag || eel_stale_flag;
+    let mut bridges_reloaded = false;
+    if restart_required && !opts.reload_stale_bridges {
+        messages.push(format!(
+            "Running bridge build is stale relative to server scripts (lua_stale={lua_stale_flag}, eel2_stale={eel_stale_flag}). REAPER was NOT restarted and project untouched. Reload bridges in place via reaper_setup with reload_stale_bridges=true or `stainless-reaper-mcp setup --reload-stale-bridges`, or restart REAPER manually after saving your project."
+        ));
+    }
 
     if opts.dry_run {
         return Ok(SetupReport {
@@ -388,12 +496,48 @@ fn run_inner(
             lua_bridge_started: false,
             eel2_bridge_started: false,
             autostart_ensured: opts.ensure_autostart,
+            restart_required,
+            stale_lua_bridge: lua_stale_flag,
+            stale_eel2_bridge: eel_stale_flag,
+            bridges_reloaded,
             messages,
         });
     }
 
+    if opts.reload_stale_bridges && restart_required && running_before {
+        let timeout = stop_confirm_timeout();
+        if lua_stale_flag && heartbeat_fresh(&bridge_root) {
+            match stop_lua_bridge_cooperative(&bridge_root, timeout) {
+                Ok(()) => {
+                    start_lua = true;
+                    bridges_reloaded = true;
+                    messages.push("Cooperatively stopped stale Lua bridge via stop.flag; scheduling fresh in-place script start (REAPER not restarted).".into());
+                }
+                Err(err) => {
+                    messages.push(format!("Could not stop stale Lua bridge cleanly in place: {err}. Not starting a second bridge copy to avoid duplicate defer loops."));
+                }
+            }
+        }
+        if eel_stale_flag && heartbeat_fresh(&eel2_root) {
+            match stop_eel2_bridge_cooperative(&eel2_root, timeout) {
+                Ok(()) => {
+                    start_eel = true;
+                    bridges_reloaded = true;
+                    messages.push("Cooperatively stopped stale EEL2 bridge via bridge.lock; scheduling fresh in-place script start (REAPER not restarted).".into());
+                }
+                Err(err) => {
+                    messages.push(format!("Could not stop stale EEL2 bridge cleanly in place: {err}. Not starting a second bridge copy to avoid duplicate defer loops."));
+                }
+            }
+        }
+    }
+
     if !start_lua && !start_eel {
-        messages.push("Both bridges already alive — no bootstrap or restart performed.".into());
+        if restart_required {
+            messages.push("Bridges are alive but stale: automatic bootstrap skipped to avoid duplicate defer loops; bridge reload is required (restart_required=true).".into());
+        } else {
+            messages.push("Both bridges already alive — no bootstrap or restart performed.".into());
+        }
         return Ok(SetupReport {
             ok: true,
             dry_run: false,
@@ -409,6 +553,10 @@ fn run_inner(
             lua_bridge_started: false,
             eel2_bridge_started: false,
             autostart_ensured: opts.ensure_autostart,
+            restart_required,
+            stale_lua_bridge: lua_stale_flag,
+            stale_eel2_bridge: eel_stale_flag,
+            bridges_reloaded: false,
             messages,
         });
     }
@@ -484,6 +632,11 @@ fn run_inner(
     let lua_now = heartbeat_fresh(&bridge_root);
     let eel_now = heartbeat_fresh(&eel2_root);
     let ok = lua_now && eel_now;
+    let (now_ls, now_es) = stale_alive_flags(&bridge_root);
+    lua_stale_flag = now_ls;
+    eel_stale_flag = now_es;
+    restart_required = lua_stale_flag || eel_stale_flag;
+    bridges_reloaded = bridges_reloaded && !restart_required;
     if ok {
         messages.push("Both Lua and EEL2 bridges confirmed alive via heartbeat.".into());
     } else {
@@ -506,6 +659,10 @@ fn run_inner(
         lua_bridge_started: started_lua,
         eel2_bridge_started: started_eel,
         autostart_ensured: opts.ensure_autostart,
+        restart_required,
+        stale_lua_bridge: lua_stale_flag,
+        stale_eel2_bridge: eel_stale_flag,
+        bridges_reloaded,
         messages,
     })
 }
@@ -592,6 +749,7 @@ fn run_auto_setup_inner(opts: &SetupOptions, bridge_root: &Path) -> Result<Setup
         {
             let lua_alive = heartbeat_fresh(bridge_root);
             let eel_alive = heartbeat_fresh(&bridge_root.join("adapters").join("eel2"));
+            let stale_here = stale_alive_flags(bridge_root);
             return Ok(SetupReport {
                 ok: lua_alive && eel_alive,
                 dry_run: false,
@@ -607,6 +765,10 @@ fn run_auto_setup_inner(opts: &SetupOptions, bridge_root: &Path) -> Result<Setup
                 lua_bridge_started: false,
                 eel2_bridge_started: false,
                 autostart_ensured: opts.ensure_autostart,
+            restart_required: stale_here.0 || stale_here.1,
+            stale_lua_bridge: stale_here.0,
+            stale_eel2_bridge: stale_here.1,
+            bridges_reloaded: false,
                 messages: vec![format!(
                     "Auto-setup rate-limited: another MCP server ran setup {}s ago (limit {}s); skipped to avoid duplicate REAPER windows.",
                     (now_ms - prev_ms) / 1000,
@@ -631,6 +793,7 @@ pub fn run_auto_setup(opts: &SetupOptions) -> Result<SetupReport> {
     if !opts.dry_run && cross_lock.is_none() {
         let lua_alive = heartbeat_fresh(&bridge_root);
         let eel_alive = heartbeat_fresh(&bridge_root.join("adapters").join("eel2"));
+        let stale_here = stale_alive_flags(&bridge_root);
         return Ok(SetupReport {
             ok: lua_alive && eel_alive,
             dry_run: false,
@@ -646,6 +809,10 @@ pub fn run_auto_setup(opts: &SetupOptions) -> Result<SetupReport> {
             lua_bridge_started: false,
             eel2_bridge_started: false,
             autostart_ensured: opts.ensure_autostart,
+            restart_required: stale_here.0 || stale_here.1,
+            stale_lua_bridge: stale_here.0,
+            stale_eel2_bridge: stale_here.1,
+            bridges_reloaded: false,
             messages: vec!["Another process holds the cross-process auto-setup lock; skipped spawning REAPER or bootstrap to avoid duplicate instances.".into()],
         });
     }
@@ -664,8 +831,9 @@ pub fn run_auto_setup(opts: &SetupOptions) -> Result<SetupReport> {
 
 pub fn format_human_report(report: &SetupReport) -> String {
     format!(
-        "REAPER automatic setup (ok={}):\n  - REAPER exe: {}\n  - scripts dir: {}\n  - Lua bridge alive: {} -> {}\n  - EEL2 bridge alive: {} -> {}\n{}\n",
+        "REAPER automatic setup (ok={}, restart_required={}):\n  - REAPER exe: {}\n  - scripts dir: {}\n  - Lua bridge alive: {} -> {}\n  - EEL2 bridge alive: {} -> {}\n{}\n",
         report.ok,
+        report.restart_required,
         report.reaper_exe.as_deref().unwrap_or("not found"),
         report.scripts_dir,
         report.lua_bridge_alive_before,
@@ -972,5 +1140,154 @@ mod tests {
         assert!(!report.reaper_launched);
         assert!(report.messages.iter().any(|m| m.contains("rate-limited")), "{:?}", report.messages);
         assert!(!bridge_root.join("auto_setup.lock").exists(), "cross-process lock not released");
+    }
+
+    #[test]
+    fn stale_legacy_bridges_set_restart_required_without_spawning_or_restarting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scripts = tmp.path().join("Scripts");
+        let bridge_root = scripts.join("reaper_unified_bridge_data");
+        write_legacy_heartbeat_for_test(&bridge_root);
+        write_legacy_heartbeat_for_test(&bridge_root.join("adapters/eel2"));
+        fs::write(tmp.path().join("reaper.exe"), b"dummy").unwrap();
+
+        let calls: CallLog = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let calls_c = calls.clone();
+        let spawn = move |exe: &Path, args: &[&OsStr]| -> io::Result<()> {
+            calls_c.borrow_mut().push((exe.to_path_buf(), args.iter().map(|a| a.to_string_lossy().into_owned()).collect()));
+            Ok(())
+        };
+        let opts = SetupOptions {
+            scripts_dir: Some(scripts.clone()),
+            bridge_root: Some(bridge_root.clone()),
+            reaper_exe: Some(tmp.path().join("reaper.exe")),
+            allow_reaper_restart: false,
+            reload_stale_bridges: false,
+            ..Default::default()
+        };
+        let report = run_inner(&opts, &spawn, &|| true).unwrap();
+        assert!(report.ok, "alive bridges remain ok on liveness");
+        assert!(report.restart_required);
+        assert!(report.stale_lua_bridge && report.stale_eel2_bridge);
+        assert!(!report.bridges_reloaded && !report.reaper_launched);
+        assert!(calls.borrow().is_empty(), "no bootstrap or plain launch allowed on stale alive bridges without opt-in");
+        assert!(report.messages.iter().any(|m| m.contains("reload_stale_bridges")));
+
+        // dry_run with reload_stale_bridges=true still performs no stop flag or spawn
+        let mut dry_opts = opts.clone();
+        dry_opts.reload_stale_bridges = true;
+        dry_opts.dry_run = true;
+        let dry = run_inner(&dry_opts, &spawn, &|| true).unwrap();
+        assert!(dry.dry_run && dry.restart_required && !dry.bridges_reloaded);
+        assert!(!bridge_root.join("stop.flag").exists());
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn stale_reload_cooperative_in_place_stops_before_bootstrap_and_never_restarts_reaper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scripts = tmp.path().join("Scripts");
+        let bridge_root = scripts.join("reaper_unified_bridge_data");
+        let eel_root = bridge_root.join("adapters/eel2");
+        write_legacy_heartbeat_for_test(&bridge_root);
+        write_legacy_heartbeat_for_test(&eel_root);
+        fs::create_dir_all(&eel_root).unwrap();
+        fs::write(eel_root.join("bridge.lock"), b"{\"owner\":\"old\"}").unwrap();
+        fs::write(tmp.path().join("reaper.exe"), b"dummy").unwrap();
+
+        // Simulates running Lua and EEL2 bridge loops responding to cooperative stop signals.
+        let br_sim = bridge_root.clone();
+        let eel_sim = eel_root.clone();
+        let simulator = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let mut lua_done = false;
+                let stop_p = br_sim.join("stop.flag");
+                if stop_p.exists() {
+                    fs::remove_file(&stop_p).unwrap();
+                    let _ = fs::remove_file(br_sim.join("bridge.lock"));
+                }
+                if !stop_p.exists() {
+                    lua_done = true;
+                }
+                let lock_p = eel_sim.join("bridge.lock");
+                if fs::read_to_string(&lock_p).map(|s| s == "STOP").unwrap_or(false) {
+                    fs::write(&lock_p, b"{}").unwrap();
+                }
+                let eel_done = fs::read_to_string(&lock_p).map(|s| s.trim() == "{}").unwrap_or(false);
+                if lua_done && eel_done {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            false
+        });
+
+        let calls: CallLog = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let calls_c = calls.clone();
+        let br_spawn = bridge_root.clone();
+        let eel_spawn = eel_root.clone();
+        let spawn = move |exe: &Path, args: &[&OsStr]| -> io::Result<()> {
+            let arg_strs: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(arg_strs.len(), 1, "reload must only delegate a bootstrap .lua script, never launch plain REAPER: {arg_strs:?}");
+            assert!(arg_strs[0].ends_with(".lua"));
+            // At delegation time both old loops must have already stopped (no two loops coexisting).
+            assert!(!br_spawn.join("stop.flag").exists(), "old Lua loop still active when bootstrap delegated");
+            assert_eq!(fs::read_to_string(eel_spawn.join("bridge.lock")).unwrap().trim(), "{}", "old EEL2 loop still active when bootstrap delegated");
+            calls_c.borrow_mut().push((exe.to_path_buf(), arg_strs));
+            // Simulate REAPER executing the bootstrap: new stamped bridge instances write heartbeats and locks.
+            write_fresh_heartbeat_for_test(&br_spawn);
+            write_fresh_heartbeat_for_test(&eel_spawn);
+            fs::write(br_spawn.join("bridge.lock"), b"{\"owner\":\"new-lua\"}").unwrap();
+            fs::write(eel_spawn.join("bridge.lock"), b"{\"owner\":\"new-eel\"}").unwrap();
+            Ok(())
+        };
+
+        let opts = SetupOptions {
+            scripts_dir: Some(scripts.clone()),
+            bridge_root: Some(bridge_root.clone()),
+            reaper_exe: Some(tmp.path().join("reaper.exe")),
+            reload_stale_bridges: true,
+            allow_reaper_restart: false,
+            wait_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let report = run_inner(&opts, &spawn, &|| true).unwrap();
+        assert!(simulator.join().unwrap(), "simulator bridges consumed cooperative stop signals");
+        assert!(report.ok, "post-reload bridges alive: {report:?}");
+        assert!(report.bridges_reloaded);
+        assert!(!report.restart_required);
+        assert!(!report.stale_lua_bridge && !report.stale_eel2_bridge);
+        assert!(!report.reaper_launched);
+        assert!(!calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn stale_reload_stop_timeout_never_bootstraps_duplicate_loop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scripts = tmp.path().join("Scripts");
+        let bridge_root = scripts.join("reaper_unified_bridge_data");
+        write_legacy_heartbeat_for_test(&bridge_root);
+        write_legacy_heartbeat_for_test(&bridge_root.join("adapters/eel2"));
+        fs::write(tmp.path().join("reaper.exe"), b"dummy").unwrap();
+
+        let calls: CallLog = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let calls_c = calls.clone();
+        let spawn = move |exe: &Path, args: &[&OsStr]| -> io::Result<()> {
+            calls_c.borrow_mut().push((exe.to_path_buf(), args.iter().map(|a| a.to_string_lossy().into_owned()).collect()));
+            Ok(())
+        };
+        let opts = SetupOptions {
+            scripts_dir: Some(scripts.clone()),
+            bridge_root: Some(bridge_root.clone()),
+            reaper_exe: Some(tmp.path().join("reaper.exe")),
+            reload_stale_bridges: true,
+            ..Default::default()
+        };
+        let report = run_inner(&opts, &spawn, &|| true).unwrap();
+        assert!(report.restart_required);
+        assert!(!report.bridges_reloaded);
+        assert!(calls.borrow().is_empty(), "must never start a second bridge copy when old loop did not confirm stop");
+        assert!(report.messages.iter().any(|m| m.contains("duplicate")));
     }
 }

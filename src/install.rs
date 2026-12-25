@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 pub const SERVER_KEY: &str = "stainless-reaper-mcp";
 pub const LUA_BRIDGE_NAME: &str = "stainless_reaper_mcp_bridge.lua";
 pub const EEL2_BRIDGE_NAME: &str = "stainless_reaper_mcp_bridge.eel";
-const EMBEDDED_LUA_BRIDGE: &str = include_str!("../bridge/stainless_reaper_mcp_bridge.lua");
-const EMBEDDED_EEL2_BRIDGE: &str = include_str!("../bridge/stainless_reaper_mcp_bridge.eel");
+pub(crate) const EMBEDDED_LUA_BRIDGE: &str = include_str!("../bridge/stainless_reaper_mcp_bridge.lua");
+pub(crate) const EMBEDDED_EEL2_BRIDGE: &str = include_str!("../bridge/stainless_reaper_mcp_bridge.eel");
 
 const STARTUP_BEGIN: &str = "-- === BEGIN STAINLESS REAPER MCP BRIDGES ===";
 const STARTUP_END: &str = "-- === END STAINLESS REAPER MCP BRIDGES ===";
@@ -557,12 +557,12 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
             );
         }
     } else {
-        for (src_bytes, dest) in [
-            (EMBEDDED_LUA_BRIDGE.as_bytes(), &lua_dest),
-            (EMBEDDED_EEL2_BRIDGE.as_bytes(), &eel_dest),
+        for (content, dest) in [
+            (crate::bridge_identity::stamped_lua_bridge(), &lua_dest),
+            (crate::bridge_identity::stamped_eel2_bridge(), &eel_dest),
         ] {
             let identical =
-                dest.exists() && fs::read(dest).map(|b| b == src_bytes).unwrap_or(false);
+                dest.exists() && fs::read(dest).map(|b| b == content.as_bytes()).unwrap_or(false);
             if !identical {
                 if opts.dry_run {
                     messages.push(format!("dry-run: would write bridge {}", dest.display()));
@@ -570,10 +570,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
                     if dest.exists() {
                         backup_once(dest, false)?;
                     }
-                    write_text_atomic(
-                        dest,
-                        std::str::from_utf8(src_bytes).expect("embedded utf8"),
-                    )?;
+                    write_text_atomic(dest, content)?;
                     messages.push(format!("Installed bridge {}", dest.display()));
                 }
             } else {
@@ -747,7 +744,7 @@ mod tests {
         assert!(r1.ok);
         assert_eq!(
             fs::read_to_string(scripts.join(LUA_BRIDGE_NAME)).unwrap(),
-            include_str!("../bridge/stainless_reaper_mcp_bridge.lua")
+            crate::bridge_identity::stamped_lua_bridge()
         );
         assert!(scripts.join(EEL2_BRIDGE_NAME).exists());
 

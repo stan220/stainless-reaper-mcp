@@ -11188,3 +11188,37 @@ fn mastering_planned_chain_applies_and_replaces_via_real_lua_fx_setup_chain() {
     let raw_after: f64 = gain_fn.call((lfx2, 3)).unwrap();
     assert!((raw_after - 2.5).abs() < 0.15, "expected limiter gain ~2.5 dB, got {raw_after}");
 }
+
+
+#[test]
+fn lua_stamped_heartbeat_reports_build_identity_and_stop_flag_exits_loop_cleanly() {
+    use stainless_reaper_mcp::bridge_identity::{expected_lua_sha256_prefix, stamped_lua_bridge};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = mock_lua(root).unwrap();
+    lua.load(stamped_lua_bridge())
+        .set_name("@stainless_reaper_mcp_bridge_stamped.lua")
+        .exec()
+        .unwrap();
+
+    let hb = read_json(&root.join("heartbeat.json"));
+    assert_eq!(hb["bridge_version"], "0.1.0");
+    assert_eq!(hb["build_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        hb["script_sha256_prefix"],
+        serde_json::json!(expected_lua_sha256_prefix()),
+        "running bridge must report stamped script hash in heartbeat"
+    );
+
+    // Cooperative stop.flag handshake: bridge consumes flag, removes lock and does NOT reschedule defer.
+    let deferred: Function = lua.globals().get("__unified_test_deferred").unwrap();
+    lua.globals().set("__unified_test_deferred", mlua::Value::Nil).unwrap();
+    fs::write(root.join("stop.flag"), b"stop\n").unwrap();
+    deferred.call::<()>(()).unwrap();
+
+    assert!(!root.join("stop.flag").exists(), "bridge removed stop.flag on exit");
+    assert!(!root.join("bridge.lock").exists(), "bridge removed lock on exit");
+    assert!(lua.globals().get::<mlua::Value>("__unified_test_deferred").unwrap().is_nil(),
+        "stopped bridge loop must not schedule another defer tick");
+}

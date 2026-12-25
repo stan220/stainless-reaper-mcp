@@ -1,6 +1,7 @@
 pub mod analysis_tools;
 pub mod audio_dsp;
 pub mod bridge;
+pub mod bridge_identity;
 pub mod consolidated;
 pub mod config;
 pub mod file_tools;

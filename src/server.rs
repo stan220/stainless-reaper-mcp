@@ -2317,6 +2317,12 @@ struct ReaperSetupParams {
     /// Report plan without writing files or launching processes when true.
     #[serde(default)]
     dry_run: bool,
+    /// Opt-in cooperative in-place reload of stale running bridge scripts (stop old loop cleanly, then start updated script). Never restarts REAPER or closes the project. Default false.
+    #[serde(default)]
+    reload_stale_bridges: Option<bool>,
+    /// Explicit permission flag for a full REAPER restart. Default false; this server never force-closes REAPER to protect open/unsaved projects — use reload_stale_bridges for in-place bridge reload.
+    #[serde(default)]
+    allow_reaper_restart: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -7282,13 +7288,15 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Ensure REAPER bridges are installed, registered for REAPER startup and running. Safe on already-running REAPER: delegates a tiny bootstrap script without restarting REAPER or touching project tracks; never restarts already-live bridges. Also runs automatically in the background when this MCP server starts."
+        description = r#"Ensure REAPER bridges are installed, registered for REAPER startup and running with current build. Safe on already-running REAPER: delegates a tiny bootstrap script without restarting REAPER or touching project tracks. Detects stale running bridge builds via heartbeat script hashes; when stale and reload_stale_bridges is false (default), returns restart_required=true with instructions instead of silently claiming everything is fine. Pass reload_stale_bridges=true to cooperatively stop stale bridge loops and reload updated scripts in place (never restarts REAPER). allow_reaper_restart defaults false and full REAPER process restarts are never forced. Also runs automatically in the background on server start."#
     )]
     async fn reaper_setup(&self, Parameters(params): Parameters<ReaperSetupParams>) -> String {
         let opts = setup::SetupOptions {
             launch_reaper: params.launch_reaper.unwrap_or(true),
             ensure_autostart: params.ensure_autostart.unwrap_or(true),
             dry_run: params.dry_run,
+            reload_stale_bridges: params.reload_stale_bridges.unwrap_or(false),
+            allow_reaper_restart: params.allow_reaper_restart.unwrap_or(false),
             ..Default::default()
         };
         let result = tokio::task::spawn_blocking(move || setup::run_auto_setup(&opts)).await;
@@ -8172,7 +8180,7 @@ impl ReaperUnifiedServer {
             .unwrap_or_else(|error| format!(r#"{{"ok":false,"error":"{error}"}}"#))
     }
 
-    #[tool(description = r#"Read unified Rust server and bridge health status (adapter, alive flags, heartbeat ages, server/bridge versions, REAPER process count and operation log summary). Does not change the REAPER project. Use bridge_ping for a minimal round-trip check. Read-only."#)]
+    #[tool(description = r#"Read unified Rust server and bridge health status (adapter, alive flags, heartbeat ages, server/bridge versions, bridge build identity: lua/eel2 build_version, running script_sha256_prefix vs expected hashes, stale_lua_bridge/stale_eel2_bridge flags and bridge_identity, REAPER process count and operation log summary). Does not change the REAPER project. Use bridge_ping for a minimal round-trip check. Read-only."#)]
     async fn bridge_get_status(&self) -> String {
         let mut status = match serde_json::to_value(self.bridge.status().await) {
             Ok(status) => status,
@@ -8496,6 +8504,9 @@ mod tests {
         assert!(router.get("bridge_get_capabilities").is_some());
         assert!(router.get("reaper_guide").is_some());
         assert!(router.get("reaper_setup").is_some());
+        let rs = router.get("reaper_setup").unwrap();
+        assert!(rs.input_schema["properties"].get("reload_stale_bridges").is_some());
+        assert!(rs.input_schema["properties"].get("allow_reaper_restart").is_some());
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
         assert_eq!(router.list_all().len(), 242);

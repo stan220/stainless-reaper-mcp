@@ -91,6 +91,8 @@ async fn main() -> Result<()> {
                     "--dry-run" => opts.dry_run = true,
                     "--json" => json_out = true,
                     "--no-autostart" => opts.ensure_autostart = false,
+                    "--reload-stale-bridges" => opts.reload_stale_bridges = true,
+                    "--allow-reaper-restart" => opts.allow_reaper_restart = true,
                     "--scripts-dir" => {
                         i += 1;
                         let v = args.get(1 + i).context("--scripts-dir requires a path")?;
