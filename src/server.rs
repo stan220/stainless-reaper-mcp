@@ -535,6 +535,17 @@ struct FxIndexParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct FxScanParams {
+    /// Zero-based track index, or -1 for the master track.
+    track_index: i64,
+    /// Zero-based FX chain index.
+    fx_index: i64,
+    /// Preview parameter scan without touching FX parameters.
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct FxRemoveBatchParams {
     /// JSON array with track_index and exactly one of all, fx_index or fx_indices. Entries may set include_instrument=true to override instrument protection.
     entries: String,
@@ -648,6 +659,29 @@ struct MarkerTargetParams {
     /// Optional type guard: refuse operation if target kind does not match.
     #[serde(default)]
     is_region: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MarkerGoToParams {
+    /// Zero-based enumeration index from marker_get_all (marker_index or marker_number).
+    #[serde(default)]
+    marker_index: Option<i64>,
+    /// Persistent REAPER marker/region number (alternative to marker_index).
+    #[serde(default)]
+    marker_number: Option<i64>,
+    /// Optional type guard: refuse operation if target kind does not match.
+    #[serde(default)]
+    is_region: Option<bool>,
+    /// Preview cursor move without moving the edit cursor.
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TempoClearAllParams {
+    /// Preview removal without deleting tempo or time-signature markers.
+    #[serde(default)]
+    dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1638,6 +1672,9 @@ struct ItemDeleteInRangeParams {
     length_bars: Option<f64>,
     #[serde(default)]
     all_tracks: bool,
+    /// Preview deletion without removing media items.
+    #[serde(default)]
+    dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3114,6 +3151,9 @@ struct RenderItemFxParams {
     item_indices: Vec<i64>,
     #[serde(default)]
     include_track_fx: bool,
+    /// Preview render without creating takes.
+    #[serde(default)]
+    dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3241,7 +3281,14 @@ impl ReaperUnifiedServer {
     }
 
     pub fn with_surface_config(surface_cfg: crate::surface::SurfaceConfig) -> Self {
-        let bridge = Arc::new(BridgeClient::new());
+        Self::with_bridge_and_surface_config(BridgeClient::new(), surface_cfg)
+    }
+
+    pub fn with_bridge_and_surface_config(
+        bridge_client: BridgeClient,
+        surface_cfg: crate::surface::SurfaceConfig,
+    ) -> Self {
+        let bridge = Arc::new(bridge_client);
         let operation_logger = Arc::new(OperationLogger::new(
             bridge.root().join("logs").join("operations.jsonl"),
         ));
@@ -3537,11 +3584,17 @@ impl ReaperUnifiedServer {
                 }
             }
             Err(error) => {
+                let outcome_unknown = matches!(
+                    &error,
+                    crate::bridge::client::BridgeError::Timeout {
+                        outcome_unknown: true,
+                        ..
+                    }
+                );
                 let msg = error.to_string();
                 let modal = crate::win32::find_reaper_modal_dialogs();
                 if !modal.is_empty() {
                     let first_title = modal[0].title.clone();
-                    let is_timeout = msg.contains("outcome unknown: true");
                     json!({
                         "success": false,
                         "error": {
@@ -3550,7 +3603,7 @@ impl ReaperUnifiedServer {
                                 "REAPER modal dialog '{first_title}' is blocking the bridge. Bridge transport error: {msg}"
                             ),
                             "retryable": false,
-                            "outcome_unknown": is_timeout,
+                            "outcome_unknown": outcome_unknown,
                             "modal_dialogs": crate::win32::modal_dialogs_json(&modal),
                             "hint": "Close the modal dialog in REAPER (or click one of its buttons). If it asked about saving changes, retry project_open with on_unsaved_changes='discard' or 'save'. Do not blindly retry mutating commands."
                         }
@@ -3562,6 +3615,7 @@ impl ReaperUnifiedServer {
                             "code": "BRIDGE_TRANSPORT_ERROR",
                             "message": msg,
                             "retryable": false,
+                            "outcome_unknown": outcome_unknown,
                         }
                     })
                 }
@@ -3609,15 +3663,25 @@ impl ReaperUnifiedServer {
                     })
                 }
             }
-            Err(error) => json!({
-                "success": false,
-                "error": {
-                    "code": "BRIDGE_TRANSPORT_ERROR",
-                    "message": error.to_string(),
-                    "retryable": false,
-                    "undo_supported": false,
-                }
-            }),
+            Err(error) => {
+                let outcome_unknown = matches!(
+                    &error,
+                    crate::bridge::client::BridgeError::Timeout {
+                        outcome_unknown: true,
+                        ..
+                    }
+                );
+                json!({
+                    "success": false,
+                    "error": {
+                        "code": "BRIDGE_TRANSPORT_ERROR",
+                        "message": error.to_string(),
+                        "retryable": false,
+                        "outcome_unknown": outcome_unknown,
+                        "undo_supported": false,
+                    }
+                })
+            }
         };
         serde_json::to_string_pretty(&payload)
             .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#))
@@ -3832,13 +3896,14 @@ impl ReaperUnifiedServer {
     #[tool(
         description = "Move the edit cursor to a marker or region start by marker_index (enumeration index) or marker_number. Supports dry_run without moving the cursor."
     )]
-    async fn marker_go_to(&self, Parameters(params): Parameters<MarkerTargetParams>) -> String {
+    async fn marker_go_to(&self, Parameters(params): Parameters<MarkerGoToParams>) -> String {
         self.execute_mutation(
             "marker.go_to",
             json!({
                 "marker_index": params.marker_index,
                 "marker_number": params.marker_number,
                 "is_region": params.is_region,
+                "dry_run": params.dry_run,
             }),
             "marker_go_to",
         )
@@ -3936,9 +4001,13 @@ impl ReaperUnifiedServer {
     #[tool(
         description = "Delete all tempo and time-signature markers in one undoable step. Supports dry_run."
     )]
-    async fn tempo_clear_all(&self) -> String {
-        self.execute_mutation("tempo.clear_all", json!({}), "tempo_clear_all")
-            .await
+    async fn tempo_clear_all(&self, Parameters(params): Parameters<TempoClearAllParams>) -> String {
+        self.execute_mutation(
+            "tempo.clear_all",
+            json!({"dry_run": params.dry_run}),
+            "tempo_clear_all",
+        )
+        .await
     }
 
     #[tool(
@@ -4014,10 +4083,10 @@ impl ReaperUnifiedServer {
     #[tool(
         description = "Calibrate FX parameter ranges, units and curves with an on-demand scan. Every changed value is restored; results are cached by plugin name. Supports dry-run without touching parameters."
     )]
-    async fn fx_scan_params(&self, Parameters(params): Parameters<FxIndexParams>) -> String {
+    async fn fx_scan_params(&self, Parameters(params): Parameters<FxScanParams>) -> String {
         self.execute_bridge_with_timeout(
             "fx.scan_params",
-            json!({"track_index": params.track_index, "fx_index": params.fx_index, "max_params": 200}),
+            json!({"track_index": params.track_index, "fx_index": params.fx_index, "max_params": 200, "dry_run": params.dry_run}),
             Some("MCP: fx_scan_params".into()),
             Duration::from_secs(300),
         )
@@ -5177,6 +5246,7 @@ impl ReaperUnifiedServer {
             json!({
                 "item_indices": params.item_indices,
                 "include_track_fx": params.include_track_fx,
+                "dry_run": params.dry_run,
             }),
             Some("MCP: render_item_fx".into()),
             Duration::from_secs(600),
@@ -6485,6 +6555,7 @@ impl ReaperUnifiedServer {
                 "track_index": params.track_index, "range": params.range, "position": params.position,
                 "end_time": params.end_time, "length_seconds": params.length_seconds,
                 "length_bars": params.length_bars, "all_tracks": params.all_tracks,
+                "dry_run": params.dry_run,
             }),
             "item_delete_in_range",
         )
@@ -6817,7 +6888,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "reaper_tool_call",
-        description = r#"Execute a domain tool by exact name discovered via reaper_tool_search. Pass name and arguments (object matching input_schema from reaper_tool_describe). Non-read-only target tools must first be passed to reaper_tool_describe (or given dry_run: true); an unreviewed mutation returns DESCRIBE_REQUIRED with its input_schema without executing. Respects the active profile and read-only restrictions (never bypasses them). Legacy 1.4.0 tool names (e.g. track_set_volume, send_set_volume) are also accepted and translated automatically with a deprecation_warning field in the returned JSON. Unknown names return TOOL_NOT_FOUND with did_you_mean suggestions. Logs journal entries and undo labels under the real target tool name. Annotations refer to potential mutating targets."#
+        description = r#"Execute a domain tool by exact name discovered via reaper_tool_search. Pass name and arguments (object matching input_schema from reaper_tool_describe). Non-read-only target tools must first be passed to reaper_tool_describe (or given dry_run: true on tools whose schema supports dry_run; dry_run on a tool without dry_run in its schema returns DRY_RUN_UNSUPPORTED without executing). An unreviewed mutation returns DESCRIBE_REQUIRED with its input_schema without executing. Respects the active profile and read-only restrictions (never bypasses them). Legacy 1.4.0 tool names (e.g. track_set_volume, send_set_volume) are also accepted and translated automatically with a deprecation_warning field in the returned JSON (send_set_* aliases call their original native bridge command directly to preserve range semantics). Unknown names return TOOL_NOT_FOUND with did_you_mean suggestions. Logs journal entries and undo labels under the real target tool name. Annotations refer to potential mutating targets."#
     )]
     async fn reaper_tool_call(
         &self,
@@ -8584,6 +8655,7 @@ impl ServerHandler for ReaperUnifiedServer {
         let mut log_tool = raw_tool.clone();
         let mut log_args = raw_args.clone();
         let mut effective_request = request.clone();
+        let mut direct_exec: Option<(String, Value, String)> = None;
         let mut pre_blocked: Option<CallToolResponse> = None;
 
         if raw_tool == s::META_CALL {
@@ -8607,6 +8679,9 @@ impl ServerHandler for ReaperUnifiedServer {
                     let target_name = alias
                         .map(|a| a.new_name.to_string())
                         .unwrap_or_else(|| requested_name.clone());
+                    if let Some(a) = alias {
+                        alias_used = Some((a.old_name.to_string(), target_name.clone()));
+                    }
                     log_tool = if target_name.is_empty() {
                         raw_tool.clone()
                     } else {
@@ -8659,16 +8734,37 @@ impl ServerHandler for ReaperUnifiedServer {
                                         caller_map
                                     };
                                     log_args = Value::Object(map.clone());
-                                    let is_dry_run = map
+                                    let target_supports_dry_run = target
+                                        .input_schema
+                                        .get("properties")
+                                        .and_then(Value::as_object)
+                                        .is_some_and(|props| props.contains_key("dry_run"));
+                                    let caller_dry_run = map
                                         .get("dry_run")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false);
+                                    let is_dry_run = target_supports_dry_run && caller_dry_run;
                                     let already_described = self
                                         .described_tools
                                         .lock()
                                         .map(|set| set.contains(&target_name))
                                         .unwrap_or(false);
-                                    if !target_ro && !already_described && !is_dry_run {
+                                    if caller_dry_run && !target_supports_dry_run {
+                                        pre_blocked = Some(tool_error_json(
+                                            "DRY_RUN_UNSUPPORTED",
+                                            &format!(
+                                                "Tool '{target_name}' does not declare dry_run support in its input_schema; the dry_run flag would be ignored. Call reaper_tool_describe first to review and execute it explicitly."
+                                            ),
+                                            Some(json!({
+                                                "input_schema": target.input_schema,
+                                                "read_only": target_ro,
+                                            })),
+                                        ));
+                                    } else if let Some((code, msg)) = alias.and_then(|a| {
+                                        crate::legacy_aliases::validate_direct_args(a, &map)
+                                    }) {
+                                        pre_blocked = Some(tool_error_json(code, &msg, None));
+                                    } else if !target_ro && !already_described && !is_dry_run {
                                         if let Ok(mut set) = self.described_tools.lock() {
                                             set.insert(target_name.clone());
                                         }
@@ -8687,11 +8783,15 @@ impl ServerHandler for ReaperUnifiedServer {
                                             ),
                                             Some(extra),
                                         ));
+                                    } else if let Some(a) =
+                                        alias.filter(|a| a.direct_bridge_command.is_some())
+                                    {
+                                        direct_exec = Some((
+                                            a.direct_bridge_command.unwrap().to_string(),
+                                            Value::Object(map),
+                                            a.old_name.to_string(),
+                                        ));
                                     } else {
-                                        if let Some(a) = alias {
-                                            alias_used =
-                                                Some((a.old_name.to_string(), target_name.clone()));
-                                        }
                                         let mut inner_req = request.clone();
                                         inner_req.name = target_name.into();
                                         inner_req.arguments = Some(map);
@@ -8742,6 +8842,10 @@ impl ServerHandler for ReaperUnifiedServer {
         let dispatch = std::panic::AssertUnwindSafe(async move {
             if let Some(resp) = pre_blocked {
                 Ok(resp)
+            } else if let Some((cmd, args, legacy_name)) = direct_exec {
+                Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                    ContentBlock::text(self.execute_mutation(&cmd, args, &legacy_name).await),
+                ])))
             } else {
                 let router = Self::tool_router();
                 router
@@ -8770,18 +8874,35 @@ impl ServerHandler for ReaperUnifiedServer {
                     && let Some(obj) = v.as_object_mut()
                 {
                     obj.insert("deprecation_warning".into(), json!(warning));
-                    obj.insert(
-                        "meta".into(),
-                        json!({
-                            "deprecation_warning": warning,
-                            "replaced_from": old_name,
-                            "replaced_by": new_name,
-                        }),
-                    );
+                    if !obj.get("meta").is_some_and(|m| m.is_object()) {
+                        obj.insert("meta".into(), json!({}));
+                    }
+                    if let Some(meta) = obj.get_mut("meta").and_then(Value::as_object_mut) {
+                        meta.insert("deprecation_warning".into(), json!(warning));
+                        meta.insert("replaced_from".into(), json!(old_name));
+                        meta.insert("replaced_by".into(), json!(new_name));
+                    }
                     if let Ok(serialized) = serde_json::to_string_pretty(&v) {
                         t.text = serialized;
                     }
                 }
+            }
+        }
+
+        if let Ok(CallToolResponse::Complete(res)) = result.as_mut()
+            && res.is_error != Some(true)
+        {
+            let failed_body = res.content.iter().any(|block| {
+                if let ContentBlock::Text(t) = block
+                    && let Ok(v) = serde_json::from_str::<Value>(&t.text)
+                {
+                    return v.get("success") == Some(&json!(false))
+                        || v.get("ok") == Some(&json!(false));
+                }
+                false
+            });
+            if failed_body {
+                res.is_error = Some(true);
             }
         }
 
@@ -9877,5 +9998,286 @@ mod surface_handler_tests {
             .await;
         assert_eq!(rro["count"], 1, "{rro}");
         assert_eq!(rro["tools"][0]["replaced_from"], "track_get_info");
+    }
+}
+
+#[cfg(test)]
+mod wave1_safety_tests {
+    use super::*;
+    use crate::surface::SurfaceConfig;
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+
+    struct TestPipe {
+        reader: BufReader<ReadHalf<tokio::io::DuplexStream>>,
+        writer: WriteHalf<tokio::io::DuplexStream>,
+        next_id: i64,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestPipe {
+        async fn init(&mut self) {
+            let init = self
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "wave1-client", "version": "1"}
+                    }),
+                )
+                .await;
+            assert!(init["serverInfo"]["version"].is_string(), "{init}");
+            self.notify("notifications/initialized", json!({})).await;
+        }
+
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut line = serde_json::to_string(
+                &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+            )
+            .unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+            loop {
+                let mut buf = String::new();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.reader.read_line(&mut buf),
+                )
+                .await
+                .expect("response timed out")
+                .unwrap();
+                assert!(n > 0, "server closed pipe");
+                let v: Value = serde_json::from_str(buf.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "RPC error: {v}");
+                    return v["result"].clone();
+                }
+            }
+        }
+
+        async fn notify(&mut self, method: &str, params: Value) {
+            let mut line = serde_json::to_string(
+                &json!({"jsonrpc": "2.0", "method": method, "params": params}),
+            )
+            .unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+            let res = self
+                .request("tools/call", json!({"name": name, "arguments": args}))
+                .await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            let parsed: Value = serde_json::from_str(text).unwrap_or(json!({"raw": text}));
+            (parsed, is_err)
+        }
+    }
+
+    impl Drop for TestPipe {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    struct FakeBridgeEnv {
+        pipe: TestPipe,
+        seen: Arc<Mutex<Vec<crate::bridge::protocol::BridgeRequest>>>,
+        bridge_task: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn start_fake_bridge_env(cfg: SurfaceConfig) -> FakeBridgeEnv {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let bc = crate::bridge::BridgeClient::with_root(root.clone())
+            .with_adapter(crate::bridge::BridgeAdapterMode::Lua)
+            .with_eel2_fallback(true);
+        let mut server = ReaperUnifiedServer::with_bridge_and_surface_config(bc, cfg);
+        server.operation_logger =
+            Arc::new(OperationLogger::new(root.join("logs/operations.jsonl")));
+        let (cs, ss) = tokio::io::duplex(4 * 1024 * 1024);
+        let server_task = tokio::spawn(async move {
+            let service = server.serve(ss).await.expect("server starts");
+            let _ = service.waiting().await;
+        });
+        let seen: Arc<Mutex<Vec<crate::bridge::protocol::BridgeRequest>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_t = seen.clone();
+        let root_t = root.clone();
+        let bridge_task = tokio::spawn(async move {
+            loop {
+                for inbox in [root_t.join("inbox"), root_t.join("adapters/eel2/inbox")] {
+                    if let Ok(rd) = std::fs::read_dir(&inbox) {
+                        for ent in rd.filter_map(|e| e.ok()) {
+                            let name = ent.file_name().to_string_lossy().to_string();
+                            if !name.ends_with(".json") || name.starts_with('.') {
+                                continue;
+                            }
+                            let p = ent.path();
+                            let raw = match std::fs::read_to_string(&p) {
+                                Ok(r) => r,
+                                Err(_) => continue,
+                            };
+                            let req: crate::bridge::protocol::BridgeRequest =
+                                match serde_json::from_str(&raw) {
+                                    Ok(r) => r,
+                                    Err(_) => continue,
+                                };
+                            if std::fs::remove_file(&p).is_err() {
+                                continue;
+                            }
+                            seen_t.lock().unwrap().push(req.clone());
+                            let outbox = inbox.parent().unwrap().join("outbox");
+                            std::fs::create_dir_all(&outbox).unwrap();
+                            let resp = crate::bridge::protocol::BridgeResponse {
+                                version: 4,
+                                id: req.id,
+                                ok: true,
+                                engine: Some("lua".into()),
+                                data: Some(json!({
+                                    "echo_command": req.command,
+                                    "dry_run": req.dry_run,
+                                    "args": req.args,
+                                })),
+                                error: None,
+                            };
+                            let out_path = outbox.join(format!("{}.json", req.id));
+                            let tmp = outbox.join(format!(".{}.tmp", req.id));
+                            std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                            let _ = std::fs::rename(&tmp, &out_path);
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+        });
+        let (r, w) = tokio::io::split(cs);
+        let mut pipe = TestPipe {
+            reader: BufReader::new(r),
+            writer: w,
+            next_id: 0,
+            handle: server_task,
+        };
+        pipe.init().await;
+        FakeBridgeEnv {
+            pipe,
+            seen,
+            bridge_task,
+            _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_guard_is_schema_aware_and_is_error_consistent() {
+        let mut fx = start_fake_bridge_env(SurfaceConfig::default()).await;
+
+        // 1. dry_run=true on item_delete (not in schema) must NOT bypass describe and must NOT touch bridge.
+        let (p, is_err) = fx
+            .pipe
+            .call(
+                "reaper_tool_call",
+                json!({"name": "item_delete", "arguments": {"item_index": 0, "dry_run": true}}),
+            )
+            .await;
+        assert!(is_err, "{p}");
+        assert_eq!(p["error"]["code"], "DRY_RUN_UNSUPPORTED", "{p}");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            fx.seen.lock().unwrap().is_empty(),
+            "bridge must not receive dry_run-unsupported call"
+        );
+
+        // 2. dry_run=true on track_write (supports dry_run) bypasses describe and previews on bridge.
+        let (p2, err2) = fx
+            .pipe
+            .call(
+                "reaper_tool_call",
+                json!({"name": "track_write", "arguments": {"action": "volume", "track_index": 0, "volume_db": -6.0, "dry_run": true}}),
+            )
+            .await;
+        assert!(!err2, "{p2}");
+        assert_eq!(p2["success"], true, "{p2}");
+        {
+            let seen = fx.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].command, "track.set_volume");
+            assert!(seen[0].dry_run);
+            assert_eq!(
+                seen[0].args.get("dry_run").and_then(Value::as_bool),
+                Some(true)
+            );
+        }
+
+        // 3. transport_control play dry_run reaches bridge with dry_run=true.
+        let (p3, err3) = fx
+            .pipe
+            .call("reaper_tool_call", json!({"name": "transport_control", "arguments": {"action": "play", "dry_run": true}}))
+            .await;
+        assert!(!err3, "{p3}");
+        assert_eq!(p3["data"]["echo_command"], "transport.play", "{p3}");
+        {
+            let seen = fx.seen.lock().unwrap();
+            let r = seen
+                .iter()
+                .find(|r| r.command == "transport.play")
+                .expect("transport.play request seen");
+            assert!(r.dry_run);
+            assert_eq!(r.args.get("dry_run").and_then(Value::as_bool), Some(true));
+        }
+
+        // 4. Planner validation failures set MCP isError=true.
+        let (p4, err4) = fx
+            .pipe
+            .call(
+                "track_write",
+                json!({"action": "channels", "track_index": 0, "channels": 3}),
+            )
+            .await;
+        assert_eq!(p4["error"]["code"], "VALUE_OUT_OF_RANGE");
+        assert!(err4, "planner validation failure must set isError=true");
+
+        // 5. track_read action=get with track_index -1 reaches bridge for master.
+        let (p5, err5) = fx
+            .pipe
+            .call("track_read", json!({"action": "get", "track_index": -1}))
+            .await;
+        assert!(!err5, "{p5}");
+        assert_eq!(p5["data"]["echo_command"], "track.get_info", "{p5}");
+
+        fx.bridge_task.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_send_alias_uses_original_native_bridge_command_and_undo_label() {
+        let mut fx = start_fake_bridge_env(SurfaceConfig::default()).await;
+        let _ = fx
+            .pipe
+            .call("reaper_tool_describe", json!({"name": "send_set_pan"}))
+            .await;
+        let (p, is_err) = fx
+            .pipe
+            .call(
+                "reaper_tool_call",
+                json!({"name": "send_set_pan", "arguments": {"track_index": 0, "send_index": 0, "pan": 1.5}}),
+            )
+            .await;
+        assert!(!is_err, "{p}");
+        assert!(
+            p["deprecation_warning"].is_string(),
+            "deprecation_warning in body: {p}"
+        );
+        let seen = fx.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].command, "send.set_pan");
+        assert_eq!(seen[0].args["pan"], 1.5);
+        assert_eq!(seen[0].undo_label.as_deref(), Some("MCP: send_set_pan"));
+        fx.bridge_task.abort();
     }
 }

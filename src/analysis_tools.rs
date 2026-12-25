@@ -190,11 +190,18 @@ pub fn to_pretty_result(res: Result<Value, String>) -> String {
             serde_json::to_string_pretty(&json!({"success": true, "engine": "rust", "data": data}))
                 .unwrap_or_else(|e| format!("{{\"success\":false,\"error\":\"{e}\"}}"))
         }
-        Err(msg) => serde_json::to_string_pretty(&json!({
-            "success": false,
-            "error": {"code": "ANALYSIS_FAILED", "message": msg, "retryable": false}
-        }))
-        .unwrap_or_else(|e| format!("{{\"success\":false,\"error\":\"{e}\"}}")),
+        Err(msg) => {
+            let parsed = serde_json::from_str::<Value>(&msg).ok();
+            let mut err = match parsed {
+                Some(Value::Object(map)) if map.get("code").is_some() => Value::Object(map),
+                _ => json!({"code": "ANALYSIS_FAILED", "message": msg, "retryable": false}),
+            };
+            if let Some(obj) = err.as_object_mut() {
+                obj.entry("retryable").or_insert(json!(false));
+            }
+            serde_json::to_string_pretty(&json!({"success": false, "error": err}))
+                .unwrap_or_else(|e| format!("{{\"success\":false,\"error\":\"{e}\"}}"))
+        }
     }
 }
 
@@ -233,15 +240,35 @@ async fn bridge_call(
     let resp = bridge
         .execute_with_timeout(req, Duration::from_secs(timeout_secs))
         .await
-        .map_err(|e| format!("Bridge transport error on {command}: {e}"))?;
+        .map_err(|e| {
+            let outcome_unknown = matches!(
+                &e,
+                crate::bridge::client::BridgeError::Timeout {
+                    outcome_unknown: true,
+                    ..
+                }
+            );
+            json!({
+                "code": "BRIDGE_TRANSPORT_ERROR",
+                "message": format!("Bridge transport error on {command}: {e}"),
+                "retryable": false,
+                "outcome_unknown": outcome_unknown,
+            })
+            .to_string()
+        })?;
     if resp.ok {
         Ok(resp.data.unwrap_or(Value::Null))
     } else {
-        let msg = resp
+        let mut err = resp
             .error
-            .map(|e| format!("{}: {}", e.code, e.message))
-            .unwrap_or_else(|| "unknown bridge error".into());
-        Err(format!("{command} failed: {msg}"))
+            .and_then(|e| serde_json::to_value(e).ok())
+            .unwrap_or_else(
+                || json!({"code": "COMMAND_FAILED", "message": "unknown bridge error"}),
+            );
+        if let Some(obj) = err.as_object_mut() {
+            obj.entry("retryable").or_insert(json!(false));
+        }
+        Err(err.to_string())
     }
 }
 
@@ -1736,7 +1763,8 @@ pub async fn verify_change(bridge: &BridgeClient, p: VerifyChangeParams) -> Resu
         }
         (Err(e), _) => Ok(json!({
             "ok": false, "status": "UNVERIFIED",
-            "track_index": ti, "command": command, "error": e,
+            "track_index": ti, "command": command,
+            "error": serde_json::from_str::<Value>(&e).unwrap_or_else(|_| json!(e)),
             "baseline": before,
             "note": "Command returned an error; do NOT blindly retry — read project state first.",
         })),
@@ -2710,8 +2738,15 @@ pub async fn midi_analyze_harmony(
             }
         }
         Err(e) => {
+            let detail = match serde_json::from_str::<Value>(&e)
+                .ok()
+                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+            {
+                Some(m) => m,
+                None => e.clone(),
+            };
             warnings.push(format!(
-                "tempo.list_markers unavailable ({e}); positions computed with fallback constant tempo"
+                "tempo.list_markers unavailable ({detail}); positions computed with fallback constant tempo"
             ));
         }
     }

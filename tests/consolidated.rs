@@ -433,3 +433,48 @@ fn send_edit_accepts_volume_pan_mute_channels_and_midi_channels() {
     let plan = plan_send_edit(&p).unwrap();
     assert_eq!(plan.args["dry_run"], Value::Bool(true));
 }
+
+#[test]
+fn track_get_allows_master_minus_one_and_transport_forwards_dry_run() {
+    let g = plan_track_read(&TrackReadParams {
+        action: TrackReadAction::Get,
+        track_index: Some(-1),
+    })
+    .unwrap();
+    assert_eq!(g.command, "track.get_info");
+    assert_eq!(g.args, json!({"track_index": -1}));
+    assert!(
+        plan_track_read(&TrackReadParams {
+            action: TrackReadAction::Get,
+            track_index: Some(-2)
+        })
+        .is_err()
+    );
+
+    use TransportAction as A;
+    for (action, cmd) in [
+        (A::Play, "transport.play"),
+        (A::Stop, "transport.stop"),
+        (A::Pause, "transport.pause"),
+        (A::Record, "transport.record"),
+    ] {
+        let plan = plan_transport_control(&TransportControlParams {
+            action,
+            seconds: None,
+            bpm: None,
+            numerator: None,
+            denominator: None,
+            rate: None,
+            enabled: None,
+            dry_run: Some(true),
+        })
+        .unwrap();
+        assert_eq!(plan.command, cmd);
+        assert_eq!(
+            plan.args.get("dry_run").and_then(Value::as_bool),
+            Some(true),
+            "{cmd} dropped dry_run: {}",
+            plan.args
+        );
+    }
+}

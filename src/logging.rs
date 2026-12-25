@@ -355,7 +355,7 @@ pub fn operation_kind(tool: &str) -> &'static str {
         | "config_backups"
         | "config_get"
         | "config_list_keys"
-        | "diagnostic"
+        | "audio_detect_bpm_file"
         | "drum_riff_grid"
         | "envelope_get"
         | "envelope_get_points"
@@ -413,7 +413,6 @@ pub fn operation_kind(tool: &str) -> &'static str {
         | "transport_get_state" => "read_only",
         "action_run"
         | "audio_transcribe_drums"
-        | "audio_detect_bpm_file"
         | "bridge_batch_execute"
         | "chop_pipeline"
         | "chop_stack"

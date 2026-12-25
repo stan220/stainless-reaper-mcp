@@ -52,7 +52,39 @@ fn surface_summary(cfg: &SurfaceConfig) -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let base_cfg = SurfaceConfig::from_env().map_err(|e| anyhow::anyhow!(e))?;
+    match raw_args.first().map(String::as_str) {
+        Some("--version") | Some("-V") => {
+            println!("stainless-reaper-mcp {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("help") | Some("--help") | Some("-h") => {
+            print!("{}", install::USAGE);
+            return Ok(());
+        }
+        _ => {}
+    }
+    if let Some(sub @ ("install" | "--install" | "setup")) = raw_args.first().map(String::as_str)
+        && raw_args[1..].iter().any(|a| a == "--help" || a == "-h")
+    {
+        if sub == "setup" {
+            print!("{}", setup::SETUP_USAGE);
+        } else {
+            print!("{}", install::USAGE);
+        }
+        return Ok(());
+    }
+    let is_subcommand = matches!(
+        raw_args.first().map(String::as_str),
+        Some("install" | "--install" | "setup")
+    );
+    let base_cfg = match SurfaceConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(e) if is_subcommand => {
+            eprintln!("Ignoring invalid surface environment: {e}");
+            SurfaceConfig::default()
+        }
+        Err(e) => return Err(anyhow::anyhow!(e)),
+    };
     let mut cfg = base_cfg.clone();
     let args = stainless_reaper_mcp::surface::apply_cli_args(&mut cfg, &raw_args)
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -63,12 +95,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("install") | Some("--install") => {
-            if args[1..].iter().any(|a| a == "--help" || a == "-h") {
-                print!("{}", install::USAGE);
-                return Ok(());
-            }
             let mut opts = install::parse_install_args(&args[1..])?;
-            opts.surface_args = stainless_reaper_mcp::surface::cli_surface_args(&base_cfg, &cfg);
+            opts.surface_args =
+                stainless_reaper_mcp::surface::cli_surface_args(&SurfaceConfig::default(), &cfg);
             let report = install::run_install(&opts)?;
             if opts.json_output {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -78,10 +107,6 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("setup") => {
-            if args[1..].iter().any(|a| a == "--help" || a == "-h") {
-                print!("{}", setup::SETUP_USAGE);
-                return Ok(());
-            }
             let mut opts = setup::SetupOptions::default();
             let mut json_out = false;
             let mut i = 0;

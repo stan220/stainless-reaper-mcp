@@ -403,3 +403,16 @@ fn no_tool_description_or_schema_contains_mojibake() {
         assert!(bad.is_empty(), "mojibake found: {bad:#?}");
     }
 }
+
+#[test]
+fn audio_detect_bpm_file_is_classified_read_only() {
+    let domain = ReaperUnifiedServer::domain_catalog();
+    let t = domain
+        .iter()
+        .find(|t| t.name == "audio_detect_bpm_file")
+        .unwrap();
+    assert!(
+        stainless_reaper_mcp::surface::tool_is_read_only(t),
+        "audio_detect_bpm_file should have readOnlyHint true"
+    );
+}

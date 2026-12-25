@@ -8,6 +8,7 @@ pub struct LegacyAlias {
     pub forwarded_args: &'static [&'static str],
     pub auto_execute: bool,
     pub example_arguments: &'static str,
+    pub direct_bridge_command: Option<&'static str>,
 }
 
 const fn auto(
@@ -24,6 +25,24 @@ const fn auto(
         forwarded_args,
         auto_execute: true,
         example_arguments,
+        direct_bridge_command: None,
+    }
+}
+
+const fn native_bridge(
+    old_name: &'static str,
+    forwarded_args: &'static [&'static str],
+    example_arguments: &'static str,
+    command: &'static str,
+) -> LegacyAlias {
+    LegacyAlias {
+        old_name,
+        new_name: "send_edit",
+        fixed_args: &[],
+        forwarded_args,
+        auto_execute: true,
+        example_arguments,
+        direct_bridge_command: Some(command),
     }
 }
 
@@ -419,38 +438,32 @@ pub static LEGACY_ALIASES: &[LegacyAlias] = &[
         ],
         r#"{"item_index": 0, "rate": 1.1, "keep_length": false}"#,
     ),
-    auto(
+    native_bridge(
         "send_set_volume",
-        "send_edit",
-        &[],
         &["track_index", "send_index", "volume_db"],
         r#"{"track_index": 0, "send_index": 0, "volume_db": -9.0}"#,
+        "send.set_volume",
     ),
-    auto(
+    native_bridge(
         "send_set_pan",
-        "send_edit",
-        &[],
         &["track_index", "send_index", "pan"],
         r#"{"track_index": 0, "send_index": 0, "pan": 0.5}"#,
+        "send.set_pan",
     ),
-    auto(
+    native_bridge(
         "send_set_mute",
-        "send_edit",
-        &[],
         &["track_index", "send_index", "mute"],
         r#"{"track_index": 0, "send_index": 0, "mute": true}"#,
+        "send.set_mute",
     ),
-    auto(
+    native_bridge(
         "send_set_channels",
-        "send_edit",
-        &[],
         &["track_index", "send_index", "src_chan", "dest_chan"],
         r#"{"track_index": 0, "send_index": 0, "src_chan": 0, "dest_chan": 2}"#,
+        "send.set_channels",
     ),
-    auto(
+    native_bridge(
         "send_set_midi_channel",
-        "send_edit",
-        &[],
         &[
             "track_index",
             "send_index",
@@ -458,6 +471,7 @@ pub static LEGACY_ALIASES: &[LegacyAlias] = &[
             "midi_dest_channel",
         ],
         r#"{"track_index": 0, "send_index": 0, "midi_source_channel": 0, "midi_dest_channel": 1}"#,
+        "send.set_midi_channel",
     ),
 ];
 
@@ -503,15 +517,115 @@ pub fn translate_alias_args(
 }
 
 pub fn argument_map_value(alias: &LegacyAlias) -> Value {
+    let execution = match alias.direct_bridge_command {
+        Some(cmd) => format!(
+            "Executes native bridge command '{cmd}' directly (preserves original range/clamp semantics and undo label), while describe/dry_run/schema checks use '{}'.",
+            alias.new_name
+        ),
+        None => format!(
+            "Executes replacement tool '{}' after injecting fixed_args and copying forwarded_args.",
+            alias.new_name
+        ),
+    };
     json!({
         "fixed_args": Value::Object(fixed_args_map(alias)),
         "forwarded_args": alias.forwarded_args,
         "auto_execute": alias.auto_execute,
+        "direct_bridge_command": alias.direct_bridge_command,
+        "execution": execution,
         "note": format!(
-            "Server injects fixed_args (e.g. action/section) and copies matching forwarded_args from your legacy arguments into '{}' arguments. You pass legacy field names to reaper_tool_call; for calling '{}' directly use the translated schema fields.",
-            alias.new_name, alias.new_name
+            "Server injects fixed_args (e.g. action/section) and copies matching forwarded_args from your legacy arguments. You pass legacy field names to reaper_tool_call; for calling '{}' directly use the translated schema fields.",
+            alias.new_name
         ),
     })
+}
+
+fn is_int_in(v: &Value, min: i64, max: i64) -> bool {
+    v.as_i64().is_some_and(|n| n >= min && n <= max)
+}
+
+fn finite_num(v: &Value) -> bool {
+    v.as_f64().is_some_and(f64::is_finite)
+}
+
+pub fn validate_direct_args(
+    alias: &LegacyAlias,
+    map: &Map<String, Value>,
+) -> Option<(&'static str, String)> {
+    let cmd = alias.direct_bridge_command?;
+    if !map
+        .get("track_index")
+        .is_some_and(|v| is_int_in(v, 0, i64::MAX))
+    {
+        return Some((
+            "VALUE_OUT_OF_RANGE",
+            "track_index must be an integer >= 0".into(),
+        ));
+    }
+    if !map
+        .get("send_index")
+        .is_some_and(|v| is_int_in(v, 0, i64::MAX))
+    {
+        return Some((
+            "VALUE_OUT_OF_RANGE",
+            "send_index must be an integer >= 0".into(),
+        ));
+    }
+    match cmd {
+        "send.set_volume" => {
+            if !map.get("volume_db").is_some_and(finite_num) {
+                return Some((
+                    "VALUE_OUT_OF_RANGE",
+                    "volume_db must be a finite number".into(),
+                ));
+            }
+        }
+        "send.set_pan" => {
+            if !map.get("pan").is_some_and(finite_num) {
+                return Some(("VALUE_OUT_OF_RANGE", "pan must be a finite number".into()));
+            }
+        }
+        "send.set_mute" => {
+            if !map.get("mute").is_some_and(Value::is_boolean) {
+                return Some(("INVALID_PARAMETER", "mute must be a boolean".into()));
+            }
+        }
+        "send.set_channels" => {
+            let src = map.get("src_chan").filter(|v| !v.is_null());
+            let dst = map.get("dest_chan").filter(|v| !v.is_null());
+            if src.is_none() && dst.is_none() {
+                return Some(("INVALID_PARAMETER", "Give src_chan and/or dest_chan".into()));
+            }
+            if src.is_some_and(|v| !is_int_in(v, -1, 1087)) {
+                return Some((
+                    "VALUE_OUT_OF_RANGE",
+                    "src_chan must be an integer in -1..1087 (-1 default, 0/2 stereo pair, 1024+n mono)".into(),
+                ));
+            }
+            if dst.is_some_and(|v| !is_int_in(v, 0, 126)) {
+                return Some((
+                    "VALUE_OUT_OF_RANGE",
+                    "dest_chan must be an integer channel pair start in 0..126".into(),
+                ));
+            }
+        }
+        "send.set_midi_channel" => {
+            if !map
+                .get("midi_source_channel")
+                .is_some_and(|v| is_int_in(v, 0, 31))
+                || !map
+                    .get("midi_dest_channel")
+                    .is_some_and(|v| is_int_in(v, 0, 31))
+            {
+                return Some((
+                    "VALUE_OUT_OF_RANGE",
+                    "midi_source_channel and midi_dest_channel must be integers in 0..31".into(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 pub fn example_target_arguments(alias: &LegacyAlias) -> Value {
