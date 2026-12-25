@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "stainless-reaper-mcp"
-version = "1.4.1-dev"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "chrono",
