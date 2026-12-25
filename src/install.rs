@@ -166,13 +166,22 @@ fn write_text_atomic(path: &Path, content: &str) -> io::Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("config");
-    let tmp = path.with_file_name(format!(".{file_name}.srmcp-{}.tmp", std::process::id()));
-    fs::write(&tmp, content.as_bytes())?;
-    if cfg!(windows) && path.exists() {
-        // Windows rename does not replace an existing file on older Rust std combinations.
-        fs::remove_file(path)?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.srmcp-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    if let Err(e) = fs::write(&tmp, content.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)
+    // std::fs::rename uses MOVEFILE_REPLACE_EXISTING on Windows: never unlink the target first.
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn backup_once(path: &Path, dry_run: bool) -> io::Result<Option<PathBuf>> {

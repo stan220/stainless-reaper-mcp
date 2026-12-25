@@ -11375,3 +11375,40 @@ fn lua_item_get_lane_info_parses_chunks_and_track_peak_accepts_master() {
     let pk_bad = call_lua(&lua, root, "track.get_peak", json!({"track_index": -2}));
     assert_eq!(pk_bad["ok"], false, "{pk_bad}");
 }
+
+#[test]
+fn lua_loop_stops_on_foreign_lock_owner_without_deleting_foreign_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = mock_lua(root).unwrap();
+    lua.load(include_str!("../bridge/stainless_reaper_mcp_bridge.lua"))
+        .set_name("@stainless_reaper_mcp_bridge.lua")
+        .exec()
+        .unwrap();
+
+    let lock_raw = fs::read_to_string(root.join("bridge.lock")).unwrap();
+    assert!(lock_raw.contains("\"owner\""));
+
+    fs::write(
+        root.join("bridge.lock"),
+        b"{\"owner\":\"foreign-owner\",\"alive_at_unix_ms\":9999999999999}",
+    )
+    .unwrap();
+    let deferred: Function = lua.globals().get("__unified_test_deferred").unwrap();
+    lua.globals()
+        .set("__unified_test_deferred", mlua::Value::Nil)
+        .unwrap();
+    deferred.call::<()>(()).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(root.join("bridge.lock")).unwrap(),
+        "{\"owner\":\"foreign-owner\",\"alive_at_unix_ms\":9999999999999}"
+    );
+    assert!(
+        lua.globals()
+            .get::<mlua::Value>("__unified_test_deferred")
+            .unwrap()
+            .is_nil(),
+        "loop losing lock ownership must not reschedule defer"
+    );
+}

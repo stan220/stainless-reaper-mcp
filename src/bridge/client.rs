@@ -546,6 +546,16 @@ impl BridgeClient {
 
         let request_path = inbox.join(format!("{}.json", request.id));
         let done_marker_path = inbox.join(format!("{}.json.done", request.id));
+        let claim_marker_path = inbox.join(format!("{}.json.claim", request.id));
+        let cancel_marker_path = inbox.join(format!("{}.json.cancel", request.id));
+        let is_eel2_target = target_root == self.eel2_root;
+        if is_eel2_target {
+            static JANITOR_TICK: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            if JANITOR_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16 == 0 {
+                janitor_eel2_inbox_markers(&inbox, Duration::from_secs(30)).await;
+            }
+        }
         let temporary_path = inbox.join(format!(".{}.{}.tmp", request.id, std::process::id()));
         let bytes = serde_json::to_vec(&request)?;
         tokio::fs::write(&temporary_path, bytes).await?;
@@ -558,8 +568,11 @@ impl BridgeClient {
                 Ok(bytes) => {
                     if let Ok(response) = serde_json::from_slice::<BridgeResponse>(&bytes) {
                         if response.id != request.id {
-                            let _ = tokio::fs::remove_file(&response_path).await;
-                            let _ = tokio::fs::remove_file(&done_marker_path).await;
+                            if is_eel2_target {
+                                let _ = tokio::fs::write(&cancel_marker_path, b"1").await;
+                            }
+                            let _ = tokio::fs::remove_file(&request_path).await;
+                            cleanup_completed_markers(&inbox, request.id, &response_path).await;
                             return Err(BridgeError::ResponseIdMismatch {
                                 expected: request.id,
                                 received: response.id,
@@ -567,39 +580,65 @@ impl BridgeClient {
                         }
                         if response.version != PROTOCOL_VERSION {
                             let received = response.version;
-                            let _ = tokio::fs::remove_file(&response_path).await;
-                            let _ = tokio::fs::remove_file(&done_marker_path).await;
+                            if is_eel2_target {
+                                let _ = tokio::fs::write(&cancel_marker_path, b"1").await;
+                            }
+                            let _ = tokio::fs::remove_file(&request_path).await;
+                            cleanup_completed_markers(&inbox, request.id, &response_path).await;
                             return Err(BridgeError::ProtocolMismatch {
                                 expected: PROTOCOL_VERSION,
                                 received,
                             });
                         }
-                        let _ = tokio::fs::remove_file(&response_path).await;
-                        let _ = tokio::fs::remove_file(&request_path).await;
-                        let _ = tokio::fs::remove_file(&done_marker_path).await;
+                        cleanup_completed_markers(&inbox, request.id, &response_path).await;
                         return Ok(response);
                     }
                     // Mid-write without rename: keep polling until the deadline.
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                // Transient sharing/permission errors on Windows must not abort polling early.
+                Err(_) => {}
             }
             if tokio::time::Instant::now() >= deadline {
+                // Last-chance read: EEL2 writes .done before the response file.
+                if let Ok(last_bytes) = tokio::fs::read(&response_path).await
+                    && let Ok(response) = serde_json::from_slice::<BridgeResponse>(&last_bytes)
+                    && response.id == request.id
+                    && response.version == PROTOCOL_VERSION
+                {
+                    cleanup_completed_markers(&inbox, request.id, &response_path).await;
+                    return Ok(response);
+                }
+                if is_eel2_target {
+                    // Dekker-style handshake with EEL2 bridge:
+                    // Rust writes .cancel BEFORE checking .claim; bridge writes .claim BEFORE checking .cancel.
+                    // .cancel is left on disk for the janitor so a late tick can never miss it.
+                    let cancel_written = tokio::fs::write(&cancel_marker_path, b"1").await.is_ok();
+                    let claim_seen = tokio::fs::try_exists(&claim_marker_path)
+                        .await
+                        .unwrap_or(true);
+                    let done_exists = tokio::fs::try_exists(&done_marker_path)
+                        .await
+                        .unwrap_or(false);
+                    let json_gone = match tokio::fs::remove_file(&request_path).await {
+                        Ok(()) => true,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    };
+                    if json_gone && !claim_seen {
+                        let _ = tokio::fs::remove_file(&done_marker_path).await;
+                        let _ = tokio::fs::remove_file(&claim_marker_path).await;
+                    }
+                    let outcome_unknown =
+                        !cancel_written || !json_gone || claim_seen || done_exists;
+                    return Err(BridgeError::Timeout {
+                        id: request.id,
+                        outcome_unknown,
+                    });
+                }
                 let done_exists = tokio::fs::try_exists(&done_marker_path)
                     .await
                     .unwrap_or(false);
-                if done_exists {
-                    // EEL2 writes .done before the response file: last-chance read.
-                    if let Ok(last_bytes) = tokio::fs::read(&response_path).await
-                        && let Ok(response) = serde_json::from_slice::<BridgeResponse>(&last_bytes)
-                        && response.id == request.id
-                    {
-                        let _ = tokio::fs::remove_file(&response_path).await;
-                        let _ = tokio::fs::remove_file(&request_path).await;
-                        let _ = tokio::fs::remove_file(&done_marker_path).await;
-                        return Ok(response);
-                    }
-                }
                 let outcome_unknown = if done_exists {
                     true
                 } else {
@@ -622,6 +661,69 @@ impl BridgeClient {
     #[allow(dead_code)]
     pub fn new_request(&self, command: impl Into<String>, args: Value) -> BridgeRequest {
         BridgeRequest::new(command, args)
+    }
+}
+
+async fn cleanup_completed_markers(inbox: &Path, id: Uuid, response_path: &Path) {
+    // Remove request first so bridge cannot re-list it while markers are removed; never delete .cancel here.
+    let _ = tokio::fs::remove_file(inbox.join(format!("{id}.json"))).await;
+    let _ = tokio::fs::remove_file(inbox.join(format!("{id}.json.done"))).await;
+    let _ = tokio::fs::remove_file(inbox.join(format!("{id}.json.claim"))).await;
+    let _ = tokio::fs::remove_file(response_path).await;
+}
+
+async fn janitor_eel2_inbox_markers(inbox: &Path, min_age: Duration) {
+    let mut bases: Vec<String> = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(inbox).await {
+        let mut scanned = 0usize;
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            scanned += 1;
+            if scanned > 1000 {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            for suffix in [".done", ".claim", ".cancel"] {
+                if let Some(base) = name.strip_suffix(suffix)
+                    && base.ends_with(".json")
+                    && !bases.iter().any(|b| b == base)
+                {
+                    bases.push(base.to_string());
+                }
+            }
+        }
+    }
+    for base_name in bases {
+        if tokio::fs::try_exists(inbox.join(&base_name))
+            .await
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let done = inbox.join(format!("{base_name}.done"));
+        let claim = inbox.join(format!("{base_name}.claim"));
+        let cancel = inbox.join(format!("{base_name}.cancel"));
+        let paths = [&done, &claim, &cancel];
+        let mut old_enough = true;
+        let mut any_found = false;
+        for p in paths {
+            if let Ok(meta) = tokio::fs::metadata(p).await {
+                any_found = true;
+                let fresh = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|age| age < min_age)
+                    .unwrap_or(false);
+                if fresh {
+                    old_enough = false;
+                }
+            }
+        }
+        if any_found && old_enough {
+            for p in paths {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+        }
     }
 }
 
@@ -853,6 +955,104 @@ mod tests {
         assert!(!response.ok);
         assert_eq!(response.engine.as_deref(), Some("eel2"));
         strict_responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn eel2_timeout_disarms_unclaimed_request_and_janitor_cleans_old_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let client = BridgeClient::with_root(root.clone())
+            .with_adapter(BridgeAdapterMode::Eel2)
+            .with_eel2_fallback(true);
+        let req = BridgeRequest::new("bridge.ping", json!({}));
+        let id = req.id;
+        let err = client
+            .execute_with_timeout(req, Duration::from_millis(120))
+            .await
+            .expect_err("no responder -> timeout");
+        assert!(
+            matches!(
+                err,
+                BridgeError::Timeout {
+                    outcome_unknown: false,
+                    ..
+                }
+            ),
+            "unclaimed timeout must have outcome_unknown=false: {err:?}"
+        );
+        let inbox = root.join("adapters/eel2/inbox");
+        assert!(!inbox.join(format!("{id}.json")).exists());
+        assert!(inbox.join(format!("{id}.json.cancel")).exists());
+
+        janitor_eel2_inbox_markers(&inbox, Duration::from_secs(30)).await;
+        assert!(
+            inbox.join(format!("{id}.json.cancel")).exists(),
+            "fresh cancel marker kept for in-flight bridge checks"
+        );
+        janitor_eel2_inbox_markers(&inbox, Duration::ZERO).await;
+        assert!(!inbox.join(format!("{id}.json.cancel")).exists());
+    }
+
+    #[tokio::test]
+    async fn eel2_timeout_after_bridge_claim_is_outcome_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let client = BridgeClient::with_root(root.clone())
+            .with_adapter(BridgeAdapterMode::Eel2)
+            .with_eel2_fallback(true);
+        let eel_root = root.join("adapters/eel2");
+        let sim_root = eel_root.clone();
+        let sim = tokio::spawn(async move {
+            let inbox = sim_root.join("inbox");
+            tokio::fs::create_dir_all(&inbox).await.unwrap();
+            loop {
+                if let Ok(mut rd) = tokio::fs::read_dir(&inbox).await {
+                    while let Ok(Some(entry)) = rd.next_entry().await {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.ends_with(".json") {
+                            let cancel = inbox.join(format!("{name}.cancel"));
+                            let claim = inbox.join(format!("{name}.claim"));
+                            // Bridge writes .claim first, then checks .cancel.
+                            tokio::fs::write(&claim, b"1").await.unwrap();
+                            if !tokio::fs::try_exists(&cancel).await.unwrap() {
+                                // Simulate long-running handler: never finishes before client timeout.
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                            return true;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let err = client
+            .execute_with_timeout(
+                BridgeRequest::new("bridge.ping", json!({})),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("claimed but slow bridge -> timeout");
+        assert!(
+            matches!(
+                err,
+                BridgeError::Timeout {
+                    outcome_unknown: true,
+                    ..
+                }
+            ),
+            "claimed timeout must be outcome_unknown=true: {err:?}"
+        );
+        let inbox = eel_root.join("inbox");
+        let entries: Vec<String> = std::fs::read_dir(&inbox)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert!(entries.iter().all(|n| !n.ends_with(".json")), "{entries:?}");
+        assert!(
+            entries.iter().any(|n| n.ends_with(".json.cancel")),
+            "{entries:?}"
+        );
+        assert!(sim.await.unwrap(), "bridge claimed before cancel check");
     }
 
     #[test]

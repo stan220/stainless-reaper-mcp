@@ -31829,15 +31829,43 @@ local(fp)
   fp != 0 ? ( fprintf(fp, "1"); fclose(fp); );
 );
 
+function inbox_request_is_fresh(fn_name)
+(
+  strcpy(#m_base_p, #inbox_p);
+  strcat(#m_base_p, "/");
+  strcat(#m_base_p, fn_name);
+  strcpy(#m_tmp_p, #m_base_p);
+  strcat(#m_tmp_p, ".done");
+  (file_exists(#m_tmp_p) == 1) ? ( 0 ) : (
+    strcpy(#m_tmp_p, #m_base_p);
+    strcat(#m_tmp_p, ".claim");
+    (file_exists(#m_tmp_p) == 1) ? ( 0 ) : (
+      strcpy(#m_tmp_p, #m_base_p);
+      strcat(#m_tmp_p, ".cancel");
+      (file_exists(#m_tmp_p) == 1) ? ( 0 ) : ( 1 )
+    )
+  );
+);
+
 function process_one_file_eel(fn_ptr)
-local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node)
+local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node fp_c)
 (
   strcpy(#fn_copy, fn_ptr);
   strcpy(#in_path, #inbox_p);
   strcat(#in_path, "/");
   strcat(#in_path, fn_ptr);
-  n = read_text_to_slot(#in_path, 31001);
-  n >= 0 ? (
+  strcpy(#claim_p, #in_path);
+  strcat(#claim_p, ".claim");
+  strcpy(#cancel_p, #in_path);
+  strcat(#cancel_p, ".cancel");
+  (file_exists(#cancel_p) == 0 && file_exists(#claim_p) == 0) ? (
+    n = read_text_to_slot(#in_path, 31001);
+  ) : ( n = -1; );
+  n > 0 ? (
+    fp_c = fopen(#claim_p, "wb");
+    fp_c != 0 ? ( fprintf(fp_c, "%s", #owner_s); fclose(fp_c); );
+  );
+  (n > 0 && file_exists(#cancel_p) == 0) ? (
     strcpy_substr(#req_id, #fn_copy, 0, strlen(#fn_copy) - 5);
     run_ok = 0;
     g_dry = 0;
@@ -31910,13 +31938,6 @@ local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node)
   );
 );
 
-function mark_lock_stopped_eel()
-local(fp)
-(
-  fp = fopen(#lock_p, "wb");
-  fp != 0 ? ( fprintf(fp, "%s", "{}"); fclose(fp); );
-);
-
 function on_exit_cleanup_eel()
 local(fp, n_l)
 (
@@ -31928,18 +31949,24 @@ local(fp, n_l)
 );
 
 function eel2_main_loop()
-local(now keep_running n_lock idx n_files j t0 flen)
+local(now keep_running n_lock idx n_files j t0 flen fp_s)
 (
   now = time_precise();
   keep_running = 1;
   now - last_stop_t >= 0.1 ? (
     last_stop_t = now;
-    n_lock = read_text_to_slot(#lock_p, 31008);
-    (n_lock < 0 || contains_substr(31008, "STOP") == 1 || contains_substr(31008, #owner_s) == 0) ? (
+    file_exists(#stop_flag_p) == 1 ? (
+      fp_s = fopen(#stop_ack_p, "wb");
+      fp_s != 0 ? ( fprintf(fp_s, "%s", #owner_s); fclose(fp_s); );
       keep_running = 0;
       on_exit_cleanup_eel();
-      mark_lock_stopped_eel();
-    ) : ( keep_running = 1 );
+    ) : (
+      n_lock = read_text_to_slot(#lock_p, 31008);
+      (n_lock < 0 || contains_substr(31008, "STOP") == 1 || contains_substr(31008, #owner_s) == 0) ? (
+        keep_running = 0;
+        on_exit_cleanup_eel();
+      ) : ( keep_running = 1 );
+    );
   );
   keep_running == 1 ? (
     now - last_hb >= 0.4 ? (
@@ -31948,17 +31975,13 @@ local(now keep_running n_lock idx n_files j t0 flen)
     );
     n_files = 0;
     idx = 0;
-    while (n_files < 16 && idx < 400) (
+    while (n_files < 16 && idx < 4096) (
       EnumerateFiles(#fn_enum, #inbox_p, idx) ? (
         flen = strlen(#fn_enum);
         flen > 5 ? (
           strcpy_substr(31010, #fn_enum, flen - 5, 5);
           strcmp(31010, ".json") == 0 ? (
-            strcpy(#dp_chk, #inbox_p);
-            strcat(#dp_chk, "/");
-            strcat(#dp_chk, #fn_enum);
-            strcat(#dp_chk, ".done");
-            file_exists(#dp_chk) == 0 ? (
+            inbox_request_is_fresh(#fn_enum) == 1 ? (
               n_files += 1;
               strcpy(31200 + n_files, #fn_enum);
             );
@@ -31991,6 +32014,10 @@ strcpy(#hb_p, #root_p);
 strcat(#hb_p, "/heartbeat.json");
 strcpy(#lock_p, #root_p);
 strcat(#lock_p, "/bridge.lock");
+strcpy(#stop_flag_p, #root_p);
+strcat(#stop_flag_p, "/stop.flag");
+strcpy(#stop_ack_p, #root_p);
+strcat(#stop_ack_p, "/stop_ack.txt");
 
 RecursiveCreateDirectory(#root_p, 0);
 RecursiveCreateDirectory(#inbox_p, 0);

@@ -405,11 +405,18 @@ local lock_confirmed = false
 local lock_claimed_at = reaper.time_precise()
 
 local function write_lock()
+  local held = read_json(paths.lock)
+  if held and held.owner and held.owner ~= OWNER
+    and type(held.alive_at_unix_ms) == "number"
+    and unix_ms() - held.alive_at_unix_ms < LOCK_STALE_MS then
+    return false
+  end
   atomic_write_json(paths.lock, {
     owner = OWNER,
     alive_at_unix_ms = unix_ms(),
     protocol_version = PROTOCOL_VERSION,
   })
+  return true
 end
 
 local existing_lock = read_json(paths.lock)
@@ -21811,8 +21818,14 @@ local function loop()
     local stop_handle = io.open(paths.stop, "rb")
     if stop_handle then
       stop_handle:close()
+      local held = read_json(paths.lock)
+      if held and held.owner == OWNER then os.remove(paths.lock) end
       os.remove(paths.stop)
-      os.remove(paths.lock)
+      return
+    end
+    local held = read_json(paths.lock)
+    if held and held.owner and held.owner ~= OWNER then
+      log_line("BRIDGE_LOCK_LOST: another owner holds bridge.lock; stopping this copy without touching lock")
       return
     end
   end
