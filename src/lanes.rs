@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 pub fn chunk_first_number(chunk: &str, key: &str) -> Option<f64> {
     for line in chunk.lines() {
-        let mut parts = line.trim_start().split_whitespace();
+        let mut parts = line.split_whitespace();
         if parts.next() == Some(key)
             && let Some(v) = parts.next().and_then(|tok| tok.parse::<f64>().ok())
         {
@@ -42,8 +42,7 @@ pub fn decode_soloed_lanes(lanesolo_raw: i64, lanes_total: i64) -> Vec<i64> {
         64
     };
     (0..max_bit)
-        .filter(|b| (bits >> b) & 1 != 0)
-        .map(|b| b as i64)
+        .filter(|b| (bits >> *b) & 1 != 0)
         .collect()
 }
 
@@ -87,20 +86,25 @@ fn item_in_range(item: &Value, start: f64, end: f64) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaneTrackContext {
+    pub freemode: i64,
+    pub lanes_total: i64,
+    pub lanesolo_raw: Option<i64>,
+    pub lane_height: Option<f64>,
+}
+
 pub fn silence_lane_warning(
-    freemode: i64,
-    lanesolo_raw: Option<i64>,
-    lane_height: Option<f64>,
-    lanes_total: i64,
+    ctx: LaneTrackContext,
     lane_items: &[Value],
     start: f64,
     end: f64,
     has_unmuted_items_in_range: bool,
 ) -> Option<Value> {
-    if freemode == 2
-        && let Some(raw) = lanesolo_raw.filter(|r| *r != 0)
+    if ctx.freemode == 2
+        && let Some(raw) = ctx.lanesolo_raw.filter(|r| *r != 0)
     {
-        let soloed = decode_soloed_lanes(raw, lanes_total);
+        let soloed = decode_soloed_lanes(raw, ctx.lanes_total);
         let mut off_lanes: Vec<i64> = Vec::new();
         for item in lane_items {
             if item.get("mute").and_then(Value::as_bool) == Some(true)
@@ -110,9 +114,9 @@ pub fn silence_lane_warning(
             }
             if let Some(lane) = lane_index_from_ypos(
                 item.get("ypos").and_then(Value::as_f64),
-                lane_height,
-                freemode,
-                lanes_total,
+                ctx.lane_height,
+                ctx.freemode,
+                ctx.lanes_total,
             ) && !soloed.contains(&lane)
                 && !off_lanes.contains(&lane)
             {

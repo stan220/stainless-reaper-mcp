@@ -40,6 +40,10 @@ fn lanesolo_bitmask_decode_matches_field_ground_truth() {
     assert_eq!(decode_soloed_lanes(3, 0), vec![0, 1]);
 }
 
+fn lane_ctx(freemode: i64, lanes_total: i64, lanesolo_raw: Option<i64>) -> LaneTrackContext {
+    LaneTrackContext { freemode, lanes_total, lanesolo_raw, lane_height: Some(60.0) }
+}
+
 fn lane_item(ypos: f64, pos: f64, len: f64, mute: bool) -> Value {
     json!({"ypos": ypos, "position": pos, "length": len, "mute": mute})
 }
@@ -69,14 +73,14 @@ fn fixed_lanes_summary_counts_items_by_lane() {
 fn silence_warnings_distinguish_lane_solo_from_generic_unmuted_items() {
     // Window 0..10; item on lane 0 (non-soloed, lane 3 is soloed via raw=8) is unmuted -> lane warning.
     let items = vec![lane_item(0.0, 2.0, 4.0, false)];
-    let w = silence_lane_warning(2, Some(8), Some(60.0), 4, &items, 0.0, 10.0, true)
+    let w = silence_lane_warning(lane_ctx(2, 4, Some(8)), &items, 0.0, 10.0, true)
         .expect("expected lane warning");
     assert_eq!(w["warning_code"], "ITEMS_ON_NON_SOLOED_FIXED_LANE");
     assert!(w["note"].as_str().unwrap().contains("lane"));
 
     // Same item on soloed lane 3 (ypos 180) -> no lane-solo warning (and it is audible so only generic could apply if silent).
     let items_soloed = vec![lane_item(180.0, 2.0, 4.0, false)];
-    let w2 = silence_lane_warning(2, Some(8), Some(60.0), 4, &items_soloed, 0.0, 10.0, false);
+    let w2 = silence_lane_warning(lane_ctx(2, 4, Some(8)), &items_soloed, 0.0, 10.0, false);
     assert!(
         w2.is_none(),
         "items on soloed lane should not trigger lane-solo warning: {w2:?}"
@@ -85,21 +89,21 @@ fn silence_warnings_distinguish_lane_solo_from_generic_unmuted_items() {
     // Muted item on non-soloed lane with no unmuted items in range -> no warning.
     let items_muted = vec![lane_item(0.0, 2.0, 4.0, true)];
     assert!(
-        silence_lane_warning(2, Some(8), Some(60.0), 4, &items_muted, 0.0, 10.0, false).is_none()
+        silence_lane_warning(lane_ctx(2, 4, Some(8)), &items_muted, 0.0, 10.0, false).is_none()
     );
 
     // Item outside range -> no warning.
     let items_far = vec![lane_item(0.0, 20.0, 4.0, false)];
     assert!(
-        silence_lane_warning(2, Some(8), Some(60.0), 4, &items_far, 0.0, 10.0, false).is_none()
+        silence_lane_warning(lane_ctx(2, 4, Some(8)), &items_far, 0.0, 10.0, false).is_none()
     );
 
     // No lane solo, unmuted items exist in range but render is silent -> generic hint code.
-    let w3 = silence_lane_warning(2, Some(0), Some(60.0), 4, &items_soloed, 0.0, 10.0, true)
+    let w3 = silence_lane_warning(lane_ctx(2, 4, Some(0)), &items_soloed, 0.0, 10.0, true)
         .expect("generic hint");
     assert_eq!(w3["warning_code"], "SILENT_RENDER_WITH_UNMUTED_ITEMS");
 
     // Non-free-mode track with unmuted items silent -> generic hint still applies.
-    let w4 = silence_lane_warning(0, None, None, 0, &[], 0.0, 10.0, true).expect("generic hint");
+    let w4 = silence_lane_warning(lane_ctx(0, 0, None), &[], 0.0, 10.0, true).expect("generic hint");
     assert_eq!(w4["warning_code"], "SILENT_RENDER_WITH_UNMUTED_ITEMS");
 }

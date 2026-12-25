@@ -417,43 +417,40 @@ fn is_idempotent_tool(name: &str) -> bool {
 }
 
 fn strip_schema_metadata(node: &mut Value) {
-    match node {
-        Value::Object(map) => {
-            map.remove("$schema");
-            map.remove("title");
-            for (k, v) in map.iter_mut() {
-                match k.as_str() {
-                    "properties" | "$defs" | "definitions" | "patternProperties" => {
-                        if let Value::Object(entries) = v {
-                            for schema in entries.values_mut() {
-                                strip_schema_metadata(schema);
-                            }
+    if let Value::Object(map) = node {
+        map.remove("$schema");
+        map.remove("title");
+        for (k, v) in map.iter_mut() {
+            match k.as_str() {
+                "properties" | "$defs" | "definitions" | "patternProperties" => {
+                    if let Value::Object(entries) = v {
+                        for schema in entries.values_mut() {
+                            strip_schema_metadata(schema);
                         }
                     }
-                    "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
-                        if let Value::Array(items) = v {
-                            for schema in items {
-                                strip_schema_metadata(schema);
-                            }
-                        }
-                    }
-                    "items"
-                    | "additionalProperties"
-                    | "contains"
-                    | "not"
-                    | "if"
-                    | "then"
-                    | "else"
-                    | "unevaluatedProperties"
-                    | "unevaluatedItems"
-                    | "propertyNames" => {
-                        strip_schema_metadata(v);
-                    }
-                    _ => {}
                 }
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                    if let Value::Array(items) = v {
+                        for schema in items {
+                            strip_schema_metadata(schema);
+                        }
+                    }
+                }
+                "items"
+                | "additionalProperties"
+                | "contains"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "unevaluatedProperties"
+                | "unevaluatedItems"
+                | "propertyNames" => {
+                    strip_schema_metadata(v);
+                }
+                _ => {}
             }
         }
-        _ => {}
     }
 }
 
@@ -599,7 +596,8 @@ pub fn search_tools(query: &str, limit: usize, tools: &[Tool]) -> Vec<Value> {
     let n_docs = tools.iter().filter(|t| !is_meta_tool(&t.name)).count() as f64;
 
     // Precompute token sets for name and description once per candidate set.
-    let indexed: Vec<(&Tool, HashSet<String>, HashSet<String>, HashSet<String>)> = tools
+    type ToolSearchIndex<'a> = (&'a Tool, HashSet<String>, HashSet<String>, HashSet<String>);
+    let indexed: Vec<ToolSearchIndex<'_>> = tools
         .iter()
         .filter(|t| !is_meta_tool(&t.name))
         .map(|t| {

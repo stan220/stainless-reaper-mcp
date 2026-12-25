@@ -356,7 +356,7 @@ async fn lane_silence_warning_for_track(
     )
     .await;
     let Ok(d) = lane_res else {
-        return crate::lanes::silence_lane_warning(0, None, None, 0, &[], start, end, has_unmuted);
+        return crate::lanes::silence_lane_warning(crate::lanes::LaneTrackContext::default(), &[], start, end, has_unmuted);
     };
     let tracks = d.get("tracks").and_then(Value::as_array).cloned().unwrap_or_default();
     let items = d.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -367,7 +367,16 @@ async fn lane_silence_warning_for_track(
     let lane_height = meta.and_then(|m| m.get("lane_height")).and_then(Value::as_f64);
 
     crate::lanes::silence_lane_warning(
-        freemode, lanesolo_raw, lane_height, lanes_total, &items, start, end, has_unmuted,
+        crate::lanes::LaneTrackContext {
+            freemode,
+            lanes_total,
+            lanesolo_raw,
+            lane_height,
+        },
+        &items,
+        start,
+        end,
+        has_unmuted,
     )
 }
 
