@@ -188,6 +188,19 @@ fn stop_confirm_timeout() -> Duration {
     }
 }
 
+fn remove_bridge_lock_if_owner(root: &Path, expected_owner: &str) {
+    let path = root.join("bridge.lock");
+    if let Ok(raw) = fs::read_to_string(&path)
+        && serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("owner").and_then(|o| o.as_str()).map(str::to_owned))
+            .as_deref()
+            == Some(expected_owner)
+    {
+        let _ = fs::remove_file(&path);
+    }
+}
+
 fn stop_lua_bridge_cooperative(
     bridge_root: &Path,
     timeout: Duration,
@@ -208,6 +221,22 @@ fn stop_lua_bridge_cooperative(
             }
         }
         thread::sleep(Duration::from_millis(15));
+    }
+    if !stop_path.exists() {
+        // Loop consumed stop.flag and exited, but left bridge.lock behind (transient lock read).
+        // Only remove lock if it still belongs to the bridge we stopped.
+        match (&owner_before, read_lock_owner(bridge_root)) {
+            (Some(ob), Some(oa)) if ob == &oa => {
+                remove_bridge_lock_if_owner(bridge_root, ob);
+                thread::sleep(Duration::from_millis(10));
+                return Ok(());
+            }
+            (_, None) => {
+                thread::sleep(Duration::from_millis(10));
+                return Ok(());
+            }
+            _ => {}
+        }
     }
     // Disarm on timeout so a future bridge instance cannot consume a stale stop.flag later.
     let _ = fs::remove_file(&stop_path);
@@ -1528,6 +1557,32 @@ mod tests {
         let report = run_inner(&opts, &spawn, &|| false).unwrap();
         assert!(report.ok, "{:?}", report.messages);
         assert!(!report.reaper_launched);
+    }
+
+    #[test]
+    fn lua_coop_stop_clears_leftover_own_lock_after_flag_consumed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("lua_root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("bridge.lock"), b"{\"owner\":\"old-lua\"}").unwrap();
+        let r2 = root.clone();
+        let h = thread::spawn(move || {
+            let sp = r2.join("stop.flag");
+            for _ in 0..100 {
+                if sp.exists() {
+                    fs::remove_file(&sp).unwrap();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let res = stop_lua_bridge_cooperative(&root, Duration::from_millis(500));
+        h.join().unwrap();
+        assert!(res.is_ok(), "expected Ok on consumed flag: {res:?}");
+        assert!(
+            !root.join("bridge.lock").exists(),
+            "leftover own lock cleaned"
+        );
     }
 
     #[test]

@@ -549,7 +549,7 @@ impl BridgeClient {
         if is_eel2_target {
             static JANITOR_TICK: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
-            if JANITOR_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16 == 0 {
+            if JANITOR_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 4 == 0 {
                 janitor_eel2_inbox_markers(&inbox, Duration::from_secs(30)).await;
             }
         }
@@ -611,17 +611,32 @@ impl BridgeClient {
                     // Rust writes .cancel BEFORE checking .claim; bridge writes .claim BEFORE checking .cancel.
                     // .cancel is left on disk for the janitor so a late tick can never miss it.
                     let cancel_written = tokio::fs::write(&cancel_marker_path, b"1").await.is_ok();
+                    // Retry transient Windows sharing violations (bridge may still hold .json open in fgetc loop).
+                    // .cancel is already written first; bridge re-checks it before stage1.
+                    let mut json_gone = false;
+                    for attempt in 0..5 {
+                        match tokio::fs::remove_file(&request_path).await {
+                            Ok(()) => {
+                                json_gone = true;
+                                break;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                json_gone = true;
+                                break;
+                            }
+                            Err(_) => {
+                                if attempt < 4 {
+                                    tokio::time::sleep(Duration::from_millis(15)).await;
+                                }
+                            }
+                        }
+                    }
                     let claim_seen = tokio::fs::try_exists(&claim_marker_path)
                         .await
                         .unwrap_or(true);
                     let done_exists = tokio::fs::try_exists(&done_marker_path)
                         .await
-                        .unwrap_or(false);
-                    let json_gone = match tokio::fs::remove_file(&request_path).await {
-                        Ok(()) => true,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                        Err(_) => false,
-                    };
+                        .unwrap_or(true);
                     if json_gone && !claim_seen {
                         let _ = tokio::fs::remove_file(&done_marker_path).await;
                         let _ = tokio::fs::remove_file(&claim_marker_path).await;
@@ -690,15 +705,37 @@ async fn janitor_eel2_inbox_markers(inbox: &Path, min_age: Duration) {
         }
     }
     for base_name in bases {
+        let done = inbox.join(format!("{base_name}.done"));
+        let claim = inbox.join(format!("{base_name}.claim"));
+        let cancel = inbox.join(format!("{base_name}.cancel"));
         if tokio::fs::try_exists(inbox.join(&base_name))
             .await
             .unwrap_or(true)
         {
-            continue;
+            // Orphaned .json still present after a timeout: only an aged .cancel disarms it.
+            let cancel_old = tokio::fs::metadata(&cancel)
+                .await
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .map(|age| age >= min_age)
+                .unwrap_or(false);
+            if cancel_old {
+                for _ in 0..3 {
+                    match tokio::fs::remove_file(inbox.join(&base_name)).await {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                }
+            }
+            if tokio::fs::try_exists(inbox.join(&base_name))
+                .await
+                .unwrap_or(true)
+            {
+                continue;
+            }
         }
-        let done = inbox.join(format!("{base_name}.done"));
-        let claim = inbox.join(format!("{base_name}.claim"));
-        let cancel = inbox.join(format!("{base_name}.cancel"));
         let paths = [&done, &claim, &cancel];
         let mut old_enough = true;
         let mut any_found = false;
@@ -1016,6 +1053,30 @@ mod tests {
         );
         janitor_eel2_inbox_markers(&inbox, Duration::ZERO).await;
         assert!(!inbox.join(format!("{id}.json.cancel")).exists());
+    }
+
+    #[tokio::test]
+    async fn janitor_removes_orphan_json_with_aged_cancel_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let inbox = temp.path().join("inbox");
+        tokio::fs::create_dir_all(&inbox).await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let base = format!("{id}.json");
+        tokio::fs::write(inbox.join(&base), b"{}").await.unwrap();
+        tokio::fs::write(inbox.join(format!("{base}.cancel")), b"1")
+            .await
+            .unwrap();
+        janitor_eel2_inbox_markers(&inbox, Duration::from_secs(30)).await;
+        assert!(
+            inbox.join(&base).exists(),
+            "fresh cancel must not sweep .json early"
+        );
+        janitor_eel2_inbox_markers(&inbox, Duration::ZERO).await;
+        assert!(
+            !inbox.join(&base).exists(),
+            "aged cancel must clean orphan .json"
+        );
+        assert!(!inbox.join(format!("{base}.cancel")).exists());
     }
 
     #[tokio::test]

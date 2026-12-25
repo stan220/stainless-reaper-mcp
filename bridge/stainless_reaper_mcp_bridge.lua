@@ -374,10 +374,13 @@ local function atomic_write_json(path, value)
 end
 
 local function read_json(path)
-  local text = read_file(path)
-  if not text then return nil end
-  local ok, value = pcall(json.decode, text)
-  if ok and type(value) == "table" then return value end
+  for _attempt = 1, 3 do
+    local text = read_file(path)
+    if text then
+      local ok, value = pcall(json.decode, text)
+      if ok and type(value) == "table" then return value end
+    end
+  end
   return nil
 end
 
@@ -406,6 +409,10 @@ local lock_claimed_at = reaper.time_precise()
 
 local function write_lock()
   local held = read_json(paths.lock)
+  if not held then
+    local fh = io.open(paths.lock, "rb")
+    if fh then fh:close(); return false end
+  end
   if held and held.owner and held.owner ~= OWNER
     and type(held.alive_at_unix_ms) == "number"
     and unix_ms() - held.alive_at_unix_ms < LOCK_STALE_MS then
@@ -1830,9 +1837,9 @@ handlers["project.save"] = mutating("MCP: project_save", function(request)
   if type(cur_fn) ~= "string" or cur_fn == "" then
     return nil, "Project is untitled (no file path): use project_save_as to avoid a modal Save As dialog"
   end
-  reaper.Main_OnCommand(40026, 0)
-  if proj_kit.is_dirty() then
-    return nil, "Project save did not clear unsaved-changes state (dialog cancelled or write failed)"
+  reaper.Main_SaveProject(0, false)
+  if proj_kit.is_dirty() or not proj_kit.written_nonempty(cur_fn) then
+    return nil, "Project save did not clear unsaved-changes state or verify written project file"
   end
   local _, name = reaper.GetProjectName(0, "")
   return { name = name, path = cur_fn, saved = true }
@@ -1849,8 +1856,11 @@ handlers["project.save_as"] = mutating("MCP: project_save_as", function(request)
     return nil, "project.save_as failed or was cancelled: project still has unsaved changes"
   end
   local _, open_fn = reaper.EnumProjects(-1, "")
-  if type(open_fn) == "string" and open_fn ~= "" and not proj_kit.paths_match(open_fn, path) then
-    return nil, "project.save_as did not switch active project path to requested file (active: " .. open_fn .. ")"
+  if type(open_fn) ~= "string" or open_fn == "" or not proj_kit.paths_match(open_fn, path) then
+    return nil, "project.save_as did not switch active project path to requested file (active: " .. tostring(open_fn) .. ")"
+  end
+  if not proj_kit.written_nonempty(path) then
+    return nil, "project.save_as could not verify written project file at " .. path
   end
   local _, name = reaper.GetProjectName(0, "")
   return { name = name, path = path, saved = true }
@@ -3055,7 +3065,8 @@ handlers["track.delete_batch"] = function(request)
     }
   end
   return {
-    success = #errors == 0,
+    success = true,
+    partial = (#errors > 0),
     deleted = #deleted_tracks,
     deleted_tracks = deleted_tracks,
     remaining_tracks = reaper.CountTracks(0),
@@ -4070,7 +4081,7 @@ handlers["item.apply_batch"] = function(request)
       details = { applied = applied, errors = errors, success = false },
     }
   end
-  return { success = (#errors == 0), applied = applied, errors = errors }
+  return { success = true, partial = (#errors > 0), applied = applied, errors = errors }
 end
 
 handlers["item.take_set_active"] = mutating("MCP: item_take_set_active", function(request)
@@ -5636,8 +5647,19 @@ handlers["fx.scan_params"] = function(request)
     end
     return reaper.TrackFX_SetParam(track, fx_index, index, value)
   end
+  local param_ranges = {}
   local originals = {}
-  for index = 0, limit - 1 do originals[index] = read_original(index) end
+  for index = 0, limit - 1 do
+    originals[index] = read_original(index)
+    if not use_norm then
+      local _, mn, mx = reaper.TrackFX_GetParam(track, fx_index, index)
+      if type(mn) == "number" and type(mx) == "number" and mx ~= mn then
+        param_ranges[index] = { mn, mx }
+      else
+        param_ranges[index] = { 0.0, 1.0 }
+      end
+    end
+  end
   local scan_ok, scan_result = pcall(function()
     local params = {}
     local continuous = { 0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0 }
@@ -5654,7 +5676,12 @@ handlers["fx.scan_params"] = function(request)
         end
         local samples = {}
         for _, point in ipairs(points) do
-          write_value(index, point)
+          if use_norm then
+            write_value(index, point)
+          else
+            local rg = param_ranges[index]
+            reaper.TrackFX_SetParam(track, fx_index, index, rg[1] + point * (rg[2] - rg[1]))
+          end
           local actual = reaper.TrackFX_GetParam(track, fx_index, index)
           local _, formatted = reaper.TrackFX_FormatParamValue(track, fx_index, index, actual, "")
           samples[#samples + 1] = { normalized = point, formatted = formatted }
@@ -14504,8 +14531,63 @@ end)()
       end,
       __metatable = false,
     })
-    local env = setmetatable({ reaper = proxy }, { __index = _G, __metatable = false })
-    local function env_print(...)
+    local raise_err = error
+    local real_load = load
+    local real_require = require
+    local coro_create, coro_wrap, coro_resume = coroutine.create, coroutine.wrap, coroutine.resume
+    local can_hook = type(sethook) == "function"
+    local started = 0
+    local timed_out = false
+    local created_coros = {}
+
+    local function hook_fn()
+      if not timed_out and reaper.time_precise() - started > tv then
+        timed_out = true
+        raise_err("SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds", 0)
+      end
+    end
+
+    local env = {
+      reaper = proxy,
+      string = string, table = table, math = math, utf8 = utf8,
+      pairs = pairs, ipairs = ipairs, next = next, select = select,
+      type = type, tostring = tostring, tonumber = tonumber,
+      pcall = pcall, xpcall = xpcall,
+      rawget = rawget, rawset = rawset, rawequal = rawequal, rawlen = rawlen,
+      setmetatable = setmetatable, getmetatable = getmetatable,
+      assert = assert, error = raise_err,
+      io = io,
+      os = {
+        time = os.time, date = os.date, clock = os.clock, getenv = os.getenv,
+        remove = os.remove, rename = os.rename,
+      },
+      debug = { traceback = tracebk },
+    }
+    local function install_coroutine_hook(co)
+      if can_hook then sethook(co, hook_fn, "", 10000) end
+      return co
+    end
+    local tracked_coro_create = function(fn)
+      local co = coro_create(fn)
+      created_coros[#created_coros + 1] = co
+      if can_hook then sethook(co, hook_fn, "", 10000) end
+      return co
+    end
+    local env_coro = setmetatable({
+      create = tracked_coro_create,
+      wrap = function(fn)
+        local co = tracked_coro_create(fn)
+        return function(...) return coro_resume(co, ...) end
+      end,
+      resume = coroutine.resume,
+      yield = coroutine.yield,
+      status = coroutine.status,
+      running = coroutine.running,
+      isyieldable = coroutine.isyieldable,
+      close = coroutine.close,
+    }, { __metatable = false })
+    env.coroutine = env_coro
+    local env_print = function(...)
       local parts = {}
       for i = 1, select("#", ...) do parts[#parts + 1] = tostring(select(i, ...)) end
       capture(table.concat(parts, "\t") .. "\n")
@@ -14513,27 +14595,36 @@ end)()
     env.print = env_print
     env.args = args.args
     env._G = env
-    env.debug = { traceback = tracebk }
+    env.load = function(chunk, chunkname, mode)
+      return real_load(chunk, chunkname, mode, env)
+    end
+    env.require = function(modname)
+      if modname == "debug" then raise_err("module 'debug' is not available inside script_run", 0) end
+      return real_require(modname)
+    end
+    local _ = install_coroutine_hook
+    setmetatable(env, { __metatable = false })
 
-    local chunk, load_err = load(source, chunk_name, "t", env)
+    local chunk, load_err = real_load(source, chunk_name, "t", env)
     if not chunk then return nil, "Lua syntax error in script: " .. tostring(load_err) end
 
-    local started = reaper.time_precise()
-    local can_hook = type(sethook) == "function"
-    if can_hook then
-      sethook(function()
-        if reaper.time_precise() - started > tv then
-          sethook()
-          error("SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds", 0)
-        end
-      end, "", 10000)
-    end
+    started = reaper.time_precise()
+    local undo_label = request.undo_label or "MCP: script_run"
+    if reaper.Undo_BeginBlock then reaper.Undo_BeginBlock() end
+    if can_hook then sethook(hook_fn, "", 10000) end
     local results = table.pack(xpcall(chunk, function(err)
       return { message = tostring(err), traceback = tracebk and tracebk(tostring(err), 2) or nil }
     end, args.args))
-    if can_hook then sethook() end
+    if can_hook then
+      pcall(sethook)
+      for _, co in ipairs(created_coros) do pcall(sethook, co) end
+    end
+    if reaper.Undo_EndBlock then reaper.Undo_EndBlock(undo_label, -1) end
     local elapsed_ms = (reaper.time_precise() - started) * 1000
 
+    if timed_out then
+      return nil, "SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds (any partial changes are in undo block '" .. undo_label .. "' and can be reverted via project_undo)"
+    end
     if not results[1] then
       local failure = results[2]
       local msg = type(failure) == "table" and failure.message or tostring(failure)
@@ -21893,8 +21984,11 @@ do
         verified = verified == true, set_ret = ok_write or 0, persist = it.persist, risk = it.risk,
         changed = changed, applied_live = applied_live, in_catalog = it.in_catalog,
       }
-      if not verified or ok_write == false or ok_write == 0 then
+      local write_failed = (ok_write == false or ok_write == 0)
+      if write_failed or (not verified and it.persist ~= 3) then
         failed_keys[#failed_keys + 1] = it.key
+      elseif not verified and it.persist == 3 then
+        warnings[#warnings+1] = "Key '" .. it.key .. "' written with persist=3 (INI): live get_config_var_string readback differs until reload/restart; write call succeeded."
       end
     end
 
@@ -22016,19 +22110,28 @@ do
     end
     for i, e in ipairs(entries) do
       if e.originally_absent then
-        results[#results+1] = { key = e.key, skipped_originally_absent = true, verified = true }
+        if e.persist == 3 then
+          local ok_p, ret_v = pcall(reaper.set_config_var_string, e.key, "=delete=", 3)
+          local write_ok = ok_p and ret_v ~= false and ret_v ~= 0
+          if write_ok then restored_n = restored_n + 1 else failed_restore[#failed_restore + 1] = e.key end
+          results[#results+1] = { key = e.key, skipped_originally_absent = true, deleted_via_persist3 = write_ok, verified = false }
+        else
+          results[#results+1] = { key = e.key, skipped_originally_absent = true, verified = false }
+        end
       else
-      local before = cur_found[i] and cur_raw[i] or nil
-      local persist = e.persist
-      local ok_call = pcall(reaper.set_config_var_string, e.key, targets_val[i], persist)
-      local _, rb = CFG.read_config_var(e.key)
-      local verified = CFG.norm_eq(rb, targets_val[i])
-      if verified then restored_n = restored_n + 1 else failed_restore[#failed_restore + 1] = e.key end
-      results[#results+1] = {
-        key = e.key, before_value = before, restore_to = targets_val[i],
-        readback = rb, verified = verified == true, persist = persist,
-        write_ok = ok_call == true,
-      }
+        local before = cur_found[i] and cur_raw[i] or nil
+        local persist = e.persist
+        local ok_p, ret_v = pcall(reaper.set_config_var_string, e.key, targets_val[i], persist)
+        local write_ok = ok_p and ret_v ~= false and ret_v ~= 0
+        local _, rb = CFG.read_config_var(e.key)
+        local verified = CFG.norm_eq(rb, targets_val[i])
+        local ok_entry = (persist == 3) and write_ok or (write_ok and verified)
+        if ok_entry then restored_n = restored_n + 1 else failed_restore[#failed_restore + 1] = e.key end
+        results[#results+1] = {
+          key = e.key, before_value = before, restore_to = targets_val[i],
+          readback = rb, verified = verified == true, persist = persist,
+          write_ok = write_ok,
+        }
       end
     end
     if #failed_restore > 0 then
@@ -22179,7 +22282,7 @@ local function loop()
     if stop_handle then
       stop_handle:close()
       local held = read_json(paths.lock)
-      if held and held.owner == OWNER then os.remove(paths.lock) end
+      if not (held and held.owner and held.owner ~= OWNER) then os.remove(paths.lock) end
       os.remove(paths.stop)
       return
     end

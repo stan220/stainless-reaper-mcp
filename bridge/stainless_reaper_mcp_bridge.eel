@@ -31945,7 +31945,7 @@ local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node 
     fp_c = fopen(#claim_p, "wb");
     fp_c != 0 ? ( fprintf(fp_c, "%s", #owner_s); fclose(fp_c); );
   );
-  (n > 0 && file_exists(#cancel_p) == 0) ? (
+  (n > 0 && file_exists(#claim_p) == 1 && file_exists(#cancel_p) == 0) ? (
     strcpy_substr(#req_id, #fn_copy, 0, strlen(#fn_copy) - 5);
     run_ok = 0;
     g_dry = 0;
@@ -31996,6 +31996,8 @@ local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node 
     strcat(#out_full, "/");
     strcat(#out_full, fn_ptr);
     out_fp = fopen(#out_full, "wb");
+    out_fp == 0 ? ( out_fp = fopen(#out_full, "wb"); );
+    out_fp == 0 ? ( out_fp = fopen(#out_full, "wb"); );
     out_fp != 0 ? (
       saved_fp = g_out_fp;
       g_out_fp = out_fp;
@@ -32042,10 +32044,15 @@ local(now keep_running n_lock idx n_files j t0 flen fp_s)
       on_exit_cleanup_eel();
     ) : (
       n_lock = read_text_to_slot(#lock_p, 31008);
-      (n_lock < 0 || contains_substr(31008, "STOP") == 1 || contains_substr(31008, #owner_s) == 0) ? (
-        keep_running = 0;
-        on_exit_cleanup_eel();
-      ) : ( keep_running = 1 );
+      (n_lock < 0) ? (
+        keep_running = 1;
+      ) : (contains_substr(31008, "STOP") == 1 || contains_substr(31008, #owner_s) == 0) ? (
+        bad_lock_ticks += 1;
+        (bad_lock_ticks >= 2) ? (
+          keep_running = 0;
+          on_exit_cleanup_eel();
+        ) : ( keep_running = 1 );
+      ) : ( bad_lock_ticks = 0; keep_running = 1 );
     );
   );
   keep_running == 1 ? (
@@ -32055,7 +32062,7 @@ local(now keep_running n_lock idx n_files j t0 flen fp_s)
     );
     n_files = 0;
     idx = 0;
-    while (n_files < 16 && idx < 4096) (
+    while (n_files < 16 && idx < 65536) (
       EnumerateFiles(#fn_enum, #inbox_p, idx) ? (
         flen = strlen(#fn_enum);
         flen > 5 ? (
@@ -32106,6 +32113,7 @@ RecursiveCreateDirectory(#outbox_p, 0);
 sprintf(#owner_s, "eel2_%.0f", time_precise() * 1000000);
 last_hb = 0;
 last_stop_t = 0;
+bad_lock_ticks = 0;
 write_heartbeat_eel();
 atexit("on_exit_cleanup_eel()");
 defer("eel2_main_loop()");

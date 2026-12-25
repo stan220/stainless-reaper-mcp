@@ -11678,7 +11678,8 @@ fn wave3_batches_validate_all_before_write_and_support_table_entries() {
         ]}),
     );
     assert_eq!(partial["ok"], true, "{partial}");
-    assert_eq!(partial["data"]["success"], false, "{partial}");
+    assert_eq!(partial["data"]["success"], true, "{partial}");
+    assert_eq!(partial["data"]["partial"], true, "{partial}");
     assert_eq!(partial["data"]["applied"], 1);
     assert_eq!(partial["data"]["errors"].as_array().unwrap().len(), 1);
 
@@ -11720,7 +11721,7 @@ fn wave3_batches_validate_all_before_write_and_support_table_entries() {
         json!({"allow_partial": true, "entries": [{"track_index": 0}, {"track_index": 999}]}),
     );
     assert_eq!(tpartial["ok"], true, "{tpartial}");
-    assert_eq!(tpartial["data"]["success"], false);
+    assert_eq!(tpartial["data"]["partial"], true);
     assert_eq!(tpartial["data"]["deleted"], 1);
     assert_eq!(before_items > 0, true);
 }
@@ -11762,11 +11763,12 @@ fn wave3_project_open_and_save_verify_files_and_readback() {
         .to_string_lossy()
         .replace('\\', "/");
     fs::write(&proj, "<REAPER_PROJECT 0.1>\n>\n").unwrap();
-    lua.load(format!("_G.__test_project_path = '{}'; __test_state.dirty = 1; reaper.Main_OnCommand = function() end", proj)).exec().unwrap();
+    lua.load(format!("os.remove('{proj}'); _G.__test_project_path = '{}'; __test_state.dirty = 1; reaper.Main_SaveProject = function() end", proj)).exec().unwrap();
     let r3 = call_lua(&lua, temp.path(), "project.save", json!({}));
     assert_eq!(r3["ok"], false, "{r3}");
 
     // Open where Main_openProject silently fails to switch project path -> error, not fake success.
+    fs::write(&proj, "<REAPER_PROJECT 0.1>\n>\n").unwrap();
     lua.load("_G.__test_project_path = '/tmp/some_other_project.rpp'; reaper.Main_openProject = function() end; __test_state.dirty = 0").exec().unwrap();
     let r4 = call_lua(&lua, temp.path(), "project.open", json!({"path": proj}));
     assert_eq!(r4["ok"], false, "{r4}");
@@ -12071,4 +12073,58 @@ fn wave5_api_call_out_num_getset_undo_and_pure_flags_and_relative_open() {
         2,
         "GetSetRepeat(-1) no undo, GetSetRepeat(1) one undo"
     );
+}
+
+#[test]
+fn peer_script_run_cannot_swallow_timeout_escape_debug_or_hang_coroutine() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _u, _c) = mutation_lua(temp.path()).unwrap();
+
+    let swallow = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "pcall(function() while true do end end); return 42", "timeout_seconds": 0.15}),
+    );
+    assert_eq!(
+        swallow["ok"], false,
+        "inner pcall must not turn timeout into ok success: {swallow}"
+    );
+    assert!(
+        swallow["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SCRIPT_TIMEOUT"),
+        "{swallow}"
+    );
+
+    let co_loop = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "coroutine.wrap(function() while true do end end)()", "timeout_seconds": 0.15}),
+    );
+    assert_eq!(
+        co_loop["ok"], false,
+        "coroutine loop must be interrupted by hook: {co_loop}"
+    );
+    assert!(
+        co_loop["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SCRIPT_TIMEOUT"),
+        "{co_loop}"
+    );
+
+    let esc = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "return { req_dbg = (pcall(require, 'debug')), has_exit = (os.exit ~= nil), has_exec = (os.execute ~= nil), raw_g = (rawget(_G, 'package') ~= nil) }"}),
+    );
+    assert_eq!(esc["ok"], true, "{esc}");
+    assert_eq!(esc["data"]["return_value"]["req_dbg"], false, "{esc}");
+    assert_eq!(esc["data"]["return_value"]["has_exit"], false, "{esc}");
+    assert_eq!(esc["data"]["return_value"]["has_exec"], false, "{esc}");
+    assert_eq!(esc["data"]["return_value"]["raw_g"], false, "{esc}");
 }

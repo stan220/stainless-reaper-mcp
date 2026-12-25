@@ -387,7 +387,7 @@ struct ItemMoveToTrackParams {
 struct ItemsApplyParams {
     /// JSON array of item edits or {item_index, delete:true} entries.
     entries: String,
-    /// By default any invalid entry aborts the whole batch before writing. Pass true to apply valid entries and return success=false with per-entry errors.
+    /// By default any invalid entry aborts the whole batch before writing. Pass true to apply valid entries and return success=true with partial=true and per-entry errors.
     #[serde(default)]
     allow_partial: Option<bool>,
 }
@@ -3189,7 +3189,7 @@ struct RenderMetadataParams {
 struct TrackDeleteParams {
     /// JSON array of {all:true}, {track_index:N} or {track_indices:[N,...]} entries.
     entries: String,
-    /// By default any invalid entry aborts the whole batch before deleting. Pass true to delete valid targets only and return success=false with errors.
+    /// By default any invalid entry aborts the whole batch before deleting. Pass true to delete valid targets only and return success=true with partial=true and errors.
     #[serde(default)]
     allow_partial: Option<bool>,
 }
@@ -4554,7 +4554,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Apply up to 200 item edits/deletes across the project in one batch undo step; deletes run last in descending index order. By default every entry's fields are validated before any write and any invalid entry aborts the whole batch with BATCH_VALIDATION_FAILED (no partial writes); allow_partial=true applies valid entries and returns success=false with per-entry errors. Prefer this over bridge_batch_execute or script_run for multi-item edits."#
+        description = r#"Apply up to 200 item edits/deletes across the project in one batch undo step; deletes run last in descending index order. By default every entry's fields are validated before any write and any invalid entry aborts the whole batch with BATCH_VALIDATION_FAILED (no partial writes); allow_partial=true applies valid entries and returns success=true with partial=true and per-entry errors (so MCP isError stays false for an explicitly requested partial apply). Prefer this over bridge_batch_execute or script_run for multi-item edits."#
     )]
     async fn item_batch_apply(&self, Parameters(params): Parameters<ItemsApplyParams>) -> String {
         let entries = match host::normalize_items_apply_entries(&params.entries) {
@@ -7657,7 +7657,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "script_run",
-        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with full ReaScript and io/os API. Not a security sandbox: run only trusted code. Use ONLY for custom multi-step logic that no dedicated domain tool or single reaper_api_call covers. Captures print and ShowConsoleMsg output and return value, exposes a reaper proxy blocking nested reaper.defer/atexit/runloop (including via script _G/debug metatables), and enforces timeout via an instruction hook. dry_run checks file readability and Lua syntax and previews execution WITHOUT running the code. If debug.sethook is unavailable the script refuses to run unless allow_no_timeout=true is passed."#
+        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with full ReaScript and io/os API. Not a security sandbox: run only trusted code. Use ONLY for custom multi-step logic that no dedicated domain tool or single reaper_api_call covers. Captures print and ShowConsoleMsg output and return value, exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute), enforces timeout via instruction hooks on the main coroutine and script-created coroutines (timeout cannot be swallowed by inner pcall), and groups changes into one undo block (partial edits on timeout/error can be reverted via project_undo). dry_run checks file readability and Lua syntax and previews execution WITHOUT running the code. If debug.sethook is unavailable the script refuses to run unless allow_no_timeout=true is passed."#
     )]
     async fn script_run(&self, Parameters(params): Parameters<ScriptRunParams>) -> String {
         let path = params.path.or(params.script_path);
