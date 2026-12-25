@@ -6,7 +6,7 @@ Use the installer flags below, or edit the files / run the CLI commands manually
 
 ## Tool surface, profiles and read-only (`args` in client config)
 
-By default the server runs in **compact** surface (`"args": []`): clients see 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (**28.8 KB** (`28,838` bytes) of compact `tools/list` JSON, ~7.2k tokens, instead of **235.2 KB** (`235,185` bytes) in compact JSON (~248.9 KB plain `json.dumps` array, roughly 58.8k–62k tokens) for `typed`).
+By default the server runs in **compact** surface (`"args": []`): clients see 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (**28.8 KB** (`28,838` bytes) of compact `tools/list` JSON, ~7.2k tokens, instead of **235.2 KB** (`235,233` bytes) in compact JSON (~248.9 KB plain `json.dumps` array, roughly 58.8k–62k tokens) for `typed`).
 
 **Why `compact` should stay the default:** clients that load the full `tools/list` into model context may refuse or silently drop a ~240 KB (`~60k`-token) `typed` payload — heavy-tool-budget clients, including Kimi Work native MCP loading, can hit tool-schema budget limits and end up with no working REAPER tools at all. `compact` sends only ~28.5 KB (~7k tokens) yet still reaches **all 239 domain tools** via `reaper_tool_search` / `reaper_tool_describe` (batch up to 20 names) / `reaper_tool_call`. Legacy 1.4.0 tool names (like `track_set_volume` or `transport_set_position`) also keep working through built-in legacy aliases with automatic argument translation (returned responses carry `deprecation_warning`), so older saved prompts do not hard-fail. You can also pass server flags in each client's `"args"` array:
 

@@ -38,9 +38,11 @@ pub fn stamped_lua_bridge() -> &'static str {
 }
 
 fn render_eel2_bridge(root_override: Option<&std::path::Path>) -> String {
+    // Normalize CRLF from Windows checkout (autocrlf) so root replacement is line-ending independent.
     let base = EMBEDDED_EEL2
         .replace(BUILD_VERSION_PLACEHOLDER, env!("CARGO_PKG_VERSION"))
-        .replace(SCRIPT_SHA_PLACEHOLDER, expected_eel2_sha256_prefix());
+        .replace(SCRIPT_SHA_PLACEHOLDER, expected_eel2_sha256_prefix())
+        .replace("\r\n", "\n");
     match root_override {
         Some(dir) => {
             let main_dir = dir.to_string_lossy().replace('\\', "/");

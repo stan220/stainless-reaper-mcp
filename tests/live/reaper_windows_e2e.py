@@ -803,7 +803,7 @@ reaper.defer(tick)
             ))
             require("e2e_cancel_tombstone_marker" not in markers, f"canceled request executed late after bridge restart! markers={markers}")
             require("e2e_failover_to_lua_marker" in markers, "failover marker must have executed once via Lua")
-            run_lua_cleanup = self.run_lua(c, "local i = reaper.CountProjectMarkers(0) - 1; while i >= 0 do local _, isr, _, _, nm = reaper.EnumProjectMarkers(i); if nm == 'e2e_failover_to_lua_marker' then reaper.DeleteProjectMarkerByIndex(i) end; i = i - 1 end; return true")
+            run_lua_cleanup = self.run_lua(c, "local i = reaper.CountProjectMarkers(0) - 1; while i >= 0 do local _, isr, _, _, nm = reaper.EnumProjectMarkers(i); if nm == 'e2e_failover_to_lua_marker' then reaper.DeleteProjectMarkerByIndex(0, i) end; i = i - 1 end; return true")
             require(run_lua_cleanup is True, "cleanup of failover marker failed")
             # Clean cancel tombstones from temp inbox so janitor/other tests are undisturbed
             for p in inbox.glob("*.json.cancel"):
@@ -911,6 +911,8 @@ reaper.defer(tick)
                         {"code": "pcall(function() while true do end end); while true do end", "timeout_seconds": 0.2},
                         timeout=12,
                     )
+                    if b.get("success") is False and "SCRIPT_TIMEOUT" in json.dumps(b):
+                        return {"timed_out_cleanly": True}
                     return {"unexpected_return": b, "unexpected_no_timeout_error": True}
                 except TimeoutError:
                     hung = True

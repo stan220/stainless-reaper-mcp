@@ -64,7 +64,7 @@ Measured on the compiled binary over real stdio MCP (default `compact` vs previo
 |---|---|---|---|---|---|---|---|
 | Previous baseline | 291 | 230,766 | ~57,692 | 0 | 32/32 | n/a | n/a |
 | `compact` + `all` (default) | 24 | 28,838 | ~7,210 (−88%) | 24 | 32/32 | 30/32 | 2/2 |
-| `typed` + `all` | 239 | 235,185 | ~58,796 | 239 | 32/32 | 30/32 | 2/2 |
+| `typed` + `all` | 239 | 235,233 | ~58,808 | 239 | 32/32 | 30/32 | 2/2 |
 | `typed` + `core` | 63 | 64,580 | ~16,145 | 63 | 27/32 (27 tasks have an expected tool in `core`) | 27/27 | 2/2 |
 | `typed` + `--read-only` | 70 | 58,172 | ~14,543 | 70 | 15/32 (15 read-only tasks) | 15/15 | 4/4 |
 | `compact` + `--read-only` | 13 | 10,094 | ~2,524 | 13 | 15/32 (all 15 read-only tasks reachable) | 15/15 | 4/4 |
