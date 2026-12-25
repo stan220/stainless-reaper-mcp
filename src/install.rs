@@ -240,6 +240,9 @@ pub fn parse_install_args(args: &[String]) -> Result<InstallOptions> {
                 let v = args
                     .get(i)
                     .context("--scripts-dir requires a directory path")?;
+                if v.trim().is_empty() {
+                    bail!("--scripts-dir must not be empty");
+                }
                 opts.scripts_dir = Some(PathBuf::from(v));
             }
             "--client" => {
@@ -247,6 +250,9 @@ pub fn parse_install_args(args: &[String]) -> Result<InstallOptions> {
                 let v = args
                     .get(i)
                     .context("--client requires a client name (or 'all')")?;
+                if v.trim().is_empty() {
+                    bail!("--client must not be empty");
+                }
                 opts.clients.push(v.clone());
             }
             "--adapter" => {
@@ -258,10 +264,18 @@ pub fn parse_install_args(args: &[String]) -> Result<InstallOptions> {
                 opts.adapter = Some(v.clone());
             }
             other if other.starts_with("--scripts-dir=") => {
-                opts.scripts_dir = Some(PathBuf::from(&other["--scripts-dir=".len()..]));
+                let val = &other["--scripts-dir=".len()..];
+                if val.trim().is_empty() {
+                    bail!("--scripts-dir must not be empty");
+                }
+                opts.scripts_dir = Some(PathBuf::from(val));
             }
             other if other.starts_with("--client=") => {
-                opts.clients.push(other["--client=".len()..].to_string());
+                let val = &other["--client=".len()..];
+                if val.trim().is_empty() {
+                    bail!("--client must not be empty");
+                }
+                opts.clients.push(val.to_string());
             }
             other if other.starts_with("--adapter=") => {
                 let v = &other["--adapter=".len()..];
@@ -279,6 +293,9 @@ pub fn parse_install_args(args: &[String]) -> Result<InstallOptions> {
     opts.clients = resolve_client_names(&opts.clients)?;
     if opts.uninstall && opts.autostart {
         bail!("--uninstall and --autostart cannot be combined");
+    }
+    if opts.remove_files && !opts.uninstall {
+        bail!("--remove-files requires --uninstall");
     }
     Ok(opts)
 }
@@ -549,7 +566,16 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
             .with_context(|| format!("Creating Scripts directory {}", scripts_dir.display()))?;
     }
 
+    if opts.remove_files && !opts.uninstall {
+        bail!("--remove-files requires --uninstall");
+    }
+
+    let mut startup_done = false;
     if opts.uninstall {
+        // Remove autostart reference BEFORE deleting bridge scripts.
+        let (_path, startup_msgs) = apply_startup_file(&scripts_dir, &lua_dest, &eel_dest, opts)?;
+        messages.extend(startup_msgs);
+        startup_done = true;
         if opts.remove_files {
             for f in [&lua_dest, &eel_dest] {
                 if f.exists() {
@@ -593,7 +619,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
     }
 
     let startup_path = scripts_dir.join("__startup.lua");
-    if opts.autostart || opts.uninstall {
+    if !startup_done && (opts.autostart || opts.uninstall) {
         let (_path, startup_msgs) = apply_startup_file(&scripts_dir, &lua_dest, &eel_dest, opts)?;
         messages.extend(startup_msgs);
     } else {
@@ -613,7 +639,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
         obj.insert("args".into(), json!(opts.surface_args));
     }
 
-    for client in &opts.clients {
+    for client in opts.clients.iter().filter(|_| !opts.uninstall) {
         match client.as_str() {
             "claude-code" => {
                 let path = default_claude_code_config()?;
@@ -645,7 +671,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
         }
     }
 
-    if !opts.dry_run {
+    if !opts.dry_run && !opts.uninstall {
         messages.push(
             "Restart REAPER once to launch bridges from __startup.lua (or run them once from REAPER Action List now)."
                 .to_string(),
@@ -966,5 +992,55 @@ mod tests {
         );
         let empty = codex_block_toml_with_args("C:/bin/mcp.exe", &None, &[]);
         assert!(empty.contains("args = []"));
+    }
+}
+
+#[cfg(test)]
+mod wave6_install_tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_remove_files_without_uninstall_and_empty_paths_clients() {
+        assert!(parse_install_args(&["--remove-files".into()]).is_err());
+        assert!(parse_install_args(&["--scripts-dir".into(), "".into()]).is_err());
+        assert!(parse_install_args(&["--scripts-dir=".into()]).is_err());
+        assert!(parse_install_args(&["--client".into(), "".into()]).is_err());
+        assert!(parse_install_args(&["--client=".into()]).is_err());
+        assert!(parse_install_args(&["--uninstall".into(), "--remove-files".into()]).is_ok());
+    }
+
+    #[test]
+    fn uninstall_skips_client_config_writes_and_removes_files_after_autostart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scripts = tmp.path().join("Scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::write(scripts.join(LUA_BRIDGE_NAME), b"-- lua").unwrap();
+        fs::write(scripts.join(EEL2_BRIDGE_NAME), b"// eel").unwrap();
+
+        let opts = InstallOptions {
+            scripts_dir: Some(scripts.clone()),
+            autostart: false,
+            uninstall: true,
+            remove_files: true,
+            clients: vec!["claude-code".into(), "kimi".into()],
+            adapter: None,
+            dry_run: false,
+            json_output: false,
+            surface_args: vec![],
+        };
+        let report = run_install(&opts).unwrap();
+        assert!(report.ok);
+        assert!(
+            report.updated_client_configs.is_empty(),
+            "uninstall must not upsert MCP client configs"
+        );
+        assert!(!scripts.join(LUA_BRIDGE_NAME).exists());
+        assert!(!scripts.join(EEL2_BRIDGE_NAME).exists());
+        assert!(
+            !report
+                .messages
+                .iter()
+                .any(|m| m.contains("Restart REAPER once"))
+        );
     }
 }

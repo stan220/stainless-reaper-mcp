@@ -263,22 +263,32 @@ impl OperationLogger {
                 fs::create_dir_all(parent)?;
             }
 
+            state.active_len = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+
             // Rotate active segment before write if it would exceed max_file_bytes.
             if state.active_len > 0
                 && state.active_len.saturating_add(line_bytes) > self.max_file_bytes
                 && let Some(dir) = self.path.parent()
             {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                for attempt in 0u32..100 {
-                    let candidate = dir.join(format!("operations-{now_ms:013}-{attempt:04}.jsonl"));
+                for _attempt in 0u32..100 {
+                    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let candidate = dir.join(format!(
+                        "operations-{now_ms:013}-{}-{seq:06}.jsonl",
+                        std::process::id()
+                    ));
                     if !candidate.exists() {
-                        if fs::rename(&self.path, &candidate).is_ok() {
-                            state.active_len = 0;
+                        match fs::rename(&self.path, &candidate) {
+                            Ok(()) => {
+                                state.active_len = 0;
+                                break;
+                            }
+                            Err(_) => continue,
                         }
-                        break;
                     }
                 }
             }
@@ -317,8 +327,16 @@ impl OperationLogger {
     }
 }
 
-fn is_journal_segment_name(name: &str) -> bool {
-    name.starts_with("operations") && name.ends_with(".jsonl")
+pub(crate) fn is_journal_segment_name(name: &str) -> bool {
+    let Some(inner) = name
+        .strip_prefix("operations-")
+        .and_then(|s| s.strip_suffix(".jsonl"))
+    else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.chars().all(|c| c.is_ascii_digit() || c == '-')
+        && inner.chars().any(|c| c.is_ascii_digit())
 }
 
 fn scan_journal_state(active_path: &Path) -> (u64, u64) {
@@ -786,5 +804,33 @@ mod tests {
         assert_eq!(logger.max_total_bytes, 1024 * 1024 * 1024);
         assert!(logger.max_file_bytes <= logger.max_total_bytes / 4);
         assert!(logger.describe()["max_total_bytes"] == json!(1024 * 1024 * 1024));
+    }
+}
+
+#[cfg(test)]
+mod wave6_journal_tests {
+    use super::*;
+
+    #[test]
+    fn segment_predicate_never_matches_active_or_unrelated_files_and_sweep_preserves_them() {
+        assert!(is_journal_segment_name(
+            "operations-0000000000010-0000.jsonl"
+        ));
+        assert!(!is_journal_segment_name("operations.jsonl"));
+        assert!(!is_journal_segment_name("operations-notes.jsonl"));
+        assert!(!is_journal_segment_name("operations-notes-1.jsonl"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let logs = temp.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let notes = logs.join("operations-notes.jsonl");
+        fs::write(&notes, vec![b'x'; 50_000]).unwrap();
+        let path = logs.join("operations.jsonl");
+        fs::write(&path, vec![b'y'; 20_000]).unwrap();
+        let _logger = OperationLogger::with_test_limits(path, 1000, 3000);
+        assert!(
+            notes.exists(),
+            "unrelated operations-notes.jsonl must never be swept"
+        );
     }
 }

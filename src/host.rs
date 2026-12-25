@@ -68,7 +68,8 @@ pub fn safe_path(path: &str) -> Result<PathBuf, String> {
     if !input.is_absolute() {
         return Err("Path must be absolute".into());
     }
-    let normalized = lexical_normalize(&input);
+    let resolved_links = resolve_symlinks(&input)?;
+    let normalized = lexical_normalize(&resolved_links);
     let resolved = resolve_existing_ancestor(&normalized);
     if is_blocked_path(&normalized) || is_blocked_path(&resolved) {
         return Err("Access to system directory not allowed".into());
@@ -90,6 +91,41 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     output
+}
+
+fn resolve_symlinks(path: &Path) -> Result<PathBuf, String> {
+    let mut cur = path.to_path_buf();
+    for _hop in 0..40 {
+        let mut rebuilt: Option<PathBuf> = None;
+        let comps: Vec<Component> = cur.components().collect();
+        let mut prefix = PathBuf::new();
+        for (idx, comp) in comps.iter().enumerate() {
+            prefix.push(comp.as_os_str());
+            if let Ok(md) = fs::symlink_metadata(&prefix)
+                && md.file_type().is_symlink()
+            {
+                let target = fs::read_link(&prefix)
+                    .map_err(|e| format!("Cannot read symlink {prefix:?}: {e}"))?;
+                let mut base = if target.is_absolute() {
+                    target
+                } else {
+                    prefix.parent().unwrap_or(Path::new("/")).join(target)
+                };
+                for rem in &comps[idx + 1..] {
+                    base.push(rem.as_os_str());
+                }
+                rebuilt = Some(base);
+                break;
+            }
+        }
+        match rebuilt {
+            Some(next) => cur = next,
+            None => return Ok(cur),
+        }
+    }
+    Err(format!(
+        "Symlink resolution exceeded maximum depth for {path:?}"
+    ))
 }
 
 fn resolve_existing_ancestor(path: &Path) -> PathBuf {
@@ -700,5 +736,37 @@ mod tests {
             let windows = env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
             assert!(safe_path(&Path::new(&windows).join("output.wav").to_string_lossy()).is_err());
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wave6_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn safe_path_resolves_dangling_symlink_target_before_ancestor_canonicalization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("dir_a");
+        let dir_b = tmp.path().join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let link = dir_a.join("link");
+        let target = dir_b.join("target.rpp");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let got = safe_path(link.to_str().unwrap()).unwrap();
+        let canon_b = fs::canonicalize(&dir_b).unwrap();
+        assert_eq!(
+            got,
+            canon_b.join("target.rpp"),
+            "must resolve into symlink target dir, got {got:?}"
+        );
+
+        // Symlink loop must not hang.
+        let l1 = dir_a.join("l1");
+        let l2 = dir_a.join("l2");
+        std::os::unix::fs::symlink(&l2, &l1).unwrap();
+        std::os::unix::fs::symlink(&l1, &l2).unwrap();
+        assert!(safe_path(l1.to_str().unwrap()).is_err());
     }
 }

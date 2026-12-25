@@ -345,7 +345,10 @@ async fn resolve_track(
     Ok((idx, name.to_string()))
 }
 
-async fn all_items(bridge: &BridgeClient, track_index: i64) -> Result<Vec<Value>, String> {
+async fn all_items_with_trunc(
+    bridge: &BridgeClient,
+    track_index: i64,
+) -> Result<(Vec<Value>, bool), String> {
     let d = bridge_call(
         bridge,
         "item.get_all",
@@ -355,10 +358,20 @@ async fn all_items(bridge: &BridgeClient, track_index: i64) -> Result<Vec<Value>
         30,
     )
     .await?;
-    Ok(d.get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
+    let truncated = d.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    Ok((
+        d.get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        truncated,
+    ))
+}
+
+async fn all_items(bridge: &BridgeClient, track_index: i64) -> Result<Vec<Value>, String> {
+    all_items_with_trunc(bridge, track_index)
+        .await
+        .map(|(items, _)| items)
 }
 
 async fn lane_silence_warning_for_track(
@@ -403,6 +416,101 @@ struct Window {
     end: f64,
 }
 
+fn compute_window_from_slices(items: &[Value]) -> Result<Window, String> {
+    let spans: Vec<(f64, f64)> = items.iter().filter_map(item_span).collect();
+    let ws = spans.iter().map(|sp| sp.0).fold(f64::INFINITY, f64::min);
+    let we = spans.iter().map(|sp| sp.1).fold(0.0f64, f64::max);
+    if !ws.is_finite() || !we.is_finite() || we <= ws {
+        return Err("No item bounds available for default measurement window".into());
+    }
+    Ok(Window { start: ws, end: we })
+}
+
+fn choose_window_from_items(
+    items: &[Value],
+    item_index: Option<i64>,
+    start: Option<f64>,
+    end: Option<f64>,
+    max_len: Option<f64>,
+    items_truncated: bool,
+) -> Result<Window, String> {
+    if let Some(ml) = max_len
+        && (!ml.is_finite() || ml <= 0.0)
+    {
+        return Err("max_len/seconds window cap must be positive and finite".into());
+    }
+    if items_truncated {
+        if let (Some(s), Some(e)) = (start, end) {
+            let we = match max_len {
+                Some(ml) if e - s > ml => s + ml,
+                _ => e,
+            };
+            return Ok(Window { start: s, end: we });
+        }
+        return Err(
+            "Item list hit the 2000-item bridge cap; pass explicit start_time and end_time to bound the measurement window"
+                .into(),
+        );
+    }
+    let spans: Vec<(f64, f64)> = items.iter().filter_map(item_span).collect();
+    if spans.is_empty() {
+        return Err("Target has no media items to render for measurement".into());
+    }
+
+    if let Some(gi) = item_index {
+        if gi < 0 {
+            return Err("item_index must be >= 0".into());
+        }
+        let it = items
+            .iter()
+            .find(|it| it.get("index").and_then(Value::as_i64) == Some(gi))
+            .ok_or_else(|| format!("Global item_index {gi} not found on target track(s)"))?;
+        let (ip, ie) = item_span(it).ok_or("Item has invalid bounds")?;
+        let s = start.unwrap_or(ip);
+        let mut e = end.unwrap_or(ie);
+        if e <= s {
+            return Err("Requested window must have end later than start".into());
+        }
+        if !(e > ip && s < ie) {
+            return Err("Requested window does not overlap item".into());
+        }
+        if let Some(ml) = max_len
+            && e - s > ml
+        {
+            e = s + ml;
+        }
+        if e <= s {
+            return Err("Effective window after max_len cap is empty".into());
+        }
+        return Ok(Window { start: s, end: e });
+    }
+
+    if let (Some(s), Some(e0)) = (start, end) {
+        let e = match max_len {
+            Some(ml) if e0 - s > ml => s + ml,
+            _ => e0,
+        };
+        let overlaps = spans.iter().any(|&(a, b)| b > s && a < e);
+        if !overlaps {
+            return Err(format!(
+                "No media items overlap requested range [{s}, {e}] on target; refusing render to avoid empty-render dialog"
+            ));
+        }
+        return Ok(Window { start: s, end: e });
+    }
+
+    let min_s = spans.iter().map(|sp| sp.0).fold(f64::INFINITY, f64::min);
+    let max_e = spans.iter().map(|sp| sp.1).fold(0.0f64, f64::max);
+    let (ws, we) = match max_len {
+        Some(ml) if max_e - min_s > ml => (min_s, min_s + ml),
+        _ => (min_s, max_e),
+    };
+    if we <= ws {
+        return Err("Computed measurement window is empty".into());
+    }
+    Ok(Window { start: ws, end: we })
+}
+
 async fn compute_window(
     bridge: &BridgeClient,
     track_filter: i64,
@@ -421,53 +529,8 @@ async fn compute_window(
     {
         return Err("end_time must be later than start_time and both >= 0".into());
     }
-    let items = all_items(bridge, track_filter).await?;
-    let spans: Vec<(f64, f64)> = items.iter().filter_map(item_span).collect();
-    if spans.is_empty() {
-        return Err("Target has no media items to render for measurement".into());
-    }
-
-    if let Some(gi) = item_index {
-        if gi < 0 {
-            return Err("item_index must be >= 0".into());
-        }
-        let it = items
-            .iter()
-            .find(|it| it.get("index").and_then(Value::as_i64) == Some(gi))
-            .ok_or_else(|| format!("Global item_index {gi} not found on target track(s)"))?;
-        let (ip, ie) = item_span(it).ok_or("Item has invalid bounds")?;
-        let s = start.unwrap_or(ip);
-        let e = end.unwrap_or(ie);
-        if e <= s {
-            return Err("Requested window does not overlap item".into());
-        }
-        return Ok(Window { start: s, end: e });
-    }
-
-    if let (Some(s), Some(e)) = (start, end) {
-        let overlaps = spans.iter().any(|&(a, b)| b > s && a < e);
-        if !overlaps {
-            return Err(format!(
-                "No media items overlap requested range [{s}, {e}] on target; refusing render to avoid empty-render dialog"
-            ));
-        }
-        let (ws, we) = match max_len {
-            Some(ml) if e - s > ml => (s, s + ml),
-            _ => (s, e),
-        };
-        return Ok(Window { start: ws, end: we });
-    }
-
-    let min_s = spans.iter().map(|sp| sp.0).fold(f64::INFINITY, f64::min);
-    let max_e = spans.iter().map(|sp| sp.1).fold(0.0f64, f64::max);
-    let (ws, we) = match max_len {
-        Some(ml) if max_e - min_s > ml => (min_s, min_s + ml),
-        _ => (min_s, max_e),
-    };
-    if we <= ws {
-        return Err("Computed measurement window is empty".into());
-    }
-    Ok(Window { start: ws, end: we })
+    let (items, truncated) = all_items_with_trunc(bridge, track_filter).await?;
+    choose_window_from_items(&items, item_index, start, end, max_len, truncated)
 }
 
 async fn render_master(
@@ -652,7 +715,7 @@ pub async fn measure_tracks(
     p: MeasureTracksParams,
 ) -> Result<Value, String> {
     let spectrum = p.spectrum.unwrap_or(false);
-    let items_all = all_items(bridge, -1).await?;
+    let (mut items_all, global_truncated) = all_items_with_trunc(bridge, -1).await?;
     let mut chosen: Vec<i64> = match &p.track_indices {
         Some(list) => {
             let mut v = Vec::new();
@@ -676,6 +739,9 @@ pub async fn measure_tracks(
                 .collect();
             v.sort_unstable();
             v.dedup();
+            if global_truncated {
+                return Err("Project exceeds 2000 items; pass track_indices explicitly to measure_tracks so tracks beyond the global item cap are not omitted".into());
+            }
             if v.is_empty() {
                 return Err("Project has no tracks with items to measure".into());
             }
@@ -683,8 +749,19 @@ pub async fn measure_tracks(
         }
     };
     chosen.sort_unstable();
+    if global_truncated && !chosen.is_empty() {
+        let mut combined = Vec::new();
+        for &ti in &chosen {
+            combined.extend(all_items(bridge, ti).await.unwrap_or_default());
+        }
+        items_all = combined;
+    }
 
-    let win = compute_window(bridge, -1, None, p.start_time, p.end_time, None).await?;
+    let win = if global_truncated && p.start_time.is_none() {
+        compute_window_from_slices(&items_all)?
+    } else {
+        compute_window(bridge, -1, None, p.start_time, p.end_time, None).await?
+    };
     let mut active = Vec::new();
     let mut silent_entries = Vec::new();
     for &ti in &chosen {
@@ -806,7 +883,8 @@ fn spectrum_summary_extras(spec: &Value) -> Value {
 pub async fn analyze_track(bridge: &BridgeClient, p: AnalyzeTrackParams) -> Result<Value, String> {
     let (ti, tname) = resolve_track(bridge, p.track.as_deref(), p.track_index).await?;
     let seconds = p.seconds.unwrap_or(10.0).clamp(1.0, 60.0);
-    let win = compute_window(bridge, ti, None, p.start_time, None, Some(seconds)).await?;
+    let end_time = p.start_time.map(|s| s + seconds);
+    let win = compute_window(bridge, ti, None, p.start_time, end_time, Some(seconds)).await?;
     let dir = TempDirGuard::new("analyze")?;
     let res = render_stems(bridge, &[ti], win.start, win.end, &dir, false).await?;
     let stems = res
@@ -1458,20 +1536,28 @@ pub async fn compare_tracks(
         return Err("compare_tracks needs at least two distinct tracks".into());
     }
     let seconds = p.seconds.unwrap_or(15.0).clamp(1.0, 45.0);
-    let win = compute_window(bridge, -1, None, None, None, Some(seconds)).await?;
-    let active: Vec<i64> = dedup
-        .iter()
-        .copied()
-        .filter(|&ti| {
-            // check per-track overlap below with all_items cache
-            let _ = ti;
-            true
-        })
-        .collect();
-
     let items = all_items(bridge, -1).await?;
+    let target_spans: Vec<(f64, f64)> = items
+        .iter()
+        .filter(|it| {
+            it.get("track_index")
+                .and_then(Value::as_i64)
+                .is_some_and(|ti| dedup.contains(&ti))
+        })
+        .filter_map(item_span)
+        .collect();
+    if target_spans.is_empty() {
+        return Err("Selected tracks have no media items to compare".into());
+    }
+    let ws = target_spans
+        .iter()
+        .map(|sp| sp.0)
+        .fold(f64::INFINITY, f64::min);
+    let max_e = target_spans.iter().map(|sp| sp.1).fold(0.0f64, f64::max);
+    let we = (ws + seconds).min(max_e);
+    let win = Window { start: ws, end: we };
     let mut render_list = Vec::new();
-    for &ti in &active {
+    for &ti in &dedup {
         let has = items.iter().any(|it| {
             it.get("track_index").and_then(Value::as_i64) == Some(ti)
                 && item_span(it)
@@ -3196,6 +3282,7 @@ pub async fn measure_spectrum_bands(
         &bands,
         tilt,
         ref_wav.as_ref().map(|w| w.channels.as_slice()),
+        ref_wav.as_ref().map(|w| w.sample_rate),
         p.timeline_seconds,
         p.include_stereo.unwrap_or(true),
     );
@@ -3226,6 +3313,7 @@ fn master_brief_metrics(
         wav.sample_rate,
         bands,
         tilt,
+        None,
         None,
         Some(5.0),
         true,
@@ -3288,6 +3376,7 @@ fn build_measured_summary(
         wav.sample_rate,
         bands,
         tilt,
+        None,
         None,
         Some(10.0),
         true,
@@ -3655,8 +3744,7 @@ pub async fn mastering_apply(
         "side_to_mid_db": r2(after_metrics["side_to_mid_db"].as_f64().unwrap_or(0.0) - before_metrics["side_to_mid_db"].as_f64().unwrap_or(0.0)),
         "mono_folddown_loss_db": r2(after_metrics["mono_folddown_loss_db"].as_f64().unwrap_or(0.0) - before_metrics["mono_folddown_loss_db"].as_f64().unwrap_or(0.0)),
     });
-    let target_reached =
-        limiter_enabled && (target_lufs - after_lufs).abs() <= tolerance_lu.max(0.6);
+    let target_reached = limiter_enabled && (target_lufs - after_lufs).abs() <= tolerance_lu;
 
     Ok(json!({
         "ok": true,
@@ -3784,5 +3872,42 @@ mod tests {
         assert_eq!(sp["width"], 320, "{sp}");
         let bytes = std::fs::read(&png_path).unwrap();
         assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+}
+
+#[cfg(test)]
+mod wave6_window_tests {
+    use super::*;
+
+    fn it(idx: i64, pos: f64, len: f64) -> Value {
+        json!({"index": idx, "position": pos, "length": len, "mute": false})
+    }
+
+    #[test]
+    fn choose_window_item_index_max_len_and_overlap_checks() {
+        let items = vec![it(5, 10.0, 100.0)];
+        let w = choose_window_from_items(&items, Some(5), None, None, Some(30.0), false).unwrap();
+        assert!(
+            (w.start - 10.0).abs() < 1e-9 && (w.end - 40.0).abs() < 1e-9,
+            "item max_len cap must apply: {}..{}",
+            w.start,
+            w.end
+        );
+
+        let bad = choose_window_from_items(&items, Some(5), Some(200.0), Some(210.0), None, false);
+        assert!(bad.is_err(), "non-overlapping explicit window must fail");
+
+        // Overlap must be tested against effective range AFTER max_len cap.
+        let far_item = vec![it(0, 900.0, 1.0)];
+        assert!(
+            choose_window_from_items(&far_item, None, Some(0.0), Some(1000.0), Some(120.0), false)
+                .is_err()
+        );
+        assert!(
+            choose_window_from_items(&far_item, None, Some(0.0), Some(1000.0), Some(120.0), true)
+                .is_ok(),
+            "explicit range with truncated list skips false overlap failure"
+        );
+        assert!(choose_window_from_items(&far_item, None, None, None, Some(120.0), true).is_err());
     }
 }

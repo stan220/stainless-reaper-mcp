@@ -128,7 +128,9 @@ fn heartbeat_fresh(root: &Path) -> bool {
     let Ok(hb) = serde_json::from_str::<MinimalHeartbeat>(&raw) else {
         return false;
     };
-    unix_now_ms().saturating_sub(hb.alive_at_unix_ms) <= STALE_MS
+    let now = unix_now_ms();
+    now >= hb.alive_at_unix_ms.saturating_sub(2_000)
+        && now.saturating_sub(hb.alive_at_unix_ms) <= STALE_MS
 }
 
 fn read_heartbeat_script_sha(root: &Path) -> Option<String> {
@@ -904,7 +906,7 @@ fn run_auto_setup_inner(opts: &SetupOptions, bridge_root: &Path) -> Result<Setup
         if let Ok(txt) = fs::read_to_string(&marker)
             && let Ok(prev_ms) = txt.trim().parse::<u64>()
             && now_ms >= prev_ms
-            && now_ms - prev_ms < opts.min_interval_seconds * 1000
+            && now_ms - prev_ms < opts.min_interval_seconds.saturating_mul(1_000)
         {
             let lua_alive = heartbeat_fresh(bridge_root);
             let eel_alive = heartbeat_fresh(&bridge_root.join("adapters").join("eel2"));
@@ -932,7 +934,7 @@ fn run_auto_setup_inner(opts: &SetupOptions, bridge_root: &Path) -> Result<Setup
                 eel2_bridge_reloaded: false,
                 messages: vec![format!(
                     "Auto-setup rate-limited: another MCP server ran setup {}s ago (limit {}s); skipped to avoid duplicate REAPER windows.",
-                    (now_ms - prev_ms) / 1000,
+                    now_ms.saturating_sub(prev_ms) / 1_000,
                     opts.min_interval_seconds
                 )],
             });

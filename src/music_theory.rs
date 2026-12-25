@@ -904,9 +904,12 @@ fn best_mode_for_root(hist: &[f64; 12], root_pc: u8) -> (String, f64) {
     (best_name.to_string(), best_score)
 }
 
-fn build_segments(notes: &[NoteEvent], slice: f64) -> Vec<Segment> {
-    if notes.is_empty() || slice <= 0.0 {
-        return Vec::new();
+fn build_segments(notes: &[NoteEvent], slice: f64) -> Result<Vec<Segment>, String> {
+    if !slice.is_finite() || slice <= 0.0 {
+        return Err("slice_beats must be a positive finite number".into());
+    }
+    if notes.is_empty() {
+        return Ok(Vec::new());
     }
     let min_start = notes.iter().map(|n| n.start).fold(f64::INFINITY, f64::min);
     let max_end = notes
@@ -914,16 +917,27 @@ fn build_segments(notes: &[NoteEvent], slice: f64) -> Vec<Segment> {
         .map(|n| n.end)
         .fold(f64::NEG_INFINITY, f64::max);
     let w0 = (min_start / slice).floor() * slice;
-    let mut windows = Vec::new();
-    let mut t = w0;
-    while t < max_end - 1e-9 {
-        let w_end = t + slice;
-        windows.push((t, w_end));
-        t += slice;
+    let span = max_end - w0;
+    if !w0.is_finite() || !span.is_finite() || span < 0.0 {
+        return Err("Note beat positions must be finite for harmony segmentation".into());
     }
+    let n_win_f = (span / slice).ceil();
+    let sounding_count = notes.iter().filter(|n| n.end > n.start).count().max(1);
+    if n_win_f > 20_000.0 || n_win_f * sounding_count as f64 > 25_000_000.0 {
+        return Err(format!(
+            "Harmony analysis would need {} slice windows (too many for span/slice_beats); increase slice_beats or narrow the range",
+            n_win_f
+        ));
+    }
+    let n_windows = n_win_f.max(0.0) as usize;
 
     let mut raw: Vec<Segment> = Vec::new();
-    for (s, e) in windows {
+    for wi in 0..n_windows {
+        let s = w0 + (wi as f64) * slice;
+        let e = s + slice;
+        if !s.is_finite() || !e.is_finite() || e <= s {
+            return Err("Non-finite or non-advancing window bounds in harmony segmentation".into());
+        }
         let mut w = [0.0f64; 12];
         let mut bass_pitch: Option<u8> = None;
         let mut pitch_set = BTreeSet::new();
@@ -1027,7 +1041,7 @@ fn build_segments(notes: &[NoteEvent], slice: f64) -> Vec<Segment> {
             / seg.total_w)
             .min(1.0);
     }
-    collapsed
+    Ok(collapsed)
 }
 
 fn chord_pitch_classes_of(chords: &[Segment], at_beat: f64) -> Vec<u8> {
@@ -1206,7 +1220,7 @@ pub fn analyze_harmony(
         .collect();
 
     let slice = opts.slice_beats.unwrap_or(1.0);
-    let mut segments = build_segments(&sounding, slice);
+    let mut segments = build_segments(&sounding, slice)?;
     if segments.len() > 1 {
         segments.retain(|s| s.total_w > 0.0);
     }
@@ -1438,8 +1452,13 @@ pub fn analyze_harmony(
     }
 
     let track_ids: BTreeSet<i64> = sounding.iter().map(|n| n.track_index).collect();
-    let run_voice_leading = !multi_track && track_ids.len() == 1;
-    let voices = allocate_voices(&sounding);
+    let pairwise_skipped = sounding.len() > 8_000;
+    let run_voice_leading = !multi_track && track_ids.len() == 1 && !pairwise_skipped;
+    let voices = if pairwise_skipped {
+        Vec::new()
+    } else {
+        allocate_voices(&sounding)
+    };
 
     if run_voice_leading {
         for va in 0..voices.len() {
@@ -1607,7 +1626,7 @@ pub fn analyze_harmony(
         }
     }
 
-    if multi_track {
+    if multi_track && !pairwise_skipped {
         let notes_sorted = &sounding;
         for i in 0..notes_sorted.len() {
             for j in (i + 1)..notes_sorted.len() {
@@ -1761,6 +1780,7 @@ pub fn analyze_harmony(
 
     Ok(json!({
         "note_count": sounding.len(),
+        "voice_analysis_truncated": pairwise_skipped,
         "window_beats": {
             "start": r4(sounding.iter().map(|n| n.start).fold(f64::INFINITY, f64::min)),
             "end": r4(sounding.iter().map(|n| n.end).fold(f64::NEG_INFINITY, f64::max)),
@@ -2221,5 +2241,61 @@ mod tests {
             ..Default::default()
         };
         assert!(analyze_harmony(&notes, &bad, None, 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wave6_harmony_safety_tests {
+    use super::*;
+
+    fn note(pitch: u8, start: f64, end: f64, track: i64) -> NoteEvent {
+        NoteEvent {
+            pitch,
+            start,
+            end,
+            velocity: 100,
+            track_index: track,
+            item_index: 0,
+        }
+    }
+
+    #[test]
+    fn harmony_rejects_ulpslice_and_extreme_spans_without_hang() {
+        let n1 = vec![note(60, 1e16, 1e16 + 0.1, 0)];
+        let opts = HarmonyOptions {
+            slice_beats: Some(0.03125),
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        assert!(analyze_harmony(&n1, &opts, None, 1).is_err());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+
+        let huge = vec![note(60, 0.0, 1e9, 0)];
+        assert!(analyze_harmony(&huge, &opts, None, 1).is_err());
+
+        let bad_slice = HarmonyOptions {
+            slice_beats: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(analyze_harmony(&n1, &bad_slice, None, 1).is_err());
+    }
+
+    #[test]
+    fn dense_overlapping_notes_skip_quadratic_voice_analysis() {
+        let mut notes = Vec::new();
+        for i in 0..9000u32 {
+            notes.push(note(
+                (48 + (i % 24)) as u8,
+                (i % 100) as f64 * 0.05,
+                (i % 100) as f64 * 0.05 + 20.0,
+                0,
+            ));
+        }
+        let opts = HarmonyOptions {
+            slice_beats: Some(4.0),
+            ..Default::default()
+        };
+        let out = analyze_harmony(&notes, &opts, None, 1).unwrap();
+        assert_eq!(out["voice_analysis_truncated"], true, "{out}");
     }
 }

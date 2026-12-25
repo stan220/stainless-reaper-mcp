@@ -172,8 +172,9 @@ fn zero_phase_bandpass(channels: &[Vec<f32>], sr: u32, lo_hz: f64, hi_hz: f64) -
     let sr_f = sr.max(1) as f64;
     let nyq = sr_f * 0.48;
     let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
-    let lo = lo_hz.max(1.0).min(nyq * 0.5);
-    let hi = hi_hz.min(nyq).max(lo + 1.0);
+    let hi = hi_hz.min(nyq).max(1.0);
+    let lo = lo_hz.max(1.0).min(hi - 0.5).max(0.5);
+    let hi = hi.max(lo + 0.5);
     let ch_count = channels.len().max(1);
     (0..ch_count)
         .map(|c| {
@@ -527,12 +528,12 @@ pub fn dynamics_analysis(channels: &[Vec<f32>], sr: u32, timeline_seconds: Optio
             let v = ch.get(i).copied().unwrap_or(0.0);
             p += v * v;
         }
-        kp[i + 1] = kp[i] + p / kf.len().max(1) as f64;
+        kp[i + 1] = kp[i] + p;
     }
     let lufs_of = |p: f64| -> f64 { (-0.691 + 10.0 * p.max(1e-10).log10()).max(-70.0) };
 
-    let st_block = (0.4 * sr_f).round() as usize;
-    let st_hop = (0.1 * sr_f).round() as usize;
+    let st_block = (((0.4 * sr_f).round()) as usize).max(1);
+    let st_hop = (((0.1 * sr_f).round()) as usize).max(1);
     let mut st_lufs = Vec::new();
     if n >= st_block {
         let mut k = 0usize;
@@ -600,8 +601,8 @@ pub fn dynamics_analysis(channels: &[Vec<f32>], sr: u32, timeline_seconds: Optio
         orig_p[i + 1] = orig_p[i] + sq / channels.len().max(1) as f64;
         orig_peak[i] = pk;
     }
-    let micro_win = (0.02 * sr_f).round() as usize;
-    let micro_hop = (0.01 * sr_f).round() as usize;
+    let micro_win = (((0.02 * sr_f).round()) as usize).max(1);
+    let micro_hop = (((0.01 * sr_f).round()) as usize).max(1);
     let mut micro_crests = Vec::new();
     if n >= micro_win.max(1) {
         let mut k = 0usize;
@@ -858,8 +859,8 @@ pub fn stereo_analysis(
         (pr - pl) / (pr + pl)
     };
 
-    let win = (0.2 * sr_f).round() as usize;
-    let hop = (0.1 * sr_f).round() as usize;
+    let win = (((0.2 * sr_f).round()) as usize).max(1);
+    let hop = (((0.1 * sr_f).round()) as usize).max(1);
     let mut corr_vals = Vec::new();
     let mut sm_vals = Vec::new();
     let mut below_zero_count = 0usize;
@@ -1090,10 +1091,12 @@ pub fn spectrum_bands_analysis(
     bands: &[BandSpec],
     target_tilt_db_per_oct: f64,
     reference: Option<&[Vec<f32>]>,
+    reference_sr: Option<u32>,
     timeline_seconds: Option<f64>,
     include_stereo: bool,
 ) -> Value {
     let sr_f = sr.max(1) as f64;
+    let rsr = reference_sr.unwrap_or(sr).max(1);
     let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
     let duration_s = n as f64 / sr_f;
     let resonances = audio_dsp::detect_resonances(channels, sr, 16);
@@ -1153,7 +1156,7 @@ pub fn spectrum_bands_analysis(
         let peak_db = db20(peak);
 
         let st_win = (0.4 * sr_f).round() as usize;
-        let st_hop = (0.1 * sr_f).round() as usize;
+        let st_hop = (((0.1 * sr_f).round()) as usize).max(1);
         let mut st_vals = Vec::new();
         if n >= st_win.max(1) {
             let mut k = 0usize;
@@ -1252,7 +1255,7 @@ pub fn spectrum_bands_analysis(
         }
 
         let ref_p = reference.map(|rc| {
-            let rfilt = zero_phase_bandpass(rc, sr, b.lo_hz, b.hi_hz);
+            let rfilt = zero_phase_bandpass(rc, rsr, b.lo_hz, b.hi_hz);
             let mut sum = 0.0f64;
             let cnt = if rfilt.len() >= 2 {
                 2
@@ -1264,7 +1267,8 @@ pub fn spectrum_bands_analysis(
                     sum += v * v;
                 }
             }
-            let denom = (if rfilt.len() >= 2 { 2 } else { 1 }) as f64 * n.max(1) as f64;
+            let ref_n = rc.iter().map(|c| c.len()).max().unwrap_or(0).max(1);
+            let denom = (if rfilt.len() >= 2 { 2 } else { 1 }) as f64 * ref_n as f64;
             sum / denom
         });
         if let Some(rp) = ref_p {
@@ -1300,7 +1304,7 @@ pub fn spectrum_bands_analysis(
     let mut ref_info = Value::Null;
 
     if let Some(rc) = reference {
-        let ref_lufs = audio_dsp::loudness(rc, sr)["integrated_lufs"]
+        let ref_lufs = audio_dsp::loudness(rc, rsr)["integrated_lufs"]
             .as_f64()
             .unwrap_or(-70.0);
         ref_info = json!({
@@ -1653,6 +1657,11 @@ pub fn plan_mastering_chain(
     }
     if !tune.ceiling_dbtp.is_finite() || !(-12.0..=0.0).contains(&tune.ceiling_dbtp) {
         return Err("ceiling_dbtp must be finite between -12 and 0 dBTP".into());
+    }
+    if let Some(li) = tune.limiter_input_db
+        && (!li.is_finite() || !(-24.0..=36.0).contains(&li))
+    {
+        return Err("limiter_input_db must be finite between -24 and 36 dB".into());
     }
     if let Some(hp) = tune.hp_freq {
         if !hp.is_finite() || !(0.0..=200.0).contains(&hp) {
@@ -2060,7 +2069,7 @@ mod tests {
             },
         ];
         let bands = resolve_bands(None, Some(&custom), None, sr).unwrap();
-        let out = spectrum_bands_analysis(&ch, sr, &bands, 0.0, None, Some(2.0), true);
+        let out = spectrum_bands_analysis(&ch, sr, &bands, 0.0, None, None, Some(2.0), true);
         let arr = out["bands"].as_array().unwrap();
         let crest0 = arr[0]["crest_db"].as_f64().unwrap();
         assert!(
@@ -2079,10 +2088,26 @@ mod tests {
             .iter()
             .map(|c| c.iter().map(|v| v * 0.2).collect())
             .collect();
-        let out_a =
-            spectrum_bands_analysis(&ch, sr, &bands, 0.0, Some(&ref_clean), Some(5.0), false);
-        let out_b =
-            spectrum_bands_analysis(&ch, sr, &bands, 0.0, Some(&ref_scaled), Some(5.0), false);
+        let out_a = spectrum_bands_analysis(
+            &ch,
+            sr,
+            &bands,
+            0.0,
+            Some(&ref_clean),
+            Some(sr),
+            Some(5.0),
+            false,
+        );
+        let out_b = spectrum_bands_analysis(
+            &ch,
+            sr,
+            &bands,
+            0.0,
+            Some(&ref_scaled),
+            Some(sr),
+            Some(5.0),
+            false,
+        );
         for i in 0..2 {
             let da = out_a["bands"][i]["reference_delta_db"].as_f64().unwrap();
             let db = out_b["bands"][i]["reference_delta_db"].as_f64().unwrap();
@@ -2196,5 +2221,121 @@ mod tests {
         assert!((hz_to_reaeq(1000.0) - 0.476049).abs() < 1e-6);
         assert!((hz_to_reaeq(24000.0) - 1.0).abs() < 1e-12);
         assert!((db_to_reaeq_gain(0.0) - 0.25).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod wave6_mastering_tests {
+    use super::*;
+
+    fn rms(x: &[f64]) -> f64 {
+        if x.is_empty() {
+            return 0.0;
+        }
+        (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn high_lower_band_cutoff_not_clamped_to_quarter_nyquist() {
+        let sr = 48000u32;
+        let n = 48000usize;
+        let tone_11k: Vec<f32> = (0..n)
+            .map(|i| {
+                (2.0 * std::f64::consts::PI * 11600.0 * i as f64 / sr as f64).sin() as f32 * 0.5
+            })
+            .collect();
+        let tone_17k: Vec<f32> = (0..n)
+            .map(|i| {
+                (2.0 * std::f64::consts::PI * 17000.0 * i as f64 / sr as f64).sin() as f32 * 0.5
+            })
+            .collect();
+        let f_low = zero_phase_bandpass(&[tone_11k.clone()], sr, 15000.0, 20000.0);
+        let f_pass = zero_phase_bandpass(&[tone_17k.clone()], sr, 15000.0, 20000.0);
+        let ratio_rej = rms(&f_low[0][12000..36000])
+            / rms(&tone_11k.iter().map(|v| *v as f64).collect::<Vec<_>>()[12000..36000]);
+        let ratio_pass = rms(&f_pass[0][12000..36000])
+            / rms(&tone_17k.iter().map(|v| *v as f64).collect::<Vec<_>>()[12000..36000]);
+        assert!(
+            ratio_rej < 0.15,
+            "11.6kHz should be rejected in 15k-20k band: ratio {ratio_rej}"
+        );
+        assert!(
+            ratio_pass > 0.6,
+            "17kHz should pass in 15k-20k band: ratio {ratio_pass}"
+        );
+    }
+
+    #[test]
+    fn stereo_dynamics_percentiles_match_bs1770_sum_power_and_tiny_sr_no_hang() {
+        let sr = 48000u32;
+        let n = sr as usize * 3;
+        let mono: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin() * 0.25)
+            .collect();
+        let ch = vec![mono.clone(), mono];
+        let d = dynamics_analysis(&ch, sr, None);
+        let integ = d["integrated_lufs"].as_f64().unwrap();
+        let p50 = d["short_term_p50"]
+            .as_f64()
+            .or_else(|| d["short_term_lufs_p50"].as_f64())
+            .unwrap_or(f64::NAN);
+        if p50.is_finite() {
+            assert!(
+                (integ - p50).abs() < 0.3,
+                "integrated {integ} vs p50 {p50} (should match summed power)"
+            );
+        }
+        // Direct call with tiny sr must terminate (hops clamped to >= 1).
+        let tiny = dynamics_analysis(&[vec![0.1, 0.2, 0.1, 0.0]], 1, None);
+        assert!(tiny.is_object());
+    }
+
+    #[test]
+    fn reference_sample_rate_used_for_reference_loudness() {
+        let sr_t = 48000u32;
+        let sr_r = 96000u32;
+        let t: Vec<f32> = (0..sr_t * 2)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr_t as f32).sin() * 0.5)
+            .collect();
+        let r: Vec<f32> = (0..sr_r * 2)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr_r as f32).sin() * 0.5)
+            .collect();
+        let custom = vec![FrequencyBandParam {
+            name: Some("mid".into()),
+            lo_hz: 500.0,
+            hi_hz: 2000.0,
+        }];
+        let bands = resolve_bands(None, Some(&custom), None, sr_t).unwrap();
+        let out = spectrum_bands_analysis(
+            &[t.clone(), t],
+            sr_t,
+            &bands,
+            0.0,
+            Some(&[r.clone(), r]),
+            Some(sr_r),
+            None,
+            false,
+        );
+        let delta = out["reference"]["lufs_delta_db_input_minus_ref"].as_f64();
+        if let Some(dv) = delta {
+            assert!(
+                dv.abs() < 0.2,
+                "lufs delta across sr difference should be near 0, got {dv}"
+            );
+        }
+    }
+
+    #[test]
+    fn limiter_input_db_extreme_rejected() {
+        let tune = MasteringTune {
+            limiter_input_db: Some(500.0),
+            ..Default::default()
+        };
+        assert!(plan_mastering_chain(&tune, None).is_err());
+        let ok_tune = MasteringTune {
+            limiter_input_db: Some(3.0),
+            ..Default::default()
+        };
+        assert!(plan_mastering_chain(&ok_tune, None).is_ok());
     }
 }

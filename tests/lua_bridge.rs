@@ -12128,3 +12128,58 @@ fn peer_script_run_cannot_swallow_timeout_escape_debug_or_hang_coroutine() {
     assert_eq!(esc["data"]["return_value"]["has_exec"], false, "{esc}");
     assert_eq!(esc["data"]["return_value"]["raw_g"], false, "{esc}");
 }
+
+#[test]
+fn wave6_midi_set_note_optional_fields_and_batch_dry_run_total() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (lua, _u, _c) = mutation_lua(root).unwrap();
+    lua.load(r#"
+        local st = { notes = { { selected = false, muted = false, start_ppq = 960, end_ppq = 1920, channel = 0, pitch = 60, velocity = 90 } } }
+        _G.__midi_st = st
+        reaper.GetMediaItem = function(_, i) return i == 0 and 501 or nil end
+        reaper.GetActiveTake = function() return 777 end
+        reaper.TakeIsMIDI = function(t) return t == 777 end
+        reaper.GetMediaItemTrack = function() return 101 end
+        reaper.MIDI_GetNote = function(_, idx)
+          local n = st.notes[idx + 1]
+          if not n then return false end
+          return true, n.selected, n.muted, n.start_ppq, n.end_ppq, n.channel, n.pitch, n.velocity
+        end
+        reaper.MIDI_SetNote = function(_, idx, sel, mut, s, e, ch, p, v)
+          local n = st.notes[idx + 1]
+          n.selected, n.muted, n.start_ppq, n.end_ppq, n.channel, n.pitch, n.velocity = sel, mut, s, e, ch, p, v
+          return true
+        end
+        reaper.MIDI_GetPPQPosFromProjTime = function(_, sec) return sec * 960 end
+        reaper.MIDI_GetProjTimeFromPPQPos = function(_, ppq) return ppq / 960 end
+        reaper.MIDI_CountEvts = function() return 0, #st.notes, 0, 0 end
+        reaper.MIDI_InsertNote = function() return true end
+        reaper.MIDI_DisableSort = function() end
+        reaper.MIDI_Sort = function() end
+    "#).exec().unwrap();
+
+    // Omitted pitch/velocity/channel/start/end (only note_index + new velocity) must keep other fields.
+    let r = call_lua(
+        &lua,
+        root,
+        "midi.set_note",
+        json!({"item_index": 0, "note_index": 0, "velocity": 110}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["pitch"], 60, "{r}");
+    assert_eq!(r["data"]["velocity"], 110, "{r}");
+    assert_eq!(r["data"]["start"], 1.0, "{r}");
+
+    // Dry-run total_notes should equal post-insert total (1 existing + 2 new = 3).
+    let d = dry_run_lua(
+        &lua,
+        root,
+        "midi.insert_notes_batch",
+        json!({"item_index": 0, "notes": [{"pitch": 64, "velocity": 80, "start": 2.0, "end": 2.5}, {"pitch": 67, "velocity": 80, "start": 3.0, "end": 3.5}]}),
+        "MCP: midi_insert_notes_batch",
+    );
+    assert_eq!(d["ok"], true, "{d}");
+    assert_eq!(d["data"]["inserted_count"], 2);
+    assert_eq!(d["data"]["total_notes"], 3, "{d}");
+}

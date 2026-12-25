@@ -54,8 +54,10 @@ pub fn read_wav(path: &str) -> Result<WavData, String> {
     }
     let (tag, nch, sr, bits) = fmt.ok_or_else(|| format!("Missing fmt chunk in {path}"))?;
     let raw = raw.ok_or_else(|| format!("Missing data chunk in {path}"))?;
-    if nch == 0 || sr == 0 {
-        return Err(format!("Invalid channel count or sample rate in {path}"));
+    if nch == 0 || !(1_000..=1_536_000).contains(&sr) {
+        return Err(format!(
+            "Invalid channel count or unrealistic sample rate ({sr}) in {path}"
+        ));
     }
     let nch_us = nch as usize;
     let frame_bytes = (bits as usize / 8) * nch_us;
@@ -95,7 +97,8 @@ pub fn read_wav(path: &str) -> Result<WavData, String> {
                 (1, 8) => (raw[p] as f64 - 128.0) / 128.0,
                 _ => return Err(format!("Unsupported WAV format tag={tag} bits={bits}")),
             };
-            channels[c][f] = v as f32;
+            let vf = if v.is_finite() { v } else { 0.0 };
+            channels[c][f] = vf as f32;
         }
     }
     Ok(WavData {
@@ -208,7 +211,9 @@ fn window_loudness(filt: &[Vec<f64>], start: usize, len: usize) -> f64 {
     let mut power = 0.0;
     for ch in filt {
         let mut s = 0.0;
-        for &v in &ch[start..start + len] {
+        let ch_start = start.min(ch.len());
+        let ch_end = (start + len).min(ch.len());
+        for &v in &ch[ch_start..ch_end] {
             s += v * v;
         }
         power += s / len as f64;
@@ -293,6 +298,7 @@ pub fn loudness(channels: &[Vec<f32>], sr: u32) -> Value {
             true_peak = tp;
         }
     }
+    let true_peak = true_peak.max(sample_peak);
 
     let block = ((0.4 * sr_f).round() as usize).max(1);
     let hop = ((0.1 * sr_f).round() as usize).max(1);
@@ -305,6 +311,11 @@ pub fn loudness(channels: &[Vec<f32>], sr: u32) -> Value {
                 m_powers.push(l);
             }
             k += hop;
+        }
+    } else if n > 0 {
+        let l = window_loudness(&filt, 0, n);
+        if l > -70.0 {
+            m_powers.push(l);
         }
     }
     let momentary_max = m_powers.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -349,7 +360,11 @@ pub fn loudness(channels: &[Vec<f32>], sr: u32) -> Value {
             k += hop;
         }
     }
-    let short_term_max = st_vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let short_term_max = if st_vals.is_empty() {
+        m_powers.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+    } else {
+        st_vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+    };
     let lra = if st_vals.len() < 2 {
         0.0
     } else {
@@ -713,6 +728,9 @@ pub fn spectrum_with_resolution(channels: &[Vec<f32>], sr: u32, resolution: &str
 }
 
 pub fn hop_energy(samples: &[f32], hop: usize) -> Vec<f64> {
+    if hop == 0 {
+        return Vec::new();
+    }
     let nh = samples.len() / hop;
     (0..nh)
         .map(|k| {
@@ -1603,6 +1621,9 @@ pub fn transcribe_drums(
     let hi_energy_at = |center_sec: f64| -> f64 {
         let len = ((0.035 * sr as f64) as usize).max(64);
         let start = (center_sec * sr as f64) as usize;
+        if mono.is_empty() || start >= mono.len() {
+            return 0.0;
+        }
         let mut e = 0.0;
         let mut prev = if start > 0 { mono[start - 1] } else { 0.0 };
         for i in 0..len {
@@ -1737,11 +1758,18 @@ pub fn transcribe_drums(
 }
 
 pub fn read_audio_file(path: &str) -> Result<WavData, String> {
-    let magic = std::fs::read(path).map_err(|e| format!("Cannot read audio file {path}: {e}"))?;
-    if magic.len() >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
+    use std::io::Read as _;
+    let mut magic = [0u8; 12];
+    let mut f =
+        std::fs::File::open(path).map_err(|e| format!("Cannot read audio file {path}: {e}"))?;
+    let magic_len = match f.read_exact(&mut magic) {
+        Ok(()) => 12,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+        Err(e) => return Err(format!("Cannot read audio file header {path}: {e}")),
+    };
+    if magic_len == 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
         return read_wav(path);
     }
-    drop(magic);
     decode_with_symphonia(path)
 }
 
@@ -1861,7 +1889,11 @@ pub fn trim_wav(wav: &WavData, start: Option<f64>, end: Option<f64>) -> Result<W
         channels: wav
             .channels
             .iter()
-            .map(|ch| ch[s_idx..e_idx].to_vec())
+            .map(|ch| {
+                let ce = e_idx.min(ch.len());
+                let cs = s_idx.min(ce);
+                ch[cs..ce].to_vec()
+            })
             .collect(),
     })
 }
@@ -2755,5 +2787,95 @@ mod tests {
         let p = profile_track(&rpp_path.to_string_lossy(), "GTR Test", None, 0, None).unwrap();
         assert!(p["bars"].as_array().unwrap().len() >= 2);
         assert!(!p["segments"].as_array().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod wave6_dsp_tests {
+    use super::*;
+
+    fn write_float_wav(path: &std::path::Path, sr: u32, samples: &[f32]) {
+        let nch = 1u16;
+        let bits = 32u16;
+        let data_len = (samples.len() * 4) as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        bytes.extend_from_slice(&nch.to_le_bytes());
+        bytes.extend_from_slice(&sr.to_le_bytes());
+        bytes.extend_from_slice(&(sr * 4).to_le_bytes());
+        bytes.extend_from_slice(&(nch * (bits / 8)).to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn tiny_sample_rate_wav_rejected_and_nan_samples_sanitized() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_sr = dir.path().join("sr10.wav");
+        write_float_wav(&bad_sr, 10, &[0.1, 0.2, 0.3]);
+        assert!(read_wav(bad_sr.to_str().unwrap()).is_err());
+
+        let nan_wav = dir.path().join("nan.wav");
+        let mut s: Vec<f32> = (0..48000)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * (i as f32 / 48000.0)).sin() * 0.5)
+            .collect();
+        s[100] = f32::NAN;
+        s[500] = f32::INFINITY;
+        write_float_wav(&nan_wav, 48000, &s);
+        let w = read_wav(nan_wav.to_str().unwrap()).unwrap();
+        assert!(w.channels[0].iter().all(|v| v.is_finite()));
+        let l = loudness(&w.channels, w.sample_rate);
+        assert_eq!(l["silent"], false, "{l}");
+        assert!(l["integrated_lufs"].as_f64().unwrap() > -20.0, "{l}");
+    }
+
+    #[test]
+    fn loud_short_signal_not_silent_and_true_peak_not_below_sample_peak() {
+        let sr = 48000u32;
+        let short: Vec<f32> = (0..4800)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / sr as f32)).sin() * 0.5)
+            .collect();
+        let l = loudness(&[short], sr);
+        assert_eq!(l["silent"], false, "{l}");
+        assert!(l["integrated_lufs"].as_f64().unwrap() > -20.0, "{l}");
+
+        let mut imp = vec![0.0f32; 4800];
+        imp[100] = 1.0;
+        let li = loudness(&[imp], sr);
+        let tp = li["true_peak_dbtp"].as_f64().unwrap();
+        let sp = li["sample_peak_dbfs"].as_f64().unwrap();
+        assert!(
+            tp >= sp - 1e-9,
+            "true peak {tp} must be >= sample peak {sp}"
+        );
+    }
+
+    #[test]
+    fn drum_transcribe_click_at_tail_does_not_panic_and_zero_hop_safe() {
+        let sr = 48000u32;
+        let mut mono = vec![0.0f32; sr as usize];
+        for &base in &[sr as usize - 1500, sr as usize - 900] {
+            for k in 0..40 {
+                mono[base + k] = if k % 2 == 0 { 0.9 } else { -0.9 };
+            }
+        }
+        let res = transcribe_drums(&[mono], sr, 1.2);
+        assert!(res.is_ok(), "{res:?}");
+        assert!(hop_energy(&[0.5, 0.6], 0).is_empty());
+
+        let uneq = WavData {
+            sample_rate: sr,
+            channels: vec![vec![0.0; 1000], vec![0.0; 100]],
+        };
+        let _ = trim_wav(&uneq, Some(0.0), Some(0.05));
     }
 }

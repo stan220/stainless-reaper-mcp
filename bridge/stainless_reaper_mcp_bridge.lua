@@ -4232,7 +4232,7 @@ handlers["midi.insert_notes_batch"] = mutating("MCP: midi_insert_notes_batch", f
   end
   if request.dry_run then
     local _, total_notes, total_ccs = reaper.MIDI_CountEvts(take)
-    return dry_run_result(request, { inserted_count = #notes, total_notes = total_notes, total_ccs = total_ccs })
+    return dry_run_result(request, { inserted_count = #notes, total_notes = total_notes + #notes, total_ccs = total_ccs })
   end
   reaper.MIDI_DisableSort(take)
   for _, note in ipairs(notes) do
@@ -4252,24 +4252,27 @@ handlers["midi.set_note"] = mutating("MCP: midi_set_note", function(request)
   if not note_index then return nil, index_err end
   local exists, selected, muted, start_ppq, end_ppq, channel, pitch, velocity = reaper.MIDI_GetNote(take, note_index)
   if not exists then return nil, "note_index out of range" end
-  if request.args.pitch ~= -1 then
+  local function field_given(v)
+    return v ~= nil and v ~= json.null and v ~= -1
+  end
+  if field_given(request.args.pitch) then
     pitch, err = checked_midi_integer(request.args.pitch, "pitch", 0, 127)
     if not pitch then return nil, err end
   end
-  if request.args.velocity ~= -1 then
+  if field_given(request.args.velocity) then
     velocity, err = checked_midi_integer(request.args.velocity, "velocity", 1, 127)
     if not velocity then return nil, err end
   end
-  if request.args.channel ~= -1 then
+  if field_given(request.args.channel) then
     channel, err = checked_midi_integer(request.args.channel, "channel", 0, 15)
     if not channel then return nil, err end
   end
-  if request.args.start_position ~= -1 then
+  if field_given(request.args.start_position) then
     local value, value_err = checked_number(request.args.start_position, "start_position", 0)
     if not value then return nil, value_err end
     start_ppq = reaper.MIDI_GetPPQPosFromProjTime(take, value)
   end
-  if request.args.end_position ~= -1 then
+  if field_given(request.args.end_position) then
     local value, value_err = checked_number(request.args.end_position, "end_position", 0)
     if not value then return nil, value_err end
     end_ppq = reaper.MIDI_GetPPQPosFromProjTime(take, value)

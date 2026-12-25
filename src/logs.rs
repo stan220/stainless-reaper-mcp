@@ -44,13 +44,33 @@ pub fn read_tail_lines(path: &Path, max_bytes: u64) -> io::Result<Vec<String>> {
     } else {
         (0, len)
     };
+    let mut partial_first = false;
+    if start_offset > 0 {
+        let mut prev = [0u8; 1];
+        if file.seek(SeekFrom::Start(start_offset - 1)).is_ok()
+            && file.read_exact(&mut prev).is_ok()
+        {
+            partial_first = prev[0] != b'\n';
+        } else {
+            partial_first = true;
+        }
+    }
     file.seek(SeekFrom::Start(start_offset))?;
     let mut buf = vec![0u8; to_read as usize];
-    file.read_exact(&mut buf)?;
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    buf.truncate(read_total);
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<&str> = text.split('\n').collect();
-    if start_offset > 0 && !lines.is_empty() {
-        lines.remove(0); // partial first line after seek
+    if partial_first && !lines.is_empty() {
+        lines.remove(0);
     }
     Ok(lines
         .into_iter()
@@ -216,8 +236,48 @@ fn diagnosis_hint(entry: &OpEntry, age_ms: i64) -> Option<&'static str> {
     )
 }
 
+fn read_journal_lines_across_segments(
+    log_path: &Path,
+    budget_bytes: u64,
+) -> io::Result<Vec<String>> {
+    let Some(dir) = log_path.parent() else {
+        return read_tail_lines(log_path, budget_bytes);
+    };
+    let mut archives: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| crate::logging::is_journal_segment_name(&e.file_name().to_string_lossy()))
+        .map(|e| e.path())
+        .collect();
+    archives.sort();
+    let per_file_budget = (budget_bytes / 4).max(256 * 1024);
+    let mut chosen = Vec::new();
+    let mut total = 0u64;
+    for p in archives.into_iter().rev() {
+        let sz = fs::metadata(&p)
+            .map(|m| m.len().min(per_file_budget))
+            .unwrap_or(0);
+        if total + sz > budget_bytes && !chosen.is_empty() {
+            break;
+        }
+        total += sz;
+        chosen.push(p);
+        if chosen.len() >= 8 {
+            break;
+        }
+    }
+    chosen.reverse();
+    let mut out = Vec::new();
+    for p in chosen {
+        out.extend(read_tail_lines(&p, per_file_budget)?);
+    }
+    out.extend(read_tail_lines(log_path, budget_bytes)?);
+    Ok(out)
+}
+
 pub fn query_operation_log(log_path: &Path, query: &OperationLogQuery) -> Value {
-    let lines = match read_tail_lines(log_path, MAX_JOURNAL_TAIL_BYTES) {
+    let lines = match read_journal_lines_across_segments(log_path, MAX_JOURNAL_TAIL_BYTES) {
         Ok(l) => l,
         Err(e) => {
             return json!({
@@ -942,5 +1002,54 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].as_str().unwrap().contains("loop error"));
         let _ = Duration::from_secs(1);
+    }
+}
+
+#[cfg(test)]
+mod wave6_logs_tests {
+    use super::*;
+
+    #[test]
+    fn tail_boundary_keeps_complete_line_when_offset_exactly_after_newline() {
+        let temp = tempfile::tempdir().unwrap();
+        let p = temp.path().join("tail.log");
+        fs::write(&p, b"aaa\nbbb\nccc\n").unwrap();
+        // File length 12; offset 4 is start of "bbb\n", preceded by '\n' at 3.
+        let lines = read_tail_lines(&p, 8).unwrap();
+        assert_eq!(
+            lines,
+            vec!["bbb".to_string(), "ccc".to_string()],
+            "{lines:?}"
+        );
+        let lines2 = read_tail_lines(&p, 7).unwrap();
+        assert_eq!(lines2, vec!["ccc".to_string()], "{lines2:?}");
+    }
+
+    #[test]
+    fn query_correlates_started_in_archive_with_finished_in_active_and_ignores_notes_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = temp.path().join("operations.jsonl");
+        let archive = temp.path().join("operations-0000000000001-0000.jsonl");
+        let notes = temp.path().join("operations-notes.jsonl");
+        fs::write(&archive, "{\"event\":\"operation_started\",\"operation_id\":\"op-1\",\"tool\":\"item_move\",\"operation_kind\":\"mutation\",\"unix_time_ms\":100}\n").unwrap();
+        fs::write(&active, "{\"event\":\"operation_finished\",\"operation_id\":\"op-1\",\"success\":true,\"unix_time_ms\":150,\"result\":{\"success\":true}}\n").unwrap();
+        fs::write(&notes, "{\"event\":\"operation_started\",\"operation_id\":\"op-bogus\",\"tool\":\"bogus\",\"unix_time_ms\":90}\n").unwrap();
+
+        let q = OperationLogQuery {
+            limit: 50,
+            offset: 0,
+            only_errors: false,
+            tool_filter: None,
+            operation_kind: None,
+            include_arguments: false,
+            include_results: false,
+            since_unix_ms: None,
+        };
+        let out = query_operation_log(&active, &q);
+        assert_eq!(out["ok"], true, "{out}");
+        let ops = out["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 1, "{out}");
+        assert_eq!(ops[0]["operation_id"], "op-1", "{out}");
+        assert_ne!(ops[0]["status"], "unfinished", "{out}");
     }
 }

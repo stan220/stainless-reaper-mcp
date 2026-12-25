@@ -357,27 +357,37 @@ fn wav_duration(path: &Path) -> Option<f64> {
     {
         return None;
     }
-    let data = fs::read(path).ok()?;
-    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 12 {
         return None;
     }
-    let mut pos = 12;
+    let mut hdr = [0u8; 12];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12u64;
     let mut byte_rate: Option<u32> = None;
-    let mut data_size: Option<u32> = None;
-    while pos + 8 <= data.len() {
-        let id = &data[pos..pos + 4];
-        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-            as usize;
+    let mut data_size: Option<u64> = None;
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut ch = [0u8; 8];
+        file.read_exact(&mut ch).ok()?;
+        let size = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
         pos += 8;
-        if id == b"fmt " && size >= 12 && pos + 12 <= data.len() {
-            byte_rate = Some(u32::from_le_bytes([
-                data[pos + 8],
-                data[pos + 9],
-                data[pos + 10],
-                data[pos + 11],
-            ]));
-        } else if id == b"data" {
-            data_size = Some(size as u32);
+        if &ch[0..4] == b"fmt " && size >= 12 && pos + 12 <= file_len {
+            let mut fmt = [0u8; 12];
+            file.read_exact(&mut fmt).ok()?;
+            byte_rate = Some(u32::from_le_bytes([fmt[8], fmt[9], fmt[10], fmt[11]]));
+        } else if &ch[0..4] == b"data" {
+            let avail = file_len.saturating_sub(pos);
+            data_size = Some(if size == u32::MAX as u64 {
+                avail
+            } else {
+                size.min(avail)
+            });
             break;
         }
         pos = pos.saturating_add(size + (size % 2));
@@ -865,5 +875,36 @@ mod tests {
         let bpm = detect_common_bpm(&paths).unwrap();
         assert_eq!(bpm["detected_bpm"].as_i64().unwrap(), 140);
         assert_eq!(bpm["confidence"].as_f64().unwrap(), 0.667);
+    }
+}
+
+#[cfg(test)]
+mod wave6_wav_duration_tests {
+    use super::*;
+
+    #[test]
+    fn wav_duration_clamps_header_data_size_to_actual_remaining_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let p = temp.path().join("trunc.wav");
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&1000u32.to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&48000u32.to_le_bytes());
+        b.extend_from_slice(&96000u32.to_le_bytes()); // byte_rate = 2 bytes per sample at 48k
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&100_000_000u32.to_le_bytes()); // bogus huge header data size
+        b.extend_from_slice(&vec![0u8; 9600]); // actual 9600 bytes = 0.1s at 96000 B/s
+        fs::write(&p, b).unwrap();
+        let d = wav_duration(&p).unwrap();
+        assert!(
+            (d - 0.1).abs() < 1e-6,
+            "expected 0.1s clamped duration, got {d}"
+        );
     }
 }
