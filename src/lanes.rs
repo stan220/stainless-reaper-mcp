@@ -12,28 +12,6 @@ pub fn chunk_first_number(chunk: &str, key: &str) -> Option<f64> {
     None
 }
 
-pub fn lane_index_from_ypos(
-    ypos: Option<f64>,
-    lane_height: Option<f64>,
-    freemode: i64,
-    lanes_total: i64,
-) -> Option<i64> {
-    if freemode != 2 {
-        return None;
-    }
-    let y = ypos?;
-    let h = lane_height?;
-    if !y.is_finite() || !h.is_finite() || h <= 0.0 {
-        return None;
-    }
-    let rounded = (y / h).round() as i64;
-    if lanes_total > 0 {
-        Some(rounded.clamp(0, lanes_total - 1))
-    } else {
-        Some(rounded.max(0))
-    }
-}
-
 pub fn decode_soloed_lanes(lanesolo_raw: i64, lanes_total: i64) -> Vec<i64> {
     let bits = lanesolo_raw as u64;
     let max_bit = if lanes_total > 0 {
@@ -44,35 +22,63 @@ pub fn decode_soloed_lanes(lanesolo_raw: i64, lanes_total: i64) -> Vec<i64> {
     (0..max_bit).filter(|b| (bits >> *b) & 1 != 0).collect()
 }
 
-pub fn build_fixed_lanes_summary(
-    freemode: i64,
-    lanes_total: i64,
-    lanesolo_raw: Option<i64>,
-    lane_items: &[Value],
-    lane_height: Option<f64>,
-) -> Value {
-    if freemode != 2 {
-        return Value::Null;
-    }
-    let n_lanes = lanes_total.max(0) as usize;
-    let mut counts = vec![0_i64; n_lanes];
-    for item in lane_items {
-        if let Some(lane) = lane_index_from_ypos(
-            item.get("ypos").and_then(Value::as_f64),
-            lane_height,
-            freemode,
-            lanes_total,
-        ) && let Some(slot) = counts.get_mut(lane as usize)
-        {
-            *slot += 1;
+/// Fixed-lane playback context from official ReaScript parameters.
+/// `lane_plays` is ordered by 0-based lane index (`lane_plays[lane]` = `C_LANEPLAYS:lane`):
+/// 0 = lane does not play, 1 = plays exclusively, 2 = plays and other lanes also play, -1 = unknown.
+/// `all_lanes_play` = `C_ALLLANESPLAY`: 0 = no lanes play, 1 = all lanes play, 2 = some lanes play.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaneTrackContext {
+    pub freemode: i64,
+    pub all_lanes_play: Option<i64>,
+    pub lane_plays: Vec<i64>,
+}
+
+impl LaneTrackContext {
+    pub fn from_track_info(info: &Value) -> Self {
+        let fixed = info.get("fixed_lanes").filter(|v| v.is_object());
+        let freemode = info
+            .get("freemode")
+            .and_then(Value::as_i64)
+            .or_else(|| fixed.map(|_| 2))
+            .unwrap_or(0);
+        if freemode != 2 || fixed.is_none() {
+            return Self::default();
+        }
+        let fl = fixed.unwrap();
+        Self {
+            freemode: 2,
+            all_lanes_play: fl.get("all_lanes_play").and_then(Value::as_i64),
+            lane_plays: fl
+                .get("lane_plays")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default(),
         }
     }
-    json!({
-        "lanes_total": lanes_total,
-        "lanesolo_raw": lanesolo_raw,
-        "soloed_lane_indices": decode_soloed_lanes(lanesolo_raw.unwrap_or(0), lanes_total),
-        "item_count_by_lane": counts,
-    })
+
+    /// Whether a specific 0-based lane plays per C_LANEPLAYS (only values 1 and 2 play).
+    pub fn lane_plays_lane(&self, lane: i64) -> Option<i64> {
+        if lane < 0 {
+            return None;
+        }
+        self.lane_plays
+            .get(lane as usize)
+            .copied()
+            .filter(|v| *v >= 0)
+    }
+}
+
+fn item_lane_state(item: &Value, ctx: &LaneTrackContext) -> (Option<i64>, Option<i64>) {
+    let lane = item
+        .get("lane_index")
+        .and_then(Value::as_i64)
+        .filter(|l| *l >= 0);
+    let lp_item = item
+        .get("lane_plays")
+        .and_then(Value::as_i64)
+        .filter(|v| *v >= 0);
+    let lp = lp_item.or_else(|| lane.and_then(|l| ctx.lane_plays_lane(l)));
+    (lane, lp)
 }
 
 fn item_in_range(item: &Value, start: f64, end: f64) -> bool {
@@ -84,59 +90,60 @@ fn item_in_range(item: &Value, start: f64, end: f64) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LaneTrackContext {
-    pub freemode: i64,
-    pub lanes_total: i64,
-    pub lanesolo_raw: Option<i64>,
-    pub lane_height: Option<f64>,
-}
-
 pub fn silence_lane_warning(
-    ctx: LaneTrackContext,
-    lane_items: &[Value],
+    ctx: &LaneTrackContext,
+    items: &[Value],
     start: f64,
     end: f64,
     has_unmuted_items_in_range: bool,
 ) -> Option<Value> {
-    if ctx.freemode == 2
-        && let Some(raw) = ctx.lanesolo_raw.filter(|r| *r != 0)
-    {
-        let soloed = decode_soloed_lanes(raw, ctx.lanes_total);
+    if ctx.freemode == 2 {
         let mut off_lanes: Vec<i64> = Vec::new();
-        for item in lane_items {
+        let mut any_non_playing_item = false;
+        let mut unmuted_in_range = 0usize;
+        for item in items {
             if item.get("mute").and_then(Value::as_bool) == Some(true)
                 || !item_in_range(item, start, end)
             {
                 continue;
             }
-            if let Some(lane) = lane_index_from_ypos(
-                item.get("ypos").and_then(Value::as_f64),
-                ctx.lane_height,
-                ctx.freemode,
-                ctx.lanes_total,
-            ) && !soloed.contains(&lane)
-                && !off_lanes.contains(&lane)
-            {
-                off_lanes.push(lane);
+            unmuted_in_range += 1;
+            let (lane, lp) = item_lane_state(item, ctx);
+            if lp == Some(0) {
+                any_non_playing_item = true;
+                if let Some(l) = lane
+                    && !off_lanes.contains(&l)
+                {
+                    off_lanes.push(l);
+                }
             }
         }
         off_lanes.sort_unstable();
-        if !off_lanes.is_empty() {
+        let all_none = ctx.all_lanes_play == Some(0);
+        if any_non_playing_item || (all_none && unmuted_in_range > 0) {
+            let note = if off_lanes.is_empty() {
+                format!(
+                    "Track is in fixed-lane mode and C_ALLLANESPLAY={:?} indicates no fixed lanes play (or items' C_LANEPLAYS=0). Items exist in the measured range, but their fixed lanes are not active for playback, so the render is silent. Activate the lane holding your items in REAPER's fixed-lane controls or run track_select_comp_lane for that lane (sets C_LANEPLAYS:N=1) and measure again.",
+                    ctx.all_lanes_play
+                )
+            } else {
+                format!(
+                    "Track is in fixed-lane mode and unmuted items in the measured range lie on non-playing fixed lane(s) {off_lanes:?} (official C_LANEPLAYS:N = 0 means lane does not play; all_lanes_play={:?}). Lane play selection silences them during rendering. Activate the lane(s) holding your items in REAPER's fixed-lane controls (e.g. track_select_comp_lane with lane_index for one exclusive lane) and measure again.",
+                    ctx.all_lanes_play
+                )
+            };
             return Some(json!({
                 "warning_code": "ITEMS_ON_NON_SOLOED_FIXED_LANE",
-                "note": format!(
-                    "Track is in fixed-lane mode with lane solo active (LANESOLO={raw}). Unmuted items in the measured range lie on lane(s) {off_lanes:?} which are NOT in the lane-solo bitmask ({soloed:?}), so lane solo silences them during rendering. Solo the lane(s) that hold your items in REAPER's fixed-lane controls (or clear lane solo) and measure again."
-                ),
-                "non_soloed_item_lanes": off_lanes,
-                "lanesolo_raw": raw,
+                "note": note,
+                "non_playing_item_lanes": off_lanes,
+                "all_lanes_play": ctx.all_lanes_play,
             }));
         }
     }
     if has_unmuted_items_in_range {
         return Some(json!({
             "warning_code": "SILENT_RENDER_WITH_UNMUTED_ITEMS",
-            "note": "Unmuted items exist on this track in the measured range, but the rendered output stayed silent. Check track mute/solo, volume fader, master/parent send and routing, FX bypass or extreme negative gain, and fixed-lane solo (LANESOLO) before trusting silence values.",
+            "note": "Unmuted items exist on this track in the measured range, but the rendered output stayed silent. Check track mute/solo, volume fader, master/parent send and routing, FX bypass or extreme negative gain, and fixed-lane play selection (C_LANEPLAYS) before trusting silence values.",
         }));
     }
     None

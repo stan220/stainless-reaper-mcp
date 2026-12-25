@@ -374,65 +374,18 @@ async fn lane_silence_warning_for_track(
                 .map(|(a, b)| b > start && a < end)
                 .unwrap_or(false)
     });
-
-    let lane_res = bridge_call(
+    let track_info = bridge_call(
         bridge,
-        "item.get_lane_info",
+        "track.get_info",
         json!({"track_index": track_index}),
         None,
         false,
         30,
     )
-    .await;
-    let Ok(d) = lane_res else {
-        return crate::lanes::silence_lane_warning(
-            crate::lanes::LaneTrackContext::default(),
-            &[],
-            start,
-            end,
-            has_unmuted,
-        );
-    };
-    let tracks = d
-        .get("tracks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let items = d
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let meta = tracks
-        .iter()
-        .find(|m| m.get("track_index").and_then(Value::as_i64) == Some(track_index));
-    let freemode = meta
-        .and_then(|m| m.get("freemode"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let lanes_total = meta
-        .and_then(|m| m.get("lanes_total"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let lanesolo_raw = meta
-        .and_then(|m| m.get("lanesolo_raw"))
-        .and_then(Value::as_i64);
-    let lane_height = meta
-        .and_then(|m| m.get("lane_height"))
-        .and_then(Value::as_f64);
-
-    crate::lanes::silence_lane_warning(
-        crate::lanes::LaneTrackContext {
-            freemode,
-            lanes_total,
-            lanesolo_raw,
-            lane_height,
-        },
-        &items,
-        start,
-        end,
-        has_unmuted,
-    )
+    .await
+    .unwrap_or(Value::Null);
+    let ctx = crate::lanes::LaneTrackContext::from_track_info(&track_info);
+    crate::lanes::silence_lane_warning(&ctx, &items_all, start, end, has_unmuted)
 }
 
 fn item_span(item: &Value) -> Option<(f64, f64)> {

@@ -1356,7 +1356,7 @@ function finish_obj()
 );
 
 function emit_track_fields(tr idx)
-local(v, col, rv, gv, bv, ch_n, i, it, tk, src, first_s)
+local(v, col, rv, gv, bv, ch_n, i, it, tk, src, first_s, fm, lanes_n, all_lp, k, j, cnt_l, it_l)
 (
   GetTrackName(tr, #tr_nm_b);
   kv_int("index", idx);
@@ -1403,6 +1403,41 @@ local(v, col, rv, gv, bv, ch_n, i, it, tk, src, first_s)
   kv_bool("phase_invert", GetMediaTrackInfo_Value(tr, "B_PHASE") == 1);
   kv_int("automation_mode", GetTrackAutomationMode(tr));
   kv_bool("master_send", GetMediaTrackInfo_Value(tr, "B_MAINSEND") == 1);
+  fm = floor(GetMediaTrackInfo_Value(tr, "I_FREEMODE"));
+  kv_int("freemode", fm);
+  kv_pre(); emit_jstr("fixed_lanes"); emit_lit(":");
+  (fm == 2) ? (
+    lanes_n = floor(GetMediaTrackInfo_Value(tr, "I_NUMFIXEDLANES"));
+    lanes_n < 0 ? ( lanes_n = 0 );
+    all_lp = floor(GetMediaTrackInfo_Value(tr, "C_ALLLANESPLAY"));
+    obj_begin();
+    kv_int("lanes_total", lanes_n);
+    kv_int("all_lanes_play", all_lp);
+    kv_pre(); emit_jstr("lane_plays"); emit_lit(":[");
+    k = 0;
+    while (k < lanes_n) (
+      k > 0 ? ( emit_lit(",") );
+      sprintf(#lane_key_b, "C_LANEPLAYS:%d", k);
+      emit_int(floor(GetMediaTrackInfo_Value(tr, #lane_key_b)));
+      k += 1;
+    );
+    emit_lit("]");
+    kv_pre(); emit_jstr("item_count_by_lane"); emit_lit(":[");
+    k = 0;
+    while (k < lanes_n) (
+      k > 0 ? ( emit_lit(",") );
+      cnt_l = 0; j = 0;
+      while (j < CountTrackMediaItems(tr)) (
+        it_l = GetTrackMediaItem(tr, j);
+        (it_l != 0 && floor(GetMediaItemInfo_Value(it_l, "I_FIXEDLANE")) == k) ? ( cnt_l += 1 );
+        j += 1;
+      );
+      emit_int(cnt_l);
+      k += 1;
+    );
+    emit_lit("]");
+    obj_end();
+  ) : ( emit_lit("null"); );
 );
 
 function emit_track_obj(tr idx) ( obj_begin(); emit_track_fields(tr, idx); obj_end(); );
@@ -1439,7 +1474,7 @@ local(i, cnt)
 );
 
 function emit_item_fields(it gi)
-local(pos, len, vol, tk, ism, pitch, rate, tr, tnum, src)
+local(pos, len, vol, tk, ism, pitch, rate, tr, tnum, src, fm, li, lp)
 (
   pos = GetMediaItemInfo_Value(it, "D_POSITION");
   len = GetMediaItemInfo_Value(it, "D_LENGTH");
@@ -1478,6 +1513,16 @@ local(pos, len, vol, tk, ism, pitch, rate, tr, tnum, src)
   kv_num("fade_in", GetMediaItemInfo_Value(it, "D_FADEINLEN"));
   kv_num("fade_out", GetMediaItemInfo_Value(it, "D_FADEOUTLEN"));
   kv_int("color", floor(GetMediaItemInfo_Value(it, "I_CUSTOMCOLOR")));
+  fm = floor(GetMediaTrackInfo_Value(tr, "I_FREEMODE"));
+  (fm == 2) ? (
+    li = floor(GetMediaItemInfo_Value(it, "I_FIXEDLANE"));
+    lp = floor(GetMediaItemInfo_Value(it, "C_LANEPLAYS"));
+    kv_int("lane_index", li);
+    kv_int("lane_plays", lp);
+  ) : (
+    kv_pre(); emit_jstr("lane_index"); emit_lit(":null");
+    kv_pre(); emit_jstr("lane_plays"); emit_lit(":null");
+  );
 );
 
 function emit_item_obj(it gi) ( obj_begin(); emit_item_fields(it, gi); obj_end(); );

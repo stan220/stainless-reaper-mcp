@@ -11428,54 +11428,93 @@ fn lua_stamped_heartbeat_reports_build_identity_and_stop_flag_exits_loop_cleanly
 }
 
 #[test]
-fn lua_item_get_lane_info_parses_chunks_and_track_peak_accepts_master() {
+fn lua_fixed_lanes_official_api_fields_and_master_peak() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let lua = start_lua(root).unwrap();
 
     lua.load(
         r#"
-        reaper.CountTracks = function() return 1 end
+        reaper.CountTracks = function() return 2 end
         reaper.GetMasterTrack = function() return 102 end
         reaper.Track_GetPeakInfo = function(_, ch) if ch == 0 then return 0.5 else return 0.25 end end
-        reaper.GetTrack = function(_, index) if index == 0 then return 101 else return nil end end
-        reaper.CountMediaItems = function() return 1 end
-        reaper.GetMediaItem = function(_, i) if i == 0 then return 201 else return nil end end
-        reaper.CountTrackMediaItems = function(t) if t == 101 then return 1 else return 0 end end
-        reaper.GetTrackMediaItem = function(t, i) if t == 101 and i == 0 then return 201 else return nil end end
-        reaper.GetMediaItemInfo_Value = function(_, key)
-          if key == "D_POSITION" then return 1.5 end
+        reaper.GetTrack = function(_, index)
+          if index == 0 then return 101 elseif index == 1 then return 103 else return nil end
+        end
+        reaper.CountMediaItems = function() return 2 end
+        reaper.GetMediaItem = function(_, i) return i == 0 and 201 or (i == 1 and 202 or nil) end
+        reaper.CountTrackMediaItems = function(t) return t == 101 and 2 or 0 end
+        reaper.GetTrackMediaItem = function(t, i)
+          if t == 101 and i == 0 then return 201 elseif t == 101 and i == 1 then return 202 end
+          return nil
+        end
+        reaper.GetActiveTake = function() return nil end
+        reaper.IsMediaItemSelected = function() return false end
+        reaper.GetMediaItemTrack = function(it) return it == 202 and 101 or 101 end
+        local orig_mii = reaper.GetMediaItemInfo_Value
+        reaper.GetMediaItemInfo_Value = function(item, key)
+          if key == "D_POSITION" then return item == 201 and 1.0 or 6.0 end
           if key == "D_LENGTH" then return 2.0 end
           if key == "B_MUTE" then return 0 end
+          if key == "I_FIXEDLANE" then return item == 201 and 3 or 0 end
+          if key == "C_LANEPLAYS" then return item == 201 and 1 or 0 end
+          if orig_mii then return orig_mii(item, key) end
           return 0
         end
-        local orig_info = reaper.GetMediaTrackInfo_Value
+        local orig_tiv = reaper.GetMediaTrackInfo_Value
         reaper.GetMediaTrackInfo_Value = function(track, key)
-          if key == "I_FREEMODE" then return 2 end
+          if key == "I_FREEMODE" then return track == 101 and 2 or 0 end
           if key == "I_NUMFIXEDLANES" then return 4 end
-          return orig_info(track, key)
-        end
-        reaper.GetItemStateChunk = function(item)
-          local y = item == 201 and 182.5 or 0
-          return true, "POSITION 1.5\nLENGTH 2.0\nYPOS " .. tostring(y) .. "\nB_MUTE 0\n"
+          if key == "C_ALLLANESPLAY" then return 2 end
+          if key == "IP_TRACKNUMBER" then return track == 101 and 1 or 2 end
+          local cp = key:match("^C_LANEPLAYS:(%d+)$")
+          if cp then return tonumber(cp) == 3 and 1 or 0 end
+          if orig_tiv then return orig_tiv(track, key) end
+          return 0
         end
         reaper.GetTrackStateChunk = function(track)
-          return true, "TRACK 0\nITEMLANES 4\nLANEHEIGHT 60\nLANESOLO 8\n"
+          return true, "TRACK 0\nITEMLANES 4\nLANESOLO 8\n"
         end
         "#,
     )
     .exec()
     .unwrap();
 
-    let r = call_lua(&lua, root, "item.get_lane_info", json!({"track_index": 0}));
-    assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(r["data"]["tracks"][0]["freemode"], 2);
-    assert_eq!(r["data"]["tracks"][0]["lanes_total"], 4);
-    assert_eq!(r["data"]["tracks"][0]["lanesolo_raw"], 8);
-    assert_eq!(r["data"]["tracks"][0]["lane_height"], 60.0);
-    assert_eq!(r["data"]["items"].as_array().unwrap().len(), 1);
-    assert_eq!(r["data"]["items"][0]["item_index"], 0);
-    assert_eq!(r["data"]["items"][0]["ypos"], 182.5);
+    // Item lane_index comes from official I_FIXEDLANE (0-based) on I_FREEMODE=2 track.
+    let info = call_lua(&lua, root, "item.get_info", json!({"item_index": 0}));
+    assert_eq!(info["ok"], true, "{info}");
+    assert_eq!(info["data"]["lane_index"], 3, "{info}");
+    assert_eq!(info["data"]["lane_plays"], 1, "{info}");
+
+    // item.get_all items carry lane_index from builders (no extra item.get_lane_info round trip).
+    let all = call_lua(&lua, root, "item.get_all", json!({"track_index": 0}));
+    assert_eq!(all["ok"], true, "{all}");
+    assert_eq!(all["data"]["items"][0]["lane_index"], 3);
+    assert_eq!(all["data"]["items"][1]["lane_index"], 0);
+
+    // Non-fixed-lane track items have lane_index = null.
+    lua.load("reaper.GetMediaItem = function(_, i) return 203 end; reaper.GetMediaItemTrack = function() return 103 end")
+        .exec()
+        .unwrap();
+    let non_free = call_lua(&lua, root, "item.get_info", json!({"item_index": 0}));
+    assert!(non_free["data"]["lane_index"].is_null(), "{non_free}");
+    lua.load("reaper.GetMediaItem = function(_, i) return i == 0 and 201 or (i == 1 and 202 or nil) end; reaper.GetMediaItemTrack = function(it) return it == 201 and 101 or 101 end")
+        .exec()
+        .unwrap();
+
+    // track.get_info fixed_lanes summary from official C_ALLLANESPLAY / C_LANEPLAYS:N + LANESOLO metadata.
+    let ti = call_lua(&lua, root, "track.get_info", json!({"track_index": 0}));
+    assert_eq!(ti["ok"], true, "{ti}");
+    assert_eq!(ti["data"]["freemode"], 2, "{ti}");
+    assert_eq!(ti["data"]["fixed_lanes"]["lanes_total"], 4);
+    assert_eq!(ti["data"]["fixed_lanes"]["all_lanes_play"], 2);
+    assert_eq!(ti["data"]["fixed_lanes"]["lane_plays"], json!([0, 0, 0, 1]));
+    assert_eq!(
+        ti["data"]["fixed_lanes"]["item_count_by_lane"],
+        json!([1, 0, 0, 1])
+    );
+    assert_eq!(ti["data"]["fixed_lanes"]["lanesolo_raw"], 8);
+    assert_eq!(ti["data"]["fixed_lanes"]["soloed_lane_indices"], json!([3]));
 
     // Master track peak meter via track_index = -1 must succeed and report track_index -1.
     let pk = call_lua(&lua, root, "track.get_peak", json!({"track_index": -1}));

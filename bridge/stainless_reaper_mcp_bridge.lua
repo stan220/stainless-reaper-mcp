@@ -533,8 +533,66 @@ local function track_sample_filenames(track)
   return names
 end
 
+local lane_kit = {}
+
+function lane_kit.track_val(track, key, fallback)
+  local ok, v = pcall(reaper.GetMediaTrackInfo_Value, track, key)
+  if ok and type(v) == "number" then return v end
+  return fallback
+end
+
+function lane_kit.item_val(item, key)
+  local ok, v = pcall(reaper.GetMediaItemInfo_Value, item, key)
+  if ok and type(v) == "number" then return v end
+  return nil
+end
+
 local function build_track_info(track, index)
   local _, name = reaper.GetTrackName(track)
+  local freemode = math.floor(lane_kit.track_val(track, "I_FREEMODE", 0) or 0)
+  local fixed_lanes = json.null
+  if freemode == 2 then
+    local lanes_total = math.max(0, math.floor(lane_kit.track_val(track, "I_NUMFIXEDLANES", 0) or 0))
+    local all_lanes_play = math.floor(lane_kit.track_val(track, "C_ALLLANESPLAY", -1) or -1)
+    local lane_plays, counts = {}, {}
+    for lane = 0, lanes_total - 1 do
+      lane_plays[lane + 1] = math.floor(lane_kit.track_val(track, "C_LANEPLAYS:" .. lane, -1) or -1)
+      counts[lane + 1] = 0
+    end
+    for i = 0, reaper.CountTrackMediaItems(track) - 1 do
+      local it = reaper.GetTrackMediaItem(track, i)
+      local li = it and lane_kit.item_val(it, "I_FIXEDLANE")
+      if li and li >= 0 and math.floor(li) + 1 <= #counts then
+        local idx = math.floor(li) + 1
+        counts[idx] = counts[idx] + 1
+      end
+    end
+    local lanesolo_raw = json.null
+    local ok_c, _c_ok, tchunk = pcall(reaper.GetTrackStateChunk, track, "", false)
+    if ok_c and type(tchunk) == "string" then
+      for line in tchunk:gmatch("[^\r\n]+") do
+        local key, tok = line:match("^%s*(%S+)%s+(%S+)")
+        if key == "LANESOLO" and tonumber(tok) then
+          lanesolo_raw = math.floor(tonumber(tok))
+          break
+        end
+      end
+    end
+    local soloed = {}
+    if type(lanesolo_raw) == "number" then
+      for b = 0, math.min(lanes_total, 64) - 1 do
+        if math.floor(lanesolo_raw / (2 ^ b)) % 2 == 1 then soloed[#soloed + 1] = b end
+      end
+    end
+    fixed_lanes = {
+      lanes_total = lanes_total,
+      all_lanes_play = all_lanes_play,
+      lane_plays = lane_plays,
+      item_count_by_lane = counts,
+      lanesolo_raw = lanesolo_raw,
+      soloed_lane_indices = soloed,
+    }
+  end
   local volume = reaper.GetMediaTrackInfo_Value(track, "D_VOL")
   local color = reaper.GetMediaTrackInfo_Value(track, "I_CUSTOMCOLOR")
   local r, g, b = 0, 0, 0
@@ -565,6 +623,8 @@ local function build_track_info(track, index)
     phase_invert = reaper.GetMediaTrackInfo_Value(track, "B_PHASE") == 1,
     automation_mode = reaper.GetTrackAutomationMode(track),
     master_send = reaper.GetMediaTrackInfo_Value(track, "B_MAINSEND") == 1,
+    freemode = freemode,
+    fixed_lanes = fixed_lanes,
   }
 end
 
@@ -598,6 +658,13 @@ local function build_item_info(item, index)
     end
   end
   local track = reaper.GetMediaItemTrack(item)
+  local lane_index, item_lane_plays = json.null, json.null
+  if math.floor(lane_kit.track_val(track, "I_FREEMODE", 0) or 0) == 2 then
+    local li = lane_kit.item_val(item, "I_FIXEDLANE")
+    local lp = lane_kit.item_val(item, "C_LANEPLAYS")
+    if li then lane_index = math.floor(li) end
+    if lp then item_lane_plays = math.floor(lp) end
+  end
   local track_number = reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER")
   if track_number < 1 then track_number = 1 end
   return {
@@ -618,6 +685,8 @@ local function build_item_info(item, index)
     fade_in = reaper.GetMediaItemInfo_Value(item, "D_FADEINLEN"),
     fade_out = reaper.GetMediaItemInfo_Value(item, "D_FADEOUTLEN"),
     color = reaper.GetMediaItemInfo_Value(item, "I_CUSTOMCOLOR"),
+    lane_index = lane_index,
+    lane_plays = item_lane_plays,
   }
 end
 
@@ -1624,27 +1693,29 @@ handlers["track.get_peak"] = function(request)
   }
 end
 
-local function project_is_dirty()
+local proj_kit = {}
+
+function proj_kit.is_dirty()
   return (reaper.IsProjectDirty and reaper.IsProjectDirty(0) ~= 0) or false
 end
 
-local function norm_path_cmp(p)
+function proj_kit.norm_cmp(p)
   local n = tostring(p or ""):gsub("^noprompt:", ""):gsub("\\", "/"):gsub("/+", "/"):gsub("/+$", "")
   return n:lower()
 end
 
-local function paths_match(a, b)
-  return norm_path_cmp(a) == norm_path_cmp(b)
+function proj_kit.paths_match(a, b)
+  return proj_kit.norm_cmp(a) == proj_kit.norm_cmp(b)
 end
 
-local function readable_file_exists(path)
+function proj_kit.readable(path)
   local f = io.open(path, "rb")
   if not f then return false end
   f:close()
   return true
 end
 
-local function file_written_nonempty(path)
+function proj_kit.written_nonempty(path)
   local f = io.open(path, "rb")
   if not f then return false end
   local size = f:seek("end")
@@ -1658,7 +1729,7 @@ handlers["project.new"] = mutating("MCP: project_new", function(request)
   if mode ~= nil and mode ~= "save" and mode ~= "discard" and mode ~= "cancel" then
     return nil, "on_unsaved_changes must be 'save', 'discard' or 'cancel'"
   end
-  local dirty = project_is_dirty()
+  local dirty = proj_kit.is_dirty()
   if request.dry_run then return dry_run_result(request, { on_unsaved_changes = mode, dirty = dirty }) end
   if dirty then
     if mode == nil or mode == "cancel" then
@@ -1671,7 +1742,7 @@ handlers["project.new"] = mutating("MCP: project_new", function(request)
       else
         reaper.Main_SaveProjectEx(0, join(root, "safety_before_new.rpp"), 8)
       end
-      if project_is_dirty() then
+      if proj_kit.is_dirty() then
         return nil, "Save failed before project.new: project still has unsaved changes (Save dialog may have been cancelled)"
       end
     end
@@ -1701,11 +1772,11 @@ handlers["project.open"] = mutating("MCP: project_open", function(request)
   if mode ~= nil and mode ~= "save" and mode ~= "discard" and mode ~= "cancel" then
     return nil, "on_unsaved_changes must be 'save', 'discard' or 'cancel'"
   end
-  local dirty = project_is_dirty()
+  local dirty = proj_kit.is_dirty()
   if request.dry_run then
     return dry_run_result(request, { path = path, on_unsaved_changes = mode, dirty = dirty })
   end
-  if not readable_file_exists(path) then
+  if not proj_kit.readable(path) then
     return nil, "Project file does not exist or is not readable: " .. path
   end
   if mode == nil then
@@ -1725,14 +1796,14 @@ handlers["project.open"] = mutating("MCP: project_open", function(request)
         local safe_path = join(root, "safety_before_open.rpp")
         reaper.Main_SaveProjectEx(0, safe_path, 8)
       end
-      if project_is_dirty() then
+      if proj_kit.is_dirty() then
         return nil, "Save failed before project.open: project still has unsaved changes; project was NOT replaced"
       end
     end
     reaper.Main_openProject("noprompt:" .. path)
   end
   local _, open_fn = reaper.EnumProjects(-1, "")
-  if not paths_match(open_fn, path) then
+  if not proj_kit.paths_match(open_fn, path) then
     return nil, "Project open did not switch to the requested file (REAPER reported: " .. tostring(open_fn) .. "); refusing to claim success"
   end
   local _, name = reaper.GetProjectName(0, "")
@@ -1755,7 +1826,7 @@ handlers["project.save"] = mutating("MCP: project_save", function(request)
     return nil, "Project is untitled (no file path): use project_save_as to avoid a modal Save As dialog"
   end
   reaper.Main_OnCommand(40026, 0)
-  if project_is_dirty() then
+  if proj_kit.is_dirty() then
     return nil, "Project save did not clear unsaved-changes state (dialog cancelled or write failed)"
   end
   local _, name = reaper.GetProjectName(0, "")
@@ -1768,11 +1839,11 @@ handlers["project.save_as"] = mutating("MCP: project_save_as", function(request)
   if path:find("[\r\n%z]") then return nil, "path contains control characters" end
   if request.dry_run then return dry_run_result(request, { path = path }) end
   reaper.Main_SaveProjectEx(0, path, 8)
-  if project_is_dirty() then
+  if proj_kit.is_dirty() then
     return nil, "project.save_as failed or was cancelled: project still has unsaved changes"
   end
   local _, open_fn = reaper.EnumProjects(-1, "")
-  if type(open_fn) == "string" and open_fn ~= "" and not paths_match(open_fn, path) then
+  if type(open_fn) == "string" and open_fn ~= "" and not proj_kit.paths_match(open_fn, path) then
     return nil, "project.save_as did not switch active project path to requested file (active: " .. open_fn .. ")"
   end
   local _, name = reaper.GetProjectName(0, "")
@@ -1784,7 +1855,7 @@ handlers["project.backup"] = mutating("MCP: project_backup", function(request)
   if type(path) ~= "string" or path == "" then return nil, "Missing parameter: path" end
   if request.dry_run then return dry_run_result(request, { path = path }) end
   reaper.Main_SaveProjectEx(0, path, 0)
-  if not file_written_nonempty(path) then
+  if not proj_kit.written_nonempty(path) then
     return nil, "project.backup could not verify written backup file at " .. path
   end
   return { path = path, saved = true }
@@ -3498,81 +3569,6 @@ handlers["item.get_all"] = function(request)
     end
   end
   return { items = items, total_items = total, returned = returned, truncated = candidates > returned }
-end
-
-handlers["item.get_lane_info"] = function(request)
-  local args = request.args or {}
-  local filter_ti = -1
-  if args.track_index ~= nil and args.track_index ~= json.null then
-    local v, err = checked_integer(args.track_index, "track_index", -1)
-    if not v then return nil, err end
-    filter_ti = v
-  end
-  local track_meta = {}
-  local item_rows = {}
-  local track_count = reaper.CountTracks(0)
-  local total_items = reaper.CountMediaItems(0)
-  local index_by_item = {}
-  for gi = 0, total_items - 1 do
-    index_by_item[reaper.GetMediaItem(0, gi)] = gi
-  end
-  for ti = 0, track_count - 1 do
-    if filter_ti < 0 or ti == filter_ti then
-      local track = reaper.GetTrack(0, ti)
-      if track then
-        local freemode = math.floor(reaper.GetMediaTrackInfo_Value(track, "I_FREEMODE") or 0)
-        local lanes_total = math.floor(reaper.GetMediaTrackInfo_Value(track, "I_NUMFIXEDLANES") or 0)
-        local lanesolo_raw = json.null
-        local lane_height = json.null
-        if freemode == 2 then
-          local ok_c, tchunk = reaper.GetTrackStateChunk(track, "", false)
-          if ok_c and type(tchunk) == "string" then
-            for line in tchunk:gmatch("[^\r\n]+") do
-              local key, tok = line:match("^%s*(%S+)%s+(%S+)")
-              if key == "LANESOLO" and type(tonumber(tok)) == "number" then
-                lanesolo_raw = tonumber(tok)
-              elseif key == "LANEHEIGHT" and type(tonumber(tok)) == "number" then
-                lane_height = tonumber(tok)
-              end
-            end
-          end
-        end
-        track_meta[#track_meta + 1] = {
-          track_index = ti,
-          freemode = freemode,
-          lanes_total = lanes_total,
-          lanesolo_raw = lanesolo_raw,
-          lane_height = lane_height,
-        }
-        local n_items = reaper.CountTrackMediaItems(track)
-        for i = 0, n_items - 1 do
-          local item = reaper.GetTrackMediaItem(track, i)
-          local ypos = json.null
-          if freemode == 2 then
-            local ok_chunk, chunk = reaper.GetItemStateChunk(item, "", false)
-            if ok_chunk and type(chunk) == "string" then
-              for line in chunk:gmatch("[^\r\n]+") do
-                local tok = line:match("^%s*YPOS%s+(%S+)")
-                if tok and type(tonumber(tok)) == "number" then
-                  ypos = tonumber(tok)
-                  break
-                end
-              end
-            end
-          end
-          item_rows[#item_rows + 1] = {
-            item_index = index_by_item[item] or -1,
-            track_index = ti,
-            ypos = ypos,
-            position = reaper.GetMediaItemInfo_Value(item, "D_POSITION"),
-            length = reaper.GetMediaItemInfo_Value(item, "D_LENGTH"),
-            mute = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1,
-          }
-        end
-      end
-    end
-  end
-  return { tracks = track_meta, items = item_rows, track_count = #track_meta, item_count = #item_rows }
 end
 
 handlers["item.get_info"] = function(request)
