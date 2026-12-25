@@ -17,7 +17,12 @@ const SCRIPT: &str = include_str!("../bridge/stainless_reaper_mcp_bridge.lua");
 type SharedLog = Rc<RefCell<Vec<String>>>;
 
 fn mock_lua(root: &Path) -> mlua::Result<Lua> {
-    let lua = Lua::new();
+    let lua = unsafe {
+        Lua::unsafe_new_with(
+            mlua::StdLib::ALL_SAFE | mlua::StdLib::DEBUG,
+            mlua::LuaOptions::default(),
+        )
+    };
     let api = lua.create_table()?;
     let clock = Rc::new(RefCell::new(0.0_f64));
     let clock_for_callback = Rc::clone(&clock);
@@ -952,11 +957,35 @@ fn mutation_lua(root: &Path) -> mlua::Result<(Lua, SharedLog, SharedLog)> {
           state.history[#state.history + 1] = label
           state.redo = {}
         end
+        state.dirty = 0
+        reaper.IsProjectDirty = function() return state.dirty or 0 end
+        reaper.EnumProjects = function(idx)
+          if idx == -1 then return 0, _G.__test_project_path or "" end
+          return 0, ""
+        end
+        local function write_fake_rpp(path)
+          local f = io.open(path, "w")
+          if f then f:write("<REAPER_PROJECT 0.1>\n>\n"); f:close(); return true end
+          return false
+        end
         reaper.Main_openProject = function(path)
+          local clean = tostring(path):gsub("^noprompt:", "")
+          _G.__test_project_path = clean
+          state.dirty = 0
           __test_command("open:" .. path)
+        end
+        reaper.Main_SaveProject = function()
+          local _, cur = reaper.EnumProjects(-1, "")
+          __test_command("save:" .. tostring(cur))
+          if cur and cur ~= "" then write_fake_rpp(cur) end
+          state.dirty = 0
         end
         reaper.Main_SaveProjectEx = function(_, path, options)
           __test_command("save_ex:" .. options .. ":" .. path)
+          if write_fake_rpp(path) then
+            state.dirty = 0
+            if options == 8 then _G.__test_project_path = path end
+          end
         end
         reaper.Main_OnCommand = function(command)
           __test_command("action:" .. command)
@@ -969,7 +998,13 @@ fn mutation_lua(root: &Path) -> mlua::Result<(Lua, SharedLog, SharedLog)> {
           elseif command == 40309 then state.ripple = 0
           elseif command == 40310 then state.ripple = 1
           elseif command == 40311 then state.ripple = 2
-          elseif command == 40023 or command == 40026 or command == 41223
+          elseif command == 40026 then
+            local _, cur = reaper.EnumProjects(-1, "")
+            if cur and cur ~= "" then
+              local f = io.open(cur, "w"); if f then f:write("<REAPER_PROJECT 0.1>\n"); f:close() end
+            end
+            state.dirty = 0
+          elseif command == 40023 or command == 41223
               or command == 41644 or command == 42230 then
             -- Native action: its observable command is sufficient here.
           elseif command == 40029 then
@@ -2351,12 +2386,17 @@ fn lua_file_operations_export_and_freeze_avoid_extra_undo_steps() {
     let temp = tempfile::tempdir().unwrap();
     let (lua, undo_log, command_log) = mutation_lua(temp.path()).unwrap();
 
+    let root_str = temp.path().to_string_lossy().replace('\\', "/");
+    let opened_path = format!("{root_str}/opened.rpp");
+    let saved_path = format!("{root_str}/saved.rpp");
+    let backup_path = format!("{root_str}/backup.rpp");
+    fs::write(&opened_path, "<REAPER_PROJECT 0.1>\n>\n").unwrap();
     for (command, args) in [
         ("project.new", json!({})),
-        ("project.open", json!({"path": "C:\\opened.rpp"})),
+        ("project.open", json!({"path": opened_path})),
         ("project.save", json!({})),
-        ("project.save_as", json!({"path": "C:\\saved.rpp"})),
-        ("project.backup", json!({"path": "C:\\backup.rpp"})),
+        ("project.save_as", json!({"path": saved_path})),
+        ("project.backup", json!({"path": backup_path})),
     ] {
         let response = call_lua(&lua, temp.path(), command, args);
         assert_eq!(response["ok"], true, "{command}: {response}");
@@ -2396,16 +2436,20 @@ fn lua_file_operations_export_and_freeze_avoid_extra_undo_steps() {
     assert!(undo_log.borrow().is_empty());
     let commands = command_log.borrow();
     assert!(commands.iter().any(|entry| entry == "action:40023"));
-    assert!(commands.iter().any(|entry| entry == "open:C:\\opened.rpp"));
     assert!(
         commands
             .iter()
-            .any(|entry| entry == "save_ex:8:C:\\saved.rpp")
+            .any(|entry| entry == &format!("open:{opened_path}"))
     );
     assert!(
         commands
             .iter()
-            .any(|entry| entry == "save_ex:0:C:\\backup.rpp")
+            .any(|entry| entry == &format!("save_ex:8:{saved_path}"))
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|entry| entry == &format!("save_ex:0:{backup_path}"))
     );
     assert!(commands.iter().any(|entry| entry == "action:42230"));
     assert!(commands.iter().any(|entry| entry == "action:41223"));
@@ -2416,7 +2460,13 @@ fn lua_file_operations_export_and_freeze_avoid_extra_undo_steps() {
 fn lua_project_open_avoids_unsaved_changes_modal_dialogs() {
     let temp = tempfile::tempdir().unwrap();
     let (lua, _undo_log, command_log) = mutation_lua(temp.path()).unwrap();
-    lua.load("reaper.IsProjectDirty = function() return 1 end")
+    let next_path = temp
+        .path()
+        .join("next.rpp")
+        .to_string_lossy()
+        .replace('\\', "/");
+    fs::write(&next_path, "<REAPER_PROJECT 0.1>\n>\n").unwrap();
+    lua.load("__test_state.dirty = 1; _G.__test_project_path = ''")
         .exec()
         .unwrap();
 
@@ -2424,7 +2474,7 @@ fn lua_project_open_avoids_unsaved_changes_modal_dialogs() {
         &lua,
         temp.path(),
         "project.open",
-        json!({"path": "C:\\next.rpp"}),
+        json!({"path": next_path}),
     );
     assert_eq!(no_flag["ok"], false, "{no_flag}");
     assert!(
@@ -2439,7 +2489,7 @@ fn lua_project_open_avoids_unsaved_changes_modal_dialogs() {
         &lua,
         temp.path(),
         "project.open",
-        json!({"path": "C:\\next.rpp", "on_unsaved_changes": "cancel"}),
+        json!({"path": next_path, "on_unsaved_changes": "cancel"}),
     );
     assert_eq!(cancel["ok"], false, "{cancel}");
     assert!(
@@ -2451,22 +2501,25 @@ fn lua_project_open_avoids_unsaved_changes_modal_dialogs() {
         &lua,
         temp.path(),
         "project.open",
-        json!({"path": "C:\\next.rpp", "on_unsaved_changes": "discard"}),
+        json!({"path": next_path, "on_unsaved_changes": "discard"}),
     );
     assert_eq!(discard["ok"], true, "{discard}");
     assert!(
         command_log
             .borrow()
             .iter()
-            .any(|c| c == "open:noprompt:C:\\next.rpp"),
+            .any(|c| c == &format!("open:noprompt:{next_path}")),
         "discard must use Main_openProject noprompt:"
     );
 
+    lua.load("__test_state.dirty = 1; _G.__test_project_path = ''")
+        .exec()
+        .unwrap();
     let save = call_lua(
         &lua,
         temp.path(),
         "project.open",
-        json!({"path": "C:\\next.rpp", "on_unsaved_changes": "save"}),
+        json!({"path": next_path, "on_unsaved_changes": "save"}),
     );
     assert_eq!(save["ok"], true, "{save}");
     assert!(
@@ -2481,7 +2534,7 @@ fn lua_project_open_avoids_unsaved_changes_modal_dialogs() {
         &lua,
         temp.path(),
         "project.open",
-        json!({"path": "C:\\next.rpp", "on_unsaved_changes": "bogus"}),
+        json!({"path": next_path, "on_unsaved_changes": "bogus"}),
     );
     assert_eq!(bad_mode["ok"], false);
 }
@@ -5076,6 +5129,10 @@ fn lua_render_handlers_dry_run_restore_settings_and_read_back_outputs() {
         excl_snap[1] > 0.5,
         "excluded track 1 should be muted during render: {excl_snap:?}"
     );
+    assert!(
+        excl_snap[0] > 0.5,
+        "track 0 was user-muted and NOT excluded: must NOT be unmuted during render: {excl_snap:?}"
+    );
     assert_eq!(
         m1.0, 1.0,
         "track 0 original mute state should be restored: {m1:?}"
@@ -5221,6 +5278,61 @@ fn lua_render_handlers_dry_run_restore_settings_and_read_back_outputs() {
         false
     );
     assert_eq!(undo_log.borrow().len(), undo_before_empty_meta);
+
+    // Overwrite=true must not destroy pre-existing target when render fails: previous bytes restored.
+    let keep_path = format!("{root_str}/keep_existing.wav");
+    fs::write(&keep_path, b"ORIGINAL-CONTENT-BEFORE-RENDER").unwrap();
+    lua.load(
+        r#"
+        local orig = reaper.Main_OnCommand
+        reaper.Main_OnCommand = function(cmd, flg)
+          if cmd == 42230 and __test_state.force_render_fail then
+            error("simulated render engine crash")
+          end
+          return orig(cmd, flg)
+        end
+        __test_state.force_render_fail = true
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let failed_over = call_lua(
+        &lua,
+        temp.path(),
+        "render.project",
+        json!({"output_path": keep_path, "start_time": 0.0, "end_time": 2.0, "overwrite": true}),
+    );
+    assert_eq!(failed_over["ok"], false, "{failed_over}");
+    assert_eq!(
+        fs::read_to_string(&keep_path).unwrap(),
+        "ORIGINAL-CONTENT-BEFORE-RENDER",
+        "failed overwrite must restore previous target file"
+    );
+    lua.load("__test_state.force_render_fail = false")
+        .exec()
+        .unwrap();
+    // Also rollback when render 'succeeds' but produces no output file.
+    lua.load(
+        r#"
+        reaper.Main_OnCommand = function(cmd, flg)
+          if cmd == 42230 then return end
+          __test_command("noop_action:" .. tostring(cmd))
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let silent_fail_over = call_lua(
+        &lua,
+        temp.path(),
+        "render.project",
+        json!({"output_path": keep_path, "start_time": 0.0, "end_time": 2.0, "overwrite": true}),
+    );
+    assert_eq!(silent_fail_over["ok"], false, "{silent_fail_over}");
+    assert_eq!(
+        fs::read_to_string(&keep_path).unwrap(),
+        "ORIGINAL-CONTENT-BEFORE-RENDER"
+    );
 }
 
 fn render_cfg_restored(lua: &Lua) -> bool {
@@ -11411,4 +11523,360 @@ fn lua_loop_stops_on_foreign_lock_owner_without_deleting_foreign_lock() {
             .is_nil(),
         "loop losing lock ownership must not reschedule defer"
     );
+}
+
+#[test]
+fn wave3_script_run_sandbox_dry_run_and_undo_helpers() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _u, _c) = mutation_lua(temp.path()).unwrap();
+
+    let r = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "return { no_sethook = (debug.sethook == nil), locked_mt = (getmetatable(_G) == false), g_is_env = (_G.reaper == reaper) }"}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["return_value"]["no_sethook"], true, "{r}");
+    assert_eq!(r["data"]["return_value"]["locked_mt"], true, "{r}");
+    assert_eq!(r["data"]["return_value"]["g_is_env"], true, "{r}");
+
+    let via_g = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "_G.reaper.defer(function() end)"}),
+    );
+    assert_eq!(via_g["ok"], false, "{via_g}");
+
+    let bad_dry = dry_run_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "not valid lua ("}),
+        "MCP: script_run",
+    );
+    assert_eq!(
+        bad_dry["ok"], false,
+        "dry_run must validate syntax: {bad_dry}"
+    );
+
+    let good_dry = dry_run_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "__test_state.sr_ran = true"}),
+        "MCP: script_run",
+    );
+    assert_eq!(good_dry["ok"], true, "{good_dry}");
+    assert_eq!(good_dry["data"]["syntax_ok"], true);
+    assert!(
+        lua.load("return __test_state.sr_ran == nil")
+            .eval::<bool>()
+            .unwrap()
+    );
+
+    let timeout = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "while true do end", "timeout_seconds": 0.1}),
+    );
+    assert_eq!(timeout["ok"], false, "{timeout}");
+    assert!(
+        timeout["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SCRIPT_TIMEOUT"),
+        "{timeout}"
+    );
+}
+
+#[test]
+fn wave3_batches_validate_all_before_write_and_support_table_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _u, _c) = item_mutation_lua(temp.path()).unwrap();
+    let before_items = call_lua(
+        &lua,
+        temp.path(),
+        "item.get_all",
+        json!({"track_index": -1}),
+    )["data"]["total_items"]
+        .as_i64()
+        .unwrap();
+
+    // Table entries (not JSON string) with one bad entry abort whole batch.
+    let pos_before_batch =
+        call_lua(&lua, temp.path(), "item.get_info", json!({"item_index": 0}))["data"]["position"]
+            .clone();
+    let bad = call_lua(
+        &lua,
+        temp.path(),
+        "item.apply_batch",
+        json!({"entries": [
+            {"item_index": 0, "position": 0.5},
+            {"item_index": 1, "length": -2.0}
+        ]}),
+    );
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert_eq!(bad["error"]["code"], "BATCH_VALIDATION_FAILED", "{bad}");
+    assert_eq!(bad["error"]["details"]["applied"], 0, "{bad}");
+    assert_eq!(bad["error"]["details"]["success"], false);
+    let pos_after = call_lua(&lua, temp.path(), "item.get_info", json!({"item_index": 0}));
+    assert_eq!(
+        pos_after["data"]["position"], pos_before_batch,
+        "valid entry must not be applied when batch rejected"
+    );
+
+    // allow_partial=true applies valid entry and reports success=false.
+    let partial = call_lua(
+        &lua,
+        temp.path(),
+        "item.apply_batch",
+        json!({"allow_partial": true, "entries": [
+            {"item_index": 0, "position": 0.5},
+            {"item_index": 1, "length": -2.0}
+        ]}),
+    );
+    assert_eq!(partial["ok"], true, "{partial}");
+    assert_eq!(partial["data"]["success"], false, "{partial}");
+    assert_eq!(partial["data"]["applied"], 1);
+    assert_eq!(partial["data"]["errors"].as_array().unwrap().len(), 1);
+
+    // Dry-run includes success=false on errors.
+    let dry_bad = dry_run_lua(
+        &lua,
+        temp.path(),
+        "item.apply_batch",
+        json!({"entries": [{"item_index": 0, "volume_db": "loud"}]}),
+        "MCP: items_apply",
+    );
+    assert_eq!(dry_bad["data"]["success"], false, "{dry_bad}");
+
+    // track.delete_batch: table entries + fail-all on invalid index.
+    let tracks_root = temp.path().join("tracks_bridge");
+    fs::create_dir_all(&tracks_root).unwrap();
+    let (tlua, tu, _tc) = mutation_lua(&tracks_root).unwrap();
+    let undo_n = tu.borrow().len();
+    let tbad = call_lua(
+        &tlua,
+        &tracks_root,
+        "track.delete_batch",
+        json!({"entries": [{"track_index": 0}, {"track_index": 999}]}),
+    );
+    assert_eq!(tbad["ok"], false, "{tbad}");
+    assert_eq!(tbad["error"]["code"], "BATCH_VALIDATION_FAILED", "{tbad}");
+    assert_eq!(
+        tu.borrow().len(),
+        undo_n,
+        "no delete or undo on rejected batch"
+    );
+    let remaining = call_lua(&tlua, &tracks_root, "track.get_all", json!({}));
+    assert_eq!(remaining["data"]["track_count"], 2);
+
+    let tpartial = call_lua(
+        &tlua,
+        &tracks_root,
+        "track.delete_batch",
+        json!({"allow_partial": true, "entries": [{"track_index": 0}, {"track_index": 999}]}),
+    );
+    assert_eq!(tpartial["ok"], true, "{tpartial}");
+    assert_eq!(tpartial["data"]["success"], false);
+    assert_eq!(tpartial["data"]["deleted"], 1);
+    assert_eq!(before_items > 0, true);
+}
+
+#[test]
+fn wave3_project_open_and_save_verify_files_and_readback() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _u, commands) = mutation_lua(temp.path()).unwrap();
+
+    let missing = temp
+        .path()
+        .join("does_not_exist.rpp")
+        .to_string_lossy()
+        .into_owned();
+    let r1 = call_lua(
+        &lua,
+        temp.path(),
+        "project.open",
+        json!({"path": missing, "on_unsaved_changes": "discard"}),
+    );
+    assert_eq!(r1["ok"], false, "{r1}");
+    assert!(!commands.borrow().iter().any(|c| c.starts_with("open:")));
+
+    // Untitled project.save refuses modal Save As.
+    let r2 = call_lua(&lua, temp.path(), "project.save", json!({}));
+    assert_eq!(r2["ok"], false, "{r2}");
+    assert!(
+        r2["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("project_save_as"),
+        "{r2}"
+    );
+
+    // Simulate failed save where dirty state remains set.
+    let proj = temp
+        .path()
+        .join("dirty.rpp")
+        .to_string_lossy()
+        .replace('\\', "/");
+    fs::write(&proj, "<REAPER_PROJECT 0.1>\n>\n").unwrap();
+    lua.load(format!("_G.__test_project_path = '{}'; __test_state.dirty = 1; reaper.Main_OnCommand = function() end", proj)).exec().unwrap();
+    let r3 = call_lua(&lua, temp.path(), "project.save", json!({}));
+    assert_eq!(r3["ok"], false, "{r3}");
+
+    // Open where Main_openProject silently fails to switch project path -> error, not fake success.
+    lua.load("_G.__test_project_path = '/tmp/some_other_project.rpp'; reaper.Main_openProject = function() end; __test_state.dirty = 0").exec().unwrap();
+    let r4 = call_lua(&lua, temp.path(), "project.open", json!({"path": proj}));
+    assert_eq!(r4["ok"], false, "{r4}");
+    assert!(
+        r4["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not switch"),
+        "{r4}"
+    );
+}
+
+#[test]
+fn wave3_fx_scan_uses_normalized_params_verifies_restore_and_scopes_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _u, commands) = mutation_lua(temp.path()).unwrap();
+    lua.load(r#"
+        __norm = { [0] = 0.77, [1] = 0.25 }
+        __norm_fail = false
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetFXName = function() return true, __fx_name or "VST3: Norm Test" end
+        reaper.TrackFX_GetNumParams = function() return 2 end
+        reaper.TrackFX_GetParamName = function(_, _, p) return true, "P" .. p end
+        reaper.TrackFX_GetParam = function(_, _, p) return 200 + __norm[p] * 19800 end
+        reaper.TrackFX_GetParamNormalized = function(_, _, p) return __norm[p] end
+        reaper.TrackFX_SetParamNormalized = function(_, _, p, v)
+          if not (__norm_fail and math.abs(v - 0.77) < 1e-9) then __norm[p] = v end
+          __test_command("norm_set")
+        end
+        reaper.TrackFX_SetParam = function() __test_command("raw_set") end
+        reaper.TrackFX_GetParameterStepCount = function() return 0 end
+        reaper.TrackFX_FormatParamValue = function(_, _, _, v) return true, string.format("%.1f Hz", v) end
+    "#).exec().unwrap();
+
+    let s1 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.scan_params",
+        json!({"track_index": 0, "fx_index": 0, "max_params": 2}),
+    );
+    assert_eq!(s1["ok"], true, "{s1}");
+    assert_eq!(s1["data"]["from_cache"], false);
+    assert_eq!(s1["data"]["params"][0]["inferred_curve"], "linear", "{s1}");
+    assert_eq!(s1["data"]["params"].as_array().unwrap().len(), 2);
+    let n0 = lua.load("return __norm[0]").eval::<f64>().unwrap();
+    assert!(
+        (n0 - 0.77).abs() < 1e-9,
+        "original normalized param restored: {n0}"
+    );
+    let raw_sets = commands
+        .borrow()
+        .iter()
+        .filter(|c| c.as_str() == "raw_set")
+        .count();
+    assert_eq!(
+        raw_sets, 0,
+        "scan must not use unscaled TrackFX_SetParam when normalized API exists"
+    );
+
+    // Cache limit mismatch: max_params=1 must NOT return cached max_params=2 result.
+    let s_small = call_lua(
+        &lua,
+        temp.path(),
+        "fx.scan_params",
+        json!({"track_index": 0, "fx_index": 0, "max_params": 1}),
+    );
+    assert_eq!(s_small["data"]["from_cache"], false, "{s_small}");
+    assert_eq!(s_small["data"]["params"].as_array().unwrap().len(), 1);
+    let s_cached2 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.scan_params",
+        json!({"track_index": 0, "fx_index": 0, "max_params": 2}),
+    );
+    assert_eq!(s_cached2["data"]["from_cache"], true, "{s_cached2}");
+
+    // Restore failure is surfaced as an error and not silently cached as OK.
+    lua.load("__norm_fail = true; __norm[1] = 0.33; __fx_name = 'VST3: Norm Fail'")
+        .exec()
+        .unwrap();
+    let s_fail = call_lua(
+        &lua,
+        temp.path(),
+        "fx.scan_params",
+        json!({"track_index": 0, "fx_index": 0, "max_params": 2}),
+    );
+    assert_eq!(s_fail["ok"], false, "{s_fail}");
+    assert!(
+        s_fail["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restore"),
+        "{s_fail}"
+    );
+}
+
+#[test]
+fn wave3_config_set_and_restore_report_verification_failures_honestly() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = config_test_lua(root).unwrap();
+
+    // set_config_var_string returns 1 but does not change value -> must fail with CONFIG_VERIFY_FAILED + backup_id.
+    lua.load("reaper.set_config_var_string = function() return 1 end")
+        .exec()
+        .unwrap();
+    let r = call_lua(
+        &lua,
+        root,
+        "config.set",
+        json!({"key": "workthreads", "value": 24}),
+    );
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["code"], "CONFIG_VERIFY_FAILED", "{r}");
+    assert!(r["error"]["message"].is_string());
+    let bid = r["error"]["details"]["backup_id"]
+        .as_str()
+        .expect("backup_id in details")
+        .to_string();
+
+    // Restore working setter for restore checks.
+    lua.load(
+        "reaper.set_config_var_string = function(k, v, p) __cfg_mem[k] = tostring(v); return 1 end",
+    )
+    .exec()
+    .unwrap();
+
+    // Tamper snapshot old value outside catalog min/max -> pre-write INVALID_RESTORE_VALUE.
+    let snap_path = root.join("backups/config").join(format!("{bid}.json"));
+    let mut snap: Value = serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+    snap["items"][0]["old_value"] = json!("999999");
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+    let bad_val = call_lua(&lua, root, "config.restore", json!({"backup_id": bid}));
+    assert_eq!(bad_val["ok"], false, "{bad_val}");
+    assert!(
+        bad_val["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("INVALID_RESTORE_VALUE:"),
+        "{bad_val}"
+    );
+
+    // Originally absent raw key (old_found=false) is skipped rather than overwriting with "".
+    snap["items"][0]["old_value"] = json!("");
+    snap["items"][0]["old_found"] = json!(false);
+    fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+    lua.load("__cfg_mem.workthreads = '33'").exec().unwrap();
+    let skipped = call_lua(&lua, root, "config.restore", json!({"backup_id": bid}));
+    assert_eq!(skipped["ok"], true, "{skipped}");
+    assert_eq!(skipped["data"]["skipped_originally_absent"], 1, "{skipped}");
+    assert_eq!(cfg_mem_val(&lua, "workthreads").as_deref(), Some("33"));
 }

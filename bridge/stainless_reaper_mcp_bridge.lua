@@ -779,9 +779,14 @@ local function reguid_item_chunk(chunk)
 end
 
 local function decode_array(encoded, name)
-  if type(encoded) ~= "string" then return nil, "Missing parameter: " .. name end
-  local ok, decoded = pcall(json.decode, encoded)
-  if not ok or type(decoded) ~= "table" or not is_array(decoded) then
+  local decoded = encoded
+  if decoded == nil or decoded == json.null then return nil, "Missing parameter: " .. name end
+  if type(decoded) == "string" then
+    local ok, dec = pcall(json.decode, decoded)
+    if not ok then return nil, name .. " must be valid JSON" end
+    decoded = dec
+  end
+  if type(decoded) ~= "table" or not is_array(decoded) then
     return nil, name .. " must be a JSON array"
   end
   return decoded
@@ -1619,13 +1624,41 @@ handlers["track.get_peak"] = function(request)
   }
 end
 
+local function project_is_dirty()
+  return (reaper.IsProjectDirty and reaper.IsProjectDirty(0) ~= 0) or false
+end
+
+local function norm_path_cmp(p)
+  local n = tostring(p or ""):gsub("^noprompt:", ""):gsub("\\", "/"):gsub("/+", "/"):gsub("/+$", "")
+  return n:lower()
+end
+
+local function paths_match(a, b)
+  return norm_path_cmp(a) == norm_path_cmp(b)
+end
+
+local function readable_file_exists(path)
+  local f = io.open(path, "rb")
+  if not f then return false end
+  f:close()
+  return true
+end
+
+local function file_written_nonempty(path)
+  local f = io.open(path, "rb")
+  if not f then return false end
+  local size = f:seek("end")
+  f:close()
+  return type(size) == "number" and size > 0
+end
+
 handlers["project.new"] = mutating("MCP: project_new", function(request)
   local args = request.args or {}
   local mode = (args.on_unsaved_changes ~= nil and args.on_unsaved_changes ~= json.null) and args.on_unsaved_changes or nil
   if mode ~= nil and mode ~= "save" and mode ~= "discard" and mode ~= "cancel" then
     return nil, "on_unsaved_changes must be 'save', 'discard' or 'cancel'"
   end
-  local dirty = (reaper.IsProjectDirty and reaper.IsProjectDirty(0) ~= 0) or false
+  local dirty = project_is_dirty()
   if request.dry_run then return dry_run_result(request, { on_unsaved_changes = mode, dirty = dirty }) end
   if dirty then
     if mode == nil or mode == "cancel" then
@@ -1633,7 +1666,14 @@ handlers["project.new"] = mutating("MCP: project_new", function(request)
     end
     if mode == "save" then
       local _, cur_fn = reaper.EnumProjects(-1, "")
-      if cur_fn and cur_fn ~= "" then reaper.Main_SaveProject(0, false) end
+      if cur_fn and cur_fn ~= "" then
+        reaper.Main_SaveProject(0, false)
+      else
+        reaper.Main_SaveProjectEx(0, join(root, "safety_before_new.rpp"), 8)
+      end
+      if project_is_dirty() then
+        return nil, "Save failed before project.new: project still has unsaved changes (Save dialog may have been cancelled)"
+      end
     end
     if mode == "discard" then
       local empty_rpp = join(root, "mcp_empty_project_template.rpp")
@@ -1656,13 +1696,17 @@ handlers["project.open"] = mutating("MCP: project_open", function(request)
   local args = request.args
   local path = args.path
   if type(path) ~= "string" or path == "" then return nil, "Missing parameter: path" end
+  if path:find("[\r\n%z]") then return nil, "path contains control characters" end
   local mode = (args.on_unsaved_changes ~= nil and args.on_unsaved_changes ~= json.null) and args.on_unsaved_changes or nil
   if mode ~= nil and mode ~= "save" and mode ~= "discard" and mode ~= "cancel" then
     return nil, "on_unsaved_changes must be 'save', 'discard' or 'cancel'"
   end
-  local dirty = (reaper.IsProjectDirty and reaper.IsProjectDirty(0) ~= 0) or false
+  local dirty = project_is_dirty()
   if request.dry_run then
     return dry_run_result(request, { path = path, on_unsaved_changes = mode, dirty = dirty })
+  end
+  if not readable_file_exists(path) then
+    return nil, "Project file does not exist or is not readable: " .. path
   end
   if mode == nil then
     if dirty then
@@ -1681,10 +1725,16 @@ handlers["project.open"] = mutating("MCP: project_open", function(request)
         local safe_path = join(root, "safety_before_open.rpp")
         reaper.Main_SaveProjectEx(0, safe_path, 8)
       end
+      if project_is_dirty() then
+        return nil, "Save failed before project.open: project still has unsaved changes; project was NOT replaced"
+      end
     end
     reaper.Main_openProject("noprompt:" .. path)
   end
   local _, open_fn = reaper.EnumProjects(-1, "")
+  if not paths_match(open_fn, path) then
+    return nil, "Project open did not switch to the requested file (REAPER reported: " .. tostring(open_fn) .. "); refusing to claim success"
+  end
   local _, name = reaper.GetProjectName(0, "")
   return {
     name = name,
@@ -1700,18 +1750,31 @@ end, false, false)
 
 handlers["project.save"] = mutating("MCP: project_save", function(request)
   if request.dry_run then return dry_run_result(request) end
+  local _, cur_fn = reaper.EnumProjects(-1, "")
+  if type(cur_fn) ~= "string" or cur_fn == "" then
+    return nil, "Project is untitled (no file path): use project_save_as to avoid a modal Save As dialog"
+  end
   reaper.Main_OnCommand(40026, 0)
+  if project_is_dirty() then
+    return nil, "Project save did not clear unsaved-changes state (dialog cancelled or write failed)"
+  end
   local _, name = reaper.GetProjectName(0, "")
-  return { name = name, saved = true }
+  return { name = name, path = cur_fn, saved = true }
 end, false, false)
 
 handlers["project.save_as"] = mutating("MCP: project_save_as", function(request)
   local path = request.args.path
   if type(path) ~= "string" or path == "" then return nil, "Missing parameter: path" end
+  if path:find("[\r\n%z]") then return nil, "path contains control characters" end
   if request.dry_run then return dry_run_result(request, { path = path }) end
-  -- Main_SaveProjectEx takes a real filename. options&8 switches the active
-  -- project file, matching Save As rather than Save a Copy.
   reaper.Main_SaveProjectEx(0, path, 8)
+  if project_is_dirty() then
+    return nil, "project.save_as failed or was cancelled: project still has unsaved changes"
+  end
+  local _, open_fn = reaper.EnumProjects(-1, "")
+  if type(open_fn) == "string" and open_fn ~= "" and not paths_match(open_fn, path) then
+    return nil, "project.save_as did not switch active project path to requested file (active: " .. open_fn .. ")"
+  end
   local _, name = reaper.GetProjectName(0, "")
   return { name = name, path = path, saved = true }
 end, false, false)
@@ -1721,6 +1784,9 @@ handlers["project.backup"] = mutating("MCP: project_backup", function(request)
   if type(path) ~= "string" or path == "" then return nil, "Missing parameter: path" end
   if request.dry_run then return dry_run_result(request, { path = path }) end
   reaper.Main_SaveProjectEx(0, path, 0)
+  if not file_written_nonempty(path) then
+    return nil, "project.backup could not verify written backup file at " .. path
+  end
   return { path = path, saved = true }
 end, false, false)
 
@@ -2008,22 +2074,78 @@ local function render_apply_prepare(saved, folder, pattern, source_bits, start_t
   return list
 end
 
-local function render_clear_existing(targets, overwrite)
+local function path_inside_dir(target, dir)
+  if type(target) ~= "string" or target == "" then return false end
+  if type(dir) ~= "string" or dir == "" then
+    return not target:find("..", 1, true)
+  end
+  local function segments(p)
+    local s_norm = tostring(p):gsub("\\", "/")
+    local segs, prefix = {}, nil
+    local drive = s_norm:match("^(%a:)")
+    if drive then prefix = drive:upper(); s_norm = s_norm:sub(3) elseif s_norm:sub(1, 1) == "/" then prefix = "/"; s_norm = s_norm:sub(2) end
+    for part in s_norm:gmatch("[^/]+") do
+      if part ~= "." then
+        if part == ".." then
+          if #segs == 0 then return nil end
+          segs[#segs] = nil
+        else
+          segs[#segs + 1] = part:lower()
+        end
+      end
+    end
+    return segs, prefix
+  end
+  local t_segs, t_pre = segments(target)
+  local d_segs, d_pre = segments(dir)
+  if not t_segs or not d_segs or t_pre ~= d_pre or #t_segs < #d_segs then return false end
+  for i = 1, #d_segs do
+    if t_segs[i] ~= d_segs[i] then return false end
+  end
+  return true
+end
+
+local function render_clear_existing(targets, overwrite, allowed_dir)
   local existing = {}
   for _, t in ipairs(targets) do
+    if not path_inside_dir(t, allowed_dir) then
+      return "Render target is outside the allowed output directory: " .. tostring(t), nil
+    end
     if file_size_bytes(t) then existing[#existing + 1] = t end
   end
   if #existing > 0 and not overwrite then
     return "Render target already exists: " .. table.concat(existing, "; ")
-      .. ". Pass overwrite=true to replace it, or choose another output path."
+      .. ". Pass overwrite=true to replace it, or choose another output path.", nil
   end
-  for _, t in ipairs(existing) do
-    os.remove(t)
-    if file_size_bytes(t) then
-      return "Could not replace " .. t .. " (file may be in use by another program)"
+  -- Move existing targets aside instead of deleting them before render succeeds.
+  local backups = {}
+  for i, t in ipairs(existing) do
+    local b = t .. ".mcp-prev-" .. tostring(i)
+    if file_size_bytes(b) then os.remove(b) end
+    local ok, err = os.rename(t, b)
+    if not ok then
+      for _, prev in ipairs(backups) do os.rename(prev.backup, prev.target) end
+      return "Could not stage existing render target for replacement: " .. tostring(t) .. " (" .. tostring(err) .. ")", nil
+    end
+    backups[#backups + 1] = { target = t, backup = b }
+  end
+  return nil, backups
+end
+
+local function render_finalize_backups(backups, keep_new)
+  if not backups then return end
+  for _, b in ipairs(backups) do
+    if keep_new then
+      if file_size_bytes(b.target) then
+        os.remove(b.backup)
+      else
+        os.rename(b.backup, b.target)
+      end
+    else
+      if file_size_bytes(b.target) then os.remove(b.target) end
+      os.rename(b.backup, b.target)
     end
   end
-  return nil
 end
 
 local function render_read_files(targets, threshold_db)
@@ -2123,6 +2245,7 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   local saved = render_save_state()
   saved.mutes = {}
   local expected_targets = { path }
+  local backups = nil
   local run_ok, run_err = pcall(function()
     if has_val(args.track_indices) or has_val(args.exclude_track_indices) then
       local inc_set, exc_set = nil, {}
@@ -2135,9 +2258,14 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
       local mute_changes = {}
       for i = 0, reaper.CountTracks(0) - 1 do
         local tr = reaper.GetTrack(0, i)
-        local want_audible = inc_set and (inc_set[i] == true) or (not inc_set and not exc_set[i])
         local was_muted = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5
-        local target_muted = not want_audible
+        local target_muted
+        if inc_set then
+          target_muted = (inc_set[i] ~= true)
+        else
+          -- Exclusion mode only mutes excluded tracks; never unmute tracks the user already muted.
+          target_muted = was_muted or (exc_set[i] == true)
+        end
         if target_muted ~= was_muted then
           mute_changes[#mute_changes + 1] = { track = tr, was_muted = was_muted, target_muted = target_muted }
         end
@@ -2156,17 +2284,22 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
       for t in targets_raw:gmatch("[^;]+") do targets[#targets + 1] = t end
     end
     if #targets == 0 then targets[1] = path end
-    local clear_err = render_clear_existing(targets, overwrite)
+    local clear_err, bks = render_clear_existing(targets, overwrite, dir ~= "" and dir or nil)
     if clear_err then error(clear_err) end
+    backups = bks
     local render_ok, render_err = pcall(reaper.Main_OnCommand, 42230, 0)
     if not render_ok then error("Render command failed: " .. tostring(render_err)) end
     expected_targets = targets
   end)
   render_restore_state(saved)
-  if not run_ok then return nil, tostring(run_err) end
+  if not run_ok then
+    render_finalize_backups(backups, false)
+    return nil, tostring(run_err)
+  end
 
   local files, missing = render_read_files(expected_targets, threshold_db)
   local muted_during_render = #(saved.mutes or {})
+  render_finalize_backups(backups, #missing == 0)
   if #missing > 0 then
     return nil, "Render produced no output at: " .. table.concat(missing, "; ")
   end
@@ -2379,6 +2512,7 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
   end
 
   local saved = render_save_state()
+  local backups = nil
   local plan_ok, plan_err = pcall(function()
     for _, pass in ipairs(passes) do
       render_select_tracks(pass.tracks)
@@ -2391,8 +2525,9 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
     for _, pass in ipairs(passes) do
       for _, t in ipairs(pass.targets) do all_targets[#all_targets + 1] = t end
     end
-    local clear_err = render_clear_existing(all_targets, overwrite)
+    local clear_err, bks = render_clear_existing(all_targets, overwrite, args.output_folder)
     if clear_err then error(clear_err) end
+    backups = bks
 
     reaper.RecursiveCreateDirectory(args.output_folder, 0)
     for _, pass in ipairs(passes) do
@@ -2403,7 +2538,10 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
     end
   end)
   render_restore_state(saved)
-  if not plan_ok then return nil, tostring(plan_err) end
+  if not plan_ok then
+    render_finalize_backups(backups, false)
+    return nil, tostring(plan_err)
+  end
 
   local stems = {}
   for _, pass in ipairs(passes) do
@@ -2427,6 +2565,7 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
   for _, st in ipairs(stems) do
     if st.missing then missing_names[#missing_names + 1] = st.track_name end
   end
+  render_finalize_backups(backups, #missing_names == 0)
   if #missing_names > 0 then
     return nil, "No stem file was written for: " .. table.concat(missing_names, ", ")
   end
@@ -2494,6 +2633,7 @@ handlers["render.regions"] = mutating("MCP: render_regions", function(request)
   end
 
   local saved = render_save_state()
+  local backups = nil
   local plan_ok, plan_err = pcall(function()
     for _, r in ipairs(chosen) do
       r.targets = render_apply_prepare(saved, args.output_folder, r.file_name, 0, r.start, r["end"] + tail, format_code, skip_post)
@@ -2508,8 +2648,9 @@ handlers["render.regions"] = mutating("MCP: render_regions", function(request)
       named[t:lower()] = true
       all_targets[#all_targets + 1] = t
     end
-    local clear_err = render_clear_existing(all_targets, overwrite)
+    local clear_err, bks = render_clear_existing(all_targets, overwrite, args.output_folder)
     if clear_err then error(clear_err) end
+    backups = bks
 
     reaper.RecursiveCreateDirectory(args.output_folder, 0)
     for _, r in ipairs(chosen) do
@@ -2519,7 +2660,10 @@ handlers["render.regions"] = mutating("MCP: render_regions", function(request)
     end
   end)
   render_restore_state(saved)
-  if not plan_ok then return nil, tostring(plan_err) end
+  if not plan_ok then
+    render_finalize_backups(backups, false)
+    return nil, tostring(plan_err)
+  end
 
   local files, missing = render_read_files((function()
     local t = {}
@@ -2544,6 +2688,7 @@ handlers["render.regions"] = mutating("MCP: render_regions", function(request)
     end
     out_files[#out_files + 1] = entry
   end
+  render_finalize_backups(backups, #missing_names == 0)
   if #missing_names > 0 then
     return nil, "No region file was written for: " .. table.concat(missing_names, ", ")
   end
@@ -2754,12 +2899,8 @@ handlers["render.set_metadata"] = mutating("MCP: render_set_metadata", function(
 end, true, false)
 
 handlers["track.delete_batch"] = function(request)
-  local encoded = request.args.entries
-  if type(encoded) ~= "string" then return nil, "Missing parameter: entries" end
-  local decoded, entries = pcall(json.decode, encoded)
-  if not decoded or type(entries) ~= "table" or not is_array(entries) then
-    return nil, "Invalid entries JSON"
-  end
+  local entries, decode_err = decode_array(request.args.entries, "entries")
+  if not entries then return nil, decode_err or "Invalid entries JSON" end
   local count = reaper.CountTracks(0)
   local targets, errors = {}, {}
   local function add_error(index, track_index, message)
@@ -2797,23 +2938,46 @@ handlers["track.delete_batch"] = function(request)
   local order = {}
   for index in pairs(targets) do order[#order + 1] = index end
   table.sort(order, function(left, right) return left > right end)
+  local allow_partial = request.args.allow_partial == true
   if request.dry_run then
-    return dry_run_result(request, { delete_count = #order, track_indices_descending = order })
+    return dry_run_result(request, {
+      delete_count = #order, track_indices_descending = order,
+      success = #errors == 0, errors = errors,
+    })
+  end
+  if #errors > 0 and not allow_partial then
+    return nil, {
+      code = "BATCH_VALIDATION_FAILED",
+      message = "track.delete_batch rejected all deletions before writing: " .. #errors .. " invalid entries (pass allow_partial=true to delete only valid tracks)",
+      retryable = false,
+      details = { deleted = 0, errors = errors, success = false },
+    }
   end
   local deleted_tracks = {}
-  if #order > 0 then reaper.Undo_BeginBlock() end
-  for _, index in ipairs(order) do
-    local track = targets[index]
-    local _, name = reaper.GetTrackName(track)
-    reaper.DeleteTrack(track)
-    table.insert(deleted_tracks, 1, { track_index = index, name = name or "" })
-  end
-  if #order > 0 then
+  local undo_open = #order > 0
+  if undo_open then reaper.Undo_BeginBlock() end
+  local loop_ok, loop_err = pcall(function()
+    for _, index in ipairs(order) do
+      local track = targets[index]
+      local _, name = reaper.GetTrackName(track)
+      reaper.DeleteTrack(track)
+      table.insert(deleted_tracks, 1, { track_index = index, name = name or "" })
+    end
+  end)
+  if undo_open then
     reaper.UpdateArrange()
     reaper.Undo_EndBlock(request.undo_label or "MCP: track_delete_batch", -1)
   end
+  if not loop_ok then
+    return nil, {
+      code = "BATCH_RUNTIME_FAILED",
+      message = "track.delete_batch aborted mid-delete (undo block closed): " .. tostring(loop_err),
+      retryable = false,
+      details = { deleted = #deleted_tracks, deleted_tracks = deleted_tracks, errors = errors },
+    }
+  end
   return {
-    success = true,
+    success = #errors == 0,
     deleted = #deleted_tracks,
     deleted_tracks = deleted_tracks,
     remaining_tracks = reaper.CountTracks(0),
@@ -3798,19 +3962,48 @@ handlers["item.insert_media"] = mutating("MCP: item_insert_media", function(requ
 end, true, true)
 
 handlers["item.apply_batch"] = function(request)
-  local entries, decode_err = decode_array(request.args.entries, "entries")
+  local args = request.args or {}
+  local entries, decode_err = decode_array(args.entries, "entries")
   if not entries then return nil, decode_err end
   if #entries == 0 or #entries > 200 then return nil, "entries must contain 1-200 entries" end
+  local allow_partial = args.allow_partial == true
   local non_deletes, deletes, errors = {}, {}, {}
   local delete_indices = {}
+  local function finite_field(v, field, min_val, strict_min)
+    if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
+      return field .. " must be a finite number"
+    end
+    if min_val ~= nil and ((strict_min and v <= min_val) or (not strict_min and v < min_val)) then
+      return field .. (strict_min and " must be > " or " must be >= ") .. tostring(min_val)
+    end
+    return nil
+  end
   for entry_index, entry in ipairs(entries) do
     local error_index = entry_index - 1
     if type(entry) ~= "table" then
       errors[#errors + 1] = { index = error_index, item_index = json.null, error = "Entry must be an object" }
     else
+      local field_err = nil
+      for _, spec in ipairs({
+        { "position", 0, false }, { "length", 0, true }, { "volume_db", nil, false },
+        { "fade_in", 0, false }, { "fade_out", 0, false },
+      }) do
+        local val = entry[spec[1]]
+        if val ~= nil and val ~= json.null and not field_err then
+          field_err = finite_field(val, spec[1], spec[2], spec[3])
+        end
+      end
+      if entry.mute ~= nil and entry.mute ~= json.null and type(entry.mute) ~= "boolean" then
+        field_err = field_err or "mute must be a boolean"
+      end
+      if entry.delete ~= nil and entry.delete ~= json.null and type(entry.delete) ~= "boolean" then
+        field_err = field_err or "delete must be a boolean"
+      end
       local item_index = entry.item_index
       local item, _, item_err = resolve_item(entry)
-      if not item then
+      if field_err then
+        errors[#errors + 1] = { index = error_index, item_index = item_index or json.null, error = field_err }
+      elseif not item then
         errors[#errors + 1] = { index = error_index, item_index = item_index or json.null, error = item_err }
       elseif entry.delete == true then
         if delete_indices[item_index] then
@@ -3827,35 +4020,54 @@ handlers["item.apply_batch"] = function(request)
   table.sort(deletes, function(left, right) return left.item_index > right.item_index end)
   if request.dry_run then
     return dry_run_result(request, {
-      success = true,
+      success = #errors == 0,
       would_apply = #non_deletes + #deletes,
       edit_count = #non_deletes,
       delete_count = #deletes,
       errors = errors,
     })
   end
+  if #errors > 0 and not allow_partial then
+    return nil, {
+      code = "BATCH_VALIDATION_FAILED",
+      message = "item.apply_batch rejected all changes before writing: " .. #errors .. " invalid entries (pass allow_partial=true to apply only valid entries)",
+      retryable = false,
+      details = { applied = 0, errors = errors, success = false },
+    }
+  end
   local applied = 0
   local function apply_edit(operation)
     local entry, item = operation.entry, operation.item
-    if entry.position ~= nil then reaper.SetMediaItemInfo_Value(item, "D_POSITION", entry.position) end
-    if entry.length ~= nil then reaper.SetMediaItemInfo_Value(item, "D_LENGTH", entry.length) end
-    if entry.volume_db ~= nil then reaper.SetMediaItemInfo_Value(item, "D_VOL", vol_from_db(entry.volume_db)) end
-    if entry.mute ~= nil then reaper.SetMediaItemInfo_Value(item, "B_MUTE", entry.mute and 1 or 0) end
-    if entry.fade_in ~= nil then reaper.SetMediaItemInfo_Value(item, "D_FADEINLEN", entry.fade_in) end
-    if entry.fade_out ~= nil then reaper.SetMediaItemInfo_Value(item, "D_FADEOUTLEN", entry.fade_out) end
+    if entry.position ~= nil and entry.position ~= json.null then reaper.SetMediaItemInfo_Value(item, "D_POSITION", entry.position) end
+    if entry.length ~= nil and entry.length ~= json.null then reaper.SetMediaItemInfo_Value(item, "D_LENGTH", entry.length) end
+    if entry.volume_db ~= nil and entry.volume_db ~= json.null then reaper.SetMediaItemInfo_Value(item, "D_VOL", vol_from_db(entry.volume_db)) end
+    if entry.mute ~= nil and entry.mute ~= json.null then reaper.SetMediaItemInfo_Value(item, "B_MUTE", entry.mute and 1 or 0) end
+    if entry.fade_in ~= nil and entry.fade_in ~= json.null then reaper.SetMediaItemInfo_Value(item, "D_FADEINLEN", entry.fade_in) end
+    if entry.fade_out ~= nil and entry.fade_out ~= json.null then reaper.SetMediaItemInfo_Value(item, "D_FADEOUTLEN", entry.fade_out) end
     applied = applied + 1
   end
-  if #non_deletes + #deletes > 0 then reaper.Undo_BeginBlock() end
-  for _, operation in ipairs(non_deletes) do apply_edit(operation) end
-  for _, operation in ipairs(deletes) do
-    reaper.DeleteTrackMediaItem(reaper.GetMediaItemTrack(operation.item), operation.item)
-    applied = applied + 1
-  end
-  if #non_deletes + #deletes > 0 then
+  local total_ops = #non_deletes + #deletes
+  if total_ops > 0 then reaper.Undo_BeginBlock() end
+  local loop_ok, loop_err = pcall(function()
+    for _, operation in ipairs(non_deletes) do apply_edit(operation) end
+    for _, operation in ipairs(deletes) do
+      reaper.DeleteTrackMediaItem(reaper.GetMediaItemTrack(operation.item), operation.item)
+      applied = applied + 1
+    end
+  end)
+  if total_ops > 0 then
     reaper.UpdateArrange()
     reaper.Undo_EndBlock(request.undo_label or "MCP: items_apply", -1)
   end
-  return { success = true, applied = applied, errors = errors }
+  if not loop_ok then
+    return nil, {
+      code = "BATCH_RUNTIME_FAILED",
+      message = "item.apply_batch aborted mid-apply (undo block closed; applied=" .. applied .. "): " .. tostring(loop_err),
+      retryable = false,
+      details = { applied = applied, errors = errors, success = false },
+    }
+  end
+  return { success = (#errors == 0), applied = applied, errors = errors }
 end
 
 handlers["item.take_set_active"] = mutating("MCP: item_take_set_active", function(request)
@@ -5323,10 +5535,11 @@ handlers["fx.remove_batch"] = mutating("MCP: fx_remove_batch", function(request)
   }
 end, true, true)
 
-local function fx_cache_path(fx_name)
+local function fx_cache_path(fx_name, max_params)
   local stem = tostring(fx_name):gsub("[^%w]+", "_"):gsub("^_+", ""):gsub("_+$", ""):lower()
   if stem == "" then return nil end
-  return join(root, "plugin_maps", stem .. ".json")
+  local suffix = (max_params and max_params ~= 200) and ("_max" .. tostring(max_params)) or ""
+  return join(root, "plugin_maps", stem .. suffix .. ".json")
 end
 
 local function parse_formatted_number(text)
@@ -5402,14 +5615,26 @@ handlers["fx.scan_params"] = function(request)
       from_cache = false,
     })
   end
-  local cache_path = fx_cache_path(fx_name)
+  local cache_path = fx_cache_path(fx_name, max_params)
   local cached = cache_path and read_json(cache_path) or nil
-  if cached and cached.plugin_name == fx_name and type(cached.params) == "table" then
+  if cached and cached.plugin_name == fx_name and cached.scanned_limit == limit and type(cached.params) == "table" then
     cached.from_cache = true
     return cached
   end
+  local use_norm = type(reaper.TrackFX_SetParamNormalized) == "function"
+    and type(reaper.TrackFX_GetParamNormalized) == "function"
+  local function read_original(index)
+    if use_norm then return reaper.TrackFX_GetParamNormalized(track, fx_index, index) end
+    return reaper.TrackFX_GetParam(track, fx_index, index)
+  end
+  local function write_value(index, value)
+    if use_norm then
+      return reaper.TrackFX_SetParamNormalized(track, fx_index, index, value)
+    end
+    return reaper.TrackFX_SetParam(track, fx_index, index, value)
+  end
   local originals = {}
-  for index = 0, limit - 1 do originals[index] = reaper.TrackFX_GetParam(track, fx_index, index) end
+  for index = 0, limit - 1 do originals[index] = read_original(index) end
   local scan_ok, scan_result = pcall(function()
     local params = {}
     local continuous = { 0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0 }
@@ -5426,12 +5651,12 @@ handlers["fx.scan_params"] = function(request)
         end
         local samples = {}
         for _, point in ipairs(points) do
-          reaper.TrackFX_SetParam(track, fx_index, index, point)
+          write_value(index, point)
           local actual = reaper.TrackFX_GetParam(track, fx_index, index)
           local _, formatted = reaper.TrackFX_FormatParamValue(track, fx_index, index, actual, "")
           samples[#samples + 1] = { normalized = point, formatted = formatted }
         end
-        reaper.TrackFX_SetParam(track, fx_index, index, original)
+        write_value(index, original)
         local curve, unit = infer_fx_curve(samples, step_count)
         params[#params + 1] = {
           index = index, name = name, samples = samples, step_count = step_count,
@@ -5439,17 +5664,26 @@ handlers["fx.scan_params"] = function(request)
         }
       end
     end
-    return { plugin_name = fx_name, truncated = count > limit, params = params, from_cache = false }
+    return { plugin_name = fx_name, truncated = count > limit, scanned_limit = limit, params = params, from_cache = false }
   end)
+  local restore_failed = {}
   for index, original in pairs(originals) do
-    pcall(reaper.TrackFX_SetParam, track, fx_index, index, original)
+    pcall(write_value, index, original)
+    local back = read_original(index)
+    if type(back) ~= "number" or math.abs(back - original) > 1e-4 then
+      restore_failed[#restore_failed + 1] = index
+    end
   end
   if not scan_ok then return nil, scan_result end
+  if #restore_failed > 0 then
+    table.sort(restore_failed)
+    return nil, "fx.scan_params failed to restore original FX parameter values (indices: " .. table.concat(restore_failed, ", ") .. ")"
+  end
   if cache_path then
     pcall(function()
       reaper.RecursiveCreateDirectory(join(root, "plugin_maps"), 0)
       local record = {
-        plugin_name = fx_name, scanned_at = os.date("%Y-%m-%dT%H:%M:%S"),
+        plugin_name = fx_name, scanned_at = os.date("%Y-%m-%dT%H:%M:%S"), scanned_limit = limit,
         truncated = scan_result.truncated, params = scan_result.params,
       }
       atomic_write_json(cache_path, record)
@@ -14229,9 +14463,17 @@ end)()
     local tv, te = checked_number(timeout, "timeout_seconds", 0.1)
     if not tv then return nil, te end
     if tv > 600 then tv = 600 end
-    if request.dry_run then
-      return dry_run_result(request, { would_run = true, path = resolved_path, bytes = #source, timeout_seconds = tv })
+    local sethook_early = debug and debug.sethook
+    if type(sethook_early) ~= "function" and args.allow_no_timeout ~= true then
+      return nil, "SCRIPT_TIMEOUT_UNAVAILABLE: debug.sethook is not available in this Lua runtime, so execution timeout cannot be enforced; pass allow_no_timeout=true only if you accept a possible hang"
     end
+    if request.dry_run then
+      local syntax_fn, syntax_err = load(source, chunk_name, "t", {})
+      if not syntax_fn then return nil, "Lua syntax error in script: " .. tostring(syntax_err) end
+      return dry_run_result(request, { would_run = true, syntax_ok = true, path = resolved_path, bytes = #source, timeout_seconds = tv })
+    end
+    local sethook = debug and debug.sethook
+    local tracebk = debug and debug.traceback
 
     local OUTPUT_CAP = 65536
     local output, out_len, out_trunc = {}, 0, false
@@ -14257,8 +14499,9 @@ end)()
       __newindex = function(_, key)
         error("script_run: cannot overwrite reaper." .. tostring(key), 0)
       end,
+      __metatable = false,
     })
-    local env = setmetatable({ reaper = proxy }, { __index = _G })
+    local env = setmetatable({ reaper = proxy }, { __index = _G, __metatable = false })
     local function env_print(...)
       local parts = {}
       for i = 1, select("#", ...) do parts[#parts + 1] = tostring(select(i, ...)) end
@@ -14266,24 +14509,26 @@ end)()
     end
     env.print = env_print
     env.args = args.args
+    env._G = env
+    env.debug = { traceback = tracebk }
 
     local chunk, load_err = load(source, chunk_name, "t", env)
     if not chunk then return nil, "Lua syntax error in script: " .. tostring(load_err) end
 
     local started = reaper.time_precise()
-    local can_hook = type(debug) == "table" and debug.sethook ~= nil
+    local can_hook = type(sethook) == "function"
     if can_hook then
-      debug.sethook(function()
+      sethook(function()
         if reaper.time_precise() - started > tv then
-          debug.sethook()
+          sethook()
           error("SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds", 0)
         end
       end, "", 10000)
     end
     local results = table.pack(xpcall(chunk, function(err)
-      return { message = tostring(err), traceback = debug and debug.traceback and debug.traceback(tostring(err), 2) or nil }
+      return { message = tostring(err), traceback = tracebk and tracebk(tostring(err), 2) or nil }
     end, args.args))
-    if can_hook then debug.sethook() end
+    if can_hook then sethook() end
     local elapsed_ms = (reaper.time_precise() - started) * 1000
 
     if not results[1] then
@@ -14378,12 +14623,13 @@ end)()
           data = step_ok and data or json.null, error = (not step_ok) and tostring(ok and herr or data) or nil,
         }
       end
-      local out = dry_run_result(request, { results = results, total_steps = #plan })
+      local out = dry_run_result(request, { results = results, total_steps = #plan, completed = ok_count })
       out.success = ok_count == #plan
       return out
     end
 
-    local results, failed_at, failed_error = {}, nil, nil
+    local results, failed_at, failed_error, errors = {}, nil, nil, {}
+    local completed = 0
     reaper.Undo_BeginBlock()
     local loop_ok, loop_err = pcall(function()
       for i, step in ipairs(plan) do
@@ -14393,12 +14639,21 @@ end)()
         })
         local step_ok = ok and herr == nil and data ~= nil
         if step_ok then
+          completed = completed + 1
           results[#results + 1] = { index = i - 1, command = step.command, success = true, data = data }
         else
-          local emsg = tostring(ok and herr or data)
+          local err_obj = (not ok) and data or herr
+          local emsg
+          if type(err_obj) == "table" then
+            emsg = tostring(err_obj.message or err_obj.code or "step failed")
+          elseif err_obj ~= nil then
+            emsg = tostring(err_obj)
+          else
+            emsg = "Step handler returned no result"
+          end
           results[#results + 1] = { index = i - 1, command = step.command, success = false, error = emsg }
-          failed_at = i - 1
-          failed_error = emsg
+          errors[#errors + 1] = { index = i - 1, command = step.command, error = emsg }
+          if failed_at == nil then failed_at = i - 1; failed_error = emsg end
           if stop_on_error then break end
         end
       end
@@ -14406,8 +14661,8 @@ end)()
     reaper.Undo_EndBlock(request.undo_label or "MCP: batch_execute", -1)
     if not loop_ok then return nil, "Batch execution aborted: " .. tostring(loop_err) end
     return {
-      success = failed_at == nil, completed = #results - (failed_at and 1 or 0),
-      total_steps = #plan, failed_index = failed_at, error = failed_error,
+      success = failed_at == nil, completed = completed,
+      total_steps = #plan, failed_index = failed_at, error = failed_error, errors = errors,
       dry_run = false, results = results,
     }
   end, false, true)
@@ -21235,7 +21490,7 @@ do
     local high_any = false
     for _, r in ipairs(rows) do
       items[#items+1] = {
-        key = r.key, old_value = r.old, new_value = r.new, persist = r.persist,
+        key = r.key, old_value = r.old, old_found = (r.old_found ~= false), new_value = r.new, persist = r.persist,
         risk = r.risk, requires_restart = r.requires_restart == true,
       }
       tsv_rows[#tsv_rows+1] = { r.key, r.old, r.new, tostring(r.persist), r.risk, r.requires_restart and "1" or "0" }
@@ -21579,7 +21834,7 @@ do
     for _, rr in ipairs(read_rows) do
       local it = rr[1]
       snap_rows[#snap_rows+1] = {
-        key = it.key, old = rr[2] and rr[3] or "", new = it.value, persist = it.persist,
+        key = it.key, old = rr[2] and rr[3] or "", old_found = rr[2] == true, new = it.value, persist = it.persist,
         risk = it.risk, requires_restart = rr[4],
       }
     end
@@ -21587,6 +21842,7 @@ do
 
     local results, pending_restart, pending_audio = {}, {}, {}
     local changed_n, unchanged_n, verified_n = 0, 0, 0
+    local failed_keys = {}
     for i, it in ipairs(list) do
       local rr = read_rows[i]
       local ok_write = reaper.set_config_var_string(it.key, it.value, it.persist)
@@ -21603,6 +21859,9 @@ do
         verified = verified == true, set_ret = ok_write or 0, persist = it.persist, risk = it.risk,
         changed = changed, applied_live = applied_live, in_catalog = it.in_catalog,
       }
+      if not verified or ok_write == false or ok_write == 0 then
+        failed_keys[#failed_keys + 1] = it.key
+      end
     end
 
     if args.reinit_audio == true then
@@ -21611,6 +21870,19 @@ do
     end
     if n_pending_restart > 0 then
       warnings[#warnings+1] = "Some keys only take effect after REAPER restart or config reload; use config_restore to revert."
+    end
+
+    if #failed_keys > 0 then
+      return nil, {
+        code = "CONFIG_VERIFY_FAILED",
+        message = "config.set failed readback verification for keys: " .. table.concat(failed_keys, ", ") .. " (snapshot backup_id=" .. tostring(backup_id) .. " available via config_restore)",
+        retryable = false,
+        details = {
+          results = results, failed_keys = failed_keys, backup_id = backup_id,
+          ini_backup_path = ibp, warnings = warnings, changed = changed_n,
+          verified_count = verified_n, undo_supported = false, restore_tool = "config_restore",
+        },
+      }
     end
 
     return {
@@ -21644,16 +21916,43 @@ do
     local items = snap.items
     if #items > 200 then return nil, "INVALID_PARAMETER: Backup snapshot too large" end
 
-    local entries, warnings, cur_raw, cur_found = {}, {}, {}, {}
+    local entries, warnings, cur_raw, cur_found, targets_val, absent_orig = {}, {}, {}, {}, {}, {}
     local need_confirm = false
-    for _, it in ipairs(items) do
+    for idx, it in ipairs(items) do
+      if type(it) ~= "table" or type(it.key) ~= "string" or not CFG.raw_key_ok(it.key) then
+        return nil, "INVALID_RESTORE_SNAPSHOT: snapshot entry " .. tostring(idx) .. " has invalid key"
+      end
+      if it.old_value == nil or it.old_value == json.null then
+        return nil, "INVALID_RESTORE_SNAPSHOT: snapshot has no original value for key '" .. it.key .. "'"
+      end
+      local meta = CFG.by_key[it.key]
+      local risk = (meta and meta.risk) or it.risk or "high"
+      absent_orig[idx] = (it.old_found == false)
+      local raw_old = tostring(it.old_value)
+      local to_restore = raw_old
+      if meta and meta.writable ~= false and meta.value_type and not absent_orig[idx] then
+        local ok_v, val_str, verr = CFG.validate_value(meta, raw_old)
+        if not ok_v then
+          return nil, "INVALID_RESTORE_VALUE: snapshot value for '" .. it.key .. "' is invalid: " .. tostring(verr)
+        end
+        to_restore = val_str
+      elseif not absent_orig[idx] and not CFG.clean_str(raw_old) then
+        return nil, "INVALID_RESTORE_VALUE: snapshot raw value for '" .. it.key .. "' contains control characters or exceeds length limit"
+      end
+      targets_val[idx] = to_restore
       local found, cur = CFG.read_config_var(it.key)
       cur_raw[#cur_raw+1] = cur
       cur_found[#cur_found+1] = found
-      if it.risk == "high" then need_confirm = true; warnings[#warnings+1] = "Snapshot contains high-risk key '" .. it.key .. "'; confirm=true required to restore." end
+      if absent_orig[idx] then
+        warnings[#warnings+1] = "Key '" .. it.key .. "' was not readable before snapshot (originally absent or INI-only); restore leaves current value untouched."
+      end
+      if risk == "high" or not meta then
+        need_confirm = true
+        warnings[#warnings+1] = "Snapshot key '" .. it.key .. "' is " .. (not meta and "outside catalog (risk=high)" or "high-risk") .. "; confirm=true required to restore."
+      end
       entries[#entries+1] = {
-        key = it.key, current_value = found and cur or json.null, restore_to = tostring(it.old_value),
-        persist = it.persist, risk = it.risk,
+        key = it.key, current_value = found and cur or json.null, restore_to = to_restore,
+        persist = it.persist or (meta and meta.persist_mode) or 1, risk = risk, originally_absent = absent_orig[idx],
       }
     end
     if not request.dry_run and need_confirm and not confirm then
@@ -21667,32 +21966,51 @@ do
       })
     end
 
-    -- Pre-restore safety snapshot of current values
     local pre_rows = {}
     for i, e in ipairs(entries) do
-      pre_rows[#pre_rows+1] = { key = e.key, old = cur_found[i] and cur_raw[i] or "", new = tostring(e.restore_to), persist = e.persist, risk = e.risk, requires_restart = false }
-    end
-    -- compute requires_restart from catalog or persist
-    for i, it in ipairs(items) do
-      local m = CFG.by_key[it.key]
-      pre_rows[i].requires_restart = (m and m.requires_restart == true) or it.persist == 3
+      local m = CFG.by_key[e.key]
+      local req_restart = (m and m.requires_restart == true) or e.persist == 3
+      pre_rows[#pre_rows+1] = { key = e.key, old = cur_found[i] and cur_raw[i] or "", new = e.restore_to, persist = e.persist, risk = e.risk, requires_restart = req_restart }
     end
     local pre_bid = CFG.write_snapshot(pre_rows, CFG.get_ini_path(), "lua")
 
     local results, restored_n = {}, 0
-    for _, it in ipairs(items) do
-      local _, before = CFG.read_config_var(it.key)
-      reaper.set_config_var_string(it.key, tostring(it.old_value), it.persist)
-      local _, rb = CFG.read_config_var(it.key)
-      local verified = CFG.norm_eq(rb, it.old_value)
-      if verified then restored_n = restored_n + 1 end
+    local failed_restore = {}
+    local expected_restore_count = 0
+    for _, e in ipairs(entries) do
+      if not e.originally_absent then expected_restore_count = expected_restore_count + 1 end
+    end
+    for i, e in ipairs(entries) do
+      if e.originally_absent then
+        results[#results+1] = { key = e.key, skipped_originally_absent = true, verified = true }
+      else
+      local before = cur_found[i] and cur_raw[i] or nil
+      local persist = e.persist
+      local ok_call = pcall(reaper.set_config_var_string, e.key, targets_val[i], persist)
+      local _, rb = CFG.read_config_var(e.key)
+      local verified = CFG.norm_eq(rb, targets_val[i])
+      if verified then restored_n = restored_n + 1 else failed_restore[#failed_restore + 1] = e.key end
       results[#results+1] = {
-        key = it.key, before_value = before, restore_to = tostring(it.old_value),
-        readback = rb, verified = verified == true, persist = it.persist,
+        key = e.key, before_value = before, restore_to = targets_val[i],
+        readback = rb, verified = verified == true, persist = persist,
+        write_ok = ok_call == true,
+      }
+      end
+    end
+    if #failed_restore > 0 then
+      return nil, {
+        code = "CONFIG_RESTORE_VERIFY_FAILED",
+        message = "config.restore failed readback verification for keys: " .. table.concat(failed_restore, ", "),
+        retryable = false,
+        details = {
+          results = results, failed_keys = failed_restore, restored = restored_n,
+          count = #items, pre_restore_backup_id = pre_bid, backup_id = pre_bid,
+          restored_from = args.backup_id, undo_supported = false, warnings = warnings,
+        },
       }
     end
     return {
-      count = #items, restored = restored_n, results = results,
+      count = #items, restored = restored_n, skipped_originally_absent = #items - expected_restore_count, results = results,
       restored_from = args.backup_id, pre_restore_backup_id = pre_bid,
       backup_id = pre_bid, undo_supported = false, warnings = warnings,
     }
@@ -21788,7 +22106,15 @@ local function process_file(filename)
       write_response(id, false, error_body("RESULT_ENCODE_FAILED", response_err, false))
     end
   else
-    write_response(id, false, error_body("COMMAND_FAILED", data_or_error, false))
+    if type(data_or_error) == "table" and (data_or_error.code ~= nil or data_or_error.message ~= nil) then
+      local ecode = type(data_or_error.code) == "string" and data_or_error.code or "COMMAND_FAILED"
+      local emsg = type(data_or_error.message) == "string" and data_or_error.message or "Command failed"
+      local ebody = error_body(ecode, emsg, data_or_error.retryable == true)
+      if data_or_error.details ~= nil then ebody.details = data_or_error.details end
+      write_response(id, false, ebody)
+    else
+      write_response(id, false, error_body("COMMAND_FAILED", data_or_error, false))
+    end
   end
   os.remove(processing_path)
 end
