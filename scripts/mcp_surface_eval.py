@@ -16,8 +16,8 @@ Modes:
     accuracy, argument-schema grounding, number of turns, search/describe overhead and token
     usage. Domain tool executions are intercepted and validated against their exact JSON
     Schema offline (mutations never touch REAPER); meta tools search/describe and guard
-    errors run against the real MCP server over stdio. Use --execute on a machine with live
-    REAPER bridges to forward read-only tools for full state execution instead.
+    errors run against the real MCP server over stdio, and legacy alias targets are
+    validated safely via bridge dry_run calls (never executing real mutations).
 
 Examples:
   python3 scripts/mcp_surface_eval.py --mode static --json-out /tmp/surface_eval.json
@@ -321,6 +321,7 @@ def run_static(binary: str, tasks_data: dict[str, Any]) -> dict[str, Any]:
                     "effective_reach_tasks": f"{reach_cov}/{len(tasks)}",
                     "search_recall_at_5": search_label,
                     "search_recall_at_1_count": s1,
+                    "search_evaluable_tasks": denom_search,
                     "probes_passed": f"{passed}/{len(probes)}",
                     "probes_detail": {label: ok for label, ok in probes},
                 }
@@ -392,6 +393,30 @@ def simulate_tool_call(
                 described.add(target)
             return is_err, res, 0, False
         schema = schema_map.get(target)
+        if schema is None:
+            # Legacy 1.4.0 alias name: ask server describe for mapping, then run real validation via dry_run only.
+            _, dres = srv.call_tool("reaper_tool_describe", {"name": target})
+            tools_d = (dres.get("tools") or []) if isinstance(dres, dict) else []
+            if tools_d and isinstance(tools_d[0], dict) and tools_d[0].get("name"):
+                repl = tools_d[0]["name"]
+                rschema = tools_d[0].get("input_schema") or {}
+                props = rschema.get("properties") or {}
+                if props.get("dry_run") is not None and not targs.get("dry_run"):
+                    dry_args = dict(targs)
+                    dry_args["dry_run"] = True
+                    is_err, dcall = srv.call_tool("reaper_tool_call", {"name": target, "arguments": dry_args})
+                    ok_sim = not is_err and isinstance(dcall, dict) and dcall.get("success") is not False and (dcall.get("error") is None)
+                    return (not ok_sim), {"success": ok_sim, "simulated": True, "alias_target": repl, "preview": dcall}, 0, (repl in expected or target in expected)
+                desc_map = tools_d[0].get("argument_map") or {}
+                fixed = desc_map.get("fixed_args") or {}
+                ttrans = dict(fixed)
+                for k in desc_map.get("forwarded_args") or []:
+                    if k in targs:
+                        ttrans[k] = targs[k]
+                errs_t = validate_schema(ttrans, rschema)
+                if errs_t:
+                    return True, {"success": False, "simulated": True, "alias_target": repl, "validation_errors": errs_t}, 1, False
+                return False, {"success": True, "simulated": True, "alias_target": repl, "data": {}}, 0, (repl in expected or target in expected)
         errs = validate_schema(targs, schema) if schema is not None else [f"unknown tool {target}"]
         if errs:
             return True, {"success": False, "simulated": True, "validation_errors": errs}, 1, False
@@ -653,7 +678,7 @@ def print_markdown_table(report: dict[str, Any]) -> None:
             ("annotated_tools", "Annotated"),
             ("direct_list_tasks", "Direct tasks"),
             ("effective_reach_tasks", "Reachable tasks"),
-            ("search_recall_at_5", "Search R@5"),
+            ("search_recall_at_5", "Search R@5 (in-profile)"),
             ("search_recall_at_1", "Search R@1"),
             ("probes_passed", "Safety probes"),
         ]
@@ -693,14 +718,14 @@ def main() -> None:
     ap.add_argument("--stop-on-target", action="store_true", help="Stop task loop as soon as a valid expected tool call is seen")
     args = ap.parse_args()
 
-    tasks_data = json.loads(Path(args.tasks_file).read_text())
+    tasks_data = json.loads(Path(args.tasks_file).read_text(encoding="utf-8"))
     if args.mode == "static":
         report = run_static(args.binary, tasks_data)
     else:
         report = run_llm(args.binary, tasks_data, args)
     print_markdown_table(report)
     if args.json_out:
-        Path(args.json_out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        Path(args.json_out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"Wrote {args.json_out}")
 
 

@@ -52,7 +52,7 @@ Configured via CLI flags on the server binary (or env vars; CLI flags override e
 | `selection_set_time`, `selection_set_loop`, `selection_select_all_items`, `selection_deselect_all_items`, `selection_select_all_tracks`, `selection_deselect_all_tracks` | `selection_write` | `set_time` (`start,end`), `set_loop` (`start,end`), `select_all_items`, `deselect_all_items`, `select_all_tracks`, `deselect_all_tracks` |
 | `transport_play`, `transport_stop`, `transport_pause`, `transport_record`, `transport_set_position`, `transport_set_bpm`, `transport_set_time_signature`, `transport_set_playrate`, `transport_set_metronome`, `transport_set_repeat` | `transport_control` | `play`, `stop`, `pause`, `record`, `set_position` (`seconds`), `set_bpm` (`bpm`), `set_time_signature` (`numerator,denominator`), `set_playrate` (`rate`), `set_metronome` (`enabled?`), `set_repeat` (`enabled?`). Metronome/repeat keep their no-undo behavior. |
 | `item_take_add`, `item_take_crop`, `item_take_delete`, `item_take_explode`, `item_take_rename`, `item_take_set_active`, `item_take_set_pitch`, `item_take_set_playrate` | `item_take_edit` (`item_take_list` remains for reads) | `add`, `crop`, `delete`, `explode`, `rename` (`name`), `set_active` (`take_index`), `set_pitch` (`semitones`), `set_playrate` (`rate`/`pitch_semitones`/`preserve_pitch`) |
-| `send_set_volume`, `send_set_pan`, `send_set_mute`, `send_set_channels`, `send_set_midi_channel` | `send_edit` (extended) | No `action` field needed: `volume_db`, `pan`, `mute`, `mode`, `phase_inverted`, `mono` **plus new `src_chan`, `dest_chan`, `midi_source_channel`, `midi_dest_channel`** — audio channels, MIDI flags (`I_MIDIFLAGS`) and mixer fields apply atomically in one undo step with full readback and `dry_run` support. |
+| `send_set_volume`, `send_set_pan`, `send_set_mute`, `send_set_channels`, `send_set_midi_channel` | `send_edit` (replacement schema for discovery/describe; `reaper_tool_call` on `send_set_*` aliases executes original native `send.set_*` directly with native range validation and `MCP: send_set_*` undo label, returning `deprecation_warning`) | No `action` field needed: `volume_db`, `pan`, `mute`, `mode`, `phase_inverted`, `mono` **plus new `src_chan`, `dest_chan`, `midi_source_channel`, `midi_dest_channel`** — audio channels, MIDI flags (`I_MIDIFLAGS`) and mixer fields apply atomically in one undo step with full readback and `dry_run` support. |
 
 The underlying bridge commands (`track.set_volume`, `send.set_volume`, etc.) and Lua/EEL2 bridge command handlers are unchanged and still work through `bridge_batch_execute` and the 569-method ReaScript catalog. Lua `send.edit` additionally accepts `src_chan`, `dest_chan`, `midi_source_channel` and `midi_dest_channel`.
 
@@ -63,13 +63,13 @@ Measured on the compiled binary over real stdio MCP (default `compact` vs previo
 | Mode | Listed tools | `tools/list` compact bytes | Approx tokens (bytes/4) | Annotated tools | Tasks reachable (of 32) | Search recall@5 | Safety probes |
 |---|---|---|---|---|---|---|---|
 | Previous baseline | 291 | 230,766 | ~57,692 | 0 | 32/32 | n/a | n/a |
-| `compact` + `all` (default) | 24 | 28,499 | ~7,125 (−88%) | 24 | 32/32 | 30/32 | 2/2 |
-| `typed` + `all` | 239 | 232,601 | ~58,150 | 239 | 32/32 | 30/32 | 2/2 |
-| `typed` + `core` | 63 | 63,570 | ~15,892 | 63 | 27/32 (27 tasks have an expected tool in `core`) | 27/27 | 2/2 |
-| `typed` + `--read-only` | 69 | 57,555 | ~14,389 | 69 | 15/32 (15 read-only tasks) | 15/15 | 4/4 |
-| `compact` + `--read-only` | 13 | 9,755 | ~2,439 (−96%) | 13 | 15/32 (all 15 read-only tasks reachable) | 15/15 | 4/4 |
+| `compact` + `all` (default) | 24 | 28,838 | ~7,210 (−88%) | 24 | 32/32 | 30/32 | 2/2 |
+| `typed` + `all` | 239 | 235,185 | ~58,796 | 239 | 32/32 | 30/32 | 2/2 |
+| `typed` + `core` | 63 | 64,580 | ~16,145 | 63 | 27/32 (27 tasks have an expected tool in `core`) | 27/27 | 2/2 |
+| `typed` + `--read-only` | 70 | 58,172 | ~14,543 | 70 | 15/32 (15 read-only tasks) | 15/15 | 4/4 |
+| `compact` + `--read-only` | 13 | 10,094 | ~2,524 | 13 | 15/32 (all 15 read-only tasks reachable) | 15/15 | 4/4 |
 
-Notes on interpreting numbers: `typed_all` trades listing breadth for explicit typed schemas (its total byte size is close to the old full list, but carries annotations on all 239 tools and `$schema`/`title` JSON-Schema metadata overhead removed from schemas). The default `compact` list is the one that cuts context by ~88%. For search recall, expected tools in the task table are alternative acceptable tools (OR semantics); reachability counts a task as reachable if an expected tool is directly listed or returned by `reaper_tool_search` in top 5.
+Notes on interpreting numbers: `typed_all` trades listing breadth for explicit typed schemas (its `tools/list` byte size is slightly above the old 291-tool list because every tool carries annotations, but carries annotations on all 239 tools and `$schema`/`title` JSON-Schema metadata overhead removed from schemas). The default `compact` list is the one that cuts context by ~88%. For search recall, expected tools in the task table are alternative acceptable tools (OR semantics); reachability counts a task as reachable if an expected tool is directly listed or returned by `reaper_tool_search` in top 5.
 
 Run the reproducible benchmark yourself (no REAPER or API keys needed):
 

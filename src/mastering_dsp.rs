@@ -481,6 +481,7 @@ fn fft_band_powers(channels: &[Vec<f32>], sr: u32, bands: &[BandSpec]) -> FftBan
     }
 }
 
+#[allow(clippy::needless_range_loop)]
 pub fn dynamics_analysis(channels: &[Vec<f32>], sr: u32, timeline_seconds: Option<f64>) -> Value {
     let sr_f = sr.max(1) as f64;
     let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
@@ -1090,13 +1091,12 @@ pub fn spectrum_bands_analysis(
     sr: u32,
     bands: &[BandSpec],
     target_tilt_db_per_oct: f64,
-    reference: Option<&[Vec<f32>]>,
-    reference_sr: Option<u32>,
+    reference: Option<(&[Vec<f32>], u32)>,
     timeline_seconds: Option<f64>,
     include_stereo: bool,
 ) -> Value {
     let sr_f = sr.max(1) as f64;
-    let rsr = reference_sr.unwrap_or(sr).max(1);
+    let rsr = reference.map(|(_, s)| s).unwrap_or(sr).max(1);
     let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
     let duration_s = n as f64 / sr_f;
     let resonances = audio_dsp::detect_resonances(channels, sr, 16);
@@ -1245,16 +1245,14 @@ pub fn spectrum_bands_analysis(
         {
             obj.insert("resonance_hz".into(), json!(r1(hz)));
         }
-        if include_stereo {
-            if let Some(obj) = json_tail.as_object_mut() {
-                obj.insert("side_to_mid_db".into(), json!(r1(b_sm)));
-                obj.insert("correlation".into(), json!(r3(b_corr)));
-                obj.insert("balance_db_l_minus_r".into(), json!(r1(b_bal)));
-                obj.insert("mono_folddown_loss_db".into(), json!(r1(b_mono)));
-            }
+        if include_stereo && let Some(obj) = json_tail.as_object_mut() {
+            obj.insert("side_to_mid_db".into(), json!(r1(b_sm)));
+            obj.insert("correlation".into(), json!(r3(b_corr)));
+            obj.insert("balance_db_l_minus_r".into(), json!(r1(b_bal)));
+            obj.insert("mono_folddown_loss_db".into(), json!(r1(b_mono)));
         }
 
-        let ref_p = reference.map(|rc| {
+        let ref_p = reference.map(|(rc, _)| {
             let rfilt = zero_phase_bandpass(rc, rsr, b.lo_hz, b.hi_hz);
             let mut sum = 0.0f64;
             let cnt = if rfilt.len() >= 2 {
@@ -1303,7 +1301,7 @@ pub fn spectrum_bands_analysis(
         .unwrap_or(-70.0);
     let mut ref_info = Value::Null;
 
-    if let Some(rc) = reference {
+    if let Some((rc, _)) = reference {
         let ref_lufs = audio_dsp::loudness(rc, rsr)["integrated_lufs"]
             .as_f64()
             .unwrap_or(-70.0);
@@ -1541,6 +1539,7 @@ fn q_to_reaeq_bw(q: f64) -> f64 {
     (octaves / 4.0).clamp(0.0, 1.0)
 }
 
+#[allow(clippy::needless_range_loop)]
 fn reaeq_param_entries(points: &[EqPoint], hp_freq: Option<f64>) -> Vec<Value> {
     let mut out = Vec::new();
     let chunks: Vec<&[EqPoint]> = if points.is_empty() {
@@ -1663,10 +1662,10 @@ pub fn plan_mastering_chain(
     {
         return Err("limiter_input_db must be finite between -24 and 36 dB".into());
     }
-    if let Some(hp) = tune.hp_freq {
-        if !hp.is_finite() || !(0.0..=200.0).contains(&hp) {
-            return Err("hp_freq must be between 0 and 200 Hz (0 disables HP)".into());
-        }
+    if let Some(hp) = tune.hp_freq
+        && (!hp.is_finite() || !(0.0..=200.0).contains(&hp))
+    {
+        return Err("hp_freq must be between 0 and 200 Hz (0 disables HP)".into());
     }
     let mut rationale = Vec::new();
 
@@ -1748,21 +1747,21 @@ pub fn plan_mastering_chain(
                     rationale.push(format!("Low-shelf boost +{:.1} dB at 60 Hz: sub band is {:.1} dB below target curve", g, sub.tilt_delta_db));
                 }
             }
-            if let Some(lm) = find_band("low_mid") {
-                if lm.tilt_delta_db > 1.5 {
-                    let fc = (lm.lo_hz * lm.hi_hz).sqrt().round();
-                    let g = -((lm.tilt_delta_db - 1.0) * 0.5).clamp(0.5, 3.5);
-                    auto_pts.push(EqPoint {
-                        freq_hz: fc,
-                        gain_db: (g * 10.0).round() / 10.0,
-                        q: 1.2,
-                        shape: "bell".into(),
-                    });
-                    rationale.push(format!(
-                        "Low-mid mud cut {:.1} dB at {:.0} Hz (Q 1.2): band {:+.1} dB vs target",
-                        g, fc, lm.tilt_delta_db
-                    ));
-                }
+            if let Some(lm) = find_band("low_mid")
+                && lm.tilt_delta_db > 1.5
+            {
+                let fc = (lm.lo_hz * lm.hi_hz).sqrt().round();
+                let g = -((lm.tilt_delta_db - 1.0) * 0.5).clamp(0.5, 3.5);
+                auto_pts.push(EqPoint {
+                    freq_hz: fc,
+                    gain_db: (g * 10.0).round() / 10.0,
+                    q: 1.2,
+                    shape: "bell".into(),
+                });
+                rationale.push(format!(
+                    "Low-mid mud cut {:.1} dB at {:.0} Hz (Q 1.2): band {:+.1} dB vs target",
+                    g, fc, lm.tilt_delta_db
+                ));
             }
             let mut narrow_cuts: Vec<(f64, f64, f64)> = Vec::new();
             let mut res_sorted = m.resonances.clone();
@@ -1792,23 +1791,26 @@ pub fn plan_mastering_chain(
                 });
                 rationale.push(format!("Narrow resonance cut {:.1} dB at {:.0} Hz (Q {:.1}) for measured peak +{:.1} dB above surroundings", g, freq, qc, ex));
             }
-            if let Some(pres) = find_band("presence") {
-                if pres.tilt_delta_db > 2.5 {
-                    let covered = narrow_cuts.iter().any(|(f0, _, _)| {
-                        (pres.lo_hz * pres.hi_hz).sqrt() / *f0 < 1.5
-                            && *f0 / (pres.lo_hz * pres.hi_hz).sqrt() < 1.5
+            if let Some(pres) = find_band("presence")
+                && pres.tilt_delta_db > 2.5
+            {
+                let covered = narrow_cuts.iter().any(|(f0, _, _)| {
+                    (pres.lo_hz * pres.hi_hz).sqrt() / *f0 < 1.5
+                        && *f0 / (pres.lo_hz * pres.hi_hz).sqrt() < 1.5
+                });
+                if !covered {
+                    let fc = (pres.lo_hz * pres.hi_hz).sqrt().round();
+                    let g = -((pres.tilt_delta_db - 1.5) * 0.4).clamp(0.5, 2.5);
+                    auto_pts.push(EqPoint {
+                        freq_hz: fc,
+                        gain_db: (g * 10.0).round() / 10.0,
+                        q: 1.5,
+                        shape: "bell".into(),
                     });
-                    if !covered {
-                        let fc = (pres.lo_hz * pres.hi_hz).sqrt().round();
-                        let g = -((pres.tilt_delta_db - 1.5) * 0.4).clamp(0.5, 2.5);
-                        auto_pts.push(EqPoint {
-                            freq_hz: fc,
-                            gain_db: (g * 10.0).round() / 10.0,
-                            q: 1.5,
-                            shape: "bell".into(),
-                        });
-                        rationale.push(format!("Presence harshness cut {:.1} dB at {:.0} Hz: band {:+.1} dB above target", g, fc, pres.tilt_delta_db));
-                    }
+                    rationale.push(format!(
+                        "Presence harshness cut {:.1} dB at {:.0} Hz: band {:+.1} dB above target",
+                        g, fc, pres.tilt_delta_db
+                    ));
                 }
             }
             if let Some(air) = find_band("air") {
@@ -1993,10 +1995,7 @@ mod tests {
         let l3 = out["loudest_3s_window"]["lufs"].as_f64().unwrap();
         let p10 = out["short_term_p10_lufs"].as_f64().unwrap();
         assert!(l3 - p10 > 8.0, "expected big loud-to-quiet gap, got {out}");
-        assert_eq!(
-            out["loudest_3s_window"]["start_seconds"].as_f64().unwrap() < 1.0,
-            true
-        );
+        assert!(out["loudest_3s_window"]["start_seconds"].as_f64().unwrap() < 1.0);
         assert_eq!(out["dc_offset"]["warning"], true);
         assert!((out["dc_offset"]["max_abs_percent_fs"].as_f64().unwrap() - 5.0).abs() < 0.2);
         let tl = out["timeline"]["lufs"].as_array().unwrap();
@@ -2046,7 +2045,7 @@ mod tests {
             .map(|i| {
                 let t = i as f64 / sr as f64;
                 let low = (2.0 * PI * 80.0 * t).sin() * 0.45;
-                let amp = if ((t * 2.0) as usize) % 2 == 0 {
+                let amp = if ((t * 2.0) as usize).is_multiple_of(2) {
                     0.4
                 } else {
                     0.04
@@ -2069,7 +2068,7 @@ mod tests {
             },
         ];
         let bands = resolve_bands(None, Some(&custom), None, sr).unwrap();
-        let out = spectrum_bands_analysis(&ch, sr, &bands, 0.0, None, None, Some(2.0), true);
+        let out = spectrum_bands_analysis(&ch, sr, &bands, 0.0, None, Some(2.0), true);
         let arr = out["bands"].as_array().unwrap();
         let crest0 = arr[0]["crest_db"].as_f64().unwrap();
         assert!(
@@ -2093,8 +2092,7 @@ mod tests {
             sr,
             &bands,
             0.0,
-            Some(&ref_clean),
-            Some(sr),
+            Some((&ref_clean, sr)),
             Some(5.0),
             false,
         );
@@ -2103,8 +2101,7 @@ mod tests {
             sr,
             &bands,
             0.0,
-            Some(&ref_scaled),
-            Some(sr),
+            Some((&ref_scaled, sr)),
             Some(5.0),
             false,
         );
@@ -2209,8 +2206,10 @@ mod tests {
                 < 0.001
         );
 
-        let mut bad = MasteringTune::default();
-        bad.target_lufs = 5.0;
+        let bad = MasteringTune {
+            target_lufs: 5.0,
+            ..Default::default()
+        };
         assert!(plan_mastering_chain(&bad, None).is_err());
     }
 
@@ -2249,8 +2248,8 @@ mod wave6_mastering_tests {
                 (2.0 * std::f64::consts::PI * 17000.0 * i as f64 / sr as f64).sin() as f32 * 0.5
             })
             .collect();
-        let f_low = zero_phase_bandpass(&[tone_11k.clone()], sr, 15000.0, 20000.0);
-        let f_pass = zero_phase_bandpass(&[tone_17k.clone()], sr, 15000.0, 20000.0);
+        let f_low = zero_phase_bandpass(std::slice::from_ref(&tone_11k), sr, 15000.0, 20000.0);
+        let f_pass = zero_phase_bandpass(std::slice::from_ref(&tone_17k), sr, 15000.0, 20000.0);
         let ratio_rej = rms(&f_low[0][12000..36000])
             / rms(&tone_11k.iter().map(|v| *v as f64).collect::<Vec<_>>()[12000..36000]);
         let ratio_pass = rms(&f_pass[0][12000..36000])
@@ -2311,8 +2310,7 @@ mod wave6_mastering_tests {
             sr_t,
             &bands,
             0.0,
-            Some(&[r.clone(), r]),
-            Some(sr_r),
+            Some((&[r.clone(), r], sr_r)),
             None,
             false,
         );

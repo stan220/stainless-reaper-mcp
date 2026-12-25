@@ -11723,7 +11723,7 @@ fn wave3_batches_validate_all_before_write_and_support_table_entries() {
     assert_eq!(tpartial["ok"], true, "{tpartial}");
     assert_eq!(tpartial["data"]["partial"], true);
     assert_eq!(tpartial["data"]["deleted"], 1);
-    assert_eq!(before_items > 0, true);
+    assert!(before_items > 0);
 }
 
 #[test]
@@ -12041,10 +12041,7 @@ fn wave5_api_call_out_num_getset_undo_and_pure_flags_and_relative_open() {
             .contains("absolute"),
         "{ro}"
     );
-    assert_eq!(
-        lua.globals().get::<bool>("_G.__rel_open_called").unwrap(),
-        false
-    );
+    assert!(!lua.globals().get::<bool>("_G.__rel_open_called").unwrap());
 
     // GetSetRepeat(-1) is documented query -> no undo; GetSetRepeat(1) is mutation -> undo.
     lua.load(

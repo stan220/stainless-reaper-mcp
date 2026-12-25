@@ -549,7 +549,10 @@ impl BridgeClient {
         if is_eel2_target {
             static JANITOR_TICK: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
-            if JANITOR_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 4 == 0 {
+            if JANITOR_TICK
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .is_multiple_of(4)
+            {
                 janitor_eel2_inbox_markers(&inbox, Duration::from_secs(30)).await;
             }
         }

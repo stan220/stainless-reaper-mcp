@@ -184,6 +184,6 @@ fn install_persists_surface_env_and_cli_flags_into_client_args() {
         .windows(2)
         .filter(|w| w[0] == "--profile")
         .map(|w| w[1])
-        .last();
+        .next_back();
     assert_eq!(last_profile, Some("midi"), "{args2:?}");
 }

@@ -1115,7 +1115,8 @@ pub async fn analyze_file(p: AnalyzeFileParams) -> Result<Value, String> {
         return Err(format!("Audio file not found: {path}"));
     }
     let res = validate_resolution(p.resolution.as_deref())?;
-    let joined = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+
+    tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let raw = audio_dsp::read_audio_file(&path)?;
         let wav = audio_dsp::trim_wav(&raw, p.start_time, p.end_time)?;
         let mut out = analyze_wav_all(&wav, &res);
@@ -1138,8 +1139,7 @@ pub async fn analyze_file(p: AnalyzeFileParams) -> Result<Value, String> {
         Ok(out)
     })
     .await
-    .map_err(|e| format!("analyze_file worker failed: {e}"))?;
-    joined
+    .map_err(|e| format!("analyze_file worker failed: {e}"))?
 }
 
 fn octaves_from_q(q: f64) -> f64 {
@@ -2590,10 +2590,10 @@ pub async fn midi_analyze_harmony(
 
     finite_opt(p.start_beat, "start_beat")?;
     finite_opt(p.end_beat, "end_beat")?;
-    if let (Some(s), Some(e)) = (p.start_beat, p.end_beat) {
-        if e <= s {
-            return Err("end_beat must be > start_beat".into());
-        }
+    if let (Some(s), Some(e)) = (p.start_beat, p.end_beat)
+        && e <= s
+    {
+        return Err("end_beat must be > start_beat".into());
     }
     let slice = p.slice_beats.unwrap_or(1.0);
     finite_opt(Some(slice), "slice_beats")?;
@@ -2627,13 +2627,13 @@ pub async fn midi_analyze_harmony(
             ));
         }
     };
-    if let Some(mode) = p.mode.as_deref() {
-        if music_theory::mode_intervals(mode).is_none() {
-            return Err(format!(
-                "Unknown mode '{mode}'. Supported modes: {}",
-                music_theory::known_mode_names().join(", ")
-            ));
-        }
+    if let Some(mode) = p.mode.as_deref()
+        && music_theory::mode_intervals(mode).is_none()
+    {
+        return Err(format!(
+            "Unknown mode '{mode}'. Supported modes: {}",
+            music_theory::known_mode_names().join(", ")
+        ));
     }
 
     let has_item = p.item_index.is_some();
@@ -2754,10 +2754,11 @@ pub async fn midi_analyze_harmony(
     let mut default_bpm = 120.0f64;
     match &tempo_res {
         Ok(v) => {
-            if let Some(b) = v.get("project_bpm").and_then(Value::as_f64) {
-                if b.is_finite() && b > 1.0 {
-                    default_bpm = b;
-                }
+            if let Some(b) = v.get("project_bpm").and_then(Value::as_f64)
+                && b.is_finite()
+                && b > 1.0
+            {
+                default_bpm = b;
             }
             if let Some(markers) = v.get("markers").and_then(Value::as_array) {
                 for m in markers {
@@ -2777,7 +2778,7 @@ pub async fn midi_analyze_harmony(
             }
         }
         Err(e) => {
-            let detail = match serde_json::from_str::<Value>(&e)
+            let detail = match serde_json::from_str::<Value>(e)
                 .ok()
                 .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
             {
@@ -3281,8 +3282,9 @@ pub async fn measure_spectrum_bands(
         wav.sample_rate,
         &bands,
         tilt,
-        ref_wav.as_ref().map(|w| w.channels.as_slice()),
-        ref_wav.as_ref().map(|w| w.sample_rate),
+        ref_wav
+            .as_ref()
+            .map(|w| (w.channels.as_slice(), w.sample_rate)),
         p.timeline_seconds,
         p.include_stereo.unwrap_or(true),
     );
@@ -3313,7 +3315,6 @@ fn master_brief_metrics(
         wav.sample_rate,
         bands,
         tilt,
-        None,
         None,
         Some(5.0),
         true,
@@ -3376,7 +3377,6 @@ fn build_measured_summary(
         wav.sample_rate,
         bands,
         tilt,
-        None,
         None,
         Some(10.0),
         true,
@@ -3683,52 +3683,53 @@ pub async fn mastering_apply(
         .as_f64()
         .unwrap_or(before_lufs);
 
-    if verify && limiter_enabled {
-        if let (Some(lfx), Some(gp)) = (limiter_fx_index, &gain_param_info) {
-            let gidx = gp.get("index").and_then(Value::as_i64).unwrap_or(-1);
-            if gidx >= 0 {
-                for iter_idx in 1..=max_iterations {
-                    let err = target_lufs - after_lufs;
-                    if err.abs() <= tolerance_lu {
-                        break;
-                    }
-                    let after_lra = after_metrics["loudness_range_lu"]
-                        .as_f64()
-                        .unwrap_or(before_lra);
-                    if err > 0.0 && (before_lra - after_lra) >= max_lra_drop {
-                        lra_guard_triggered = true;
-                        warnings.push(format!(
+    if verify
+        && limiter_enabled
+        && let (Some(lfx), Some(gp)) = (limiter_fx_index, &gain_param_info)
+    {
+        let gidx = gp.get("index").and_then(Value::as_i64).unwrap_or(-1);
+        if gidx >= 0 {
+            for iter_idx in 1..=max_iterations {
+                let err = target_lufs - after_lufs;
+                if err.abs() <= tolerance_lu {
+                    break;
+                }
+                let after_lra = after_metrics["loudness_range_lu"]
+                    .as_f64()
+                    .unwrap_or(before_lra);
+                if err > 0.0 && (before_lra - after_lra) >= max_lra_drop {
+                    lra_guard_triggered = true;
+                    warnings.push(format!(
                             "LRA protection triggered: loudness range already dropped from {before_lra:.1} to {after_lra:.1} LU; stopped chasing target loudness before over-limiting"
                         ));
-                        break;
-                    }
-                    let step = (err * 0.85).clamp(-15.0, 15.0);
-                    let new_db = (current_input_db + step).clamp(-20.0, max_boost_db);
-                    if (new_db - current_input_db).abs() < 0.05 {
-                        break;
-                    }
-                    set_limiter_gain_db(bridge, ti, lfx, gidx, new_db).await?;
-                    trim_history.push(json!({
-                        "iteration": iter_idx,
-                        "set_input_gain_db": r2(new_db),
-                        "previous_lufs": r2(after_lufs),
-                        "error_lu_before_trim": r2(err),
-                    }));
-                    current_input_db = new_db;
-                    after_wav = render_target_seconds(
-                        bridge,
-                        ti,
-                        is_master,
-                        win.start,
-                        win.end,
-                        p.exclude_track_indices.as_deref(),
-                    )
-                    .await?;
-                    after_metrics = master_brief_metrics(&after_wav, &internal_bands, tilt);
-                    after_lufs = after_metrics["integrated_lufs"]
-                        .as_f64()
-                        .unwrap_or(after_lufs);
+                    break;
                 }
+                let step = (err * 0.85).clamp(-15.0, 15.0);
+                let new_db = (current_input_db + step).clamp(-20.0, max_boost_db);
+                if (new_db - current_input_db).abs() < 0.05 {
+                    break;
+                }
+                set_limiter_gain_db(bridge, ti, lfx, gidx, new_db).await?;
+                trim_history.push(json!({
+                    "iteration": iter_idx,
+                    "set_input_gain_db": r2(new_db),
+                    "previous_lufs": r2(after_lufs),
+                    "error_lu_before_trim": r2(err),
+                }));
+                current_input_db = new_db;
+                after_wav = render_target_seconds(
+                    bridge,
+                    ti,
+                    is_master,
+                    win.start,
+                    win.end,
+                    p.exclude_track_indices.as_deref(),
+                )
+                .await?;
+                after_metrics = master_brief_metrics(&after_wav, &internal_bands, tilt);
+                after_lufs = after_metrics["integrated_lufs"]
+                    .as_f64()
+                    .unwrap_or(after_lufs);
             }
         }
     }
@@ -3815,6 +3816,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::needless_range_loop)]
     async fn analyze_file_and_spectrogram_png_work_without_project_tracks() {
         let tmp = tempfile::tempdir().unwrap();
         let wav_path = tmp.path().join("ext_ref.wav");
@@ -3849,7 +3851,7 @@ mod tests {
         assert!(res["harmonics"]["f0_hz"].is_number());
         assert!(res["stereo_phase_over_time"]["min_correlation"].is_number());
         assert!(res["musical_key"]["key"].is_string());
-        assert!(res["recommendations"].as_array().unwrap().len() >= 1);
+        assert!(!res["recommendations"].as_array().unwrap().is_empty());
         assert!((res["window"]["seconds"].as_f64().unwrap() - 2.0).abs() < 1e-3);
 
         let png_path = tmp.path().join("out_spec.png");

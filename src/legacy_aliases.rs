@@ -609,19 +609,18 @@ pub fn validate_direct_args(
                 ));
             }
         }
-        "send.set_midi_channel" => {
-            if !map
+        "send.set_midi_channel"
+            if (!map
                 .get("midi_source_channel")
                 .is_some_and(|v| is_int_in(v, 0, 31))
                 || !map
                     .get("midi_dest_channel")
-                    .is_some_and(|v| is_int_in(v, 0, 31))
-            {
-                return Some((
-                    "VALUE_OUT_OF_RANGE",
-                    "midi_source_channel and midi_dest_channel must be integers in 0..31".into(),
-                ));
-            }
+                    .is_some_and(|v| is_int_in(v, 0, 31))) =>
+        {
+            return Some((
+                "VALUE_OUT_OF_RANGE",
+                "midi_source_channel and midi_dest_channel must be integers in 0..31".into(),
+            ));
         }
         _ => {}
     }

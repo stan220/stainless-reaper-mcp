@@ -2057,7 +2057,7 @@ pub fn analyze_harmonics(channels: &[Vec<f32>], sr: u32) -> Value {
             best_b = b;
         }
     }
-    let refine_b = if best_b * 2 <= b_min { best_b } else { best_b };
+    let refine_b = best_b;
     let b = refine_b.clamp(2, bins - 3);
     let y0 = mag[b];
     let y1 = mag[b - 1];
@@ -2241,7 +2241,7 @@ pub fn detect_audio_bpm(wav: &WavData) -> Value {
     let bpm = 60.0 * env_sr / best_lag as f64;
     json!({
         "bpm": r1(bpm),
-        "confidence": (peaks.first().map(|p| p.1).unwrap_or(0.0).max(0.0).min(1.0) * 1000.0).round() / 1000.0,
+        "confidence": (peaks.first().map(|p| p.1).unwrap_or(0.0).clamp(0.0, 1.0) * 1000.0).round() / 1000.0,
         "candidates": candidates,
         "method": "native onset-envelope autocorrelation (60-200 BPM)",
     })
@@ -2374,6 +2374,7 @@ fn heat_color(t: f64) -> (u8, u8, u8) {
     (255, 255, 225)
 }
 
+#[allow(clippy::needless_range_loop)]
 pub fn render_spectrogram_png(
     channels: &[Vec<f32>],
     sr: u32,
@@ -2527,6 +2528,7 @@ mod extended_dsp_tests {
     }
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn resonance_and_harmonic_and_key_detectors_find_known_signals() {
         let sr = 44_100u32;
         let n = sr as usize * 2;
@@ -2557,6 +2559,7 @@ mod extended_dsp_tests {
     }
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn flat_top_ratio_detects_clamped_waveform_and_bpm_key_work() {
         let sr = 48_000u32;
         let n = sr as usize * 4;

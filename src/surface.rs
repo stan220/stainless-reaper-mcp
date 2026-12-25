@@ -35,7 +35,7 @@ pub struct ToolDescribeParams {
 pub struct ToolCallParams {
     /// Exact tool name returned by reaper_tool_search or reaper_tool_describe.
     pub name: String,
-    /// Arguments object matching the tool input_schema from reaper_tool_describe (object or JSON object string). For non-read-only tools describe the tool or pass dry_run first.
+    /// Arguments object matching the tool input_schema from reaper_tool_describe (object or JSON object string). For non-read-only tools describe the tool first, or pass dry_run: true on tools whose input_schema declares dry_run (other tools return DRY_RUN_UNSUPPORTED).
     #[serde(default, alias = "args")]
     pub arguments: Option<Value>,
 }
@@ -741,7 +741,7 @@ pub fn build_instructions(config: &SurfaceConfig) -> String {
     match config.surface {
         ToolSurfaceMode::Compact => {
             extra.push_str(
-                "Mode is COMPACT: `tools/list` shows 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (all 239 domain tools remain reachable). Compact workflow:\n1. Use the direct anchor tools for common operations when one fits.\n2. For anything else call `reaper_tool_search(query)` by operation meaning — exact tool names always rank #1 (and legacy names return their replacement at #1 with `replaced_from`).\n3. Batch up to 20 names in `reaper_tool_describe` (`names: [...]`) to get exact `input_schema` before unfamiliar non-anchor tools.\n4. Call via `reaper_tool_call(name, arguments)` (or direct `tools/call` by canonical name). Non-read-only target tools must be described once OR given `dry_run: true` (validates and previews without a separate describe). An unreviewed mutation returns `DESCRIBE_REQUIRED` with `input_schema` inline and changes nothing. Undo labels and the operation journal use the real target tool name.\n",
+                "Mode is COMPACT: `tools/list` shows 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (all 239 domain tools remain reachable). Compact workflow:\n1. Use the direct anchor tools for common operations when one fits.\n2. For anything else call `reaper_tool_search(query)` by operation meaning — exact tool names always rank #1 (and legacy names return their replacement at #1 with `replaced_from`).\n3. Batch up to 20 names in `reaper_tool_describe` (`names: [...]`) to get exact `input_schema` before unfamiliar non-anchor tools.\n4. Call via `reaper_tool_call(name, arguments)` (or direct `tools/call` by canonical name). Non-read-only target tools must be described once OR given `dry_run: true` on tools whose schema declares `dry_run` (validates and previews without describe; tools without `dry_run` in schema return `DRY_RUN_UNSUPPORTED` without executing). An unreviewed mutation returns `DESCRIBE_REQUIRED` with `input_schema` inline and changes nothing. Undo labels and the operation journal use the real target tool name.\n",
             );
         }
         ToolSurfaceMode::Typed => {

@@ -143,7 +143,7 @@ fn key_signature_accidentals(tonic_pc: u8, intervals: &[u8]) -> i32 {
         } else {
             (tonic_pc + 3) % 12
         }
-    } else if intervals == &MIN_PENT_INTERVALS || intervals == &BLUES_INTERVALS {
+    } else if intervals == MIN_PENT_INTERVALS || intervals == BLUES_INTERVALS {
         (tonic_pc + 3) % 12
     } else {
         tonic_pc
@@ -591,6 +591,7 @@ fn template_pc_set(cand: &ChordCandidate) -> Vec<u8> {
     unique_intervals(CHORD_TEMPLATES[cand.template_idx].intervals, cand.root_pc)
 }
 
+#[allow(clippy::needless_range_loop)]
 fn score_candidate(
     root_pc: u8,
     template_idx: usize,
@@ -613,7 +614,7 @@ fn score_candidate(
         let iv_norm = iv % 12;
         let pc = ((root_pc + iv_norm) % 12) as usize;
         let is_fifth = iv_norm == 7 && has_third;
-        let is_extension = matches!(iv_norm, 9 | 10 | 11) || (iv_norm == 2 && has_third);
+        let is_extension = matches!(iv_norm, 9..=11) || (iv_norm == 2 && has_third);
         let threshold = if is_fifth {
             core_eps * 0.5
         } else if is_extension {
@@ -659,6 +660,7 @@ fn score_candidate(
     })
 }
 
+#[allow(clippy::needless_range_loop)]
 fn recognize_chord(
     w: &[f64; 12],
     total_w: f64,
@@ -717,11 +719,11 @@ fn chord_display_name(
         .map(|t| t.suffix)
         .unwrap_or("");
     let mut s = format!("{root_name}{suffix}");
-    if let Some(bn) = bass_name {
-        if bass_pc != root_pc {
-            s.push('/');
-            s.push_str(bn);
-        }
+    if let Some(bn) = bass_name
+        && bass_pc != root_pc
+    {
+        s.push('/');
+        s.push_str(bn);
     }
     s
 }
@@ -759,7 +761,7 @@ fn roman_for_chord(
     let iv = (root_pc as i32 - tonic_pc as i32).rem_euclid(12) as u8;
     let mut ref_ivs: Vec<u8> = if key_ref_intervals.len() == 7 {
         key_ref_intervals.to_vec()
-    } else if key_ref_intervals == &MIN_PENT_INTERVALS || key_ref_intervals == &BLUES_INTERVALS {
+    } else if key_ref_intervals == MIN_PENT_INTERVALS || key_ref_intervals == BLUES_INTERVALS {
         MINOR_INTERVALS.to_vec()
     } else {
         MAJOR_INTERVALS.to_vec()
@@ -851,7 +853,7 @@ fn key_candidates_krumhansl(hist: &[f64; 12]) -> Vec<(u8, &'static str, f64)> {
         for (mode, prof) in [("major", &MAJ_PROFILE), ("minor", &MIN_PROFILE)] {
             let mut rot = [0.0f64; 12];
             for i in 0..12 {
-                rot[i] = prof[((i + 12 - tonic as usize) % 12) as usize];
+                rot[i] = prof[(i + 12 - tonic as usize) % 12];
             }
             out.push((tonic, mode, pearson12(hist, &rot)));
         }
@@ -866,7 +868,7 @@ fn best_root_for_mode(hist: &[f64; 12], intervals: &[u8]) -> (u8, f64, Vec<(u8, 
     for tonic in 0..12u8 {
         let mut rot = [0.0f64; 12];
         for i in 0..12 {
-            rot[i] = prof[((i + 12 - tonic as usize) % 12) as usize];
+            rot[i] = prof[(i + 12 - tonic as usize) % 12];
         }
         matches.push((tonic, pearson12(hist, &rot)));
     }
@@ -893,7 +895,7 @@ fn best_mode_for_root(hist: &[f64; 12], root_pc: u8) -> (String, f64) {
         let prof = mode_profile(ivs);
         let mut rot = [0.0f64; 12];
         for i in 0..12 {
-            rot[i] = prof[((i + 12 - root_pc as usize) % 12) as usize];
+            rot[i] = prof[(i + 12 - root_pc as usize) % 12];
         }
         let c = pearson12(hist, &rot);
         if c > best_score {
@@ -1133,14 +1135,14 @@ pub fn analyze_harmony(
         return Err("No sounding MIDI notes in the selected range".into());
     }
 
-    if let Some(mode) = &opts.mode {
-        if mode_intervals(mode).is_none() {
-            return Err(format!(
-                "Unknown mode '{}'. Supported modes: {}",
-                mode,
-                known_mode_names().join(", ")
-            ));
-        }
+    if let Some(mode) = &opts.mode
+        && mode_intervals(mode).is_none()
+    {
+        return Err(format!(
+            "Unknown mode '{}'. Supported modes: {}",
+            mode,
+            known_mode_names().join(", ")
+        ));
     }
 
     let mut hist = [0.0f64; 12];
@@ -1339,11 +1341,11 @@ pub fn analyze_harmony(
     let mut prog_pairs: Vec<(String, usize)> = Vec::new();
     let mut roman_pairs: Vec<(String, usize)> = Vec::new();
     let push_rle = |pairs: &mut Vec<(String, usize)>, label: String| {
-        if let Some(last) = pairs.last_mut() {
-            if last.0 == label {
-                last.1 += 1;
-                return;
-            }
+        if let Some(last) = pairs.last_mut()
+            && last.0 == label
+        {
+            last.1 += 1;
+            return;
         }
         pairs.push((label, 1));
     };
@@ -1497,24 +1499,25 @@ pub fn analyze_harmony(
                             b2_idx = Some(bi);
                         }
                     }
-                    if let (Some(bi1), Some(bi2)) = (b1_idx, b2_idx) {
-                        if bi1 != bi2 {
-                            let b1 = &sounding[bi1];
-                            let b2 = &sounding[bi2];
-                            let o1 = a1.end.min(b1.end) - a1.start.max(b1.start);
-                            let o2 = a2.end.min(b2.end) - a2.start.max(b2.start);
-                            let dp_u = a2.pitch as i32 - a1.pitch as i32;
-                            let dp_l = b2.pitch as i32 - b1.pitch as i32;
-                            if o1 >= 0.15
-                                && o2 >= 0.15
-                                && dp_u != 0
-                                && dp_l != 0
-                                && (dp_u > 0) == (dp_l > 0)
-                            {
-                                let i1 = (a1.pitch as i32 - b1.pitch as i32).abs();
-                                let i2 = (a2.pitch as i32 - b2.pitch as i32).abs();
-                                if i1 % 12 == 7 && i2 % 12 == 7 {
-                                    issues.push(
+                    if let (Some(bi1), Some(bi2)) = (b1_idx, b2_idx)
+                        && bi1 != bi2
+                    {
+                        let b1 = &sounding[bi1];
+                        let b2 = &sounding[bi2];
+                        let o1 = a1.end.min(b1.end) - a1.start.max(b1.start);
+                        let o2 = a2.end.min(b2.end) - a2.start.max(b2.start);
+                        let dp_u = a2.pitch as i32 - a1.pitch as i32;
+                        let dp_l = b2.pitch as i32 - b1.pitch as i32;
+                        if o1 >= 0.15
+                            && o2 >= 0.15
+                            && dp_u != 0
+                            && dp_l != 0
+                            && (dp_u > 0) == (dp_l > 0)
+                        {
+                            let i1 = (a1.pitch as i32 - b1.pitch as i32).abs();
+                            let i2 = (a2.pitch as i32 - b2.pitch as i32).abs();
+                            if i1 % 12 == 7 && i2 % 12 == 7 {
+                                issues.push(
                                         "parallel_fifths",
                                         "warning",
                                         json!({
@@ -1523,8 +1526,8 @@ pub fn analyze_harmony(
                                             "voice_lower": [midi_note_name(b1.pitch, flats), midi_note_name(b2.pitch, flats)],
                                         }),
                                     );
-                                } else if i1 % 12 == 0 && i2 % 12 == 0 {
-                                    issues.push(
+                            } else if i1 % 12 == 0 && i2 % 12 == 0 {
+                                issues.push(
                                         "parallel_octaves",
                                         "warning",
                                         json!({
@@ -1533,7 +1536,6 @@ pub fn analyze_harmony(
                                             "voice_lower": [midi_note_name(b1.pitch, flats), midi_note_name(b2.pitch, flats)],
                                         }),
                                     );
-                                }
                             }
                         }
                     }

@@ -1522,11 +1522,7 @@ mod tests {
         let guard = acquire_cross_process_lock(&root).unwrap().unwrap();
         assert!(root.join("auto_setup.lock").exists());
         // Simulate another owner replacing lock file: Drop must NOT delete foreign token.
-        fs::write(
-            &root.join("auto_setup.lock"),
-            b"{\"token\":\"other-owner\"}",
-        )
-        .unwrap();
+        fs::write(root.join("auto_setup.lock"), b"{\"token\":\"other-owner\"}").unwrap();
         drop(guard);
         assert!(root.join("auto_setup.lock").exists());
 
