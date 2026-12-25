@@ -6,7 +6,9 @@ Use the installer flags below, or edit the files / run the CLI commands manually
 
 ## Tool surface, profiles and read-only (`args` in client config)
 
-By default the server runs in **compact** surface (`"args": []`): clients see 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (~28 KB of tool JSON instead of ~231 KB), and can reach all 239 domain tools through discovery. You can also pass server flags in each client's `"args"` array:
+By default the server runs in **compact** surface (`"args": []`): clients see 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (**28.5 KB** of compact `tools/list` JSON, ~7k tokens, instead of ~232.6 KB in compact JSON — or ~244 KB depending on client serialization — for `typed`, which is roughly 60k tokens).
+
+**Why `compact` should stay the default:** clients that load the full `tools/list` into model context may refuse or silently drop a ~240 KB (`~60k`-token) `typed` payload — heavy-tool-budget clients, including Kimi Work native MCP loading, can hit tool-schema budget limits and end up with no working REAPER tools at all. `compact` sends only ~28.5 KB (~7k tokens) yet still reaches **all 239 domain tools** via `reaper_tool_search` / `reaper_tool_describe` (batch up to 20 names) / `reaper_tool_call`. Legacy 1.4.0 tool names (like `track_set_volume` or `transport_set_position`) also keep working through built-in legacy aliases with automatic argument translation (returned responses carry `deprecation_warning`), so older saved prompts do not hard-fail. You can also pass server flags in each client's `"args"` array:
 
 - Clients **without** native tool deferral (or small context budgets): keep compact (default), or narrow with `"args": ["--profile", "core", "midi"]`.
 - Clients **with** native tool deferral/search (Kimi Code `select_tools`, Claude Code / Codex tool search): `"args": ["--surface", "typed"]` or `"args": ["--surface", "typed", "--profile", "core"]` lets the client load exact typed schemas on demand without discovery meta-turns.
@@ -50,7 +52,7 @@ By default the server runs in **compact** surface (`"args": []`): clients see 21
     }
   }
   ```
-- In Kimi TUI run `/mcp` to check status or `/mcp-config` to edit interactively. Kimi loads MCP tools on demand by default — use `select_tools` to load tool schemas you need. Reference: https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp.html
+- In Kimi TUI run `/mcp` to check status or `/mcp-config` to edit interactively. Kimi Code CLI loads MCP tools on demand by default (`select_tools` can load typed schemas when running `--surface typed`), whereas clients such as Kimi Work with native MCP loading benefit most from keeping the default `compact` surface so large typed schemas are never bulk-loaded. After upgrading the server binary while REAPER is already open, call `bridge_get_status` — if `stale_lua_bridge` or `stale_eel2_bridge` is `true`, call `reaper_setup` with `reload_stale_bridges: true` to reload bridge scripts in place without restarting REAPER. Reference: https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp.html
 
 ## ChatGPT desktop app / Codex CLI / IDE extension
 

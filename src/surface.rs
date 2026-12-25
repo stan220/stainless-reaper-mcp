@@ -738,23 +738,23 @@ pub fn build_instructions(config: &SurfaceConfig) -> String {
     let base = crate::guide::MCP_SERVER_INSTRUCTIONS;
     let cfg_json = config_json(config);
     let mut extra = format!(
-        "\n\n## Active tool surface for this session\nConfiguration: {cfg_json}. Consolidated action-based tools replace old fine-grained ones: `track_read`/`track_write`, `project_read`, `selection_read`/`selection_write`, `transport_control`, `item_take_edit`, and extended `send_edit` (covers channels and MIDI channels). Old names like `track_set_volume` or `track_get_all` do NOT exist — use `track_write` (action=`volume`, etc.) and `track_read` (action=`get`/`list`).\n"
+        "\n\n## Active tool surface for this session\nConfiguration: {cfg_json}. Canonical tools use consolidated action-based names: `track_read`/`track_write`, `project_read`, `selection_read`/`selection_write`, `transport_control`, `item_take_edit`, and extended `send_edit`. Prefer these canonical names. Legacy 1.4.0 names (`track_set_volume`, `track_get_all`, `send_set_volume`, etc.) are NOT listed in `tools/list` but are still accepted as automatic legacy aliases with argument translation and a `deprecation_warning` field.\n"
     );
     match config.surface {
         ToolSurfaceMode::Compact => {
             extra.push_str(
-                "Mode is COMPACT: `tools/list` shows core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call`. All other domain tools (239 total) are reachable via discovery:\n1. `reaper_tool_search(query)` finds candidate tools (returns name, description, read_only, required fields and property names).\n2. `reaper_tool_describe(name)` or `names: [...]` returns exact `input_schema` (batch up to 20 names per call to save turns). Direct calls to anchor tools by name also work.\n3. `reaper_tool_call(name, arguments)` executes the target tool. Mutating (non-read-only) targets must be described once or called with `dry_run: true`; an unreviewed mutation returns error code `DESCRIBE_REQUIRED` together with `input_schema` and does NOT touch REAPER (retry right after reviewing it). Undo labels and the operation journal use the real target tool name.\n",
+                "Mode is COMPACT: `tools/list` shows 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (all 239 domain tools remain reachable). Compact workflow:\n1. Use the direct anchor tools for common operations when one fits.\n2. For anything else call `reaper_tool_search(query)` by operation meaning — exact tool names always rank #1 (and legacy names return their replacement at #1 with `replaced_from`).\n3. Batch up to 20 names in `reaper_tool_describe` (`names: [...]`) to get exact `input_schema` before unfamiliar non-anchor tools.\n4. Call via `reaper_tool_call(name, arguments)` (or direct `tools/call` by canonical name). Non-read-only target tools must be described once OR given `dry_run: true` (validates and previews without a separate describe). An unreviewed mutation returns `DESCRIBE_REQUIRED` with `input_schema` inline and changes nothing. Undo labels and the operation journal use the real target tool name.\n",
             );
         }
         ToolSurfaceMode::Typed => {
             extra.push_str(
-                "Mode is TYPED: `tools/list` contains every tool enabled by the active profiles with full typed `inputSchema`. Call them directly by name. `reaper_tool_search`/`reaper_tool_describe` are also callable if you prefer discovery.\n",
+                "Mode is TYPED: `tools/list` contains every tool enabled by the active profiles with full typed `inputSchema`. Call them directly by name. `reaper_tool_search`/`reaper_tool_describe` are also callable if you prefer discovery, and legacy aliases still work.\n",
             );
         }
     }
     if config.read_only {
         extra.push_str(
-            "READ-ONLY MODE IS ENFORCED: only read-only tools can be called (directly or via `reaper_tool_call`); mutating calls are rejected with `READ_ONLY_PROFILE` before touching REAPER.\n",
+            "READ-ONLY MODE IS ENFORCED: only read-only tools can be called (directly or via `reaper_tool_call`, including legacy aliases); mutating calls are rejected with `READ_ONLY_PROFILE` before touching REAPER.\n",
         );
     } else {
         extra.push_str("Golden safety rules still apply: read before write, prefer `dry_run: true` when supported, never blindly retry after timeout/outcome_unknown.\n");

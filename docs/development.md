@@ -28,6 +28,8 @@ cargo fmt --check
 
 ## Tool-surface benchmark
 
+**UTF-8 everywhere on stdio and bridge JSON:** MCP stdio and the bridge file JSON protocol use UTF-8 exclusively. On Windows Python, `subprocess.Popen(..., text=True)` defaults to locale encoding (`cp1251` on Russian Windows), which decodes UTF-8 `—` into mojibake `вЂ”` — always pass `encoding="utf-8"` explicitly when spawning the server or reading bridge JSON files from Python.
+
 `scripts/mcp_surface_eval.py` (stdlib Python 3, dev-only) compares `compact`/`typed`, profile and `--read-only` surfaces over real MCP stdio against the 291-tool legacy baseline, and can run an LLM tool-selection eval with simulated bridge calls:
 
 ```bash
