@@ -8,7 +8,7 @@ use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     handler::server::{tool::ToolCallContext, wrapper::Parameters},
     model::{
-        CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ListToolsResult,
         PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
     },
     service::RequestContext,
@@ -242,14 +242,6 @@ struct EnvelopeArmParams {
     visible: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackAutomationModeParams {
-    /// Zero-based track index, or -1 for master.
-    track_index: i64,
-    /// Automation mode: 0=trim/read, 1=read, 2=touch, 3=write, 4=latch (up to 6).
-    mode: i64,
-}
-
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct AutomationRangeInput {
     start_time: f64,
@@ -398,12 +390,6 @@ struct ItemsApplyParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct ItemTakeParams {
-    item_index: i64,
-    take_index: i64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertNoteParams {
     item_index: i64,
     channel: i64,
@@ -528,12 +514,6 @@ struct MidiHumanizeParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct SelectionRangeParams {
-    start: f64,
-    end: f64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 struct MarkerListParams {
     /// Maximum markers and regions to return, from 1 to 5000.
     #[serde(default = "default_marker_limit")]
@@ -622,35 +602,6 @@ struct SendCreateParams {
 struct SendIndexParams {
     track_index: i64,
     send_index: i64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SendVolumeParams {
-    track_index: i64,
-    send_index: i64,
-    volume_db: f64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SendPanParams {
-    track_index: i64,
-    send_index: i64,
-    pan: f64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SendMuteParams {
-    track_index: i64,
-    send_index: i64,
-    mute: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SendMidiChannelParams {
-    track_index: i64,
-    send_index: i64,
-    midi_source_channel: i64,
-    midi_dest_channel: i64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -887,77 +838,12 @@ struct RippleParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct TransportPositionParams {
-    seconds: f64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TransportBpmParams {
-    bpm: f64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TransportSignatureParams {
-    numerator: i64,
-    denominator: i64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TransportRateParams {
-    rate: f64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 struct TrackCreateParams {
     /// Insert position, or -1 for the end.
     #[serde(default = "default_track_index")]
     index: i64,
     #[serde(default)]
     name: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackRenameParams {
-    track_index: i64,
-    name: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackVolumeParams {
-    track_index: i64,
-    volume_db: f64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackPanParams {
-    track_index: i64,
-    pan: f64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackMuteParams {
-    track_index: i64,
-    mute: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackSoloParams {
-    track_index: i64,
-    solo: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackArmParams {
-    track_index: i64,
-    arm: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackColorParams {
-    track_index: i64,
-    r: i64,
-    g: i64,
-    b: i64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -971,18 +857,6 @@ struct TrackSelectParams {
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackInputParams {
-    track_index: i64,
-    input_index: i64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackFolderParams {
-    track_index: i64,
-    folder_depth: i64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1566,58 +1440,11 @@ struct TakeFxSetParamParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct ItemTakeDeleteParams {
-    /// Global item index as returned by item_get_all.
-    item_index: i64,
-    /// Zero-based take index to delete; omit or -1 to delete the active take.
-    #[serde(default)]
-    take_index: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ItemTakeRenameParams {
-    item_index: i64,
-    name: String,
-    #[serde(default)]
-    take_index: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 struct TrackCompLaneParams {
     /// Zero-based track index.
     track_index: i64,
     /// Zero-based fixed lane index to make play exclusively (track must be in fixed-lane mode).
     lane_index: i64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ItemTakePitchParams {
-    item_index: i64,
-    /// Pitch shift in semitones (-60..60).
-    semitones: f64,
-    #[serde(default)]
-    take_index: Option<i64>,
-    #[serde(default)]
-    track_index: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ItemTakePlayrateParams {
-    item_index: i64,
-    /// Playrate / time-stretch factor (0.01..100). Give at least one of rate, pitch_semitones or preserve_pitch.
-    #[serde(default)]
-    rate: Option<f64>,
-    #[serde(default)]
-    pitch_semitones: Option<f64>,
-    #[serde(default)]
-    preserve_pitch: Option<bool>,
-    /// Keep item D_LENGTH unchanged when rate changes (default false scales length by old_rate/new_rate like set_item_rate).
-    #[serde(default)]
-    keep_length: bool,
-    #[serde(default)]
-    take_index: Option<i64>,
-    #[serde(default)]
-    track_index: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1824,62 +1651,6 @@ struct TrackMoveParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct TrackDisplayParams {
-    /// Track indices (-1 allowed for master track visibility flags).
-    track_indices: Vec<i64>,
-    #[serde(default)]
-    show_in_arrange: Option<bool>,
-    #[serde(default)]
-    show_in_mixer: Option<bool>,
-    /// Track height override in pixels (0 returns to default).
-    #[serde(default)]
-    height: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackPhaseParams {
-    track_index: i64,
-    invert: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackWidthParams {
-    /// Track index (0-based) or -1 for master.
-    track_index: i64,
-    /// Stereo width (0=mono, 1=stereo, 2=200%; legacy clamp to 0..2).
-    width: f64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackChannelsParams {
-    track_index: i64,
-    /// Even channel count 2..64.
-    channels: i64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackMonitorParams {
-    track_index: i64,
-    /// Monitor mode 0=off, 1=normal, 2=not when playing.
-    #[serde(default)]
-    monitor: Option<i64>,
-    /// Optional MIDI input device index 0..63 to set record input (device 63 = all MIDI inputs).
-    #[serde(default)]
-    device: Option<i64>,
-    /// MIDI input channel 0..16 (default 0 = all channels).
-    #[serde(default)]
-    channel: Option<i64>,
-    #[serde(default)]
-    arm: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TrackMasterSendParams {
-    track_index: i64,
-    enabled: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 struct TrackClickParams {
     #[serde(default)]
     start: Option<f64>,
@@ -1888,37 +1659,6 @@ struct TrackClickParams {
     end: Option<f64>,
     #[serde(default)]
     name: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SendChannelsParams {
-    track_index: i64,
-    send_index: i64,
-    /// Source channels: -1=none, 0=stereo 1-2, 2=stereo 3-4, 1024+n=mono from channel n.
-    #[serde(default)]
-    src_chan: Option<i64>,
-    /// Destination channel pair start: 0=ch1/2, 2=ch3/4 (sidechain), 4=ch5/6, etc.
-    #[serde(default)]
-    dest_chan: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SendEditParams {
-    track_index: i64,
-    send_index: i64,
-    #[serde(default)]
-    volume_db: Option<f64>,
-    #[serde(default)]
-    pan: Option<f64>,
-    #[serde(default)]
-    mute: Option<bool>,
-    /// "post-fader", "pre-fx", "post-fx" or "pre-receive".
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    phase_inverted: Option<bool>,
-    #[serde(default)]
-    mono: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2527,15 +2267,6 @@ fn default_view_zoom_mode() -> String {
     "project".into()
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TransportToggleSettingParams {
-    /// Explicit enabled state; omit to only read current state (never blindly toggles).
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default)]
-    dry_run: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct BatchCommandSpec {
     /// Bridge command name (e.g. "fx.set_param", "track.rename"). Alternative key: type.
@@ -2602,7 +2333,7 @@ struct GetOperationLogParams {
     /// Substring filter on tool name (e.g. "track", "midi", "fx").
     #[serde(default)]
     tool: Option<String>,
-    /// Filter by operation_kind ("read_only", "mutation", "diagnostic", "unknown").
+    /// Filter by operation_kind ("read_only", "mutation", "diagnostic").
     #[serde(default)]
     operation_kind: Option<String>,
     /// Include full arguments object per entry (default false; failed/unfinished entries always include arguments_preview).
@@ -3440,6 +3171,18 @@ fn strip_nulls(value: Value) -> Value {
     }
 }
 
+fn tool_error_json(code: &str, message: &str, extra: Option<Value>) -> CallToolResponse {
+    let mut err = json!({"code": code, "message": message, "retryable": false});
+    if let (Some(obj), Some(Value::Object(extra_obj))) = (err.as_object_mut(), extra) {
+        for (k, v) in extra_obj {
+            obj.insert(k, v);
+        }
+    }
+    let text = serde_json::to_string_pretty(&json!({"success": false, "error": err}))
+        .unwrap_or_else(|e| format!(r#"{{"success":false,"error":"{e}"}}"#));
+    CallToolResult::error(vec![ContentBlock::text(text)]).into()
+}
+
 fn command_error(code: &str, message: impl Into<String>) -> String {
     serde_json::to_string_pretty(&json!({
         "success": false,
@@ -3453,11 +3196,45 @@ pub struct ReaperUnifiedServer {
     bridge: Arc<BridgeClient>,
     backed_up_projects: Arc<Mutex<HashSet<String>>>,
     operation_logger: Arc<OperationLogger>,
+    surface: crate::surface::SurfaceConfig,
+    described_tools: Arc<Mutex<HashSet<String>>>,
 }
 
-#[tool_router]
 impl ReaperUnifiedServer {
-    pub fn new() -> Self {
+    pub fn domain_catalog() -> Vec<Tool> {
+        static DOMAIN: std::sync::OnceLock<Vec<Tool>> = std::sync::OnceLock::new();
+        DOMAIN
+            .get_or_init(|| {
+                crate::surface::enrich_catalog(
+                    Self::tool_router()
+                        .list_all()
+                        .into_iter()
+                        .filter(|t| !crate::surface::is_meta_tool(&t.name))
+                        .collect(),
+                )
+            })
+            .clone()
+    }
+
+    pub fn meta_catalog() -> Vec<Tool> {
+        static META: std::sync::OnceLock<Vec<Tool>> = std::sync::OnceLock::new();
+        META.get_or_init(|| {
+            crate::surface::enrich_catalog(
+                Self::tool_router()
+                    .list_all()
+                    .into_iter()
+                    .filter(|t| crate::surface::is_meta_tool(&t.name))
+                    .collect(),
+            )
+        })
+        .clone()
+    }
+
+    pub fn surface_config(&self) -> &crate::surface::SurfaceConfig {
+        &self.surface
+    }
+
+    pub fn with_surface_config(surface_cfg: crate::surface::SurfaceConfig) -> Self {
         let bridge = Arc::new(BridgeClient::new());
         let operation_logger = Arc::new(OperationLogger::new(
             bridge.root().join("logs").join("operations.jsonl"),
@@ -3468,13 +3245,31 @@ impl ReaperUnifiedServer {
                 "bridge_root": bridge.root().to_string_lossy(),
                 "operation_log": operation_logger.path().to_string_lossy(),
                 "executable": std::env::current_exe().ok().map(|path| path.to_string_lossy().into_owned()),
+                "surface": crate::surface::config_json(&surface_cfg),
             }),
         );
         Self {
             bridge,
             backed_up_projects: Arc::new(Mutex::new(HashSet::new())),
             operation_logger,
+            surface: surface_cfg,
+            described_tools: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    async fn execute_planned(&self, plan: crate::consolidated::BridgePlan) -> String {
+        self.execute_bridge(plan.command, plan.args, plan.undo_label).await
+    }
+}
+
+#[tool_router]
+impl ReaperUnifiedServer {
+    pub fn new() -> Self {
+        let cfg = crate::surface::SurfaceConfig::from_env().unwrap_or_else(|err| {
+            tracing::warn!(%err, "invalid MCP surface configuration from env; using defaults");
+            crate::surface::SurfaceConfig::default()
+        });
+        Self::with_surface_config(cfg)
     }
 
     async fn execute_bridge(
@@ -3697,24 +3492,9 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(name = "project_get_info",
-        description = r#"Primary project summary: name, file paths, sample rate, BPM, time signature, track/item counts and length. Call this first for project identity and tempo metadata. For region list, change counter and lightweight selection use project_get_overview. Read-only."#)]
+        description = r#"Primary project summary: name, file paths, sample rate, BPM, time signature, track/item counts and length. Call this first for project identity and tempo metadata. For region list, change counter and lightweight selection use project_read with section="overview" or section="change_count". Read-only."#)]
     async fn project_get_info(&self) -> String {
         self.execute_read_only("project.get_info", json!({})).await
-    }
-
-    #[tool(name = "project_get_overview",
-        description = r#"Compact edit-session snapshot: counts, regions list, change counter and lightweight selection summary. For file paths, sample rate, BPM and time signature use project_get_info. Read-only."#)]
-    async fn project_get_overview(&self) -> String {
-        self.execute_read_only("project.get_overview", json!({}))
-            .await
-    }
-
-    #[tool(
-        description = "Get REAPER's monotonically increasing project change counter. Read-only."
-    )]
-    async fn project_get_change_count(&self) -> String {
-        self.execute_read_only("project.get_change_count", json!({}))
-            .await
     }
 
     #[tool(
@@ -3725,31 +3505,8 @@ impl ReaperUnifiedServer {
             .await
     }
 
-    #[tool(
-        description = "Get all tracks with name, volume, pan, mute, solo, arm, FX/items, routing, channels, color and source filenames. Read-only."
-    )]
-    async fn track_get_all(&self) -> String {
-        self.execute_read_only("track.get_all", json!({})).await
-    }
-
-    #[tool(
-        description = "Get detailed info and the FX chain for one zero-based track index. Read-only."
-    )]
-    async fn track_get_info(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
-        self.execute_read_only("track.get_info", json!({"track_index": params.track_index}))
-            .await
-    }
-
-    #[tool(
-        description = "Get all currently selected tracks with their full properties. Read-only."
-    )]
-    async fn selection_get_selected_tracks(&self) -> String {
-        self.execute_read_only("selection.get_selected_tracks", json!({}))
-            .await
-    }
-
     #[tool(name = "item_get_all",
-        description = r#"List media items across the whole project (track_index=-1 default) or on one track (track_index>=0) with position, length, gain, take name, source path and fades, capped by max_results. For full detail on one known item use item_get_info; for only selected items use selection_get_selected_items. Read-only."#)]
+        description = r#"List media items across the whole project (track_index=-1 default) or on one track (track_index>=0) with position, length, gain, take name, source path and fades, capped by max_results. For full detail on one known item use item_get_info; for only selected items use selection_read with action="items". Read-only."#)]
     async fn item_get_all(&self, Parameters(params): Parameters<ItemListParams>) -> String {
         self.execute_read_only(
             "item.get_all",
@@ -3759,7 +3516,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(name = "item_get_info",
-        description = r#"Get full detail and audio source path for ONE media item by global item_index. Use item_get_all to list and discover item indices, or selection_get_selected_items for currently selected items. Read-only."#)]
+        description = r#"Get full detail and audio source path for ONE media item by global item_index. Use item_get_all to list and discover item indices, or selection_read (action="items") for currently selected items. Read-only."#)]
     async fn item_get_info(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
         self.execute_read_only("item.get_info", json!({"item_index": params.item_index}))
             .await
@@ -4172,12 +3929,6 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = r#"List tracks that have detected instrument plugins, with instrument names and item counts. Read-only. For one track's full FX chain use fx_get_chain; for all tracks' mixer properties use track_get_all."#)]
-    async fn track_get_instruments(&self) -> String {
-        self.execute_read_only("track.get_instruments", json!({}))
-            .await
-    }
-
     #[tool(
         description = "Get MIDI notes with channel, pitch, velocity, project-time seconds (start, end, duration) AND item-relative quarter-note beats (start_beats, end_beats, duration_beats), selection and mute. Beats round-trip directly into midi_insert_note / midi_insert_notes_batch with time_unit='beats'. Read-only."
     )]
@@ -4228,7 +3979,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Create send between tracks. To create a MIDI-only send to a multi-timbral VSTi track, pass midi_source_channel and midi_dest_channel (0=all, 1-16). Audio on the send can be muted separately via send_set_mute."
+        description = "Create send between tracks. To create a MIDI-only send to a multi-timbral VSTi track, pass midi_source_channel and midi_dest_channel (0=all, 1-16). Audio on the send can be muted separately via send_edit (mute=true)."
     )]
     async fn send_create(&self, Parameters(params): Parameters<SendCreateParams>) -> String {
         if params.source_track < 0 || params.dest_track < 0 {
@@ -4279,106 +4030,6 @@ impl ReaperUnifiedServer {
             "send.remove",
             json!({"track_index": params.track_index, "send_index": params.send_index}),
             "send_remove",
-        )
-        .await
-    }
-
-    #[tool(description = "Set send volume (volume_db in dB, 0=unity).")]
-    async fn send_set_volume(&self, Parameters(params): Parameters<SendVolumeParams>) -> String {
-        if params.track_index < 0 || params.send_index < 0 {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "track_index and send_index must be >= 0",
-            );
-        }
-        if !params.volume_db.is_finite() {
-            return command_error("VALUE_OUT_OF_RANGE", "volume_db must be a finite number");
-        }
-        self.execute_mutation(
-            "send.set_volume",
-            json!({
-                "track_index": params.track_index,
-                "send_index": params.send_index,
-                "volume_db": params.volume_db,
-            }),
-            "send_set_volume",
-        )
-        .await
-    }
-
-    #[tool(description = "Set send pan (-1.0 to 1.0; values outside the range are clamped).")]
-    async fn send_set_pan(&self, Parameters(params): Parameters<SendPanParams>) -> String {
-        if params.track_index < 0 || params.send_index < 0 {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "track_index and send_index must be >= 0",
-            );
-        }
-        if !params.pan.is_finite() {
-            return command_error("VALUE_OUT_OF_RANGE", "pan must be a finite number");
-        }
-        self.execute_mutation(
-            "send.set_pan",
-            json!({
-                "track_index": params.track_index,
-                "send_index": params.send_index,
-                "pan": params.pan,
-            }),
-            "send_set_pan",
-        )
-        .await
-    }
-
-    #[tool(description = "Mute/unmute send.")]
-    async fn send_set_mute(&self, Parameters(params): Parameters<SendMuteParams>) -> String {
-        if params.track_index < 0 || params.send_index < 0 {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "track_index and send_index must be >= 0",
-            );
-        }
-        self.execute_mutation(
-            "send.set_mute",
-            json!({
-                "track_index": params.track_index,
-                "send_index": params.send_index,
-                "mute": params.mute,
-            }),
-            "send_set_mute",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set MIDI source/destination channel on an existing send (0=all, 1-16=specific, 31=disabled). To disable MIDI on the send, set both channels to 31."
-    )]
-    async fn send_set_midi_channel(
-        &self,
-        Parameters(params): Parameters<SendMidiChannelParams>,
-    ) -> String {
-        if params.track_index < 0 || params.send_index < 0 {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "track_index and send_index must be >= 0",
-            );
-        }
-        if !(0..=31).contains(&params.midi_source_channel)
-            || !(0..=31).contains(&params.midi_dest_channel)
-        {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "midi_source_channel and midi_dest_channel must be integers 0-31 (0=all, 1-16=specific, 31=disabled)",
-            );
-        }
-        self.execute_mutation(
-            "send.set_midi_channel",
-            json!({
-                "track_index": params.track_index,
-                "send_index": params.send_index,
-                "midi_source_channel": params.midi_source_channel,
-                "midi_dest_channel": params.midi_dest_channel,
-            }),
-            "send_set_midi_channel",
         )
         .await
     }
@@ -4517,24 +4168,6 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(
-        description = "Set track automation mode (0=trim/read, 1=read, 2=touch, 3=write, 4=latch, 5-6 extended) with readback."
-    )]
-    async fn track_set_automation_mode(
-        &self,
-        Parameters(params): Parameters<TrackAutomationModeParams>,
-    ) -> String {
-        if !(0..=6).contains(&params.mode) {
-            return command_error("VALUE_OUT_OF_RANGE", "mode must be an integer 0-6");
-        }
-        self.execute_mutation(
-            "track.set_automation_mode",
-            json!({"track_index": params.track_index, "mode": params.mode}),
-            "track_set_automation_mode",
-        )
-        .await
-    }
-
     #[tool(description = r#"Atomically apply automation point writes to one or more envelopes in one named undo step. Declared ranges mean inclusive replacement; no ranges mean append. Any failure rolls back all mutated envelopes and creates no undo step. For a single envelope's simple point add or clear use envelope_add_points or envelope_clear."#)]
     async fn envelope_batch_apply(
         &self,
@@ -4598,44 +4231,11 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(name = "project_get_notes",
-        description = r#"Get the project notes/description body text. For Title/Author fields use project_get_notes_info; for render metadata tags use project_get_metadata. Read-only."#)]
-    async fn project_get_notes(&self) -> String {
-        self.execute_read_only("project.get_notes", json!({})).await
-    }
-
-    #[tool(name = "project_get_metadata",
-        description = r#"Get render metadata tags currently set and their logical fields (render tags, NOT project notes). REAPER does not expose stored tag values. For project notes text use project_get_notes; for Title/Author fields use project_get_notes_info. Read-only."#)]
-    async fn project_get_metadata(&self) -> String {
-        self.execute_read_only("project.get_metadata", json!({}))
-            .await
-    }
-
-    #[tool(name = "project_get_notes_info",
-        description = r#"Get the Title and Author fields from Project Settings > Notes. For the full notes body text use project_get_notes. Read-only."#)]
-    async fn project_get_notes_info(&self) -> String {
-        self.execute_read_only("project.get_notes_info", json!({}))
-            .await
-    }
-
     #[tool(
         description = "List up to 300 .lua/.eel ReaScripts under REAPER's Scripts folder, optionally filtering relative paths. Read-only."
     )]
     async fn script_list(&self, Parameters(params): Parameters<ScriptListParams>) -> String {
         self.execute_read_only("script.list", json!({"filter": params.filter}))
-            .await
-    }
-
-    #[tool(description = "Get the current time selection start, end and length. Read-only.")]
-    async fn selection_get_time(&self) -> String {
-        self.execute_read_only("selection.get_time", json!({}))
-            .await
-    }
-
-    #[tool(name = "selection_get_selected_items",
-        description = r#"Get full properties of ONLY the media items currently selected in REAPER. For all project items or one track's items use item_get_all; for one item by index use item_get_info. Read-only."#)]
-    async fn selection_get_selected_items(&self) -> String {
-        self.execute_read_only("selection.get_selected_items", json!({}))
             .await
     }
 
@@ -4661,22 +4261,6 @@ impl ReaperUnifiedServer {
             json!({"path": path.to_string_lossy()}),
         )
         .await
-    }
-
-    #[tool(
-        description = "Get volume, pan, mute, solo and FX bypass state for every track. Read-only."
-    )]
-    async fn track_get_mixer_state(&self) -> String {
-        self.execute_read_only("track.get_mixer_state", json!({}))
-            .await
-    }
-
-    #[tool(
-        description = "Read instantaneous left/right track peaks as linear gain and dB. Meaningful during playback. Read-only."
-    )]
-    async fn track_get_peak(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
-        self.execute_read_only("track.get_peak", json!({"track_index": params.track_index}))
-            .await
     }
 
     #[tool(
@@ -4874,96 +4458,6 @@ impl ReaperUnifiedServer {
             "item.apply_batch",
             json!({"entries": entries}),
             "items_apply",
-        )
-        .await
-    }
-
-    #[tool(description = "Switch the active take on an item using a zero-based take index.")]
-    async fn item_take_set_active(&self, Parameters(params): Parameters<ItemTakeParams>) -> String {
-        self.execute_mutation(
-            "item.take_set_active",
-            json!({"item_index": params.item_index, "take_index": params.take_index}),
-            "item_take_set_active",
-        )
-        .await
-    }
-
-    #[tool(description = "Add a new empty take to an item and return its zero-based index.")]
-    async fn item_take_add(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
-        self.execute_mutation(
-            "item.take_add",
-            json!({"item_index": params.item_index}),
-            "item_take_add",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set the time selection; start must be non-negative and end must be after start."
-    )]
-    async fn selection_set_time(
-        &self,
-        Parameters(params): Parameters<SelectionRangeParams>,
-    ) -> String {
-        self.execute_mutation(
-            "selection.set_time",
-            json!({"start": params.start, "end": params.end}),
-            "selection_set_time",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set loop points; start must be non-negative and end must be after start."
-    )]
-    async fn selection_set_loop(
-        &self,
-        Parameters(params): Parameters<SelectionRangeParams>,
-    ) -> String {
-        self.execute_mutation(
-            "selection.set_loop",
-            json!({"start": params.start, "end": params.end}),
-            "selection_set_loop",
-        )
-        .await
-    }
-
-    #[tool(description = "Select all media items.")]
-    async fn selection_select_all_items(&self) -> String {
-        self.execute_mutation(
-            "selection.select_all_items",
-            json!({}),
-            "selection_select_all_items",
-        )
-        .await
-    }
-
-    #[tool(description = "Deselect all media items.")]
-    async fn selection_deselect_all_items(&self) -> String {
-        self.execute_mutation(
-            "selection.deselect_all_items",
-            json!({}),
-            "selection_deselect_all_items",
-        )
-        .await
-    }
-
-    #[tool(description = "Select all tracks.")]
-    async fn selection_select_all_tracks(&self) -> String {
-        self.execute_mutation(
-            "selection.select_all_tracks",
-            json!({}),
-            "selection_select_all_tracks",
-        )
-        .await
-    }
-
-    #[tool(description = "Deselect all tracks.")]
-    async fn selection_deselect_all_tracks(&self) -> String {
-        self.execute_mutation(
-            "selection.deselect_all_tracks",
-            json!({}),
-            "selection_deselect_all_tracks",
         )
         .await
     }
@@ -5749,84 +5243,6 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Start playback.")]
-    async fn transport_play(&self) -> String {
-        self.execute_mutation("transport.play", json!({}), "transport_play")
-            .await
-    }
-
-    #[tool(description = "Stop playback or recording.")]
-    async fn transport_stop(&self) -> String {
-        self.execute_mutation("transport.stop", json!({}), "transport_stop")
-            .await
-    }
-
-    #[tool(description = "Toggle transport pause.")]
-    async fn transport_pause(&self) -> String {
-        self.execute_mutation("transport.pause", json!({}), "transport_pause")
-            .await
-    }
-
-    #[tool(description = "Start recording.")]
-    async fn transport_record(&self) -> String {
-        self.execute_mutation("transport.record", json!({}), "transport_record")
-            .await
-    }
-
-    #[tool(description = "Set the edit cursor position in non-negative seconds.")]
-    async fn transport_set_position(
-        &self,
-        Parameters(params): Parameters<TransportPositionParams>,
-    ) -> String {
-        self.execute_mutation(
-            "transport.set_position",
-            json!({"seconds": params.seconds}),
-            "transport_set_position",
-        )
-        .await
-    }
-
-    #[tool(description = "Set project tempo in BPM, from 20 to 999.")]
-    async fn transport_set_bpm(
-        &self,
-        Parameters(params): Parameters<TransportBpmParams>,
-    ) -> String {
-        self.execute_mutation(
-            "transport.set_bpm",
-            json!({"bpm": params.bpm}),
-            "transport_set_bpm",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set time signature: numerator 1-32 and denominator 1, 2, 4, 8, 16 or 32."
-    )]
-    async fn transport_set_time_signature(
-        &self,
-        Parameters(params): Parameters<TransportSignatureParams>,
-    ) -> String {
-        self.execute_mutation(
-            "transport.set_time_signature",
-            json!({"numerator": params.numerator, "denominator": params.denominator}),
-            "transport_set_time_signature",
-        )
-        .await
-    }
-
-    #[tool(description = "Set playback rate from 0.25 to 4.0.")]
-    async fn transport_set_playrate(
-        &self,
-        Parameters(params): Parameters<TransportRateParams>,
-    ) -> String {
-        self.execute_mutation(
-            "transport.set_playrate",
-            json!({"rate": params.rate}),
-            "transport_set_playrate",
-        )
-        .await
-    }
-
     #[tool(
         description = "Create a track at an index or at the end, optionally assigning its name."
     )]
@@ -5840,104 +5256,12 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Rename a numbered track.")]
-    async fn track_rename(&self, Parameters(params): Parameters<TrackRenameParams>) -> String {
-        self.execute_mutation(
-            "track.rename",
-            json!({"track_index": params.track_index, "name": params.name}),
-            "track_rename",
-        )
-        .await
-    }
-
-    #[tool(description = "Set track volume in dB and return the full track state.")]
-    async fn track_set_volume(&self, Parameters(params): Parameters<TrackVolumeParams>) -> String {
-        self.execute_mutation(
-            "track.set_volume",
-            json!({"track_index": params.track_index, "volume_db": params.volume_db}),
-            "track_set_volume",
-        )
-        .await
-    }
-
-    #[tool(description = "Set track pan from -1.0 left to 1.0 right.")]
-    async fn track_set_pan(&self, Parameters(params): Parameters<TrackPanParams>) -> String {
-        self.execute_mutation(
-            "track.set_pan",
-            json!({"track_index": params.track_index, "pan": params.pan}),
-            "track_set_pan",
-        )
-        .await
-    }
-
-    #[tool(description = "Mute or unmute a track.")]
-    async fn track_set_mute(&self, Parameters(params): Parameters<TrackMuteParams>) -> String {
-        self.execute_mutation(
-            "track.set_mute",
-            json!({"track_index": params.track_index, "mute": params.mute}),
-            "track_set_mute",
-        )
-        .await
-    }
-
-    #[tool(description = "Solo or unsolo a track.")]
-    async fn track_set_solo(&self, Parameters(params): Parameters<TrackSoloParams>) -> String {
-        self.execute_mutation(
-            "track.set_solo",
-            json!({"track_index": params.track_index, "solo": params.solo}),
-            "track_set_solo",
-        )
-        .await
-    }
-
-    #[tool(description = "Arm or disarm a track for recording.")]
-    async fn track_set_record_arm(&self, Parameters(params): Parameters<TrackArmParams>) -> String {
-        self.execute_mutation(
-            "track.set_record_arm",
-            json!({"track_index": params.track_index, "arm": params.arm}),
-            "track_set_record_arm",
-        )
-        .await
-    }
-
-    #[tool(description = "Set track RGB color with components from 0 to 255.")]
-    async fn track_set_color(&self, Parameters(params): Parameters<TrackColorParams>) -> String {
-        self.execute_mutation(
-            "track.set_color",
-            json!({"track_index": params.track_index, "r": params.r, "g": params.g, "b": params.b}),
-            "track_set_color",
-        )
-        .await
-    }
-
     #[tool(description = "Select or deselect a track, optionally clearing other selections first.")]
     async fn track_select(&self, Parameters(params): Parameters<TrackSelectParams>) -> String {
         self.execute_mutation(
             "track.select",
             json!({"track_index": params.track_index, "selected": params.selected, "exclusive": params.exclusive}),
             "track_select",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set track recording input; -1 selects MIDI from all inputs and channels."
-    )]
-    async fn track_set_input(&self, Parameters(params): Parameters<TrackInputParams>) -> String {
-        self.execute_mutation(
-            "track.set_input",
-            json!({"track_index": params.track_index, "input_index": params.input_index}),
-            "track_set_input",
-        )
-        .await
-    }
-
-    #[tool(description = "Set track folder depth: 0=normal, 1=folder parent, -1=last in folder.")]
-    async fn track_set_folder(&self, Parameters(params): Parameters<TrackFolderParams>) -> String {
-        self.execute_mutation(
-            "track.set_folder",
-            json!({"track_index": params.track_index, "folder_depth": params.folder_depth}),
-            "track_set_folder",
         )
         .await
     }
@@ -6652,77 +5976,6 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(name = "item_take_delete",
-        description = r#"Delete one take from a media item: pass take_index (zero-based) or omit / -1 for the active take. Returns remaining-take readback. item_index is the global item index."#)]
-    async fn item_take_delete(
-        &self,
-        Parameters(params): Parameters<ItemTakeDeleteParams>,
-    ) -> String {
-        if params.item_index < 0 || params.take_index.is_some_and(|t| t < -1) {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "item_index >= 0 and take_index >= -1 required",
-            );
-        }
-        self.execute_mutation(
-            "item.take_delete",
-            json!({"item_index": params.item_index, "take_index": params.take_index}),
-            "item_take_delete",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Rename a take (active by default, or take_index) and read back its name. item_index is global."
-    )]
-    async fn item_take_rename(
-        &self,
-        Parameters(params): Parameters<ItemTakeRenameParams>,
-    ) -> String {
-        if params.item_index < 0 || params.take_index.is_some_and(|t| t < -1) {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "item_index >= 0 and take_index >= -1 required",
-            );
-        }
-        self.execute_mutation(
-            "item.take_rename",
-            json!({"item_index": params.item_index, "name": params.name, "take_index": params.take_index}),
-            "item_take_rename",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Explode all takes of an item (>= 2 takes) in place into separate overlapping items with item-count readback. item_index is global."
-    )]
-    async fn item_take_explode(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
-        if params.item_index < 0 {
-            return command_error("VALUE_OUT_OF_RANGE", "item_index must be >= 0");
-        }
-        self.execute_mutation(
-            "item.take_explode",
-            json!({"item_index": params.item_index}),
-            "item_take_explode",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Crop an item to its active take, discarding other takes, and verify exactly 1 take remains. item_index is global."
-    )]
-    async fn item_take_crop(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
-        if params.item_index < 0 {
-            return command_error("VALUE_OUT_OF_RANGE", "item_index must be >= 0");
-        }
-        self.execute_mutation(
-            "item.take_crop",
-            json!({"item_index": params.item_index}),
-            "item_take_crop",
-        )
-        .await
-    }
-
     #[tool(
         description = "Make a fixed lane play exclusively on a track in fixed-lane mode (I_FREEMODE=2), with lane range validation."
     )]
@@ -6740,64 +5993,6 @@ impl ReaperUnifiedServer {
             "track.select_comp_lane",
             json!({"track_index": params.track_index, "lane_index": params.lane_index}),
             "track_select_comp_lane",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Pitch-shift a take by semitones (-60..60) without time change (D_PITCH) with readback. item_index is global; take_index defaults to active take."
-    )]
-    async fn item_take_set_pitch(
-        &self,
-        Parameters(params): Parameters<ItemTakePitchParams>,
-    ) -> String {
-        if !params.semitones.is_finite() || !(-60.0..=60.0).contains(&params.semitones) {
-            return command_error("VALUE_OUT_OF_RANGE", "semitones must be between -60 and 60");
-        }
-        self.execute_mutation(
-            "item.take_set_pitch",
-            json!({
-                "item_index": params.item_index, "semitones": params.semitones,
-                "take_index": params.take_index, "track_index": params.track_index,
-            }),
-            "item_take_set_pitch",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set take playrate / time-stretch (0.01..100), pitch and preserve_pitch on a take with rate/length readback. Optional keep_length=true preserves item length. item_index is global."
-    )]
-    async fn item_take_set_playrate(
-        &self,
-        Parameters(params): Parameters<ItemTakePlayrateParams>,
-    ) -> String {
-        if params.rate.is_none()
-            && params.pitch_semitones.is_none()
-            && params.preserve_pitch.is_none()
-        {
-            return command_error(
-                "INVALID_PARAMETER",
-                "Give at least one of rate, pitch_semitones or preserve_pitch",
-            );
-        }
-        if params
-            .rate
-            .is_some_and(|r| !r.is_finite() || !(0.01..=100.0).contains(&r))
-        {
-            return command_error("VALUE_OUT_OF_RANGE", "rate must be between 0.01 and 100");
-        }
-        if params.pitch_semitones.is_some_and(|p| !p.is_finite()) {
-            return command_error("VALUE_OUT_OF_RANGE", "pitch_semitones must be finite");
-        }
-        self.execute_mutation(
-            "item.take_set_playrate",
-            json!({
-                "item_index": params.item_index, "rate": params.rate, "pitch_semitones": params.pitch_semitones,
-                "preserve_pitch": params.preserve_pitch, "keep_length": params.keep_length,
-                "take_index": params.take_index, "track_index": params.track_index,
-            }),
-            "item_take_set_playrate",
         )
         .await
     }
@@ -7085,149 +6280,6 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Set track visibility in arrange/mixer and height override (pixels, 0=default) for a native array of tracks (-1 = master)."
-    )]
-    async fn track_set_display(
-        &self,
-        Parameters(params): Parameters<TrackDisplayParams>,
-    ) -> String {
-        if params.track_indices.is_empty() || params.track_indices.iter().any(|&i| i < -1) {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "track_indices must be non-empty and >= -1",
-            );
-        }
-        if params.show_in_arrange.is_none()
-            && params.show_in_mixer.is_none()
-            && params.height.is_none()
-        {
-            return command_error(
-                "INVALID_PARAMETER",
-                "Give at least one of show_in_arrange, show_in_mixer or height",
-            );
-        }
-        if params.height.is_some_and(|h| h < 0) {
-            return command_error("VALUE_OUT_OF_RANGE", "height must be >= 0");
-        }
-        self.execute_mutation(
-            "track.set_display",
-            json!({
-                "track_indices": params.track_indices, "show_in_arrange": params.show_in_arrange,
-                "show_in_mixer": params.show_in_mixer, "height": params.height,
-            }),
-            "track_set_display",
-        )
-        .await
-    }
-
-    #[tool(description = "Set track phase inversion (B_PHASE) with readback.")]
-    async fn track_set_phase(&self, Parameters(params): Parameters<TrackPhaseParams>) -> String {
-        if params.track_index < 0 {
-            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
-        }
-        self.execute_mutation(
-            "track.set_phase",
-            json!({"track_index": params.track_index, "invert": params.invert}),
-            "track_set_phase",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set track stereo width (0=mono, 1=stereo, 2=200%; clamped to 0..2) with D_WIDTH readback."
-    )]
-    async fn track_set_width(&self, Parameters(params): Parameters<TrackWidthParams>) -> String {
-        if params.track_index < -1 || !params.width.is_finite() {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "track_index >= -1 and finite width required",
-            );
-        }
-        self.execute_mutation(
-            "track.set_width",
-            json!({"track_index": params.track_index, "width": params.width}),
-            "track_set_width",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set track channel count (even integer 2..64) via I_NCHAN with verified readback."
-    )]
-    async fn track_set_channels(
-        &self,
-        Parameters(params): Parameters<TrackChannelsParams>,
-    ) -> String {
-        if params.track_index < 0
-            || params.channels < 2
-            || params.channels > 64
-            || params.channels % 2 != 0
-        {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "track_index >= 0 and even channels 2..64 required",
-            );
-        }
-        self.execute_mutation(
-            "track.set_channels",
-            json!({"track_index": params.track_index, "channels": params.channels}),
-            "track_set_channels",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set track input monitoring mode (0=off, 1=normal, 2=not when playing) and/or MIDI input device/channel/arm (absorbs configure_midi_input) with I_RECMON/I_RECINPUT/I_RECARM readback."
-    )]
-    async fn track_set_monitor(
-        &self,
-        Parameters(params): Parameters<TrackMonitorParams>,
-    ) -> String {
-        if params.track_index < 0 {
-            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
-        }
-        if params.monitor.is_none() && params.device.is_none() {
-            return command_error("INVALID_PARAMETER", "Give monitor or device");
-        }
-        if params.monitor.is_some_and(|m| !(0..=2).contains(&m)) {
-            return command_error("VALUE_OUT_OF_RANGE", "monitor must be 0, 1 or 2");
-        }
-        if params.device.is_some_and(|d| !(0..=63).contains(&d)) {
-            return command_error("VALUE_OUT_OF_RANGE", "device must be 0..63");
-        }
-        if params.channel.is_some_and(|c| !(0..=16).contains(&c)) {
-            return command_error("VALUE_OUT_OF_RANGE", "channel must be 0..16");
-        }
-        self.execute_mutation(
-            "track.set_monitor",
-            json!({
-                "track_index": params.track_index, "monitor": params.monitor,
-                "device": params.device, "channel": params.channel, "arm": params.arm,
-            }),
-            "track_set_monitor",
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Enable or disable a track's master/parent send (B_MAINSEND) with readback."
-    )]
-    async fn track_set_master_send(
-        &self,
-        Parameters(params): Parameters<TrackMasterSendParams>,
-    ) -> String {
-        if params.track_index < 0 {
-            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
-        }
-        self.execute_mutation(
-            "track.set_master_send",
-            json!({"track_index": params.track_index, "enabled": params.enabled}),
-            "track_set_master_send",
-        )
-        .await
-    }
-
-    #[tool(
         description = "Clear peak hold indicators on master and all tracks via Track_GetPeakHoldDB(clear=true). Does not create an undo step."
     )]
     async fn track_clear_peak_indicators(&self) -> String {
@@ -7260,84 +6312,176 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Set send source and/or destination channels (src_chan for audio source e.g. 1024+n mono, dest_chan 0=ch1/2, 2=ch3/4 sidechain) with send readback."
+        description = "Edit a send in one atomic undo step with readback; omitted fields unchanged. Fields: volume_db, pan (-1..1), mute, mode (post-fader/pre-fx/post-fx/pre-receive), phase_inverted, mono, audio src_chan/dest_chan (src_chan 0=stereo 1-2, 1024+n=mono channel n; dest_chan 0=ch1/2, 2=ch3/4 sidechain) and MIDI midi_source_channel/midi_dest_channel (0=all, 1-16=specific, 31=disabled). Supports dry_run. Replaces individual send_set_* tools."
     )]
-    async fn send_set_channels(
-        &self,
-        Parameters(params): Parameters<SendChannelsParams>,
-    ) -> String {
-        if params.track_index < 0 || params.send_index < 0 {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "track_index and send_index must be >= 0",
-            );
+    async fn send_edit(&self, Parameters(params): Parameters<crate::consolidated::SendEditParams>) -> String {
+        match crate::consolidated::plan_send_edit(&params) {
+            Ok(plan) => self.execute_planned(plan).await,
+            Err(e) => command_error(e.code, e.message),
         }
-        if params.src_chan.is_none() && params.dest_chan.is_none() {
-            return command_error("INVALID_PARAMETER", "Give src_chan and/or dest_chan");
-        }
-        if params.src_chan.is_some_and(|c| c < -1) || params.dest_chan.is_some_and(|c| c < 0) {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "src_chan >= -1 and dest_chan >= 0 required",
-            );
-        }
-        self.execute_mutation(
-            "send.set_channels",
-            json!({
-                "track_index": params.track_index, "send_index": params.send_index,
-                "src_chan": params.src_chan, "dest_chan": params.dest_chan,
-            }),
-            "send_set_channels",
-        )
-        .await
     }
 
     #[tool(
-        description = "Edit a send's volume_db, pan (-1..1), mute, mode (post-fader/pre-fx/post-fx/pre-receive), phase_inverted and mono in one undo step; omitted fields unchanged. Full readback."
+        description = r#"Read track state in one read-only tool. action="list" = all tracks; "get" = one track by track_index; "mixer_state" = mixer snapshot; "peak" = peak levels for track_index; "instruments" = tracks with instrument plugins. Replaces track_get_* tools."#
     )]
-    async fn send_edit(&self, Parameters(params): Parameters<SendEditParams>) -> String {
-        if params.track_index < 0 || params.send_index < 0 {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "track_index and send_index must be >= 0",
-            );
+    async fn track_read(&self, Parameters(params): Parameters<crate::consolidated::TrackReadParams>) -> String {
+        match crate::consolidated::plan_track_read(&params) {
+            Ok(plan) => self.execute_planned(plan).await,
+            Err(e) => command_error(e.code, e.message),
         }
-        let has_any = params.volume_db.is_some()
-            || params.pan.is_some()
-            || params.mute.is_some()
-            || params.mode.is_some()
-            || params.phase_inverted.is_some()
-            || params.mono.is_some();
-        if !has_any {
-            return command_error("INVALID_PARAMETER", "Give at least one field to edit");
+    }
+
+    #[tool(
+        description = r#"Set ONE track property in one undo step (replaces track_set_* and track_rename tools): action = volume (volume_db), pan (pan), mute (mute), solo (solo), record_arm (arm), color (r,g,b 0..255), input (input_index), folder (folder_depth), automation_mode (mode 0..6, track_index -1 for master allowed), display (track_indices + show_in_arrange/show_in_mixer/height), phase (invert), width (width), channels (even 2..64), monitor (monitor/device/channel/arm), master_send (enabled), rename (name). For many tracks at once prefer track_batch_configure. Supports dry_run."#
+    )]
+    async fn track_write(&self, Parameters(params): Parameters<crate::consolidated::TrackWriteParams>) -> String {
+        match crate::consolidated::plan_track_write(&params) {
+            Ok(plan) => self.execute_planned(plan).await,
+            Err(e) => command_error(e.code, e.message),
         }
-        if params.volume_db.is_some_and(|v| !v.is_finite()) {
-            return command_error("VALUE_OUT_OF_RANGE", "volume_db must be finite");
+    }
+
+    #[tool(
+        description = r#"Read project metadata/state sections in one read-only tool (replaces project_get_overview/change_count/metadata/notes/notes_info/undo_state). section = overview | change_count | metadata | notes | notes_info | undo_state. For file paths, sample rate, BPM and track/item counts use project_get_info."#
+    )]
+    async fn project_read(&self, Parameters(params): Parameters<crate::consolidated::ProjectReadParams>) -> String {
+        match crate::consolidated::plan_project_read(&params) {
+            Ok(plan) => self.execute_planned(plan).await,
+            Err(e) => command_error(e.code, e.message),
         }
-        if params.pan.is_some_and(|v| !(-1.0..=1.0).contains(&v)) {
-            return command_error("VALUE_OUT_OF_RANGE", "pan must be between -1 and 1");
+    }
+
+    #[tool(
+        description = r#"Read current selection in one read-only tool: action = tracks (selected tracks) | items (selected items with full properties) | time (time selection start/end)."#
+    )]
+    async fn selection_read(&self, Parameters(params): Parameters<crate::consolidated::SelectionReadParams>) -> String {
+        match crate::consolidated::plan_selection_read(&params) {
+            Ok(plan) => self.execute_planned(plan).await,
+            Err(e) => command_error(e.code, e.message),
         }
-        if let Some(m) = &params.mode
-            && !matches!(
-                m.as_str(),
-                "post-fader" | "pre-fx" | "post-fx" | "pre-receive"
-            )
-        {
-            return command_error(
-                "INVALID_PARAMETER",
-                "mode must be post-fader, pre-fx, post-fx or pre-receive",
-            );
+    }
+
+    #[tool(
+        description = r#"Change selection in one undo step: action = set_time (start,end seconds) | set_loop (start,end seconds) | select_all_items | deselect_all_items | select_all_tracks | deselect_all_tracks. Supports dry_run."#
+    )]
+    async fn selection_write(&self, Parameters(params): Parameters<crate::consolidated::SelectionWriteParams>) -> String {
+        match crate::consolidated::plan_selection_write(&params) {
+            Ok(plan) => self.execute_planned(plan).await,
+            Err(e) => command_error(e.code, e.message),
         }
-        self.execute_mutation(
-            "send.edit",
-            json!({
-                "track_index": params.track_index, "send_index": params.send_index,
-                "volume_db": params.volume_db, "pan": params.pan, "mute": params.mute,
-                "mode": params.mode, "phase_inverted": params.phase_inverted, "mono": params.mono,
-            }),
-            "send_edit",
+    }
+
+    #[tool(
+        description = r#"Control transport and tempo state (replaces transport_play/stop/pause/record and transport_set_* tools): action = play | stop | pause | record | set_position (seconds) | set_bpm (bpm) | set_time_signature (numerator,denominator) | set_playrate (rate) | set_metronome (enabled optional; omit to read state; no undo) | set_repeat (enabled optional; omit to read state; no undo). Use transport_get_state to read full state. Supports dry_run where bridge allows."#
+    )]
+    async fn transport_control(&self, Parameters(params): Parameters<crate::consolidated::TransportControlParams>) -> String {
+        match crate::consolidated::plan_transport_control(&params) {
+            Ok(plan) => self.execute_planned(plan).await,
+            Err(e) => command_error(e.code, e.message),
+        }
+    }
+
+    #[tool(
+        description = r#"Edit takes on a media item (replaces item_take_add/crop/delete/explode/rename/set_active/set_pitch/set_playrate): action = add | crop | delete (take_index or -1 active) | explode | rename (name) | set_active (take_index) | set_pitch (semitones -60..60) | set_playrate (rate/pitch_semitones/preserve_pitch). Use item_take_list to read takes first. Supports dry_run."#
+    )]
+    async fn item_take_edit(&self, Parameters(params): Parameters<crate::consolidated::ItemTakeEditParams>) -> String {
+        match crate::consolidated::plan_item_take_edit(&params) {
+            Ok(plan) => self.execute_planned(plan).await,
+            Err(e) => command_error(e.code, e.message),
+        }
+    }
+
+    #[tool(name = "reaper_tool_search",
+        description = r#"Discover domain tools not listed in tools/list (compact surface). Search by natural language or keywords over tool names and descriptions within the active profile. Returns {query, count, tools: [{name, description, read_only, required, properties}]}. Use reaper_tool_describe(name) for exact input_schema, then reaper_tool_call(name, arguments). Read-only."#)]
+    async fn reaper_tool_search(&self, Parameters(params): Parameters<crate::surface::ToolSearchParams>) -> String {
+        let query = params.query.trim();
+        if query.is_empty() {
+            return command_error("INVALID_PARAMETER", "query must be a non-empty string");
+        }
+        let allowed: Vec<Tool> = Self::domain_catalog()
+            .into_iter()
+            .filter(|t| crate::surface::domain_tool_allowed(&self.surface, &t.name, crate::surface::tool_is_read_only(t)))
+            .collect();
+        let results = crate::surface::search_tools(query, params.limit.unwrap_or(8), &allowed);
+        serde_json::to_string_pretty(&json!({
+            "query": query,
+            "count": results.len(),
+            "tools": results,
+            "hint": "Call reaper_tool_describe(name) for exact input_schema, then reaper_tool_call(name, arguments). Non-read-only tools require describe or dry_run=true.",
+        }))
+        .unwrap_or_else(|e| format!(r#"{{"success":false,"error":"{e}"}}"#))
+    }
+
+    #[tool(name = "reaper_tool_describe",
+        description = r#"Get the exact description, inputSchema and read_only flag for one or more domain tool names (pass name or names array, up to 20 per call). Returns {count, tools: [{name, description, read_only, input_schema, annotations}], not_found, not_allowed}. Tools outside the active profile are listed in not_allowed without schemas. Describing a tool also unlocks mutating calls via reaper_tool_call. Read-only."#)]
+    async fn reaper_tool_describe(&self, Parameters(params): Parameters<crate::surface::ToolDescribeParams>) -> String {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(n) = &params.name {
+            names.push(n.trim().to_string());
+        }
+        if let Some(list) = &params.names {
+            for n in list {
+                names.push(n.trim().to_string());
+            }
+        }
+        let mut seen = HashSet::new();
+        names.retain(|n| !n.is_empty() && seen.insert(n.clone()));
+        if names.is_empty() {
+            return command_error("INVALID_PARAMETER", "give name or a non-empty names array");
+        }
+        if names.len() > 20 {
+            return command_error("INVALID_PARAMETER", "describe at most 20 tool names per call");
+        }
+        let domain = Self::domain_catalog();
+        let meta = Self::meta_catalog();
+        let mut tools = Vec::new();
+        let mut not_found = Vec::new();
+        let mut not_allowed = Vec::new();
+        for name in names {
+            if let Some(t) = domain.iter().find(|t| t.name == name) {
+                if crate::surface::domain_tool_allowed(&self.surface, &name, crate::surface::tool_is_read_only(t)) {
+                    if let Ok(mut described) = self.described_tools.lock() {
+                        described.insert(name.clone());
+                    }
+                    tools.push(json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "read_only": crate::surface::tool_is_read_only(t),
+                        "input_schema": t.input_schema,
+                        "annotations": t.annotations,
+                    }));
+                } else {
+                    not_allowed.push(name);
+                }
+            } else if let Some(t) = meta.iter().find(|t| t.name == name) {
+                tools.push(json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "read_only": crate::surface::tool_is_read_only(t),
+                    "input_schema": t.input_schema,
+                    "annotations": t.annotations,
+                }));
+            } else {
+                not_found.push(name);
+            }
+        }
+        serde_json::to_string_pretty(&json!({
+            "count": tools.len(),
+            "tools": tools,
+            "not_found": not_found,
+            "not_allowed": not_allowed,
+        }))
+        .unwrap_or_else(|e| format!(r#"{{"success":false,"error":"{e}"}}"#))
+    }
+
+    #[tool(name = "reaper_tool_call",
+        description = r#"Execute a domain tool by exact name discovered via reaper_tool_search. Pass name and arguments (object matching input_schema from reaper_tool_describe). Non-read-only target tools must first be passed to reaper_tool_describe (or given dry_run: true); an unreviewed mutation returns DESCRIBE_REQUIRED with its input_schema without executing. Respects the active profile and read-only restrictions (never bypasses them). Logs journal entries and undo labels under the real target tool name. Annotations refer to potential mutating targets."#)]
+    async fn reaper_tool_call(&self, Parameters(params): Parameters<crate::surface::ToolCallParams>) -> String {
+        let _ = params;
+        command_error(
+            "INTERNAL_ROUTING",
+            "reaper_tool_call is dispatched by ServerHandler::call_tool; call it through the MCP tools/call endpoint",
         )
-        .await
     }
 
     #[tool(description = r#"Batch create multiple track sends (sends array with source/dest tracks, volume_db, pan and MIDI channels) in one named undo step. All tracks, values and pairs validated before any send is created. Prefer this over repeated send_create or bridge_batch_execute for multi-send setup."#)]
@@ -7993,14 +7137,6 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Get undo/redo state: can_undo/can_redo, next undo/redo labels, current entry index and recent undo entry descriptions. Read-only."
-    )]
-    async fn project_get_undo_state(&self) -> String {
-        self.execute_read_only("project.get_undo_state", json!({}))
-            .await
-    }
-
-    #[tool(
         description = "Zoom arrange view to whole project (mode=project) or time selection (mode=selection, fails cleanly when no selection)."
     )]
     async fn view_zoom(&self, Parameters(params): Parameters<ViewZoomParams>) -> String {
@@ -8010,34 +7146,6 @@ impl ReaperUnifiedServer {
         self.execute_bridge(
             "view.zoom",
             json!({"mode": params.mode, "dry_run": params.dry_run}),
-            None,
-        )
-        .await
-    }
-
-    #[tool(name = "transport_set_metronome",
-        description = r#"Explicitly set metronome on or off via actions 41745/41746 (or omit enabled to read current state) with GetToggleCommandState readback. Never blindly toggles."#)]
-    async fn transport_set_metronome(
-        &self,
-        Parameters(params): Parameters<TransportToggleSettingParams>,
-    ) -> String {
-        self.execute_bridge(
-            "transport.set_metronome",
-            json!({"enabled": params.enabled, "dry_run": params.dry_run}),
-            None,
-        )
-        .await
-    }
-
-    #[tool(name = "transport_set_repeat",
-        description = r#"Explicitly set repeat/loop mode on or off via GetSetRepeat (or omit enabled to read current state) with readback. Never blindly toggles."#)]
-    async fn transport_set_repeat(
-        &self,
-        Parameters(params): Parameters<TransportToggleSettingParams>,
-    ) -> String {
-        self.execute_bridge(
-            "transport.set_repeat",
-            json!({"enabled": params.enabled, "dry_run": params.dry_run}),
             None,
         )
         .await
@@ -8528,7 +7636,6 @@ impl ReaperUnifiedServer {
             Err(e) => command_error("INVALID_PARAMETER", e),
         }
     }
-
 
     #[tool(name = "loop_bpm_from_filenames",
         description = r#"Tally common loop BPM numbers parsed from file names only (does NOT analyze audio content). For real tempo detection from an audio file's signal use audio_detect_bpm_file."#)]
@@ -9045,30 +8152,136 @@ impl ServerHandler for ReaperUnifiedServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let tool = request.name.to_string();
-        let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
+        use crate::surface as s;
+
+        let raw_tool = request.name.to_string();
+        let raw_args = Value::Object(request.arguments.clone().unwrap_or_default());
         let request_meta = serde_json::to_value(&request.meta)
             .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
         let mcp_request_id = serde_json::to_value(&context.id)
             .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
+
+        let domain = Self::domain_catalog();
+        let mut log_tool = raw_tool.clone();
+        let mut log_args = raw_args.clone();
+        let mut effective_request = request.clone();
+        let mut pre_blocked: Option<CallToolResponse> = None;
+
+        if raw_tool == s::META_CALL {
+            match serde_json::from_value::<s::ToolCallParams>(raw_args.clone()) {
+                Err(e) => {
+                    pre_blocked = Some(tool_error_json(
+                        "INVALID_PARAMETER",
+                        &format!("reaper_tool_call requires string 'name' and optional object 'arguments': {e}"),
+                        None,
+                    ));
+                }
+                Ok(p) => {
+                    let target_name = p.name.trim().to_string();
+                    log_tool = if target_name.is_empty() { raw_tool.clone() } else { target_name.clone() };
+                    if target_name.is_empty() || s::is_meta_tool(&target_name) {
+                        pre_blocked = Some(tool_error_json(
+                            "INVALID_PARAMETER",
+                            "name must be a non-empty domain tool name (do not nest meta-tools)",
+                            None,
+                        ));
+                    } else if let Some(target) = domain.iter().find(|t| t.name == target_name) {
+                        let target_ro = s::tool_is_read_only(target);
+                        if !s::domain_tool_allowed(&self.surface, &target_name, target_ro) {
+                            let code = if self.surface.read_only && !target_ro {
+                                "READ_ONLY_PROFILE"
+                            } else {
+                                "TOOL_NOT_IN_PROFILE"
+                            };
+                            pre_blocked = Some(tool_error_json(
+                                code,
+                                &format!(
+                                    "Tool '{target_name}' is not allowed by the active surface configuration. Use reaper_tool_search to find allowed tools."
+                                ),
+                                Some(json!({"surface": s::config_json(&self.surface), "read_only": target_ro})),
+                            ));
+                        } else {
+                            match s::parse_arguments_object(p.arguments.as_ref()) {
+                                Err(msg) => {
+                                    pre_blocked = Some(tool_error_json("INVALID_PARAMETER", &msg, None));
+                                }
+                                Ok(map) => {
+                                    log_args = Value::Object(map.clone());
+                                    let is_dry_run = map.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                                    let already_described = self
+                                        .described_tools
+                                        .lock()
+                                        .map(|set| set.contains(&target_name))
+                                        .unwrap_or(false);
+                                    if !target_ro && !already_described && !is_dry_run {
+                                        if let Ok(mut set) = self.described_tools.lock() {
+                                            set.insert(target_name.clone());
+                                        }
+                                        pre_blocked = Some(tool_error_json(
+                                            "DESCRIBE_REQUIRED",
+                                            &format!(
+                                                "Tool '{target_name}' modifies REAPER and was not described first. Review input_schema included in this response, then retry reaper_tool_call with the same name and corrected arguments (or pass dry_run: true first)."
+                                            ),
+                                            Some(json!({
+                                                "input_schema": target.input_schema,
+                                                "description": target.description,
+                                                "read_only": false,
+                                            })),
+                                        ));
+                                    } else {
+                                        let mut inner_req = request.clone();
+                                        inner_req.name = target_name.into();
+                                        inner_req.arguments = Some(map);
+                                        effective_request = inner_req;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        pre_blocked = Some(tool_error_json(
+                            "TOOL_NOT_FOUND",
+                            &format!("Unknown tool '{target_name}'. Use reaper_tool_search to discover valid tool names."),
+                            None,
+                        ));
+                    }
+                }
+            }
+        } else if !s::is_meta_tool(&raw_tool)
+            && let Some(target) = domain.iter().find(|t| t.name == raw_tool)
+            && !s::domain_tool_allowed(&self.surface, &raw_tool, s::tool_is_read_only(target))
+        {
+            pre_blocked = Some(tool_error_json(
+                if self.surface.read_only { "READ_ONLY_PROFILE" } else { "TOOL_NOT_IN_PROFILE" },
+                &format!("Tool '{raw_tool}' is disabled by the active surface configuration."),
+                Some(json!({"surface": s::config_json(&self.surface)})),
+            ));
+        }
+
         let project_before = serde_json::to_value(self.bridge.status().await)
             .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
         let start = self.operation_logger.begin(
-            &tool,
-            arguments,
+            &log_tool,
+            log_args,
             request_meta,
             mcp_request_id,
             project_before,
         );
 
-        let router = Self::tool_router();
-        let dispatch =
-            std::panic::AssertUnwindSafe(router.call(ToolCallContext::new(self, request, context)));
+        let dispatch = std::panic::AssertUnwindSafe(async move {
+            if let Some(resp) = pre_blocked {
+                Ok(resp)
+            } else {
+                let router = Self::tool_router();
+                router
+                    .call(ToolCallContext::new(self, effective_request, context))
+                    .await
+            }
+        });
         let result = match futures::FutureExt::catch_unwind(dispatch).await {
             Ok(res) => res,
             Err(_) => Err(McpError::internal_error(
-                format!("Tool handler '{tool}' panicked; caught by server guard"),
-                Some(json!({"tool": tool})),
+                format!("Tool handler '{log_tool}' panicked; caught by server guard"),
+                Some(json!({"tool": log_tool})),
             )),
         };
 
@@ -9092,13 +8305,31 @@ impl ServerHandler for ReaperUnifiedServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         Ok(ListToolsResult {
-            tools: Self::tool_router().list_all(),
+            tools: crate::surface::visible_tools(
+                &self.surface,
+                &Self::domain_catalog(),
+                &Self::meta_catalog(),
+            ),
             ..Default::default()
         })
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        Self::tool_router().get(name).cloned()
+        if crate::surface::is_meta_tool(name) {
+            return Self::meta_catalog()
+                .into_iter()
+                .find(|t| t.name == name);
+        }
+        Self::domain_catalog()
+            .into_iter()
+            .find(|t| {
+                t.name == name
+                    && crate::surface::domain_tool_allowed(
+                        &self.surface,
+                        name,
+                        crate::surface::tool_is_read_only(t),
+                    )
+            })
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -9107,7 +8338,7 @@ impl ServerHandler for ReaperUnifiedServer {
         implementation.name = "stainless-reaper-mcp".into();
         implementation.version = env!("CARGO_PKG_VERSION").into();
         info.server_info = implementation;
-        info.instructions = Some(guide::MCP_SERVER_INSTRUCTIONS.into());
+        info.instructions = Some(crate::surface::build_instructions(&self.surface));
         info
     }
 }
@@ -9127,7 +8358,7 @@ mod tests {
         let router = ReaperUnifiedServer::tool_router();
         let names = router.list_all();
         let total = names.len();
-        assert!(total > 270, "expected expanded tool set, got {total}");
+        assert!(total > 230, "expected consolidated tool set, got {total}");
 
         let call = router.get("reaper_api_call").expect("reaper_api_call tool");
         let req = call.input_schema["required"].as_array().expect("required");
@@ -9155,7 +8386,9 @@ mod tests {
         assert!(router.get("reaper_setup").is_some());
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 291);
+        assert_eq!(router.list_all().len(), 242);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 239);
+        assert_eq!(ReaperUnifiedServer::meta_catalog().len(), 3);
         assert!(router.get("midi_replace_range").is_some());
         assert!(router.get("instrument_drum_map").is_some());
         for new_tool in [
@@ -9240,24 +8473,10 @@ mod tests {
     #[test]
     fn send_tools_publish_expected_required_fields_and_types() {
         let router = ReaperUnifiedServer::tool_router();
-        let expected_required: [(&str, &[&str]); 6] = [
+        let expected_required: [(&str, &[&str]); 3] = [
             ("send_create", &["dest_track", "source_track"]),
             ("send_remove", &["send_index", "track_index"]),
-            (
-                "send_set_volume",
-                &["send_index", "track_index", "volume_db"],
-            ),
-            ("send_set_pan", &["pan", "send_index", "track_index"]),
-            ("send_set_mute", &["mute", "send_index", "track_index"]),
-            (
-                "send_set_midi_channel",
-                &[
-                    "midi_dest_channel",
-                    "midi_source_channel",
-                    "send_index",
-                    "track_index",
-                ],
-            ),
+            ("send_edit", &["send_index", "track_index"]),
         ];
         for (name, required) in expected_required {
             let tool = router
@@ -9284,13 +8503,17 @@ mod tests {
             channel_schema["anyOf"],
             serde_json::json!([{"type": "integer"}, {"type": "null"}])
         );
-        let volume = router.get("send_set_volume").unwrap();
-        assert_eq!(
-            volume.input_schema["properties"]["volume_db"]["type"],
-            "number"
-        );
-        let mute = router.get("send_set_mute").unwrap();
-        assert_eq!(mute.input_schema["properties"]["mute"]["type"], "boolean");
+        let edit = router.get("send_edit").unwrap();
+        for field in [
+            "volume_db", "pan", "mute", "mode", "phase_inverted", "mono",
+            "src_chan", "dest_chan", "midi_source_channel", "midi_dest_channel", "dry_run",
+        ] {
+            assert!(
+                edit.input_schema["properties"].get(field).is_some(),
+                "send_edit missing {field}"
+            );
+        }
+        assert_eq!(edit.input_schema["properties"]["volume_db"]["type"], json!(["number", "null"]));
     }
 
     #[test]
@@ -9365,7 +8588,7 @@ mod tests {
             "envelope_delete_point",
             "envelope_clear",
             "envelope_arm",
-            "track_set_automation_mode",
+            "track_write",
             "envelope_batch_apply",
         ] {
             assert!(router.get(name).is_some(), "missing tool {name}");
@@ -9451,13 +8674,9 @@ mod ir_ext_tests {
     fn items_and_routing_extended_tools_registered_and_retired_absent() {
         let router = ReaperUnifiedServer::tool_router();
         for name in [
-            "item_take_delete",
-            "item_take_rename",
-            "item_take_explode",
-            "item_take_crop",
+            "item_take_edit",
+            "item_take_list",
             "track_select_comp_lane",
-            "item_take_set_pitch",
-            "item_take_set_playrate",
             "item_reverse",
             "item_normalize",
             "item_glue",
@@ -9468,15 +8687,10 @@ mod ir_ext_tests {
             "item_insert_midi_file",
             "item_delete_in_range",
             "track_move",
-            "track_set_display",
-            "track_set_phase",
-            "track_set_width",
-            "track_set_channels",
-            "track_set_monitor",
-            "track_set_master_send",
+            "track_write",
+            "track_read",
             "track_clear_peak_indicators",
             "track_create_click",
-            "send_set_channels",
             "send_edit",
             "send_batch_create",
             "track_batch_configure",
@@ -9548,10 +8762,9 @@ mod b10_tests {
         for name in [
             "action_list",
             "action_run",
-            "project_get_undo_state",
+            "project_read",
             "view_zoom",
-            "transport_set_metronome",
-            "transport_set_repeat",
+            "transport_control",
             "bridge_batch_execute",
             "script_run",
         ] {
@@ -9662,15 +8875,232 @@ mod block11_tests {
             "riff_insert",
             "mix_engine",
             "audio_detect_bpm",
+            "track_get_all", "track_get_info", "track_set_volume", "track_set_pan", "track_set_mute",
+            "track_rename", "project_get_overview", "selection_get_selected_tracks",
+            "selection_select_all_items", "transport_play", "transport_set_bpm",
+            "item_take_delete", "send_set_channels",
         ] {
             assert!(router.get(retired).is_none(), "{retired} must not be listed");
             assert!(server.get_tool(retired).is_none(), "{retired} must not resolve");
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 291);
+        assert_eq!(listed.len(), 242);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
         assert_eq!(names.len(), listed.len(), "tool names must be unique");
+    }
+}
+
+
+#[cfg(test)]
+mod surface_handler_tests {
+    use super::*;
+    use crate::surface::{ProfileName, SurfaceConfig, ToolSurfaceMode};
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+
+    struct McpPipe {
+        reader: BufReader<ReadHalf<tokio::io::DuplexStream>>,
+        writer: WriteHalf<tokio::io::DuplexStream>,
+        next_id: i64,
+        dir: tempfile::TempDir,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl McpPipe {
+        async fn start(cfg: SurfaceConfig) -> Self {
+            let (client_stream, server_stream) = tokio::io::duplex(2 * 1024 * 1024);
+            let dir = tempfile::tempdir().unwrap();
+            let mut server = ReaperUnifiedServer::with_surface_config(cfg);
+            server.operation_logger =
+                Arc::new(OperationLogger::new(dir.path().join("operations.jsonl")));
+            let handle = tokio::spawn(async move {
+                let service = server.serve(server_stream).await.expect("server starts");
+                let _ = service.waiting().await;
+            });
+            let (read_half, write_half) = tokio::io::split(client_stream);
+            let mut pipe = Self {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+                next_id: 0,
+                dir,
+                handle,
+            };
+            let init = pipe
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test-client", "version": "1"}
+                    }),
+                )
+                .await;
+            assert!(init["serverInfo"]["name"].is_string() || init["server_info"]["name"].is_string(), "init result: {init}");
+            pipe.notify("notifications/initialized", json!({})).await;
+            pipe
+        }
+
+        async fn write_line(&mut self, v: Value) {
+            let mut line = serde_json::to_string(&v).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn notify(&mut self, method: &str, params: Value) {
+            self.write_line(json!({"jsonrpc": "2.0", "method": method, "params": params})).await;
+        }
+
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.write_line(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await;
+            for _ in 0..50 {
+                let mut line = String::new();
+                let n = tokio::time::timeout(std::time::Duration::from_secs(5), self.reader.read_line(&mut line))
+                    .await
+                    .expect("response timed out")
+                    .expect("read ok");
+                assert!(n > 0, "server closed pipe unexpectedly");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "unexpected RPC error: {v}");
+                    return v["result"].clone();
+                }
+            }
+            panic!("no matching response for id {id}");
+        }
+
+        async fn list_tools(&mut self) -> Vec<Value> {
+            self.request("tools/list", json!({})).await["tools"]
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+            let res = self.request("tools/call", json!({"name": name, "arguments": args})).await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            let parsed: Value = serde_json::from_str(text).unwrap_or(json!({"raw": text}));
+            (parsed, is_err)
+        }
+
+        fn journal(&self) -> Vec<Value> {
+            let raw = std::fs::read_to_string(self.dir.path().join("operations.jsonl")).unwrap_or_default();
+            raw.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+        }
+    }
+
+    impl Drop for McpPipe {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_default_wire_list_and_instructions() {
+        let mut pipe = McpPipe::start(SurfaceConfig::default()).await;
+        let tools = pipe.list_tools().await;
+        assert!(tools.len() < 30, "compact list should be small, got {}", tools.len());
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for must in ["project_get_info", "track_write", "reaper_tool_search", "reaper_tool_describe", "reaper_tool_call"] {
+            assert!(names.contains(&must), "missing {must} in compact list");
+        }
+        assert!(!names.contains(&"mastering_apply"));
+
+        let mut typed = McpPipe::start(SurfaceConfig {
+            profiles: vec![ProfileName::All], read_only: false, surface: ToolSurfaceMode::Typed,
+        }).await;
+        assert_eq!(typed.list_tools().await.len(), 239);
+    }
+
+    #[tokio::test]
+    async fn compact_guard_describe_dry_run_and_honest_journal_over_wire() {
+        let mut pipe = McpPipe::start(SurfaceConfig::default()).await;
+
+        let (p, is_err) = pipe.call("reaper_tool_call", json!({
+            "name": "track_write",
+            "arguments": {"action": "mute", "track_index": 0, "mute": true}
+        })).await;
+        assert!(is_err);
+        assert_eq!(p["error"]["code"], "DESCRIBE_REQUIRED");
+        assert!(p["error"]["input_schema"]["properties"]["action"].is_object());
+
+        // Give server task a moment to flush operation_finished after response.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let entries = pipe.journal();
+        assert!(entries.iter().any(|e| e["event"] == "operation_started" && e["tool"] == "track_write"));
+        assert!(!entries.iter().any(|e| e["tool"] == "reaper_tool_call"));
+        assert!(entries.iter().any(|e| e["event"] == "operation_finished" && e["tool"] == "track_write" && e["success"] == false));
+
+        let (p, _) = pipe.call("reaper_tool_call", json!({
+            "name": "track_write",
+            "arguments": {"action": "channels", "track_index": 0, "channels": 3}
+        })).await;
+        assert_eq!(p["error"]["code"], "VALUE_OUT_OF_RANGE");
+
+        let (p, _) = pipe.call("reaper_tool_call", json!({
+            "name": "item_take_edit",
+            "arguments": {"action": "set_pitch", "item_index": 0, "semitones": 200, "dry_run": true}
+        })).await;
+        assert_eq!(p["error"]["code"], "VALUE_OUT_OF_RANGE");
+
+        let (dp, _) = pipe.call("reaper_tool_describe", json!({"name": "send_edit"})).await;
+        assert_eq!(dp["count"], 1);
+        let (p, _) = pipe.call("reaper_tool_call", json!({
+            "name": "send_edit",
+            "arguments": {"track_index": 0, "send_index": 0}
+        })).await;
+        assert_eq!(p["error"]["code"], "INVALID_PARAMETER");
+
+        let (p, _) = pipe.call("reaper_tool_call", json!({"name": "reaper_tool_call", "arguments": {}})).await;
+        assert_eq!(p["error"]["code"], "INVALID_PARAMETER");
+        let (p, _) = pipe.call("reaper_tool_call", json!({"name": "does_not_exist_xyz", "arguments": {}})).await;
+        assert_eq!(p["error"]["code"], "TOOL_NOT_FOUND");
+
+        let (sp, _) = pipe.call("reaper_tool_search", json!({"query": "mastering limiter", "limit": 5})).await;
+        assert!(sp["tools"].as_array().unwrap().iter().any(|t| t["name"] == "mastering_apply"));
+    }
+
+    #[tokio::test]
+    async fn read_only_and_profiles_block_direct_and_meta_calls_over_wire() {
+        let mut ro = McpPipe::start(SurfaceConfig {
+            profiles: vec![ProfileName::All], read_only: true, surface: ToolSurfaceMode::Compact,
+        }).await;
+        let tools = ro.list_tools().await;
+        assert!(!tools.iter().any(|t| t["name"] == "track_write"));
+        assert!(tools.iter().any(|t| t["name"] == "reaper_tool_call"));
+        for t in &tools {
+            if t["name"] != "reaper_tool_search" && t["name"] != "reaper_tool_describe" && t["name"] != "reaper_tool_call" {
+                assert_eq!(t["annotations"]["readOnlyHint"], true, "{} not read-only", t["name"]);
+            }
+        }
+
+        let (p, _) = ro.call("track_write", json!({"action": "mute", "track_index": 0, "mute": true})).await;
+        assert_eq!(p["error"]["code"], "READ_ONLY_PROFILE");
+        let (dp, _) = ro.call("reaper_tool_describe", json!({"name": "track_write"})).await;
+        assert_eq!(dp["not_allowed"], json!(["track_write"]));
+        let (p, _) = ro.call("reaper_tool_call", json!({
+            "name": "track_write",
+            "arguments": {"action": "mute", "track_index": 0, "mute": true, "dry_run": true}
+        })).await;
+        assert_eq!(p["error"]["code"], "READ_ONLY_PROFILE");
+
+        let (sp, _) = ro.call("reaper_tool_search", json!({"query": "track"})).await;
+        for t in sp["tools"].as_array().unwrap() {
+            assert_eq!(t["read_only"], true);
+        }
+
+        let mut core = McpPipe::start(SurfaceConfig {
+            profiles: vec![ProfileName::Core], read_only: false, surface: ToolSurfaceMode::Typed,
+        }).await;
+        let listed = core.list_tools().await;
+        assert!(listed.iter().all(|t| t["name"] != "mastering_apply"));
+        assert!(!listed.is_empty());
+        let (p, _) = core.call("mastering_apply", json!({})).await;
+        assert_eq!(p["error"]["code"], "TOOL_NOT_IN_PROFILE");
     }
 }

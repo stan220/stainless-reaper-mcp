@@ -62,7 +62,7 @@ pub struct VerifyChangeParams {
     pub track: Option<String>,
     /// Track index to measure and pass to the command.
     pub track_index: Option<i64>,
-    /// Bridge command name (e.g. fx.set_param) or MCP tool name (e.g. track_set_volume) to execute after baseline render.
+    /// Bridge command name (e.g. fx.set_param) or bridge command name (e.g. track.set_volume) to execute after baseline render.
     pub command_type: String,
     /// Arguments object for the command. track_index from selector is injected if absent.
     #[schemars(schema_with = "crate::any_json_schema")]
@@ -1195,7 +1195,7 @@ pub async fn compare_to_reference(
         "recommendations": {
             "master_gain_offset_db": r2(suggested_offset),
             "reaeq_suggestions_on_master": eq_suggestions,
-            "application_note": "Apply gain via master volume (track_set_volume on track_index -1 or master fader) and apply each fx_eq_set_band_calls list sequentially with fx_eq_set_band. fx_index=-1 auto-finds ReaEQ on the track (or master track_index -1) and adds a default ReaEQ if none is present.",
+            "application_note": "Apply gain via master volume (bridge command track.set_volume with track_index -1, or track_batch_configure) and apply each fx_eq_set_band_calls list sequentially with fx_eq_set_band. fx_index=-1 auto-finds ReaEQ on the track (or master track_index -1) and adds a default ReaEQ if none is present.",
         },
         "reference_metrics": ref_an,
         "mix_metrics": mix_an_owned,

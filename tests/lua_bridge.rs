@@ -7477,6 +7477,49 @@ fn lua_items_and_routing_extended_handlers_validate_dry_run_and_readback() {
     assert_eq!(sed["data"]["mono"], true, "{sed}");
     assert_eq!(sed["data"]["phase_inverted"], true, "{sed}");
 
+    // Extended send.edit: audio channels + MIDI channels + volume atomically in one undo step.
+    let sed2 = call_lua(
+        &lua,
+        temp.path(),
+        "send.edit",
+        json!({
+            "track_index":0,"send_index":0,"volume_db":-3.0,
+            "src_chan":1025,"dest_chan":4,"midi_source_channel":2,"midi_dest_channel":10
+        }),
+    );
+    assert_eq!(sed2["ok"], true, "{sed2}");
+    assert_eq!(sed2["data"]["src_channels"], 1025, "{sed2}");
+    assert_eq!(sed2["data"]["dest_channels"], 4, "{sed2}");
+    assert_eq!(sed2["data"]["midi_source_channel"], 2, "{sed2}");
+    assert_eq!(sed2["data"]["midi_dest_channel"], 10, "{sed2}");
+    let sed_dry = dry_run_lua(
+        &lua,
+        temp.path(),
+        "send.edit",
+        json!({
+            "track_index":0,"send_index":0,"volume_db":-12.0,"src_chan":1026
+        }),
+        "MCP: send_edit",
+    );
+    assert_eq!(sed_dry["ok"], true, "{sed_dry}");
+    assert_eq!(sed_dry["data"]["dry_run"], true, "{sed_dry}");
+    assert_eq!(sed_dry["data"]["fields"]["I_SRCCHAN"], 1026, "{sed_dry}");
+    let sed_after_dry = call_lua(
+        &lua,
+        temp.path(),
+        "send.get_all",
+        json!({"track_index":0}),
+    );
+    assert_eq!(sed_after_dry["data"]["sends"][0]["volume_db"].as_f64().unwrap().round(), -3.0);
+    assert_eq!(sed_after_dry["data"]["sends"][0]["audio"]["source_channel_raw"], 1025);
+    let sed_bad_midi = call_lua(
+        &lua,
+        temp.path(),
+        "send.edit",
+        json!({"track_index":0,"send_index":0,"midi_dest_channel":32}),
+    );
+    assert_eq!(sed_bad_midi["ok"], false, "{sed_bad_midi}");
+
     let ra = call_lua(
         &lua,
         temp.path(),

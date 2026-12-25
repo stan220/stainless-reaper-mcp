@@ -189,7 +189,7 @@ fn diagnosis_hint(entry: &OpEntry, age_ms: i64) -> Option<&'static str> {
     let msg = entry.error_message.as_deref().unwrap_or("");
     if entry.outcome_unknown || msg.contains("outcome unknown: true") {
         return Some(
-            "Outcome unknown after timeout: mutation may already have executed in REAPER. NEVER blind-retry — read actual project state (track_get_all / item_get_all / fx_get_chain / send_get_all) first.",
+            "Outcome unknown after timeout: mutation may already have executed in REAPER. NEVER blind-retry — read actual project state (track_read action=list / item_get_all / fx_get_chain / send_get_all) first.",
         );
     }
     let code = entry.error_code.as_deref().unwrap_or("");

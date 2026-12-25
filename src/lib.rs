@@ -1,6 +1,7 @@
 pub mod analysis_tools;
 pub mod audio_dsp;
 pub mod bridge;
+pub mod consolidated;
 pub mod config;
 pub mod file_tools;
 pub mod guide;
@@ -12,6 +13,7 @@ pub mod mastering_dsp;
 pub mod music_theory;
 pub mod server;
 pub mod setup;
+pub mod surface;
 pub mod win32;
 
 pub fn any_json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {

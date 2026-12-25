@@ -4,12 +4,12 @@ pub const MCP_SERVER_INSTRUCTIONS: &str = r#"stainless-reaper-mcp controls REAPE
 
 Architecture: MCP client -> Rust MCP server (stdio) -> atomic file JSON protocol v4 -> deferred Lua and EEL2 ReaScript bridges inside REAPER. Commands supported natively by EEL2 (127 bridge commands) run in EEL2 by default; the rest fall back to the Lua adapter. Inspect `engine` in tool responses ("eel2" or "lua"), `bridge_get_status` for health and `bridge_get_capabilities` for adapter command lists.
 
-Before complex work call `reaper_guide` (full REAPER concepts, units, safety rules and recipes) and use `tools/list` inputSchema for exact parameter names.
+Before complex work call `reaper_guide` (full REAPER concepts, units, safety rules and recipes). Use `tools/list` inputSchema for listed tools, or `reaper_tool_search` -> `reaper_tool_describe` -> `reaper_tool_call` to reach any non-listed tool in default compact mode.
 
 Golden rules:
-1. Read before you write: inspect project/tracks/items/FX first (`project_get_overview`, `track_get_all`, `item_get_all`, `fx_get_chain`).
+1. Read before you write: inspect project/tracks/items/FX first (`project_read` (section=`overview`), `track_read` (action=`list`), `item_get_all`, `fx_get_chain`).
 2. Prefer `dry_run: true` for mutating plans when supported. Real edits use named undo points (`MCP: ...`).
-3. NEVER blindly retry a mutating call after a timeout or unknown outcome: it may already have executed. Read actual state (`track_get_all`, `item_get_all`, `fx_get_chain`, `send_get_all`, `marker_get_all`) first and only act on what is missing.
+3. NEVER blindly retry a mutating call after a timeout or unknown outcome: it may already have executed. Read actual state (`track_read` (action=`list`), `item_get_all`, `fx_get_chain`, `send_get_all`, `marker_get_all`) first and only act on what is missing.
 4. Avoid actions that can open modal dialogs (e.g. freezing/rendering an empty track opens "Render Error: Nothing to render!"; file-open/save prompts block bridges). Do not open/save/overwrite user project files or delete user tracks/items unless the user explicitly asked.
 5. Conventions (always confirm per tool inputSchema): `track_index` is 0-based (`-1` for master where supported); `send_index`/`fx_index` are 0-based; `item_index` is often a project-global index; times are in seconds unless `time_unit`/`bar` is given (`time_unit="beats"` is beats from item start for MIDI notes); `volume_db` is in dB; `pan` is -1.0..1.0; MIDI pitch 0..127 (60 = C4), velocity 1..127; FX params may use display units (`value`), `normalized_value` 0..1 or `formatted_value`.
 
@@ -153,7 +153,7 @@ Once the client launches the binary as an MCP server (no arguments), setup is au
 
 #### 4. Verify installation inside the agent
 
-1. If your client defers MCP tool schemas (like Kimi Code), use `select_tools` to load the tools you need (e.g. `reaper_setup`, `bridge_get_status`, `track_get_all`).
+1. If your client defers MCP tool schemas (like Kimi Code), use `select_tools` to load the tools you need (e.g. `reaper_setup`, `bridge_get_status`, `track_read`); in default compact mode you can also use `reaper_tool_search` / `reaper_tool_describe` / `reaper_tool_call` directly.
 2. Call `reaper_setup` → expect `ok: true` (and `lua_bridge_alive: true`, `eel2_bridge_alive: true`). Safe to call again on a healthy session — it restarts nothing.
 3. Call `bridge_get_status` → expect `alive: true` and `lua_adapter_alive: true`.
 4. Continue using `reaper_guide` (this document) for project concepts, units and safety rules.
@@ -182,35 +182,40 @@ All commands speak local atomic file-based JSON protocol v4. There are no networ
 - **Media source**: the underlying audio file or MIDI source referenced by a take (`source_file` / `source_filename` in item info).
 - **FX chain**: per-track FX (`TrackFX_*`) and per-take FX (`TakeFX_*`). Plugins are VST/VST3, CLAP, AU, JSFX or REAPER stock plugins (`ReaEQ`, `ReaComp`, `ReaLimit`, `ReaDelay`, etc.). FX indices (`fx_index`) are **0-based**; record-input FX on tracks are addressed with an offset in raw ReaScript (`0x1000000 + fx_index`).
 - **FX parameters**: each plugin parameter has an index, name, current value, min/max and a formatted display string. Values can be **display/formatted units** (e.g. `-16` dB or `"-16 dB"`), **normalized 0..1** (`normalized: true` or `normalized_value`) or raw (`raw: true`). Parameter 0 on Cockos plugins is often Wet/Bypass-related — read `fx_get_params` before setting blindly. Preset names must match the plugin's exact spelling.
-- **Sends / routing**: track sends go from one track (`source_track`) to another (`dest_track`) via `send_create` / `send_remove` / `send_set_volume` / `send_set_pan` / `send_set_mute` / `send_set_midi_channel`. Sends can carry audio (post/pre fader mode), MIDI (source/dest channel mapping; MIDI channel values use REAPER's `0..31` convention on sends where `0`=all, `1–16`=specific channel, `31`=disabled). `send_get_all` and routing diagram tools inspect current routing.
+- **Sends / routing**: track sends go from one track (`source_track`) to another (`dest_track`) via `send_create` / `send_remove` / `send_edit` (volume_db, pan, mute, mode, src_chan/dest_chan and midi_source_channel/midi_dest_channel in one edit). Sends can carry audio (post/pre fader mode), MIDI (source/dest channel mapping; MIDI channel values use REAPER's `0..31` convention on sends where `0`=all, `1–16`=specific channel, `31`=disabled). `send_get_all` and routing diagram tools inspect current routing.
 - **Envelopes & automation**: lanes for volume, pan, FX parameters, etc. containing points (time, value, curve shape). Track envelopes vs FX parameter envelopes have separate tools.
 - **Markers, regions and tempo map**: markers are point cues, regions are named time spans (`start`..`end`), tempo/time-signature markers define BPM and meter over time. Tempo changes affect beat-based positions.
 - **Actions**: REAPER has thousands of built-in commands (`Main_OnCommand` / named command IDs). `action_run` executes actions by ID or name — prefer dedicated high-level tools over raw action IDs when both exist.
-- **Undo**: REAPER groups project changes into named undo states. This server labels project edits `MCP: <tool_name>` (or `MCP: reaper_api_call`). Use `project_undo` / `project_redo` (`steps`) and `project_get_undo_state` to navigate. Note that some non-project state (selection-only UI changes or certain plugin internal states) is not always captured by project undo.
+- **Undo**: REAPER groups project changes into named undo states. This server labels project edits `MCP: <tool_name>` (or `MCP: reaper_api_call`). Use `project_undo` / `project_redo` (`steps`) and `project_read` (`section="undo_state"`) to navigate. Note that some non-project state (selection-only UI changes or certain plugin internal states) is not always captured by project undo.
 
 ## 2. Key tool map (public tool names)
 
-Always check `tools/list` for the exact `inputSchema` of a tool before calling an unfamiliar one — many tools accept rich options and defaults.
+Default surface is **compact**: `tools/list` shows 21 core anchor tools plus three discovery tools. Use the anchors directly, and for any other tool use **`reaper_tool_search(query)` → `reaper_tool_describe(name)` (or `names: [...]`, up to 20) → `reaper_tool_call(name, arguments)`**. Non-read-only tools called through `reaper_tool_call` must be described once (or given `dry_run: true`); otherwise the first call returns `DESCRIBE_REQUIRED` with the tool's `inputSchema` and changes nothing. Compact meta-calls never bypass `--read-only` or `--profile` restrictions. Pass `--surface typed` (or `REAPER_MCP_SURFACE=typed`) to list all enabled domain tools directly in `tools/list`, `--profile core|midi|mix|analysis` (comma-separated allowed) to narrow the active toolset, and `--read-only` for strictly read-only sessions.
+
+Consolidated action-based tools (old `track_set_volume`, `track_get_all`, `send_set_*`, `transport_set_*` and single-property track setters no longer exist):
+- **`track_read`** (`action`: `list`, `get`+`track_index`, `mixer_state`, `peak`+`track_index`, `instruments`) — read-only.
+- **`track_write`** (`action`: `volume`+`volume_db`, `pan`+`pan`, `mute`+`mute`, `solo`+`solo`, `record_arm`+`arm`, `color`+`r,g,b`, `input`+`input_index`, `folder`+`folder_depth`, `automation_mode`+`mode`, `display`+`track_indices`..., `phase`+`invert`, `width`+`width`, `channels`+`channels`, `monitor`..., `master_send`+`enabled`, `rename`+`name`). For many tracks in one undo use `track_batch_configure` instead.
+- **`project_read`** (`section`: `overview`, `change_count`, `metadata`, `notes`, `notes_info`, `undo_state`) — read-only; project identity/BPM/sample-rate stays in `project_get_info`.
+- **`selection_read`** (`action`: `tracks`, `items`, `time`) and **`selection_write`** (`action`: `set_time`, `set_loop`, `select_all_items`, `deselect_all_items`, `select_all_tracks`, `deselect_all_tracks`).
+- **`transport_control`** (`action`: `play`, `stop`, `pause`, `record`, `set_position`+`seconds`, `set_bpm`+`bpm`, `set_time_signature`+`numerator,denominator`, `set_playrate`+`rate`, `set_metronome`+`enabled?`, `set_repeat`+`enabled?`) + `transport_get_state` for reads.
+- **`item_take_edit`** (`action`: `add`, `crop`, `delete`, `explode`, `rename`+`name`, `set_active`+`take_index`, `set_pitch`+`semitones`, `set_playrate`...) and `item_take_list` for reading.
+- **`send_edit`** covers old `send_set_volume`, `send_set_pan`, `send_set_mute`, `send_set_channels` and `send_set_midi_channel` in one atomic edit.
 
 | Domain | Useful tools |
 |---|---|
-| Health / guidance | `bridge_get_status`, `bridge_ping`, `bridge_get_capabilities`, `reaper_guide` |
-| Project inspection | `project_get_info`, `project_get_overview`, `project_get_change_count`, `project_get_notes` |
+| Health / guidance / discovery | `bridge_get_status`, `bridge_ping`, `bridge_get_capabilities`, `reaper_guide`, `reaper_tool_search`, `reaper_tool_describe`, `reaper_tool_call` |
+| Project inspection | `project_get_info`, `project_read` (`section`) |
 | Project mutation | `project_new`, `project_open`, `project_save`, `project_save_as`, `project_backup`, `project_set_notes`, `project_set_grid`, `project_set_ripple_mode` |
-| Tracks | `track_get_all`, `track_get_info`, `track_get_mixer_state`, `track_get_peak`, `track_create`, `track_rename`, `track_set_volume` (`volume_db`), `track_set_pan`, `track_set_mute`, `track_set_solo`, `track_set_color`, `track_set_input`, `track_set_monitor`, `track_set_folder`, `track_move`, `track_delete_batch` (`entries` is a JSON string like `"[{\"track_index\":2}]"`), `track_delete_batch` with `{"all":true}` |
+| Tracks | `track_read`, `track_write`, `track_batch_configure`, `track_create`, `track_move`, `track_delete_batch` (`entries` is a JSON string like `"[{\"track_index\":2}]"`), `track_delete_batch` with `{"all":true}` |
 | Track templates / buses | `track_template_list`, `track_template_save`, `track_template_apply`, `track_template_delete`, `track_create_bus`, `track_create_click` |
-| Items & takes | `item_get_all`, `item_get_info`, `item_create_midi`, `item_insert_media`, `item_split`, `item_move`, `item_set_length`, `item_set_volume`, `item_set_mute`, `item_duplicate`, `item_glue`, `item_delete`, `item_take_list`, `item_take_set_active`, `item_take_rename` |
-| Selection | `selection_get_selected_tracks`, `selection_get_selected_items`, `selection_set_time`, `selection_set_loop`, `selection_select_all_items`, `selection_select_all_tracks`, `selection_deselect_all_items`, `selection_deselect_all_tracks` |
+| Items & takes | `item_get_all`, `item_get_info`, `item_create_midi`, `item_insert_media`, `item_split`, `item_move`, `item_set_length`, `item_set_volume`, `item_set_mute`, `item_duplicate`, `item_glue`, `item_delete`, `item_take_list`, `item_take_edit` |
+| Selection | `selection_read`, `selection_write` |
 | MIDI | `midi_insert_events_batch` (full parts in `time_unit: "beats"` with one item per song/part), `midi_insert_note` / `midi_insert_notes_batch` (`time_unit` `"seconds"` default or `"beats"` from item start), `midi_get_notes` (returns seconds AND `start_beats`/`duration_beats` item-relative + `start_project_beats` project beats), `midi_replace_range` (atomic range replace without wiping items/regions), `midi_quantize`, `midi_humanize`, `midi_transpose` |
 | Drums & pocket | `drum_insert_groove`, `drum_humanize_take` (`lane_offsets_ms: {"kick": -4, "snare": 10}` for deterministic per-lane pocket/layback offsets), `instrument_drum_map` (GM reference + instrument param hints), `audio_transcribe_drums` |
 | Track & take FX | `fx_get_chain`, `fx_get_params`, `fx_set_param` (returns `success`, `display_before`, `display_after`, `normalized_after`, `verified`), `fx_eq_set_band` (`band`/`band_index` + `freq_hz`/`gain_db`/`bw_octaves`), `fx_remove_batch` (protects VSTi instrument by default), `fx_set_preset`, `fx_add`, `fx_scan_params` |
-| Routing & sends | `send_get_all`, `send_get_routing_diagram`, `send_create` (`source_track`, `dest_track`), `send_remove`, `send_set_volume`, `send_set_pan`, `send_set_mute`, `send_set_midi_channel` |
-| Markers, regions, tempo | `marker_get_all`, `marker_add` (`position` seconds or `bar`, `name`), `marker_add_region`, `marker_edit`, `marker_delete`, `tempo_list_markers`, `tempo_add_marker`, `tempo_edit_marker`, `tempo_delete_marker`, `transport_set_bpm`, `transport_set_time_signature` |
-| Transport | `transport_play`, `transport_pause`, `transport_stop`, `transport_record`, `transport_get_state`, `transport_set_position`, `transport_set_playrate`, `transport_set_repeat`, `transport_set_metronome` |
-| Render & measurement | `render_project` (`output_path`, optional `track_indices` / `exclude_track_indices` / `render_bounds: "project"|"time_selection"`), `render_region`, `render_stems` (`track_indices`, `through_master`), `measure_loudness` (LUFS/true peak/`flat_top_ratio`, optional `exclude_track_indices` on master), `measure_spectrum`, `measure_dynamics` (loudness timeline, loudest windows, micro/macro dynamics, clipping/DC), `measure_stereo_width` (Mid/Side, mono fold-down loss, band width/phase), `measure_spectrum_bands` (per-band spectrum + dynamics, custom `bands`/`preset`/`crossover_hz`, loudness-matched `reference_path`), `mastering_apply` (measured stock-FX mastering with dry_run, undo and LUFS verification) |
-| Mixing & analysis | `analyze_file` (analyze WAV/FLAC/MP3/OGG from disk WITHOUT adding a track), `measure_compare_to_reference` (mix vs external reference LUFS/LRA/crest/5-zone deltas + ReaEQ calls), `render_spectrogram` (native PNG), `audio_detect_bpm_file` (real audio BPM + key), `loop_bpm_from_filenames` (filename tally only), `measure_tracks`, `measure_compare_tracks`, `fx_tune_param` (supports `band_db` with `freq_hz` and `lra`) |
-| Composition | `compose_chords`, `compose_drum_pattern`, `compose_arrangement`, `compose_song_plan`, `compose_band_jam`, `compose_riff_insert`, `drum_insert_groove`, `chop_pipeline` |
-| Escape hatches | `reaper_api_list`, `reaper_api_call`, `action_run`, `action_run_by_name`, `script_run` |
+| Routing & sends | `send_get_all`, `send_get_routing_diagram`, `send_create` (`source_track`, `dest_track`), `send_remove`, `send_edit` (volume/pan/mute/mode/channels/MIDI channels), `send_batch_create` |
+| Markers, regions, tempo | `marker_get_all`, `marker_add` (`position` seconds or `bar`, `name`), `marker_add_region`, `marker_edit`, `marker_delete`, `tempo_list_markers`, `tempo_add_marker`, `tempo_edit_marker`, `tempo_delete_marker` |
+| Transport & project tempo | `transport_get_state`, `transport_control` (`play`/`stop`/`pause`/`record`/`set_position`/`set_bpm`/`set_time_signature`/`set_playrate`/`set_metronome`/`set_repeat`) |
 
 ## 3. Units, indices and value conventions
 
@@ -220,8 +225,8 @@ Always check `tools/list` for the exact `inputSchema` of a tool before calling a
 - **Volume**: track/item/send volume setters commonly use **`volume_db`** (decibels, e.g. `0.0` = unity, `-6.0` ≈ half amplitude, `-12.0` quieter, positive = louder). Linear amplitude conversion is `amp = 10^(dB/20)`; `dB = 20*log10(amp)`.
 - **Pan**: `-1.0` hard left, `0.0` center, `1.0` hard right. Legacy setters clamp to `-1..1`.
 - **Booleans**: use JSON `true`/`false` (`mute`, `solo`, `selected`, `arm`, `dry_run`), not strings.
-- **MIDI**: `pitch` 0..127 (60 = C4 middle C), `velocity` typically 1..127 (0 = note-off), `channel` per tool schema (MIDI note tools usually use 0..15; send MIDI channel flags use REAPER's 0..31 mapping where `0`=all, `1..16`=specific channel and `31`=disabled — read `send_set_midi_channel` schema).
-- **Colors**: some tools take `{r, g, b}` integers 0..255 and convert internally, others use REAPER native color integers — check the specific `inputSchema` (`track_set_color` uses `r`, `g`, `b` in 0..255).
+- **MIDI**: `pitch` 0..127 (60 = C4 middle C), `velocity` typically 1..127 (0 = note-off), `channel` per tool schema (MIDI note tools usually use 0..15; send MIDI channel flags use REAPER's 0..31 mapping where `0`=all, `1..16`=specific channel and `31`=disabled — read `send_edit` schema: `midi_source_channel`/`midi_dest_channel`).
+- **Colors**: some tools take `{r, g, b}` integers 0..255 and convert internally, others use REAPER native color integers — check the specific `inputSchema` (`track_write` with `action="color"` uses `r`, `g`, `b` in 0..255).
 - **FX parameters (`fx_set_param`)**: pass `param` as integer index or name/substring. Choose exactly ONE mode: `formatted_value` (e.g. `"-16 dB"`, `"80 Hz"`, `"Bell"`), `normalized_value` (0..1), `value` in display units with `normalized: false` (default — e.g. `value: 35` on a Hz parameter sets 35 Hz via display readback, NOT 35 raw), `relative` delta, or `value` with `raw: true` for raw `TrackFX_SetParam`. Handles `-inf dB` and Unicode minus `−` safely. Works on both Lua and EEL2 bridges and returns `success`, `display_before`, `display_after`, `normalized_after` and `verified`. Never write your own binary-search loops over `normalized_value` — use `fx_set_param` or `fx_tune_param`.
 - **ReaEQ (`fx_eq_set_band`)**: prefer `band` (or alias `band_index`, 0-based band position) plus ONE physical field `freq_hz`, `gain_db` or `bw_octaves` (octaves) and/or `enabled` / `band_type` (filter shape name like `"High Pass"`). Legacy `paramtype` (0=Hz, 1=dB, 2=octaves) + `value` also converts real units via calibrated display search unless `is_normalized: true`. `bandtype`/`bandidx` address by numeric filter type + instance within type — avoid mixing `bandidx` up with `band` position.
 - **Dry run and nulls**: omit unused optional fields rather than sending empty strings where a name/path is expected. The server strips null optional fields before forwarding.
@@ -237,7 +242,7 @@ Always check `tools/list` for the exact `inputSchema` of a tool before calling a
 ## 5. Safety rules (read carefully)
 
 1. **Never blindly retry after a timeout or `outcome_unknown`.** A timed-out request may still execute later or have already executed. First read ground truth:
-   - track creation/deletion/volume: `track_get_all`
+   - track creation/deletion/volume: `track_read` (action=`list` or `get`)
    - item changes: `item_get_all`, `item_get_info`
    - FX chain or params: `fx_get_chain`, `fx_get_params`
    - sends: `send_get_all`
@@ -251,7 +256,7 @@ Always check `tools/list` for the exact `inputSchema` of a tool before calling a
    - `fx_remove_batch` (`all: true` or explicit indices) **protects the track's VSTi instrument slot** by default: it skips the instrument, lists it in `skipped_instruments`, and returns `removed_names` / `removed_fx` of removed effects. Only set `include_instrument: true` when you explicitly want the instrument deleted. This prevents accidentally silencing drum/piano tracks.
 4. **Respect user work.** Never delete or overwrite user tracks, items, FX or project files unless explicitly requested. For experiments use new temporary tracks (`track_create` with a distinctive name) and clean them up at the end (`track_delete_batch`). Do not call `project_new` or `project_open` over unsaved user work without explicit consent.
 5. **`action_run` and `script_run` are powerful escape hatches.** Only use known action IDs or reviewed Lua code; `script_run` blocks nested `defer`/`atexit` to protect the bridge loop and supports `dry_run` and `timeout_seconds`.
-6. **Undo granularity:** grouping via `Undo_OnStateChangeEx2` labels state transitions after edits; not every plugin parameter tweak or MIDI editor state is guaranteed to be its own undo step. Use `project_get_undo_state` to verify when undo matters.
+6. **Undo granularity:** grouping via `Undo_OnStateChangeEx2` labels state transitions after edits; not every plugin parameter tweak or MIDI editor state is guaranteed to be its own undo step. Use `project_read` (section=`undo_state`) to verify when undo matters.
 
 ## 6. Universal ReaScript API catalog (569 methods in Lua and EEL2)
 
@@ -284,7 +289,7 @@ Concrete verified examples:
 - Read FX parameter name: `{"method": "TrackFX_GetParamName", "args": [0, 0, 0]}` → `out.buf` (or out key listed in catalog `out` array).
 - Count MIDI notes/CCs on active take of item 0: `{"method": "MIDI_CountEvts", "args": [0]}` → `out.notecnt`, `out.ccevtcnt`, `out.textsyxevtcnt` (check exact `out` keys via `reaper_api_list`).
 
-Methods intentionally excluded from the catalog: interactive file-picker functions (`GetUserFileName*`), binary MIDI blob getters (`MIDI_GetEvt`, `MIDI_GetAllEvts`) that are not UTF-8 JSON-safe, raw pointer-out parameters, and `GetSet*String` string setters (use the dedicated tools `track_rename`, `item_take_rename`, `project_set_notes` which handle them properly). For anything else, `script_run` can run arbitrary Lua ReaScript code with `reaper.*` access and `pcall` error handling.
+Methods intentionally excluded from the catalog: interactive file-picker functions (`GetUserFileName*`), binary MIDI blob getters (`MIDI_GetEvt`, `MIDI_GetAllEvts`) that are not UTF-8 JSON-safe, raw pointer-out parameters, and `GetSet*String` string setters (use the dedicated tools `track_write` with `action="rename"`, `item_take_edit` with `action="rename"`, `project_set_notes` which handle them properly). For anything else, `script_run` can run arbitrary Lua ReaScript code with `reaper.*` access and `pcall` error handling.
 
 ## 6.5 Global REAPER Preferences (`config_*` tools) vs project settings
 
@@ -313,13 +318,13 @@ How to use them safely:
 ### A. Understand a project safely (read-only)
 
 1. `bridge_get_status` → confirm `alive: true` and note `adapter` / `track_count` / `item_count`.
-2. `project_get_info` and `project_get_overview` → name, BPM, sample rate, length, regions, selection summary.
-3. `track_get_all` → indices, names, volume_db, pan, mute/solo, `fx_count`, `send_count`, `item_count`.
+2. `project_get_info` and `project_read` (`section="overview"`) → name, BPM, sample rate, length, regions, selection summary.
+3. `track_read` (`action="list"`) → indices, names, volume_db, pan, mute/solo, `fx_count`, `send_count`, `item_count`.
 4. For interesting tracks call `fx_get_chain` (`track_index`) and `item_get_all` (optionally filter by `track_index`).
 
 ### B. Build a MIDI part from scratch
 
-1. `track_create` with `{"name": "Agent MIDI Fixture", "index": -1}` → note returned `index` (or look it up by name via `track_get_all`).
+1. `track_create` with `{"name": "Agent MIDI Fixture", "index": -1}` → note returned `index` (or look it up by name via `track_read` with `action="list"`).
 2. Create a MIDI item on that track: `item_create_midi` with `{"track_index": <index>, "position": 0.0, "length": 4.0}` (seconds; check schema for defaults). Look up its global `item_index` via `item_get_all`.
 3. Add notes: for an authored multi-track score, `midi_insert_events_batch` with `time_unit: "beats"` (beats relative to item start, one item per song/part) is fast and deterministic. For small edits `midi_insert_note` / `midi_insert_notes_batch` with `time_unit: "beats"`. Rebuilding only one bar/section on a drum track? Use **`midi_replace_range`** (`track_index`, `start_beats`/`end_beats` in project beats — see `start_project_beats` in `midi_get_notes` — and `notes` with offsets relative to `start_beats`), never `midi_wipe_all` which deletes all MIDI items on the track. For pocket/layback feel use `drum_humanize_take` `lane_offsets_ms` (deterministic per-lane ms offsets, distinct from random jitter).
 4. Verify: `midi_get_notes` with `{"item_index": ...}` — read `start_beats`/`duration_beats` to edit and write back without manual BPM conversions (works cleanly under tempo changes too).
@@ -335,10 +340,10 @@ How to use them safely:
 
 ### D. Sends and sidechain routing
 
-1. Ensure at least two distinct tracks exist (`track_get_all`).
+1. Ensure at least two distinct tracks exist (`track_read` with `action="list"`).
 2. Create send: `send_create` with `{"source_track": 0, "dest_track": 1}` (for sidechain audio into a compressor on track 1; optional MIDI channels require both `midi_source_channel` and `midi_dest_channel`).
-3. Set level/mute if needed: `send_set_volume` (`volume_db`), `send_set_mute` (`mute`).
-4. Verify with `send_get_all` and read `send_index`, destination and volume/pan/mute fields. Note audio send creation and MIDI flags alone do not mute audio — use `send_set_mute` or channel mapping explicitly.
+3. Set level/mute if needed: `send_edit` (`volume_db`, `mute` in one call).
+4. Verify with `send_get_all` and read `send_index`, destination and volume/pan/mute fields. Note audio send creation and MIDI flags alone do not mute audio — use `send_edit` (`mute: true`) or channel mapping explicitly.
 
 ### E. Markers, rendering and loudness
 
@@ -403,7 +408,7 @@ If you notice a bug in this MCP server or its bridges — wrong return values, s
 - Environment: `server_version` / `bridge_version`, adapter (`lua` or `eel2`) and `engine` reported by failing tool responses, REAPER version, OS.
 - Exact tool name and input arguments (or `reaper_api_call` `method` and `args`) needed to reproduce, and whether it happens with `dry_run: true`.
 - Expected result vs actual result (quote the relevant `error.code` / `error.message` or conflicting readback fields).
-- Whether `outcome_unknown` was `true` and what a subsequent state readback (`track_get_all`, `item_get_all`, etc.) showed — never re-run a mutating repro blindly after a timeout.
+- Whether `outcome_unknown` was `true` and what a subsequent state readback (`track_read` `action="list"`, `item_get_all`, etc.) showed — never re-run a mutating repro blindly after a timeout.
 - Short, trimmed log excerpts (not multi-megabyte raw dumps).
 
 **Consent and privacy rules (mandatory):**

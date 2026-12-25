@@ -766,7 +766,7 @@ pub fn detect_common_bpm(paths: &[String]) -> Result<Value, String> {
             "sample_size": 0,
             "total_input": paths.len(),
             "confidence": 0.0,
-            "hint": "No BPM found in any filename. Set project BPM manually via transport_set_bpm, then load the loops.",
+            "hint": "No BPM found in any filename. Set project BPM manually via transport_control (action='set_bpm'), then load the loops.",
         }));
     }
     let mut ranked: Vec<_> = votes.iter().collect();

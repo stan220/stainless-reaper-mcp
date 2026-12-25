@@ -40,6 +40,11 @@ By default, commands supported natively by the EEL2 bridge (127 bridge commands)
 | `REAPER_UNIFIED_LOG_MAX_FILE_BYTES` | `67108864` (64 MiB) | Active `operations.jsonl` segment size before rotation into timestamped archives |
 | `REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES` | `1073741824` (1 GiB, ~1 GB) | Maximum combined size of all `operations*.jsonl` segments (active + rotated); oldest archives deleted to stay within cap |
 | `RUST_LOG` | `info` | Rust tracing filter (logs go to stderr only, never MCP stdio) |
+| `REAPER_MCP_SURFACE` | `compact` | `compact` (21 anchor tools + `reaper_tool_search`/`describe`/`call` in `tools/list`) or `typed` (all enabled domain tools in `tools/list`) |
+| `REAPER_MCP_PROFILE` | `all` | Comma-separated domain profiles: `all`, `core`, `midi`, `mix`, `analysis` |
+| `REAPER_MCP_READ_ONLY` | `false` | `true`/`1` exposes and allows only read-only tools (cannot be bypassed via meta calls) |
+
+Equivalent CLI flags on the binary (`--surface`, `--profile`, `--read-only`) override these env vars and work with `install` too (written into generated client config `args`). Compact meta-calls dispatch through the same `#[tool_router]` handlers and preserve target tool names in undo labels and the operation journal.
 
 ## Agent diagnostics and log rotation
 

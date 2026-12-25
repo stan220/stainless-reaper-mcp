@@ -49,6 +49,11 @@ Examples (Windows PowerShell):
 Notes:
   - Existing configs are never overwritten on error and get a one-time `.stainless-reaper-mcp.bak` backup.
   - Codex config (~/.codex/config.toml) is shared by Codex CLI, ChatGPT desktop app and IDE extension.
+Server (stdio) options — also accepted by install to embed in written client config args:
+  --profile <list>        Domain profile(s): all (default) or comma-separated core,midi,mix,analysis
+  --surface <mode>        compact (default: core anchors + reaper_tool_search/describe/call) or typed
+  --read-only             Expose and allow only read-only tools (wins over profile and meta calls)
+  Env equivalents: REAPER_MCP_PROFILE, REAPER_MCP_SURFACE, REAPER_MCP_READ_ONLY.
   - Run without `install` and without flags = MCP stdio server. Clients must point `command` at this binary.
 "#;
 
@@ -62,6 +67,7 @@ pub struct InstallOptions {
     pub adapter: Option<String>,
     pub dry_run: bool,
     pub json_output: bool,
+    pub surface_args: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -404,10 +410,28 @@ fn remove_marked_region(existing: &str, begin: &str, end: &str) -> Result<String
     Ok(format!("{before_trimmed}{after_trimmed}"))
 }
 
+fn codex_block_toml_with_args(
+    exe: &str,
+    adapter: &Option<String>,
+    surface_args: &[String],
+) -> String {
+    let mut block = codex_block_toml(exe, adapter);
+    if !surface_args.is_empty() {
+        let rendered = surface_args
+            .iter()
+            .map(|s| toml_basic_string(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        block = block.replace("args = []", &format!("args = [{rendered}]"));
+    }
+    block
+}
+
 fn merge_codex_toml_file(
     path: &Path,
     exe: &str,
     adapter: &Option<String>,
+    surface_args: &[String],
     dry_run: bool,
 ) -> Result<bool> {
     let existing = if path.exists() {
@@ -425,7 +449,7 @@ fn merge_codex_toml_file(
             path.display()
         );
     }
-    let block = codex_block_toml(exe, adapter);
+    let block = codex_block_toml_with_args(exe, adapter, surface_args);
     let updated = upsert_marked_region(&existing, CODEX_BEGIN, CODEX_END, &block)?;
     if !dry_run {
         backup_once(path, false)?;
@@ -571,7 +595,12 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
     let exe = env::current_exe()
         .map(|p| normalize_forward_slashes(&p))
         .unwrap_or_else(|_| SERVER_KEY.to_string());
-    let entry = mcp_entry_json(&exe, &opts.adapter);
+    let mut entry = mcp_entry_json(&exe, &opts.adapter);
+    if !opts.surface_args.is_empty() {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("args".into(), json!(opts.surface_args));
+        }
+    }
 
     for client in &opts.clients {
         match client.as_str() {
@@ -592,7 +621,13 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
             }
             "codex" => {
                 let path = default_codex_config()?;
-                merge_codex_toml_file(&path, &exe, &opts.adapter, opts.dry_run)?;
+                merge_codex_toml_file(
+                    &path,
+                    &exe,
+                    &opts.adapter,
+                    &opts.surface_args,
+                    opts.dry_run,
+                )?;
                 updated_clients.push(format!("codex/chatgpt-desktop ({})", path.display()));
             }
             _ => skipped_clients.push(client.clone()),
@@ -613,7 +648,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
         "claude_json": serde_json::to_string_pretty(&json!({"mcpServers": {SERVER_KEY: entry.clone()}})).unwrap_or_default(),
         "kimi_mcp_json": serde_json::to_string_pretty(&json!({"mcpServers": {SERVER_KEY: entry.clone()}})).unwrap_or_default(),
         "codex_cli": codex_cmd,
-        "codex_toml": codex_block_toml(&exe, &opts.adapter).trim_matches(&['\n'][..]).replace(CODEX_BEGIN, "").replace(CODEX_END, "").trim().to_string(),
+        "codex_toml": codex_block_toml_with_args(&exe, &opts.adapter, &opts.surface_args).trim_matches(&['\n'][..]).replace(CODEX_BEGIN, "").replace(CODEX_END, "").trim().to_string(),
         "claude_desktop_config": serde_json::to_string_pretty(&json!({"mcpServers": {SERVER_KEY: entry.clone()}})).unwrap_or_default(),
     });
 
@@ -846,8 +881,8 @@ mod tests {
         let tmp = tempdir().unwrap();
         let toml_path = tmp.path().join("config.toml");
         fs::write(&toml_path, "model = \"gpt-5\"\n").unwrap();
-        merge_codex_toml_file(&toml_path, "C:\\Tools\\srmcp.exe", &None, false).unwrap();
-        merge_codex_toml_file(&toml_path, "C:\\Tools\\srmcp.exe", &None, false).unwrap();
+        merge_codex_toml_file(&toml_path, "C:\\Tools\\srmcp.exe", &None, &[], false).unwrap();
+        merge_codex_toml_file(&toml_path, "C:\\Tools\\srmcp.exe", &None, &[], false).unwrap();
         let content = fs::read_to_string(&toml_path).unwrap();
         assert_eq!(
             content
@@ -864,7 +899,7 @@ mod tests {
             "[mcp_servers.stainless-reaper-mcp]\ncommand = \"old\"\n",
         )
         .unwrap();
-        assert!(merge_codex_toml_file(&toml_path, "x", &None, false).is_err());
+        assert!(merge_codex_toml_file(&toml_path, "x", &None, &[], false).is_err());
         assert!(
             fs::read_to_string(&toml_path)
                 .unwrap()
@@ -899,5 +934,24 @@ mod tests {
     fn resolve_client_all_expands_cleanly() {
         let opts = parse_install_args(&["--client=all".to_string()]).unwrap();
         assert_eq!(opts.clients.len(), 4);
+    }
+
+    #[test]
+    fn surface_args_are_written_into_client_entries_and_codex_toml() {
+        let sa = vec![
+            "--profile".to_string(),
+            "core".to_string(),
+            "--read-only".to_string(),
+        ];
+        let mut entry = mcp_entry_json("C:/bin/mcp.exe", &None);
+        entry["args"] = json!(sa.clone());
+        assert_eq!(entry["args"], json!(["--profile", "core", "--read-only"]));
+        let toml = codex_block_toml_with_args("C:/bin/mcp.exe", &None, &sa);
+        assert!(
+            toml.contains(r#"args = ["--profile", "core", "--read-only"]"#),
+            "{toml}"
+        );
+        let empty = codex_block_toml_with_args("C:/bin/mcp.exe", &None, &[]);
+        assert!(empty.contains("args = []"));
     }
 }

@@ -4,6 +4,17 @@ Back to [README](../README.md) · Installer flags and backups: [installation.md]
 
 Use the installer flags below, or edit the files / run the CLI commands manually.
 
+## Tool surface, profiles and read-only (`args` in client config)
+
+By default the server runs in **compact** surface (`"args": []`): clients see 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (~28 KB of tool JSON instead of ~231 KB), and can reach all 239 domain tools through discovery. You can also pass server flags in each client's `"args"` array:
+
+- Clients **without** native tool deferral (or small context budgets): keep compact (default), or narrow with `"args": ["--profile", "core", "midi"]`.
+- Clients **with** native tool deferral/search (Kimi Code `select_tools`, Claude Code / Codex tool search): `"args": ["--surface", "typed"]` or `"args": ["--surface", "typed", "--profile", "core"]` lets the client load exact typed schemas on demand without discovery meta-turns.
+- Strictly read-only agents: `"args": ["--read-only"]` — enforced on the server for both direct and meta calls.
+- Generate client configs with flags already embedded via installer:
+  `stainless-reaper-mcp install --client claude-code --client kimi --profile core --surface typed`
+  (writes `"args": ["--profile", "core", "--surface", "typed"]`).
+
 ## Claude Code
 
 - Auto-config file: `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/claude.json` if `CLAUDE_CONFIG_DIR` is set), or use installer `--client claude-code`.

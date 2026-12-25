@@ -4,9 +4,86 @@ Back to [README](../README.md)
 
 ## Overview
 
-- **291 tools**: 284 domain tools covering project/transport, tracks, sends and routing, global REAPER Preferences, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, native file/reference analysis (`analyze_file`, `measure_compare_to_reference`, `render_spectrogram`, `audio_detect_bpm_file`), closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus 7 agent/bridge tools (`reaper_guide`, `reaper_setup`, `reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`, `bridge_get_operation_log`, `bridge_get_logs`).
-- **127 native EEL2 bridge commands** (tracks, items, sends, FX, MIDI, selection, transport, markers, take FX, global Preferences `config.*`, capabilities and the ReaScript API catalog), with Lua fallback for the rest.
+- **239 domain tools + 3 discovery meta-tools** (`reaper_tool_search`, `reaper_tool_describe`, `reaper_tool_call`) = **242 registered MCP tools**, covering project/transport, tracks, sends and routing, global REAPER Preferences, MIDI, track and take FX, items/takes, markers/regions/tempo, rendering, envelopes and automation, mixing and mastering, native file/reference analysis, closed-loop analysis and parameter tuning, measurement, composition and instrument library workflows, plus agent/bridge tools (`reaper_guide`, `reaper_setup`, `reaper_api_list`, `reaper_api_call`, `bridge_get_capabilities`, `bridge_get_operation_log`, `bridge_get_logs`).
+- **Compact surface by default**: `tools/list` returns **21 core anchor tools + 3 discovery meta-tools = 24 tools (~27.8 KB of compact JSON instead of ~230.8 KB for the previous 291-tool list, roughly ~7k vs ~58k tokens)**. Every domain capability remains reachable through `reaper_tool_search` / `reaper_tool_describe` / `reaper_tool_call` with exact typed JSON Schemas, named undo labels and full validation. Pass `--surface typed` to list all 239 domain tools directly in `tools/list`.
+- **Tool Annotations on every tool**: all domain tools publish MCP annotations (`readOnlyHint`, `destructiveHint` where applicable, `idempotentHint` where applicable, `openWorldHint: false`) derived from one source of truth shared with operation-journal classification. Previously 0 tools had annotations.
 - **Canonical tool set** with native parameter types (arrays and objects are native JSON where supported; legacy JSON-string `entries`/`notes` fields also validated by the Rust server). `loop_bpm_from_filenames` parses loop BPM numbers from filenames only (not audio; use `audio_detect_bpm_file` for tempo detection from audio content).
+
+
+## Surface modes, profiles and read-only mode
+
+Configured via CLI flags on the server binary (or env vars; CLI flags override env):
+
+| Setting | CLI flag | Env variable | Default | Meaning |
+|---|---|---|---|---|
+| Surface mode | `--surface compact` or `typed` | `REAPER_MCP_SURFACE` | `compact` | `compact`: `tools/list` has 21 anchors + 3 meta tools. `typed`: `tools/list` has every profile-enabled domain tool. Meta tools remain callable in both modes. |
+| Domain profiles | `--profile core` or comma list like `core,midi` | `REAPER_MCP_PROFILE` | `all` | Allowed profiles: `all`, `core` (~63 core tools), `midi` (MIDI/drums/chops/tempo/markers + item/track basics), `mix` (FX/sends/envelopes/measure/analyze/mix/render/mastering + track basics), `analysis` (read-only tools + `analyze_*` + renders). |
+| Read-only | `--read-only` | `REAPER_MCP_READ_ONLY=true` | off | Only `read_only_hint: true` tools are listed **and allowed**. Wins over every profile and cannot be bypassed via `reaper_tool_call` (even with `dry_run: true`). |
+
+**Where profiles are enforced:** both in `tools/list` / `get_tool` **and** in `call_tool` for direct calls, in `reaper_tool_search` results, `reaper_tool_describe` schemas (`not_allowed` list) and `reaper_tool_call` dispatch. A disallowed call fails before touching REAPER with tool error code `READ_ONLY_PROFILE` (read-only gate) or `TOOL_NOT_IN_PROFILE` (profile gate). `reaper_tool_call` never bypasses these checks.
+
+### Choosing compact vs typed
+
+- Use **`compact`** (default) on clients that load all `tools/list` schemas into model context — it cuts initial schema context by ~88% while keeping full domain coverage and typed schemas via `describe`. Undo labels stay descriptive (e.g. `MCP: track_set_volume` for `track_write` `action="volume"`) and journal entries record the **real target tool name** and target arguments, not `reaper_tool_call`.
+- Use **`typed`** on clients with their own native tool deferral/search (e.g. Kimi Code `select_tools`, Claude Code / Codex tool search), optionally narrowed with `--profile core` or another profile. Schemas carry exact types and enums with minimal context surprise.
+
+## Discovery meta-tools protocol (`compact`)
+
+- **`reaper_tool_search(query, limit?)`** — searches names, descriptions and parameter names of domain tools in the active profile using IDF-weighted ranking (rare terms like `bpm` or `reaeq` outrank generic ones like `set`) with plural/parameter stemming and domain synonyms. Returns `{query, count, tools: [{name, description, read_only, required, properties}], hint}`. `limit` defaults to 8 (1..25).
+- **`reaper_tool_describe(name | names)`** — returns exact `{name, description, read_only, input_schema, annotations}` for up to 20 tools per call (use `names: [...]` to inspect several tools in one round-trip). Tools disallowed by profile appear in `not_allowed` (without schemas); unknown names in `not_found`. Marks each returned tool as described in this server session.
+- **`reaper_tool_call(name, arguments)`** — executes the target tool through its normal registered handler (identical parameter deserialization, range/entity validation, undo wrapping and readback). `arguments` can be an object or a JSON object string (`args` is also accepted as an alias).
+  - **Describe-before-mutate guard**: non-read-only targets must have been described (via `reaper_tool_describe` or a prior `DESCRIBE_REQUIRED` response) or receive `dry_run: true`. Otherwise the server returns tool error `isError: true` with code `DESCRIBE_REQUIRED` **and embeds the target `input_schema`** in `error.input_schema` — **nothing is sent to REAPER**. The target is simultaneously marked as seen, so an immediate corrected retry proceeds without an extra `describe` turn.
+  - **Read-only targets** can be called via `reaper_tool_call` without prior describe; wrong arguments simply return the normal parameter validation error without touching REAPER.
+  - Meta-tools cannot be nested as targets of `reaper_tool_call` (`INVALID_PARAMETER`).
+  - Direct calls to non-anchor domain tools by name are also permitted as long as the profile allows them (`surface` only changes what `tools/list` advertises; `profile` and `read_only` control permission).
+
+## Consolidated action tools (migration from old fine-grained tools)
+
+59 overlapping single-purpose tools were consolidated into 7 new tools (plus extended `send_edit`), shrinking the domain tool count from 291 to 239. Old names below are **not registered** and fail with tool-not-found. All consolidated mutators support `dry_run` where the bridge command supports it and keep descriptive undo labels.
+
+| Removed old tools | New tool | `action` / `section` values (only listed fields used; required fields validated) |
+|---|---|---|
+| `track_get_all`, `track_get_info`, `track_get_mixer_state`, `track_get_peak`, `track_get_instruments` | `track_read` (read-only) | `list`, `get` (+`track_index`), `mixer_state`, `peak` (+`track_index`), `instruments` |
+| `track_set_volume` (`pan`, `mute`, `solo`, `record_arm`, `color`, `input`, `folder`, `automation_mode`, `display`, `phase`, `width`, `channels`, `monitor`, `master_send`), `track_rename` | `track_write` | `volume` (`volume_db`), `pan` (`pan`), `mute` (`mute`), `solo` (`solo`), `record_arm` (`arm`), `color` (`r,g,b`), `input` (`input_index`), `folder` (`folder_depth`), `automation_mode` (`mode`), `display` (`track_indices`, `show_in_arrange`/`show_in_mixer`/`height`), `phase` (`invert`), `width` (`width`), `channels` (`channels`), `monitor` (`monitor`/`device`/`channel`/`arm`), `master_send` (`enabled`), `rename` (`name`). Multi-track edits: keep using `track_batch_configure`. |
+| `project_get_overview`, `project_get_change_count`, `project_get_metadata`, `project_get_notes`, `project_get_notes_info`, `project_get_undo_state` | `project_read` (read-only) | `section`: `overview`, `change_count`, `metadata`, `notes`, `notes_info`, `undo_state` (`project_get_info` remains a separate primary anchor) |
+| `selection_get_selected_tracks`, `selection_get_selected_items`, `selection_get_time` | `selection_read` (read-only) | `tracks`, `items`, `time` |
+| `selection_set_time`, `selection_set_loop`, `selection_select_all_items`, `selection_deselect_all_items`, `selection_select_all_tracks`, `selection_deselect_all_tracks` | `selection_write` | `set_time` (`start,end`), `set_loop` (`start,end`), `select_all_items`, `deselect_all_items`, `select_all_tracks`, `deselect_all_tracks` |
+| `transport_play`, `transport_stop`, `transport_pause`, `transport_record`, `transport_set_position`, `transport_set_bpm`, `transport_set_time_signature`, `transport_set_playrate`, `transport_set_metronome`, `transport_set_repeat` | `transport_control` | `play`, `stop`, `pause`, `record`, `set_position` (`seconds`), `set_bpm` (`bpm`), `set_time_signature` (`numerator,denominator`), `set_playrate` (`rate`), `set_metronome` (`enabled?`), `set_repeat` (`enabled?`). Metronome/repeat keep their no-undo behavior. |
+| `item_take_add`, `item_take_crop`, `item_take_delete`, `item_take_explode`, `item_take_rename`, `item_take_set_active`, `item_take_set_pitch`, `item_take_set_playrate` | `item_take_edit` (`item_take_list` remains for reads) | `add`, `crop`, `delete`, `explode`, `rename` (`name`), `set_active` (`take_index`), `set_pitch` (`semitones`), `set_playrate` (`rate`/`pitch_semitones`/`preserve_pitch`) |
+| `send_set_volume`, `send_set_pan`, `send_set_mute`, `send_set_channels`, `send_set_midi_channel` | `send_edit` (extended) | No `action` field needed: `volume_db`, `pan`, `mute`, `mode`, `phase_inverted`, `mono` **plus new `src_chan`, `dest_chan`, `midi_source_channel`, `midi_dest_channel`** — audio channels, MIDI flags (`I_MIDIFLAGS`) and mixer fields apply atomically in one undo step with full readback and `dry_run` support. |
+
+The underlying bridge commands (`track.set_volume`, `send.set_volume`, etc.) and Lua/EEL2 bridge command handlers are unchanged and still work through `bridge_batch_execute` and the 569-method ReaScript catalog. Lua `send.edit` additionally accepts `src_chan`, `dest_chan`, `midi_source_channel` and `midi_dest_channel`.
+
+## Surface schema & context measurements and evaluation harness
+
+Measured on the compiled binary over real stdio MCP (default `compact` vs previous 291-tool baseline):
+
+| Mode | Listed tools | `tools/list` compact bytes | Approx tokens (bytes/4) | Annotated tools | Tasks reachable (of 32) | Search recall@5 | Safety probes |
+|---|---|---|---|---|---|---|---|
+| Previous baseline | 291 | 230,766 | ~57,692 | 0 | 32/32 | n/a | n/a |
+| `compact` + `all` (default) | 24 | 27,811 | ~6,953 (−88%) | 24 | 32/32 | 30/32 | 2/2 |
+| `typed` + `all` | 239 | 231,240 | ~57,810 | 239 | 32/32 | 30/32 | 2/2 |
+| `typed` + `core` | 63 | 62,209 | ~15,552 | 63 | 27/32 (27 tasks have an expected tool in `core`) | 27/27 | 2/2 |
+| `typed` + `--read-only` | 69 | 57,143 | ~14,286 | 69 | 15/32 (15 tasks are read-only-only by expected tools) | 15/15 | 4/4 |
+| `compact` + `--read-only` | 13 | 9,067 | ~2,267 (−96%) | 13 | 15/32 (all 15 read-only-only tasks reachable) | 15/15 | 4/4 |
+
+Notes on interpreting numbers: `typed_all` trades listing breadth for explicit typed schemas (its total byte size is close to the old full list, but carries annotations on all 239 tools and `$schema`/`title` JSON-Schema metadata overhead removed from schemas). The default `compact` list is the one that cuts context by ~88%. For search recall, expected tools in the task table are alternative acceptable tools (OR semantics); reachability counts a task as reachable if an expected tool is directly listed or returned by `reaper_tool_search` in top 5.
+
+Run the reproducible benchmark yourself (no REAPER or API keys needed):
+
+```bash
+cargo build
+python3 scripts/mcp_surface_eval.py --mode static
+```
+
+To run an LLM tool-selection and argument-grounding comparison (Anthropic Messages or OpenAI-compatible Chat Completions):
+
+```bash
+export ANTHROPIC_API_KEY=...
+python3 scripts/mcp_surface_eval.py --mode llm --llm-api anthropic --model claude-sonnet-4-5   --llm-configs default_compact_all,typed_core,typed_all --stop-on-target
+```
+
+In LLM mode domain tool executions are **intercepted and validated against their exact `inputSchema` offline** (mutations never touch REAPER), while `reaper_tool_search`, `reaper_tool_describe` and the `DESCRIBE_REQUIRED` guard run against the real MCP server over stdio. It reports task success, turns, search/describe overhead, schema-error calls and average input/output tokens per task. Task definitions and baseline metadata live in `scripts/mcp_surface_eval_tasks.json`.
 
 ## Tool categories
 

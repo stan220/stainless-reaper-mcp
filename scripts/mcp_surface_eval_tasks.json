@@ -1,0 +1,730 @@
+{
+  "baseline_legacy": {
+    "domain_tools": 291,
+    "tools_list_compact_bytes": 230766,
+    "input_schema_bytes": 176610,
+    "tool_descriptions_bytes": 47592,
+    "annotated_tools": 0,
+    "tool_names": [
+      "action_list",
+      "action_run",
+      "analyze_chop_set",
+      "analyze_file",
+      "analyze_profile_track",
+      "analyze_score",
+      "analyze_track",
+      "audio_detect_bpm_file",
+      "audio_list_subfolders",
+      "audio_scan_folder",
+      "audio_transcribe_drums",
+      "bridge_batch_execute",
+      "bridge_get_capabilities",
+      "bridge_get_logs",
+      "bridge_get_operation_log",
+      "bridge_get_status",
+      "bridge_ping",
+      "chop_pipeline",
+      "chop_stack",
+      "chop_to_chord_tones",
+      "compose_arrangement",
+      "compose_band_jam",
+      "compose_chords",
+      "compose_demo_project",
+      "compose_drum_pattern",
+      "compose_edit_section",
+      "compose_reset",
+      "compose_riff_insert",
+      "compose_song_plan",
+      "config_backups",
+      "config_get",
+      "config_list_keys",
+      "config_restore",
+      "config_set",
+      "drum_humanize_take",
+      "drum_insert_groove",
+      "drum_riff_grid",
+      "envelope_add_points",
+      "envelope_arm",
+      "envelope_batch_apply",
+      "envelope_clear",
+      "envelope_delete_point",
+      "envelope_get",
+      "envelope_get_points",
+      "fx_add",
+      "fx_copy_to_track",
+      "fx_disable",
+      "fx_enable",
+      "fx_eq_get_bands",
+      "fx_eq_set_band",
+      "fx_find",
+      "fx_get_chain",
+      "fx_get_chunk",
+      "fx_get_instrument",
+      "fx_get_params",
+      "fx_get_pin_mappings",
+      "fx_get_preset",
+      "fx_import_from_project",
+      "fx_link_midi_cc",
+      "fx_list_chains",
+      "fx_list_installed",
+      "fx_list_presets",
+      "fx_list_project_file",
+      "fx_load_chain",
+      "fx_move",
+      "fx_navigate_preset",
+      "fx_parallel_compression",
+      "fx_remove_batch",
+      "fx_rename",
+      "fx_save_chain",
+      "fx_scan_params",
+      "fx_set_oversampling",
+      "fx_set_param",
+      "fx_set_preferences",
+      "fx_set_preset",
+      "fx_setup_chain",
+      "fx_show_ui",
+      "fx_sidechain_setup",
+      "fx_tune_param",
+      "instrument_drum_map",
+      "instrument_insert_audition",
+      "instrument_inventory",
+      "item_add_reverse_reverb",
+      "item_batch_apply",
+      "item_clipboard",
+      "item_create_midi",
+      "item_delete",
+      "item_delete_in_range",
+      "item_duplicate",
+      "item_find_silence",
+      "item_get_all",
+      "item_get_info",
+      "item_glue",
+      "item_insert_media",
+      "item_insert_midi_file",
+      "item_move",
+      "item_move_to_track",
+      "item_normalize",
+      "item_remove_silence",
+      "item_reverse",
+      "item_select",
+      "item_set_fade",
+      "item_set_length",
+      "item_set_mute",
+      "item_set_volume",
+      "item_split",
+      "item_split_at_positions",
+      "item_split_at_transients",
+      "item_take_add",
+      "item_take_crop",
+      "item_take_delete",
+      "item_take_explode",
+      "item_take_list",
+      "item_take_rename",
+      "item_take_set_active",
+      "item_take_set_pitch",
+      "item_take_set_playrate",
+      "loop_bpm_from_filenames",
+      "loop_load",
+      "marker_add",
+      "marker_add_region",
+      "marker_batch_apply",
+      "marker_delete",
+      "marker_edit",
+      "marker_get_all",
+      "marker_go_to",
+      "mastering_apply",
+      "measure_compare_to_reference",
+      "measure_compare_tracks",
+      "measure_dynamics",
+      "measure_loudness",
+      "measure_spectrum",
+      "measure_spectrum_bands",
+      "measure_stereo_width",
+      "measure_tracks",
+      "measure_verify_change",
+      "midi_analyze_harmony",
+      "midi_count_events",
+      "midi_delete_all_notes",
+      "midi_delete_events",
+      "midi_delete_note",
+      "midi_get_events",
+      "midi_get_note_names",
+      "midi_get_notes",
+      "midi_humanize",
+      "midi_insert_aftertouch",
+      "midi_insert_cc",
+      "midi_insert_cc_ramp",
+      "midi_insert_events_batch",
+      "midi_insert_note",
+      "midi_insert_notes_batch",
+      "midi_insert_pitch_bend",
+      "midi_insert_pitch_bend_ramp",
+      "midi_insert_program_change",
+      "midi_legato",
+      "midi_list_inputs",
+      "midi_list_programs",
+      "midi_nudge",
+      "midi_quantize",
+      "midi_ramp_velocity",
+      "midi_remove_overlaps",
+      "midi_replace_range",
+      "midi_rewrite_cc",
+      "midi_scale_velocity",
+      "midi_select_notes",
+      "midi_set_event",
+      "midi_set_item_extents",
+      "midi_set_note",
+      "midi_snap_to_scale",
+      "midi_sort",
+      "midi_stretch",
+      "midi_strum",
+      "midi_summarize_by_bar",
+      "midi_transpose",
+      "midi_wipe_all",
+      "mix_apply",
+      "mix_recipe",
+      "project_backup",
+      "project_get_change_count",
+      "project_get_info",
+      "project_get_metadata",
+      "project_get_notes",
+      "project_get_notes_info",
+      "project_get_overview",
+      "project_get_undo_state",
+      "project_new",
+      "project_open",
+      "project_redo",
+      "project_save",
+      "project_save_as",
+      "project_set_grid",
+      "project_set_metadata",
+      "project_set_notes",
+      "project_set_notes_info",
+      "project_set_ripple_mode",
+      "project_undo",
+      "project_undo_group",
+      "reaper_api_call",
+      "reaper_api_list",
+      "reaper_guide",
+      "reaper_setup",
+      "render_get_metadata",
+      "render_item_fx",
+      "render_project",
+      "render_region",
+      "render_regions",
+      "render_set_metadata",
+      "render_spectrogram",
+      "render_stems",
+      "script_list",
+      "script_run",
+      "selection_deselect_all_items",
+      "selection_deselect_all_tracks",
+      "selection_get_selected_items",
+      "selection_get_selected_tracks",
+      "selection_get_time",
+      "selection_select_all_items",
+      "selection_select_all_tracks",
+      "selection_set_loop",
+      "selection_set_time",
+      "send_batch_create",
+      "send_create",
+      "send_edit",
+      "send_get_all",
+      "send_get_routing_diagram",
+      "send_remove",
+      "send_set_channels",
+      "send_set_midi_channel",
+      "send_set_mute",
+      "send_set_pan",
+      "send_set_volume",
+      "take_fx_add",
+      "take_fx_get_list",
+      "take_fx_get_params",
+      "take_fx_remove",
+      "take_fx_set_enabled",
+      "take_fx_set_param",
+      "tempo_add_marker",
+      "tempo_clear_all",
+      "tempo_convert_position",
+      "tempo_delete_marker",
+      "tempo_edit_marker",
+      "tempo_list_markers",
+      "track_batch_configure",
+      "track_clear_peak_indicators",
+      "track_create",
+      "track_create_bus",
+      "track_create_click",
+      "track_delete_batch",
+      "track_freeze",
+      "track_get_all",
+      "track_get_info",
+      "track_get_instruments",
+      "track_get_mixer_state",
+      "track_get_peak",
+      "track_move",
+      "track_rename",
+      "track_select",
+      "track_select_comp_lane",
+      "track_set_automation_mode",
+      "track_set_channels",
+      "track_set_color",
+      "track_set_display",
+      "track_set_folder",
+      "track_set_input",
+      "track_set_master_send",
+      "track_set_monitor",
+      "track_set_mute",
+      "track_set_pan",
+      "track_set_phase",
+      "track_set_record_arm",
+      "track_set_solo",
+      "track_set_volume",
+      "track_set_width",
+      "track_template_apply",
+      "track_template_delete",
+      "track_template_list",
+      "track_template_save",
+      "track_unfreeze",
+      "transport_get_state",
+      "transport_pause",
+      "transport_play",
+      "transport_record",
+      "transport_set_bpm",
+      "transport_set_metronome",
+      "transport_set_playrate",
+      "transport_set_position",
+      "transport_set_repeat",
+      "transport_set_time_signature",
+      "transport_stop",
+      "view_zoom"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "inspect_project",
+      "kind": "read",
+      "prompt": "Look at the current project: file path, BPM, sample rate, track and item counts and regions.",
+      "expected": [
+        "project_get_info",
+        "project_read"
+      ],
+      "legacy": [
+        "project_get_info",
+        "project_get_overview"
+      ]
+    },
+    {
+      "id": "list_tracks_and_fx",
+      "kind": "read",
+      "prompt": "List all tracks and see which FX plugins are on track 2.",
+      "expected": [
+        "track_read",
+        "fx_get_chain"
+      ],
+      "legacy": [
+        "track_get_all",
+        "fx_get_chain"
+      ]
+    },
+    {
+      "id": "create_drum_bus",
+      "kind": "write",
+      "prompt": "Create a drum bus track and set its volume to -3 dB.",
+      "expected": [
+        "track_create",
+        "track_write",
+        "track_batch_configure"
+      ],
+      "legacy": [
+        "track_create",
+        "track_set_volume"
+      ]
+    },
+    {
+      "id": "rename_and_color_track",
+      "kind": "write",
+      "prompt": "Rename track 1 to 'Guitars' and give it a red color.",
+      "expected": [
+        "track_write",
+        "track_batch_configure"
+      ],
+      "legacy": [
+        "track_rename",
+        "track_set_color"
+      ]
+    },
+    {
+      "id": "mute_solo_mix",
+      "kind": "write",
+      "prompt": "Mute track 3, solo track 0 and pan track 2 slightly left (-0.3).",
+      "expected": [
+        "track_write",
+        "track_batch_configure"
+      ],
+      "legacy": [
+        "track_set_mute",
+        "track_set_solo",
+        "track_set_pan"
+      ]
+    },
+    {
+      "id": "play_pause_stop",
+      "kind": "write",
+      "prompt": "Start playback, then pause and stop transport.",
+      "expected": [
+        "transport_control"
+      ],
+      "legacy": [
+        "transport_play",
+        "transport_pause",
+        "transport_stop"
+      ]
+    },
+    {
+      "id": "change_bpm_and_meter",
+      "kind": "write",
+      "prompt": "Set project tempo to 128 BPM and time signature to 6/8.",
+      "expected": [
+        "transport_control"
+      ],
+      "legacy": [
+        "transport_set_bpm",
+        "transport_set_time_signature"
+      ]
+    },
+    {
+      "id": "metronome_loop_toggle",
+      "kind": "write",
+      "prompt": "Turn the metronome and repeat on for rehearsal.",
+      "expected": [
+        "transport_control"
+      ],
+      "legacy": [
+        "transport_set_metronome",
+        "transport_set_repeat"
+      ]
+    },
+    {
+      "id": "select_and_loop_range",
+      "kind": "mixed",
+      "prompt": "Check time selection and set loop range from 10 to 20 seconds.",
+      "expected": [
+        "selection_read",
+        "selection_write"
+      ],
+      "legacy": [
+        "selection_get_time",
+        "selection_set_loop"
+      ]
+    },
+    {
+      "id": "selected_items_info",
+      "kind": "read",
+      "prompt": "Get full details of items currently selected in REAPER.",
+      "expected": [
+        "selection_read",
+        "item_get_all"
+      ],
+      "legacy": [
+        "selection_get_selected_items"
+      ]
+    },
+    {
+      "id": "insert_audio_loop",
+      "kind": "write",
+      "prompt": "Insert a WAV file onto track 1 at bar 2.",
+      "expected": [
+        "item_insert_media"
+      ],
+      "legacy": [
+        "item_insert_media"
+      ]
+    },
+    {
+      "id": "build_midi_chords",
+      "kind": "write",
+      "prompt": "Create a MIDI item and insert chord notes, then quantize them.",
+      "expected": [
+        "item_create_midi",
+        "midi_insert_events_batch",
+        "midi_insert_notes_batch",
+        "midi_quantize"
+      ],
+      "legacy": [
+        "item_create_midi",
+        "midi_insert_events_batch",
+        "midi_insert_notes_batch",
+        "midi_quantize"
+      ]
+    },
+    {
+      "id": "edit_midi_notes",
+      "kind": "write",
+      "prompt": "Transpose existing MIDI notes up two semitones and humanize velocity.",
+      "expected": [
+        "midi_transpose",
+        "midi_humanize",
+        "midi_set_note"
+      ],
+      "legacy": [
+        "midi_transpose",
+        "midi_humanize"
+      ]
+    },
+    {
+      "id": "edit_takes_pitch",
+      "kind": "write",
+      "prompt": "Add a second take on an item, pitch it down 2 semitones and make it active.",
+      "expected": [
+        "item_take_edit"
+      ],
+      "legacy": [
+        "item_take_add",
+        "item_take_set_pitch",
+        "item_take_set_active"
+      ]
+    },
+    {
+      "id": "delete_item_take",
+      "kind": "write",
+      "prompt": "Delete take index 1 from item 4.",
+      "expected": [
+        "item_take_edit"
+      ],
+      "legacy": [
+        "item_take_delete"
+      ]
+    },
+    {
+      "id": "add_compressor_sidechain",
+      "kind": "write",
+      "prompt": "Add ReaComp to bass track and set up sidechain routing from kick track.",
+      "expected": [
+        "fx_add",
+        "fx_sidechain_setup",
+        "send_create",
+        "send_edit"
+      ],
+      "legacy": [
+        "fx_add",
+        "fx_sidechain_setup",
+        "send_create"
+      ]
+    },
+    {
+      "id": "tweak_reaeq_band",
+      "kind": "write",
+      "prompt": "Boost low shelf 80 Hz by 2 dB on track 0 using ReaEQ.",
+      "expected": [
+        "fx_eq_set_band",
+        "fx_set_param"
+      ],
+      "legacy": [
+        "fx_eq_set_band",
+        "fx_set_param"
+      ]
+    },
+    {
+      "id": "set_fx_parameter",
+      "kind": "write",
+      "prompt": "Set reverb mix parameter to 30% on track 1.",
+      "expected": [
+        "fx_set_param",
+        "fx_get_params"
+      ],
+      "legacy": [
+        "fx_set_param"
+      ]
+    },
+    {
+      "id": "send_levels_and_channels",
+      "kind": "write",
+      "prompt": "Lower a send volume to -9 dB, pan it right and map its MIDI output to channel 5.",
+      "expected": [
+        "send_edit"
+      ],
+      "legacy": [
+        "send_set_volume",
+        "send_set_pan",
+        "send_set_midi_channel"
+      ]
+    },
+    {
+      "id": "mark_chorus_regions",
+      "kind": "write",
+      "prompt": "Add a marker at 32 seconds named 'Verse 2' and create regions for the chorus.",
+      "expected": [
+        "marker_add",
+        "marker_batch_apply"
+      ],
+      "legacy": [
+        "marker_add",
+        "marker_batch_apply"
+      ]
+    },
+    {
+      "id": "undo_last_edit",
+      "kind": "write",
+      "prompt": "Undo the last project change and inspect the undo history labels.",
+      "expected": [
+        "project_undo",
+        "project_read"
+      ],
+      "legacy": [
+        "project_undo",
+        "project_get_undo_state"
+      ]
+    },
+    {
+      "id": "project_notes_and_grid",
+      "kind": "mixed",
+      "prompt": "Read project notes, write new notes and set grid division to 16th notes.",
+      "expected": [
+        "project_read",
+        "project_set_notes",
+        "project_set_grid"
+      ],
+      "legacy": [
+        "project_get_notes",
+        "project_set_notes",
+        "project_set_grid"
+      ]
+    },
+    {
+      "id": "render_and_measure",
+      "kind": "mixed",
+      "prompt": "Render the master mix to WAV and measure integrated LUFS and true peak.",
+      "expected": [
+        "render_project",
+        "measure_loudness",
+        "measure_dynamics"
+      ],
+      "legacy": [
+        "render_project",
+        "measure_loudness",
+        "measure_dynamics"
+      ]
+    },
+    {
+      "id": "analyze_reference_balance",
+      "kind": "read",
+      "prompt": "Analyze reference WAV spectrum and dynamics bands and compare our mix to the reference.",
+      "expected": [
+        "analyze_file",
+        "measure_spectrum_bands",
+        "measure_compare_to_reference"
+      ],
+      "legacy": [
+        "analyze_file",
+        "measure_spectrum_bands",
+        "measure_compare_to_reference"
+      ]
+    },
+    {
+      "id": "mastering_streaming_target",
+      "kind": "write",
+      "prompt": "Apply mastering chain on master to hit -14 LUFS streaming target.",
+      "expected": [
+        "mastering_apply"
+      ],
+      "legacy": [
+        "mastering_apply"
+      ]
+    },
+    {
+      "id": "check_stereo_mono_compat",
+      "kind": "read",
+      "prompt": "Check stereo width and mono fold-down phase issues on the master.",
+      "expected": [
+        "measure_stereo_width"
+      ],
+      "legacy": [
+        "measure_stereo_width"
+      ]
+    },
+    {
+      "id": "harmony_analysis",
+      "kind": "read",
+      "prompt": "Analyze chord progression and out-of-scale notes in our MIDI track.",
+      "expected": [
+        "midi_analyze_harmony"
+      ],
+      "legacy": [
+        "midi_analyze_harmony"
+      ]
+    },
+    {
+      "id": "change_audio_buffer_config",
+      "kind": "write",
+      "prompt": "Inspect REAPER global buffer size preference and change it safely.",
+      "expected": [
+        "config_list_keys",
+        "config_get",
+        "config_set"
+      ],
+      "legacy": [
+        "config_list_keys",
+        "config_get",
+        "config_set"
+      ]
+    },
+    {
+      "id": "custom_reascript",
+      "kind": "write",
+      "prompt": "Call a ReaScript API method not covered by a dedicated tool.",
+      "expected": [
+        "reaper_api_list",
+        "reaper_api_call",
+        "script_run"
+      ],
+      "legacy": [
+        "reaper_api_list",
+        "reaper_api_call",
+        "script_run"
+      ]
+    },
+    {
+      "id": "save_and_backup_project",
+      "kind": "write",
+      "prompt": "Save the project and make a backup copy before risky edits.",
+      "expected": [
+        "project_save",
+        "project_backup"
+      ],
+      "legacy": [
+        "project_save",
+        "project_backup"
+      ]
+    },
+    {
+      "id": "bridge_health_logs",
+      "kind": "read",
+      "prompt": "Check bridge health and see why the last tool call failed from operation logs.",
+      "expected": [
+        "bridge_get_status",
+        "bridge_get_operation_log",
+        "bridge_get_logs"
+      ],
+      "legacy": [
+        "bridge_get_status",
+        "bridge_get_operation_log",
+        "bridge_get_logs"
+      ]
+    },
+    {
+      "id": "envelope_automation",
+      "kind": "write",
+      "prompt": "Add volume automation points on track 0 envelope and read them back.",
+      "expected": [
+        "envelope_add_points",
+        "envelope_batch_apply",
+        "envelope_get_points"
+      ],
+      "legacy": [
+        "envelope_add_points",
+        "envelope_batch_apply",
+        "envelope_get_points"
+      ]
+    }
+  ]
+}

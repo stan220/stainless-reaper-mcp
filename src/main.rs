@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use rmcp::{ServiceExt, transport::stdio};
-use stainless_reaper_mcp::{install, server::ReaperUnifiedServer, setup};
+use stainless_reaper_mcp::{install, server::ReaperUnifiedServer, setup, surface::SurfaceConfig};
 use tracing_subscriber::{self, EnvFilter};
 
-async fn run_mcp_server() -> Result<()> {
+async fn run_mcp_server(cfg: SurfaceConfig) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -12,7 +12,7 @@ async fn run_mcp_server() -> Result<()> {
         .with_ansi(false)
         .init();
 
-    tracing::info!("Starting stainless-reaper-mcp");
+    tracing::info!(surface = %surface_summary(&cfg), "Starting stainless-reaper-mcp");
     if setup::auto_setup_enabled_from_env() {
         // Non-blocking: initialize/tools/list answer immediately while bridges bootstrap in background.
         tokio::task::spawn_blocking(|| {
@@ -25,7 +25,7 @@ async fn run_mcp_server() -> Result<()> {
                     if report.ok {
                         tracing::info!(
                             lua_alive = report.lua_bridge_alive,
-                            eel2_alive = report.eel2_bridge_alive,
+                            eel2_bridge_alive = report.eel2_bridge_alive,
                             reaper_launched = report.reaper_launched,
                             "automatic REAPER bridge setup complete"
                         );
@@ -37,7 +37,7 @@ async fn run_mcp_server() -> Result<()> {
             }
         });
     }
-    let service = ReaperUnifiedServer::new()
+    let service = ReaperUnifiedServer::with_surface_config(cfg)
         .serve(stdio())
         .await
         .inspect_err(|error| tracing::error!(?error, "MCP server startup failed"))?;
@@ -45,13 +45,22 @@ async fn run_mcp_server() -> Result<()> {
     Ok(())
 }
 
+fn surface_summary(cfg: &SurfaceConfig) -> String {
+    serde_json::to_string(&stainless_reaper_mcp::surface::config_json(cfg)).unwrap_or_default()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let base_cfg = SurfaceConfig::from_env().map_err(|e| anyhow::anyhow!(e))?;
+    let mut cfg = base_cfg.clone();
+    let args = stainless_reaper_mcp::surface::apply_cli_args(&mut cfg, &raw_args)
+        .map_err(|e| anyhow::anyhow!(e))?;
     match args.first().map(String::as_str) {
-        None => run_mcp_server().await,
+        None => run_mcp_server(cfg).await,
         Some("install") | Some("--install") => {
-            let opts = install::parse_install_args(&args[1..])?;
+            let mut opts = install::parse_install_args(&args[1..])?;
+            opts.surface_args = stainless_reaper_mcp::surface::cli_surface_args(&base_cfg, &cfg);
             let report = install::run_install(&opts)?;
             if opts.json_output {
                 println!("{}", serde_json::to_string_pretty(&report)?);

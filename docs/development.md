@@ -26,6 +26,15 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+## Tool-surface benchmark
+
+`scripts/mcp_surface_eval.py` (stdlib Python 3, dev-only) compares `compact`/`typed`, profile and `--read-only` surfaces over real MCP stdio against the 291-tool legacy baseline, and can run an LLM tool-selection eval with simulated bridge calls:
+
+```bash
+cargo build
+python3 scripts/mcp_surface_eval.py --mode static
+```
+
 ## CI builds and releases (GitHub Actions)
 
 Two workflows under `.github/workflows/`:

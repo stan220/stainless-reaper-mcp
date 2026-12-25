@@ -1,0 +1,774 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use rmcp::model::{Tool, ToolAnnotations};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::logging::is_read_only_tool;
+
+pub const META_SEARCH: &str = "reaper_tool_search";
+pub const META_DESCRIBE: &str = "reaper_tool_describe";
+pub const META_CALL: &str = "reaper_tool_call";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ToolSearchParams {
+    /// Natural-language or keyword query describing the operation (e.g. "sidechain compressor", "quantize midi notes", "loudness LUFS").
+    pub query: String,
+    /// Maximum results to return (default 8, max 25).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ToolDescribeParams {
+    /// One tool name to describe (or use names for several tools at once).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Batch of tool names to describe in one call (up to 20).
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ToolCallParams {
+    /// Exact tool name returned by reaper_tool_search or reaper_tool_describe.
+    pub name: String,
+    /// Arguments object matching the tool input_schema from reaper_tool_describe (object or JSON object string). For non-read-only tools describe the tool or pass dry_run first.
+    #[serde(default, alias = "args")]
+    pub arguments: Option<Value>,
+}
+
+pub fn is_meta_tool(name: &str) -> bool {
+    matches!(name, META_SEARCH | META_DESCRIBE | META_CALL)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolSurfaceMode {
+    Compact,
+    Typed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileName {
+    All,
+    Core,
+    Midi,
+    Mix,
+    Analysis,
+}
+
+impl ProfileName {
+    fn parse(token: &str) -> Result<Self, String> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "core" => Ok(Self::Core),
+            "midi" => Ok(Self::Midi),
+            "mix" => Ok(Self::Mix),
+            "analysis" => Ok(Self::Analysis),
+            other => Err(format!(
+                "Unknown profile '{other}'. Expected one of: all, core, midi, mix, analysis (comma-separated list allowed)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceConfig {
+    pub profiles: Vec<ProfileName>,
+    pub read_only: bool,
+    pub surface: ToolSurfaceMode,
+}
+
+impl Default for SurfaceConfig {
+    fn default() -> Self {
+        Self {
+            profiles: vec![ProfileName::All],
+            read_only: false,
+            surface: ToolSurfaceMode::Compact,
+        }
+    }
+}
+
+impl SurfaceConfig {
+    pub fn from_env() -> Result<Self, String> {
+        let profile = std::env::var("REAPER_MCP_PROFILE").ok();
+        let read_only = std::env::var("REAPER_MCP_READ_ONLY").ok();
+        let surface = std::env::var("REAPER_MCP_SURFACE").ok();
+        parse_env_values(profile.as_deref(), read_only.as_deref(), surface.as_deref())
+    }
+}
+
+fn parse_profiles(raw: &str) -> Result<Vec<ProfileName>, String> {
+    if raw.trim().is_empty() {
+        return Err("REAPER_MCP_PROFILE/--profile must not be empty".into());
+    }
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let p = ProfileName::parse(part)?;
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    if out.contains(&ProfileName::All) {
+        out = vec![ProfileName::All];
+    }
+    Ok(out)
+}
+
+fn parse_bool_flag(raw: &str, name: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "Invalid {name} value '{raw}': expected true/false (or 1/0)"
+        )),
+    }
+}
+
+fn parse_surface_mode(raw: &str) -> Result<ToolSurfaceMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => Ok(ToolSurfaceMode::Compact),
+        "typed" => Ok(ToolSurfaceMode::Typed),
+        _ => Err(format!(
+            "Invalid surface '{raw}': expected 'compact' or 'typed'"
+        )),
+    }
+}
+
+pub fn parse_env_values(
+    profile: Option<&str>,
+    read_only: Option<&str>,
+    surface: Option<&str>,
+) -> Result<SurfaceConfig, String> {
+    let mut cfg = SurfaceConfig::default();
+    if let Some(p) = profile {
+        cfg.profiles = parse_profiles(p)?;
+    }
+    if let Some(r) = read_only {
+        cfg.read_only = parse_bool_flag(r, "REAPER_MCP_READ_ONLY")?;
+    }
+    if let Some(s) = surface {
+        cfg.surface = parse_surface_mode(s)?;
+    }
+    Ok(cfg)
+}
+
+pub fn apply_cli_args(config: &mut SurfaceConfig, args: &[String]) -> Result<Vec<String>, String> {
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--profile" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "--profile requires a value (all, core, midi, mix, analysis or comma-separated list)".to_string())?;
+            config.profiles = parse_profiles(v)?;
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--profile=") {
+            config.profiles = parse_profiles(v)?;
+            i += 1;
+        } else if a == "--surface" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "--surface requires 'compact' or 'typed'".to_string())?;
+            config.surface = parse_surface_mode(v)?;
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--surface=") {
+            config.surface = parse_surface_mode(v)?;
+            i += 1;
+        } else if a == "--read-only" {
+            config.read_only = true;
+            i += 1;
+        } else {
+            rest.push(a.clone());
+            i += 1;
+        }
+    }
+    Ok(rest)
+}
+
+const CORE_TOOLS: &[&str] = &[
+    "reaper_guide",
+    "reaper_setup",
+    "reaper_api_list",
+    "reaper_api_call",
+    "bridge_get_status",
+    "bridge_get_logs",
+    "bridge_get_operation_log",
+    "project_get_info",
+    "project_read",
+    "project_save",
+    "project_new",
+    "project_undo",
+    "project_redo",
+    "transport_get_state",
+    "transport_control",
+    "track_read",
+    "track_write",
+    "track_create",
+    "track_delete_batch",
+    "track_batch_configure",
+    "track_create_bus",
+    "send_get_all",
+    "send_create",
+    "send_remove",
+    "send_edit",
+    "item_get_all",
+    "item_get_info",
+    "item_insert_media",
+    "item_create_midi",
+    "item_move",
+    "item_split",
+    "item_duplicate",
+    "item_delete",
+    "item_batch_apply",
+    "item_take_list",
+    "item_take_edit",
+    "fx_get_chain",
+    "fx_get_params",
+    "fx_set_param",
+    "fx_add",
+    "fx_remove_batch",
+    "fx_eq_set_band",
+    "fx_eq_get_bands",
+    "midi_get_notes",
+    "midi_insert_note",
+    "midi_insert_notes_batch",
+    "midi_insert_events_batch",
+    "midi_set_note",
+    "midi_delete_events",
+    "midi_quantize",
+    "midi_humanize",
+    "midi_transpose",
+    "marker_get_all",
+    "marker_batch_apply",
+    "marker_add",
+    "tempo_list_markers",
+    "tempo_add_marker",
+    "envelope_get",
+    "envelope_batch_apply",
+    "render_project",
+    "render_stems",
+    "config_get",
+    "config_set",
+];
+
+const MIDI_BASE: &[&str] = &[
+    "reaper_guide",
+    "bridge_get_status",
+    "project_get_info",
+    "project_read",
+    "transport_get_state",
+    "transport_control",
+    "track_read",
+    "track_write",
+    "track_create",
+    "track_batch_configure",
+    "item_get_all",
+    "item_get_info",
+    "item_create_midi",
+    "item_insert_media",
+    "item_move",
+    "item_split",
+    "item_duplicate",
+    "item_delete",
+    "item_batch_apply",
+    "item_take_list",
+    "item_take_edit",
+    "fx_get_chain",
+    "fx_get_params",
+    "fx_set_param",
+    "fx_add",
+    "fx_list_installed",
+    "loop_load",
+    "audio_detect_bpm_file",
+    "reaper_api_list",
+    "reaper_api_call",
+];
+
+const MIX_BASE: &[&str] = &[
+    "reaper_guide",
+    "bridge_get_status",
+    "project_get_info",
+    "project_read",
+    "transport_get_state",
+    "transport_control",
+    "track_read",
+    "track_write",
+    "track_batch_configure",
+    "track_create",
+    "track_create_bus",
+    "item_get_all",
+    "item_get_info",
+    "item_take_list",
+    "config_get",
+    "config_set",
+    "config_list_keys",
+    "reaper_api_call",
+];
+
+const ANALYSIS_EXTRA: &[&str] = &[
+    "render_project",
+    "render_stems",
+    "render_region",
+    "render_regions",
+];
+
+const COMPACT_ANCHORS: &[&str] = &[
+    "project_get_info",
+    "project_save",
+    "transport_get_state",
+    "transport_control",
+    "track_read",
+    "track_write",
+    "track_create",
+    "item_get_all",
+    "item_insert_media",
+    "item_create_midi",
+    "fx_get_chain",
+    "fx_get_params",
+    "fx_set_param",
+    "fx_add",
+    "midi_get_notes",
+    "midi_insert_events_batch",
+    "marker_get_all",
+    "render_project",
+    "reaper_guide",
+    "config_get",
+    "config_set",
+];
+
+pub fn profile_matches(profile: ProfileName, name: &str, is_read_only: bool) -> bool {
+    if is_meta_tool(name) {
+        return false;
+    }
+    match profile {
+        ProfileName::All => true,
+        ProfileName::Core => CORE_TOOLS.contains(&name),
+        ProfileName::Midi => {
+            MIDI_BASE.contains(&name)
+                || name.starts_with("midi_")
+                || name.starts_with("drum_")
+                || name.starts_with("chop_")
+                || name.starts_with("tempo_")
+                || name.starts_with("marker_")
+        }
+        ProfileName::Mix => {
+            MIX_BASE.contains(&name)
+                || name.starts_with("fx_")
+                || name.starts_with("take_fx_")
+                || name.starts_with("send_")
+                || name.starts_with("measure_")
+                || name.starts_with("analyze_")
+                || name.starts_with("mix_")
+                || name.starts_with("envelope_")
+                || name.starts_with("render_")
+                || name == "mastering_apply"
+        }
+        ProfileName::Analysis => {
+            is_read_only || name.starts_with("analyze_") || ANALYSIS_EXTRA.contains(&name)
+        }
+    }
+}
+
+pub fn domain_tool_allowed(config: &SurfaceConfig, name: &str, is_read_only: bool) -> bool {
+    if is_meta_tool(name) {
+        return false;
+    }
+    if config.read_only && !is_read_only {
+        return false;
+    }
+    if config.profiles.contains(&ProfileName::All) {
+        return true;
+    }
+    config
+        .profiles
+        .iter()
+        .any(|p| profile_matches(*p, name, is_read_only))
+}
+
+pub fn tool_is_read_only(tool: &Tool) -> bool {
+    tool.annotations
+        .as_ref()
+        .and_then(|a| a.read_only_hint)
+        .unwrap_or(false)
+}
+
+fn is_idempotent_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "track_write"
+            | "send_edit"
+            | "track_batch_configure"
+            | "selection_write"
+            | "config_set"
+            | "fx_set_param"
+            | "fx_set_preset"
+            | "fx_set_oversampling"
+            | "fx_set_preferences"
+            | "fx_enable"
+            | "fx_disable"
+            | "envelope_arm"
+            | "render_set_metadata"
+    ) || name.starts_with("item_set_")
+}
+
+fn strip_schema_metadata(node: &mut Value) {
+    match node {
+        Value::Object(map) => {
+            map.remove("$schema");
+            map.remove("title");
+            for (k, v) in map.iter_mut() {
+                match k.as_str() {
+                    "properties" | "$defs" | "definitions" | "patternProperties" => {
+                        if let Value::Object(entries) = v {
+                            for schema in entries.values_mut() {
+                                strip_schema_metadata(schema);
+                            }
+                        }
+                    }
+                    "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                        if let Value::Array(items) = v {
+                            for schema in items {
+                                strip_schema_metadata(schema);
+                            }
+                        }
+                    }
+                    "items"
+                    | "additionalProperties"
+                    | "contains"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "unevaluatedProperties"
+                    | "unevaluatedItems"
+                    | "propertyNames" => {
+                        strip_schema_metadata(v);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn enrich_tool(tool: &mut Tool) {
+    let name = tool.name.as_ref();
+    let is_ro = if is_meta_tool(name) {
+        name != META_CALL
+    } else {
+        is_read_only_tool(name)
+    };
+    let annotations = if is_ro {
+        ToolAnnotations::new().read_only(true).open_world(false)
+    } else {
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(is_idempotent_tool(name))
+            .open_world(false)
+    };
+    tool.annotations = Some(annotations);
+    let map = Arc::make_mut(&mut tool.input_schema);
+    let mut root = Value::Object(std::mem::take(map));
+    strip_schema_metadata(&mut root);
+    if let Value::Object(cleaned) = root {
+        *map = cleaned;
+    }
+}
+
+pub fn enrich_catalog(tools: Vec<Tool>) -> Vec<Tool> {
+    tools
+        .into_iter()
+        .map(|mut t| {
+            enrich_tool(&mut t);
+            t
+        })
+        .collect()
+}
+
+pub fn visible_tools(config: &SurfaceConfig, domain: &[Tool], meta: &[Tool]) -> Vec<Tool> {
+    let allowed_domain: Vec<Tool> = domain
+        .iter()
+        .filter(|t| domain_tool_allowed(config, &t.name, tool_is_read_only(t)))
+        .cloned()
+        .collect();
+    let mut out = match config.surface {
+        ToolSurfaceMode::Typed => allowed_domain,
+        ToolSurfaceMode::Compact => {
+            let mut anchors: Vec<Tool> = allowed_domain
+                .into_iter()
+                .filter(|t| COMPACT_ANCHORS.contains(&t.name.as_ref()))
+                .collect();
+            anchors.extend(meta.iter().cloned());
+            anchors
+        }
+    };
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+const STOPWORDS: &[&str] = &[
+    "a", "an", "the", "to", "and", "or", "for", "of", "in", "on", "with", "please", "me", "my",
+    "it", "at", "by", "is", "can", "you", "which", "see", "what", "do", "does",
+];
+
+fn stem_token(raw: &str) -> String {
+    let mut w = raw.to_ascii_lowercase();
+    if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
+        w.pop();
+    }
+    if w == "parameter" {
+        return "param".to_string();
+    }
+    w
+}
+
+fn split_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(stem_token)
+        .collect()
+}
+
+fn query_tokens(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for t in split_words(query) {
+        if t.len() < 2 || STOPWORDS.contains(&t.as_str()) || t.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if seen.insert(t.clone()) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn synonyms(token: &str) -> &'static [&'static str] {
+    match token {
+        "volume" => &["gain", "db"],
+        "loudness" => &["lufs", "level"],
+        "plugin" | "plugins" | "vst" | "vsti" | "effect" => &["fx"],
+        "equalizer" => &["eq"],
+        "reaeq" => &["eq"],
+        "compressor" => &["comp"],
+        "clip" => &["item"],
+        "api" => &["reascript"],
+        "tempo" => &["bpm"],
+        "preference" => &["config"],
+        "wav" => &["media", "audio"],
+        _ => &[],
+    }
+}
+
+pub fn compact_tool_summary(tool: &Tool) -> Value {
+    let required: Vec<Value> = tool
+        .input_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let properties: Vec<String> = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    json!({
+        "name": tool.name,
+        "description": tool.description,
+        "read_only": tool_is_read_only(tool),
+        "required": required,
+        "properties": properties,
+    })
+}
+
+pub fn search_tools(query: &str, limit: usize, tools: &[Tool]) -> Vec<Value> {
+    let q_trimmed = query.trim().to_lowercase();
+    let tokens = query_tokens(query);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let n_docs = tools.iter().filter(|t| !is_meta_tool(&t.name)).count() as f64;
+
+    // Precompute token sets for name and description once per candidate set.
+    let indexed: Vec<(&Tool, HashSet<String>, HashSet<String>, HashSet<String>)> = tools
+        .iter()
+        .filter(|t| !is_meta_tool(&t.name))
+        .map(|t| {
+            let name_set: HashSet<String> = split_words(&t.name).into_iter().collect();
+            let desc_set: HashSet<String> = split_words(t.description.as_deref().unwrap_or(""))
+                .into_iter()
+                .collect();
+            let mut prop_set: HashSet<String> = HashSet::new();
+            if let Some(props) = t.input_schema.get("properties").and_then(Value::as_object) {
+                for key in props.keys() {
+                    for w in split_words(key) {
+                        prop_set.insert(w);
+                    }
+                }
+            }
+            (t, name_set, desc_set, prop_set)
+        })
+        .collect();
+
+    let df_for = |term: &str| -> usize {
+        indexed
+            .iter()
+            .filter(|(_, ns, ds, ps)| ns.contains(term) || ds.contains(term) || ps.contains(term))
+            .count()
+    };
+    let idf = |term: &str| -> f64 {
+        let df = df_for(term) as f64;
+        (1.0 + n_docs / (1.0 + df)).ln()
+    };
+
+    let mut scored: Vec<(f64, &Tool)> = Vec::new();
+    for (tool, name_set, desc_set, prop_set) in &indexed {
+        let name_lower = tool.name.to_lowercase();
+        let mut score: f64 = 0.0;
+        if name_lower == q_trimmed {
+            score += 1000.0;
+        } else if q_trimmed.len() >= 4 && name_lower.contains(&q_trimmed) {
+            score += 30.0;
+        }
+        for t in &tokens {
+            let w = idf(t);
+            if name_set.contains(t.as_str()) {
+                score += w * 8.0;
+            } else if prop_set.contains(t.as_str()) {
+                score += w * 4.5;
+            } else if desc_set.contains(t.as_str()) {
+                score += w * 2.5;
+            } else if name_lower.contains(t.as_str()) {
+                score += w * 2.0;
+            }
+            for syn in synonyms(t.as_str()) {
+                let sw = idf(syn);
+                if name_set.contains(*syn) {
+                    score += sw * 3.0;
+                } else if prop_set.contains(*syn) {
+                    score += sw * 2.0;
+                } else if desc_set.contains(*syn) {
+                    score += sw * 1.0;
+                }
+            }
+        }
+        if score > 0.0 {
+            scored.push((score, tool));
+        }
+    }
+    scored.sort_by(|(sa, a), (sb, b)| {
+        sb.partial_cmp(sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    scored
+        .into_iter()
+        .take(limit.clamp(1, 25))
+        .map(|(_, t)| compact_tool_summary(t))
+        .collect()
+}
+
+pub fn parse_arguments_object(arguments: Option<&Value>) -> Result<Map<String, Value>, String> {
+    match arguments {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(map)) => Ok(map.clone()),
+        Some(Value::String(s)) => {
+            let parsed: Value = serde_json::from_str(s)
+                .map_err(|e| format!("arguments string must be a valid JSON object: {e}"))?;
+            parsed
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "arguments JSON string must decode to an object".to_string())
+        }
+        _ => Err("arguments must be a JSON object (or a JSON object string)".to_string()),
+    }
+}
+
+pub fn config_json(config: &SurfaceConfig) -> Value {
+    let profiles: Vec<&str> = config
+        .profiles
+        .iter()
+        .map(|p| match p {
+            ProfileName::All => "all",
+            ProfileName::Core => "core",
+            ProfileName::Midi => "midi",
+            ProfileName::Mix => "mix",
+            ProfileName::Analysis => "analysis",
+        })
+        .collect();
+    json!({
+        "profiles": profiles,
+        "read_only": config.read_only,
+        "surface": match config.surface {
+            ToolSurfaceMode::Compact => "compact",
+            ToolSurfaceMode::Typed => "typed",
+        },
+    })
+}
+
+pub fn build_instructions(config: &SurfaceConfig) -> String {
+    let base = crate::guide::MCP_SERVER_INSTRUCTIONS;
+    let cfg_json = config_json(config);
+    let mut extra = format!(
+        "\n\n## Active tool surface for this session\nConfiguration: {cfg_json}. Consolidated action-based tools replace old fine-grained ones: `track_read`/`track_write`, `project_read`, `selection_read`/`selection_write`, `transport_control`, `item_take_edit`, and extended `send_edit` (covers channels and MIDI channels). Old names like `track_set_volume` or `track_get_all` do NOT exist — use `track_write` (action=`volume`, etc.) and `track_read` (action=`get`/`list`).\n"
+    );
+    match config.surface {
+        ToolSurfaceMode::Compact => {
+            extra.push_str(
+                "Mode is COMPACT: `tools/list` shows core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call`. All other domain tools (239 total) are reachable via discovery:\n1. `reaper_tool_search(query)` finds candidate tools (returns name, description, read_only, required fields and property names).\n2. `reaper_tool_describe(name)` or `names: [...]` returns exact `input_schema` (batch up to 20 names per call to save turns). Direct calls to anchor tools by name also work.\n3. `reaper_tool_call(name, arguments)` executes the target tool. Mutating (non-read-only) targets must be described once or called with `dry_run: true`; an unreviewed mutation returns error code `DESCRIBE_REQUIRED` together with `input_schema` and does NOT touch REAPER (retry right after reviewing it). Undo labels and the operation journal use the real target tool name.\n",
+            );
+        }
+        ToolSurfaceMode::Typed => {
+            extra.push_str(
+                "Mode is TYPED: `tools/list` contains every tool enabled by the active profiles with full typed `inputSchema`. Call them directly by name. `reaper_tool_search`/`reaper_tool_describe` are also callable if you prefer discovery.\n",
+            );
+        }
+    }
+    if config.read_only {
+        extra.push_str(
+            "READ-ONLY MODE IS ENFORCED: only read-only tools can be called (directly or via `reaper_tool_call`); mutating calls are rejected with `READ_ONLY_PROFILE` before touching REAPER.\n",
+        );
+    } else {
+        extra.push_str("Golden safety rules still apply: read before write, prefer `dry_run: true` when supported, never blindly retry after timeout/outcome_unknown.\n");
+    }
+    format!("{base}{extra}")
+}
+
+pub fn cli_surface_args(base: &SurfaceConfig, current: &SurfaceConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    if current.profiles != base.profiles {
+        let names: Vec<&str> = current
+            .profiles
+            .iter()
+            .map(|p| match p {
+                ProfileName::All => "all",
+                ProfileName::Core => "core",
+                ProfileName::Midi => "midi",
+                ProfileName::Mix => "mix",
+                ProfileName::Analysis => "analysis",
+            })
+            .collect();
+        out.push("--profile".into());
+        out.push(names.join(","));
+    }
+    if current.surface != base.surface {
+        out.push("--surface".into());
+        out.push(match current.surface {
+            ToolSurfaceMode::Compact => "compact".into(),
+            ToolSurfaceMode::Typed => "typed".into(),
+        });
+    }
+    if current.read_only && !base.read_only {
+        out.push("--read-only".into());
+    }
+    out
+}

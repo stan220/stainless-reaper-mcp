@@ -11632,8 +11632,36 @@ handlers["send.edit"] = mutating("MCP: send_edit", function(request)
       values[field] = args[key] and 1 or 0
     end
   end
+  if is_present(args.src_chan) then
+    local v, e = checked_integer(args.src_chan, "src_chan", -1)
+    if not v or v > 1087 then return nil, "src_chan must be -1, stereo pair index (0,2,4..) or mono 1024+n" end
+    values.I_SRCCHAN = v
+  end
+  if is_present(args.dest_chan) then
+    local v, e = checked_integer(args.dest_chan, "dest_chan", 0)
+    if not v or v > 126 then return nil, "dest_chan must be a channel pair start (0=ch1/2, 2=ch3/4, ...) <= 126" end
+    values.I_DSTCHAN = v
+  end
+  if is_present(args.midi_source_channel) or is_present(args.midi_dest_channel) then
+    local cur_flags = math.floor(reaper.GetTrackSendInfo_Value(track, 0, si, "I_MIDIFLAGS"))
+    local cur_src = cur_flags & 31
+    local cur_dst = (cur_flags >> 5) & 31
+    local src_ch = cur_src
+    local dst_ch = cur_dst
+    if is_present(args.midi_source_channel) then
+      local v, e = checked_midi_integer(args.midi_source_channel, "midi_source_channel", 0, 31)
+      if not v then return nil, e end
+      src_ch = v
+    end
+    if is_present(args.midi_dest_channel) then
+      local v, e = checked_midi_integer(args.midi_dest_channel, "midi_dest_channel", 0, 31)
+      if not v then return nil, e end
+      dst_ch = v
+    end
+    values.I_MIDIFLAGS = (src_ch & 31) | ((dst_ch & 31) << 5)
+  end
   if next(values) == nil then
-    return nil, "Nothing to change: give volume_db, pan, mute, mode, phase_inverted or mono"
+    return nil, "Nothing to change: give volume_db, pan, mute, mode, phase_inverted, mono, src_chan, dest_chan or MIDI channels"
   end
   local req_mode = is_present(args.mode) and args.mode or nil
   if request.dry_run then
