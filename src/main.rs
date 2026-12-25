@@ -58,7 +58,15 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!(e))?;
     match args.first().map(String::as_str) {
         None => run_mcp_server(cfg).await,
+        Some("--version") | Some("-V") => {
+            println!("stainless-reaper-mcp {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("install") | Some("--install") => {
+            if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+                print!("{}", install::USAGE);
+                return Ok(());
+            }
             let mut opts = install::parse_install_args(&args[1..])?;
             opts.surface_args = stainless_reaper_mcp::surface::cli_surface_args(&base_cfg, &cfg);
             let report = install::run_install(&opts)?;
@@ -70,6 +78,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("setup") => {
+            if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+                print!("{}", setup::SETUP_USAGE);
+                return Ok(());
+            }
             let mut opts = setup::SetupOptions::default();
             let mut json_out = false;
             let mut i = 0;

@@ -21,6 +21,22 @@ use crate::install::{self, InstallOptions};
 const STALE_MS: u64 = 5_000;
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 25;
 
+pub const SETUP_USAGE: &str = r#"stainless-reaper-mcp setup — install and verify REAPER bridges
+
+Usage:
+  stainless-reaper-mcp setup [options]
+
+Options:
+  --no-launch         Do not launch REAPER if it is not running
+  --dry-run           Report planned actions without writing files or launching processes
+  --json              Print machine-readable JSON SetupReport
+  --no-autostart      Do not add managed bridge block to Scripts/__startup.lua
+  --scripts-dir <dir> Override REAPER Scripts directory
+  -h, --help          Show this help and exit
+
+Server surface flags may also be passed alongside setup: --profile <list>, --surface compact|typed, --read-only.
+"#;
+
 static SETUP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn setup_lock() -> &'static Mutex<()> {

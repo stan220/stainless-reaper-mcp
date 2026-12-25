@@ -64,6 +64,7 @@ class StdioMcp:
             stderr=self.stderr_file,
             env=env,
             text=True,
+            encoding="utf-8",
             bufsize=1,
         )
         self._id = 0

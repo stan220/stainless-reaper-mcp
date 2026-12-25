@@ -336,3 +336,70 @@ fn cli_surface_args_diff_against_base() {
         vec!["--profile", "core,mix", "--surface", "typed", "--read-only"]
     );
 }
+
+#[test]
+fn no_tool_description_or_schema_contains_mojibake() {
+    fn check_value(v: &serde_json::Value, path: &str, bad: &mut Vec<String>) {
+        const MARKERS: [&str; 5] = ["вЂ", "Ñ", "РЎ", "â€", "Â"];
+        match v {
+            serde_json::Value::String(s) => {
+                for m in MARKERS {
+                    if s.contains(m) {
+                        bad.push(format!("{path}: contains {m:?} in {s:.80}"));
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for (i, x) in arr.iter().enumerate() {
+                    check_value(x, &format!("{path}[{i}]"), bad);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (k, x) in map {
+                    check_value(x, &format!("{path}.{k}"), bad);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let domain = ReaperUnifiedServer::domain_catalog();
+    let meta = ReaperUnifiedServer::meta_catalog();
+    let mut configs = vec![
+        SurfaceConfig::default(),
+        SurfaceConfig {
+            profiles: vec![ProfileName::All],
+            read_only: false,
+            surface: ToolSurfaceMode::Typed,
+        },
+        SurfaceConfig {
+            profiles: vec![ProfileName::All],
+            read_only: true,
+            surface: ToolSurfaceMode::Compact,
+        },
+    ];
+    configs.push(SurfaceConfig {
+        profiles: vec![ProfileName::Core],
+        read_only: false,
+        surface: ToolSurfaceMode::Compact,
+    });
+
+    for cfg in configs {
+        let visible = visible_tools(&cfg, &domain, &meta);
+        assert!(!visible.is_empty());
+        let mut bad = Vec::new();
+        for t in &visible {
+            check_value(
+                &serde_json::Value::String(t.description.clone().unwrap_or_default().into_owned()),
+                &format!("{}.description", t.name),
+                &mut bad,
+            );
+            check_value(
+                &serde_json::to_value(&t.input_schema).unwrap(),
+                &format!("{}.input_schema", t.name),
+                &mut bad,
+            );
+        }
+        assert!(bad.is_empty(), "mojibake found: {bad:#?}");
+    }
+}
