@@ -14544,7 +14544,7 @@ end)()
     local created_coros = {}
 
     local function hook_fn()
-      if not timed_out and reaper.time_precise() - started > tv then
+      if reaper.time_precise() - started > tv then
         timed_out = true
         raise_err("SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds", 0)
       end

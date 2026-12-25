@@ -12180,3 +12180,29 @@ fn wave6_midi_set_note_optional_fields_and_batch_dry_run_total() {
     assert_eq!(d["data"]["inserted_count"], 2);
     assert_eq!(d["data"]["total_notes"], 3, "{d}");
 }
+
+#[test]
+fn peer_item1_inner_pcall_swallow_then_bare_loop_times_out_not_hangs() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _u, _c) = mutation_lua(temp.path()).unwrap();
+    let r = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "pcall(function() while true do end end); while true do end", "timeout_seconds": 0.15}),
+    );
+    assert_eq!(
+        r["ok"], false,
+        "hook must keep raising past first swallowed timeout: {r}"
+    );
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SCRIPT_TIMEOUT"),
+        "{r}"
+    );
+    // Bridge remains responsive immediately after timeout.
+    let p = call_lua(&lua, temp.path(), "bridge.ping", json!({}));
+    assert_eq!(p["ok"], true, "{p}");
+}

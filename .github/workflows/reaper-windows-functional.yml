@@ -67,6 +67,8 @@ jobs:
         run: |
           python tests/live/reaper_windows_e2e.py \
             --binary target/release/stainless-reaper-mcp.exe \
+            --strict-known-issues \
+            --include-hang-probe \
             --report "${{ runner.temp }}/reaper-windows-e2e/report.json"
 
       - name: Upload live E2E JSON report

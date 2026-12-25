@@ -37,12 +37,32 @@ pub fn stamped_lua_bridge() -> &'static str {
     .as_str()
 }
 
+fn render_eel2_bridge(root_override: Option<&std::path::Path>) -> String {
+    let base = EMBEDDED_EEL2
+        .replace(BUILD_VERSION_PLACEHOLDER, env!("CARGO_PKG_VERSION"))
+        .replace(SCRIPT_SHA_PLACEHOLDER, expected_eel2_sha256_prefix());
+    match root_override {
+        Some(dir) => {
+            let main_dir = dir.to_string_lossy().replace('\\', "/");
+            let eel2_dir = format!("{}/adapters/eel2", main_dir.trim_end_matches('/'));
+            let old_main = "strcpy(#main_root, #res_dir);\nstrcat(#main_root, \"/Scripts/reaper_unified_bridge_data\");";
+            let old_root = "strcpy(#root_p, #main_root);\nstrcat(#root_p, \"/adapters/eel2\");";
+            assert!(base.contains(old_main) && base.contains(old_root));
+            base.replace(old_main, &format!("strcpy(#main_root, \"{main_dir}\");"))
+                .replace(old_root, &format!("strcpy(#root_p, \"{eel2_dir}\");"))
+        }
+        None => base,
+    }
+}
+
 pub fn stamped_eel2_bridge() -> &'static str {
     static SRC: OnceLock<String> = OnceLock::new();
     SRC.get_or_init(|| {
-        EMBEDDED_EEL2
-            .replace(BUILD_VERSION_PLACEHOLDER, env!("CARGO_PKG_VERSION"))
-            .replace(SCRIPT_SHA_PLACEHOLDER, expected_eel2_sha256_prefix())
+        render_eel2_bridge(
+            std::env::var_os("REAPER_UNIFIED_BRIDGE_DIR")
+                .map(std::path::PathBuf::from)
+                .as_deref(),
+        )
     })
     .as_str()
 }
@@ -65,6 +85,29 @@ pub fn classify_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eel2_root_override_stamps_custom_bridge_root_when_env_dir_set() {
+        let s = render_eel2_bridge(Some(std::path::Path::new("C:/custom bridge_data")));
+        assert!(
+            s.contains(r#"strcpy(#main_root, "C:/custom bridge_data");"#),
+            "{s}"
+        );
+        assert!(
+            s.contains(r#"strcpy(#root_p, "C:/custom bridge_data/adapters/eel2");"#),
+            "{s}"
+        );
+        assert!(!s.contains("strcpy(#main_root, #res_dir);"));
+        let def = render_eel2_bridge(None);
+        assert!(
+            def.contains("strcpy(#main_root, #res_dir);"),
+            "default keeps GetResourcePath() root"
+        );
+        assert!(
+            s.contains(expected_eel2_sha256_prefix()),
+            "reported sha stays template hash"
+        );
+    }
 
     #[test]
     fn templates_have_unique_placeholders_and_stamped_scripts_contain_expected_identity() {

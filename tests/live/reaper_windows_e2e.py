@@ -523,8 +523,11 @@ reaper.defer(tick)
         env["STAINLESS_REAPER_MCP_EEL2_FALLBACK"] = "true"
         return env
 
-    def client(self, extra_args: list[str] | None = None) -> McpClient:
-        c = McpClient(self.binary, self.child_env(), extra_args)
+    def client(self, extra_args: list[str] | None = None, env_extra: dict[str, str] | None = None) -> McpClient:
+        env = self.child_env()
+        if env_extra:
+            env.update(env_extra)
+        c = McpClient(self.binary, env, extra_args)
         self.clients.append(c)
         return c
 
@@ -739,7 +742,7 @@ reaper.defer(tick)
             lock_before = json.loads((self.eel_root / "bridge.lock").read_text(encoding="utf-8"))
             owner_before = lock_before.get("owner")
             require(owner_before, f"EEL2 lock has no owner: {lock_before}")
-            (self.eel_root / "stop.flag").write_text("stop:e2e", encoding="utf-8")
+            (self.eel_root / "stop.flag").write_text(f"stop:{owner_before}:e2e", encoding="utf-8")
             ack_path = self.eel_root / "stop_ack.txt"
             deadline = time.time() + 6
             ack_ok = False
@@ -761,9 +764,11 @@ reaper.defer(tick)
             m2 = ehb.stat().st_mtime_ns if ehb.exists() else 0
             require(m1 == m2, "EEL2 heartbeat kept advancing after cooperative stop")
 
-            # Call EEL2-native marker_add with EEL2 loop stopped -> ~5s timeout, outcome_unknown=false, .cancel tombstone.
-            b_to, err_to = self.call_meta(c, "marker_add", {"position": 33.0, "name": "e2e_cancel_tombstone_marker"}, timeout=30)
-            require(err_to and b_to.get("success") is False, f"marker_add unexpectedly succeeded with stopped EEL2: {b_to}")
+            # (a) With EEL2 fallback disabled, EEL2-native marker_add must timeout cleanly with outcome_unknown=false and leave .cancel tombstone.
+            c_strict = self.client(env_extra={"STAINLESS_REAPER_MCP_EEL2_FALLBACK": "false"})
+            c_strict.call("reaper_tool_describe", {"name": "marker_add"})
+            b_to, err_to = self.call_meta(c_strict, "marker_add", {"position": 33.0, "name": "e2e_cancel_tombstone_marker"}, timeout=30)
+            require(err_to and b_to.get("success") is False, f"marker_add unexpectedly succeeded with stopped EEL2 (strict): {b_to}")
             err_obj = b_to.get("error") or {}
             require(err_obj.get("outcome_unknown") is False, f"expected outcome_unknown=false for unclaimed EEL2 timeout: {b_to}")
             inbox = self.eel_root / "inbox"
@@ -771,6 +776,11 @@ reaper.defer(tick)
             cancels = list(inbox.glob("*.json.cancel"))
             require(not left_json, f"EEL2 inbox still has .json after timeout: {left_json}")
             require(len(cancels) >= 1, "no .json.cancel tombstone left after unclaimed EEL2 timeout")
+
+            # (b) With normal EEL2 fallback enabled, an unclaimed EEL2 timeout must fail over to live Lua bridge.
+            b_fo, err_fo = self.call_meta(c, "marker_add", {"position": 34.0, "name": "e2e_failover_to_lua_marker"}, timeout=40)
+            require(not err_fo and b_fo.get("success") is True, f"expected failover marker_add success via Lua: {b_fo}")
+            require(b_fo.get("engine") == "lua", f"expected engine=lua on failover: {b_fo}")
 
             # Restart EEL2 bridge via Lua script_run and ensure canceled marker NEVER executes.
             self.restart_eel2(c)
@@ -792,10 +802,13 @@ reaper.defer(tick)
                 "local t = {}; for i = 0, reaper.CountProjectMarkers(0) - 1 do local _, _, _, _, nm = reaper.EnumProjectMarkers(i); t[#t+1] = nm end; return t",
             ))
             require("e2e_cancel_tombstone_marker" not in markers, f"canceled request executed late after bridge restart! markers={markers}")
+            require("e2e_failover_to_lua_marker" in markers, "failover marker must have executed once via Lua")
+            run_lua_cleanup = self.run_lua(c, "local i = reaper.CountProjectMarkers(0) - 1; while i >= 0 do local _, isr, _, _, nm = reaper.EnumProjectMarkers(i); if nm == 'e2e_failover_to_lua_marker' then reaper.DeleteProjectMarkerByIndex(i) end; i = i - 1 end; return true")
+            require(run_lua_cleanup is True, "cleanup of failover marker failed")
             # Clean cancel tombstones from temp inbox so janitor/other tests are undisturbed
             for p in inbox.glob("*.json.cancel"):
                 p.unlink(missing_ok=True)
-            return {"ack_matched_owner": True, "outcome_unknown": err_obj.get("outcome_unknown"), "cancel_tombstones": len(cancels), "late_marker_executed": False}
+            return {"ack_matched_owner": True, "outcome_unknown": err_obj.get("outcome_unknown"), "cancel_tombstones": len(cancels), "late_marker_executed": False, "failover_engine": b_fo.get("engine")}
 
         self.check("eel2_cooperative_stop_and_cancel_tombstone_at_most_once", t_eel2_timeout_cancel_and_coop_stop)
 
@@ -826,7 +839,22 @@ reaper.defer(tick)
             td = ti.get("data", {})
             fl = td.get("fixed_lanes") or {}
             require(fl.get("lanes_total", 0) >= 3, f"fixed_lanes summary missing/short: ti={json.dumps(ti)[:1000]}")
-            return {"freemode": info["fm"], "lanes_total": fl.get("lanes_total"), "lane_plays": fl.get("lane_plays"), "all_lanes_play": fl.get("all_lanes_play")}
+            lane_plays = fl.get("lane_plays")
+            require(isinstance(lane_plays, list) and len(lane_plays) == int(fl.get("lanes_total", 0)),
+                    f"lane_plays must be an array of length lanes_total: {fl}")
+            # Lane 1 was explicitly set to 0 (does not play); lanes 0 and 2 must play (1 or 2).
+            require(lane_plays[1] == 0, f"lane 1 should not play per C_LANEPLAYS:1=0, got {lane_plays}")
+            require(lane_plays[0] in (1, 2) and lane_plays[2] in (1, 2), f"lanes 0 and 2 should play, got {lane_plays}")
+            # Item builders must report exact 0-based lane_index from official I_FIXEDLANE.
+            ii0, _ = self.call_meta(c, "item_get_info", {"item_index": info["i0"]})
+            ii1, _ = self.call_meta(c, "item_get_info", {"item_index": info["i1"]})
+            require((ii0.get("data") or {}).get("lane_index") == 0,
+                    f"item on lane 0 must report lane_index=0, got {ii0}")
+            require((ii1.get("data") or {}).get("lane_index") == 2,
+                    f"item on lane 2 must report lane_index=2, got {ii1}")
+            return {"freemode": info["fm"], "lanes_total": fl.get("lanes_total"), "lane_plays": lane_plays,
+                    "all_lanes_play": fl.get("all_lanes_play"), "lane_index_0": (ii0.get("data") or {}).get("lane_index"),
+                    "lane_index_1": (ii1.get("data") or {}).get("lane_index")}
 
         self.check("fixed_lanes_official_fields_live", t_fixed_lanes)
 
@@ -883,11 +911,10 @@ reaper.defer(tick)
                         {"code": "pcall(function() while true do end end); while true do end", "timeout_seconds": 0.2},
                         timeout=12,
                     )
-                    return {"unexpected_return": b}
+                    return {"unexpected_return": b, "unexpected_no_timeout_error": True}
                 except TimeoutError:
                     hung = True
-                finally:
-                    # Kill wedged REAPER processes immediately so teardown is clean.
+                    # Kill wedged REAPER processes only on confirmed timeout hang so teardown stays clean.
                     self._force_kill_reaper()
                 return {"main_thread_hang_confirmed": hung}
 
@@ -948,7 +975,7 @@ reaper.defer(tick)
         strict_bad = []
         if self.args.strict_known_issues:
             for pr in self.probes:
-                if pr.get("confirmed_silent_accept_of_-0.5") or pr.get("leftover_flag_killed_new_eel2_instance") or pr.get("main_thread_hang_confirmed"):
+                if pr.get("confirmed_silent_accept_of_-0.5") or pr.get("leftover_flag_killed_new_eel2_instance") or pr.get("main_thread_hang_confirmed") or pr.get("unexpected_no_timeout_error"):
                     strict_bad.append(pr["name"])
         return 1 if (failed or strict_bad) else 0
 

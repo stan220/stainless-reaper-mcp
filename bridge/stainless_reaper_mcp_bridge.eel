@@ -28625,7 +28625,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
 );
 
 function ext1_1050(args)
-local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
+local(f1 f2 v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
 (
   ok = 1;
   (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
@@ -28634,7 +28634,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err == 0) ? ( arg_num(args, "fade_in", 0, -1.0, 60.0); f1 = g_val_found ? g_val_num : -1.0; );
     (g_arg_err == 0) ? ( arg_num(args, "fade_out", 0, -1.0, 60.0); f2 = g_val_found ? g_val_num : -1.0; );
     (g_arg_err != 0) ? ( set_err("fade_in/fade_out must be 0..60 or -1") );
-    (g_arg_err == 0) ? ( g_s_num1 = f1; g_s_num2 = f2 ) : ( set_err("fade_in/fade_out must be 0..60 or -1"); ok = 0 );
+    (g_arg_err == 0 && (f1 == -1 || (f1 >= 0 && f1 <= 60)) && (f2 == -1 || (f2 >= 0 && f2 <= 60))) ? ( g_s_num1 = f1; g_s_num2 = f2 ) : ( set_err("fade_in/fade_out must be 0..60 or -1"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
     (g_s_num1 >= 0) ? ( SetMediaItemInfo_Value(g_it_res, "D_FADEINLEN", g_s_num1) );
@@ -31179,7 +31179,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
   ok == 1 ? (
     arg_str(args, "method", 1, 1, #ap_meth);
-    (g_arg_err == 0) ? ( g_api_mid = api_method_index(#ap_meth); (g_api_mid == 0) ? ( set_err_code("METHOD_NOT_FOUND", "Unknown ReaScript API method (use reaper.api_list to discover)") ) : (0) );
+    (g_arg_err == 0) ? ( g_api_mid = api_method_index(#ap_meth); (g_api_mid == 0) ? ( set_err_code("METHOD_NOT_FOUND", "Unknown ReaScript API method (use reaper.api_list to discover)"); g_arg_err = 1; ok = 0 ) : (0) );
     (g_arg_err == 0) ? (
       g_api_arr = 0;
       g_api_an = json_get(args, "args");
@@ -31194,7 +31194,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
         (api_val_dispatch(g_api_mid, g_api_arr) == 0) ? ( g_arg_err = 1 );
       );
     );
-    (g_arg_err != 0) ? ( set_err("reaper.api_call: invalid arguments for method (check reaper.api_list inputs)"); ok = 0 );
+    (g_arg_err != 0 && ok != 0) ? ( set_err("reaper.api_call: invalid arguments for method (check reaper.api_list inputs)"); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
     api_exec_dispatch(g_api_mid);
@@ -31842,19 +31842,22 @@ function stage2(hid args)
 
 
 function write_lock_eel()
-local(fp saved)
+local(fp saved n_w)
 (
-  fp = fopen(#lock_p, "wb");
-  fp != 0 ? (
-    saved = g_out_fp;
-    g_out_fp = fp;
-    emit_lit("{\"owner\":");
-    emit_jstr(#owner_s);
-    emit_lit(",\"protocol_version\":4,\"alive_at_unix_ms\":");
-    emit_num(time() * 1000);
-    emit_lit("}");
-    fclose(fp);
-    g_out_fp = saved;
+  n_w = read_text_to_slot(#lock_p, 31016);
+  (g_initial_lock_write == 1 || file_exists(#lock_p) == 0 || (n_w > 0 && contains_substr(31016, #owner_s) == 1)) ? (
+    fp = fopen(#lock_p, "wb");
+    fp != 0 ? (
+      saved = g_out_fp;
+      g_out_fp = fp;
+      emit_lit("{\"owner\":");
+      emit_jstr(#owner_s);
+      emit_lit(",\"protocol_version\":4,\"alive_at_unix_ms\":");
+      emit_num(time() * 1000);
+      emit_lit("}");
+      fclose(fp);
+      g_out_fp = saved;
+    );
   );
 );
 
@@ -31990,8 +31993,6 @@ local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node 
       );
     );
 
-    write_done_marker_eel();
-    write_heartbeat_eel();
     strcpy(#out_full, #outbox_p);
     strcat(#out_full, "/");
     strcat(#out_full, fn_ptr);
@@ -32016,7 +32017,9 @@ local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node 
       );
       fclose(out_fp);
       g_out_fp = saved_fp;
+      write_done_marker_eel();
     );
+    write_heartbeat_eel();
   );
 );
 
@@ -32031,28 +32034,34 @@ local(fp, n_l)
 );
 
 function eel2_main_loop()
-local(now keep_running n_lock idx n_files j t0 flen fp_s)
+local(now keep_running n_lock idx n_files j t0 flen fp_s n_sf)
 (
   now = time_precise();
   keep_running = 1;
   now - last_stop_t >= 0.1 ? (
     last_stop_t = now;
     file_exists(#stop_flag_p) == 1 ? (
-      fp_s = fopen(#stop_ack_p, "wb");
-      fp_s != 0 ? ( fprintf(fp_s, "%s", #owner_s); fclose(fp_s); );
-      keep_running = 0;
-      on_exit_cleanup_eel();
+      n_sf = read_text_to_slot(#stop_flag_p, 31011);
+      (n_sf > 0 && contains_substr(31011, #owner_stop_tag) == 1) ? (
+        fp_s = fopen(#stop_ack_p, "wb");
+        fp_s != 0 ? ( fprintf(fp_s, "%s", #owner_s); fclose(fp_s); );
+        keep_running = 0;
+        on_exit_cleanup_eel();
+      ) : ( keep_running = 1 );
     ) : (
       n_lock = read_text_to_slot(#lock_p, 31008);
-      (n_lock < 0) ? (
+      (n_lock < 0 || contains_substr(31008, #owner_s) == 0) ? (
+        n_lock = read_text_to_slot(#lock_p, 31008);
+      );
+      (n_lock < 0 || contains_substr(31008, #owner_s) == 0) ? (
+        n_lock = read_text_to_slot(#lock_p, 31008);
+      );
+      (n_lock > 0 && contains_substr(31008, #owner_s) == 1 && contains_substr(31008, "STOP") == 0) ? (
         keep_running = 1;
-      ) : (contains_substr(31008, "STOP") == 1 || contains_substr(31008, #owner_s) == 0) ? (
-        bad_lock_ticks += 1;
-        (bad_lock_ticks >= 2) ? (
-          keep_running = 0;
-          on_exit_cleanup_eel();
-        ) : ( keep_running = 1 );
-      ) : ( bad_lock_ticks = 0; keep_running = 1 );
+      ) : (
+        keep_running = 0;
+        on_exit_cleanup_eel();
+      );
     );
   );
   keep_running == 1 ? (
@@ -32111,9 +32120,13 @@ RecursiveCreateDirectory(#inbox_p, 0);
 RecursiveCreateDirectory(#outbox_p, 0);
 
 sprintf(#owner_s, "eel2_%.0f", time_precise() * 1000000);
+strcpy(#owner_stop_tag, "stop:");
+strcat(#owner_stop_tag, #owner_s);
+strcat(#owner_stop_tag, ":");
 last_hb = 0;
 last_stop_t = 0;
-bad_lock_ticks = 0;
+g_initial_lock_write = 1;
 write_heartbeat_eel();
+g_initial_lock_write = 0;
 atexit("on_exit_cleanup_eel()");
 defer("eel2_main_loop()");

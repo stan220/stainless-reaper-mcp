@@ -14,10 +14,9 @@ const HEARTBEAT_FILE: &str = "heartbeat.json";
 const HEARTBEAT_STALE_MS: u64 = 5_000;
 
 /// Bridge commands executed natively by bridge/stainless_reaper_mcp_bridge.eel.
-/// Bridge commands routed to the EEL2 adapter by default.
-/// EEL2 implements additional commands natively (see bridge dispatch table), but
-/// EEL2_SAFETY_LUA_FALLBACK commands intentionally run on the tested Lua adapter in
-/// default Eel2 mode for correctness/parity; strict EEL2-only mode still uses EEL2.
+/// Bridge commands routed to the EEL2 adapter by default (`102` commands).
+/// `EEL2_SAFETY_LUA_FALLBACK` commands run on Lua by default; in strict EEL2 mode they
+/// return `EEL2_UNSAFE_HANDLER` unless `STAINLESS_REAPER_MCP_ALLOW_UNSAFE_EEL2=1` is set.
 pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "bridge.ping",
     "project.get_info",
@@ -529,17 +528,69 @@ impl BridgeClient {
         request: BridgeRequest,
         request_timeout: Duration,
     ) -> Result<BridgeResponse, BridgeError> {
-        let target_root = self.route_root(&request.command).to_path_buf();
-        let inbox = target_root.join("inbox");
-        let outbox = target_root.join("outbox");
-        tokio::fs::create_dir_all(&inbox).await?;
-        tokio::fs::create_dir_all(&outbox).await?;
         if request.version != PROTOCOL_VERSION {
             return Err(BridgeError::ProtocolMismatch {
                 expected: PROTOCOL_VERSION,
                 received: request.version,
             });
         }
+        if self.adapter == BridgeAdapterMode::Eel2
+            && !self.eel2_fallback
+            && EEL2_SAFETY_LUA_FALLBACK.contains(&request.command.as_str())
+            && !unsafe_eel2_override_enabled()
+        {
+            return Ok(BridgeResponse {
+                version: PROTOCOL_VERSION,
+                id: request.id,
+                ok: false,
+                engine: Some("eel2".into()),
+                data: None,
+                error: Some(super::protocol::BridgeErrorBody {
+                    code: "EEL2_UNSAFE_HANDLER".into(),
+                    message: format!(
+                        "Native EEL2 handler for '{}' is known-unsafe and disabled in strict EEL2 mode; use Lua fallback (set STAINLESS_REAPER_MCP_ALLOW_UNSAFE_EEL2=1 to override)",
+                        request.command
+                    ),
+                    retryable: false,
+                    details: None,
+                }),
+            });
+        }
+
+        let initial_root = self.route_root(&request.command).to_path_buf();
+        let first = self
+            .execute_on_root(&request, &initial_root, request_timeout)
+            .await;
+        // Safe failover: only when EEL2 provably never claimed/executed the request.
+        if self.adapter == BridgeAdapterMode::Eel2
+            && self.eel2_fallback
+            && initial_root == self.eel2_root
+            && matches!(
+                &first,
+                Err(BridgeError::Timeout {
+                    outcome_unknown: false,
+                    ..
+                })
+            )
+        {
+            return self
+                .execute_on_root(&request, &self.root, request_timeout)
+                .await;
+        }
+        first
+    }
+
+    async fn execute_on_root(
+        &self,
+        request: &BridgeRequest,
+        target_root: &Path,
+        request_timeout: Duration,
+    ) -> Result<BridgeResponse, BridgeError> {
+        let target_root = target_root.to_path_buf();
+        let inbox = target_root.join("inbox");
+        let outbox = target_root.join("outbox");
+        tokio::fs::create_dir_all(&inbox).await?;
+        tokio::fs::create_dir_all(&outbox).await?;
 
         let request_path = inbox.join(format!("{}.json", request.id));
         let done_marker_path = inbox.join(format!("{}.json.done", request.id));
@@ -557,7 +608,7 @@ impl BridgeClient {
             }
         }
         let temporary_path = inbox.join(format!(".{}.{}.tmp", request.id, std::process::id()));
-        let bytes = serde_json::to_vec(&request)?;
+        let bytes = serde_json::to_vec(request)?;
         tokio::fs::write(&temporary_path, bytes).await?;
         tokio::fs::rename(&temporary_path, &request_path).await?;
 
@@ -571,7 +622,6 @@ impl BridgeClient {
                             if is_eel2_target {
                                 let _ = tokio::fs::write(&cancel_marker_path, b"1").await;
                             }
-                            let _ = tokio::fs::remove_file(&request_path).await;
                             cleanup_completed_markers(&inbox, request.id, &response_path).await;
                             return Err(BridgeError::ResponseIdMismatch {
                                 expected: request.id,
@@ -583,7 +633,6 @@ impl BridgeClient {
                             if is_eel2_target {
                                 let _ = tokio::fs::write(&cancel_marker_path, b"1").await;
                             }
-                            let _ = tokio::fs::remove_file(&request_path).await;
                             cleanup_completed_markers(&inbox, request.id, &response_path).await;
                             return Err(BridgeError::ProtocolMismatch {
                                 expected: PROTOCOL_VERSION,
@@ -600,7 +649,7 @@ impl BridgeClient {
                 Err(_) => {}
             }
             if tokio::time::Instant::now() >= deadline {
-                // Last-chance read: EEL2 writes .done before the response file.
+                // Last-chance read in case response file appeared near deadline.
                 if let Ok(last_bytes) = tokio::fs::read(&response_path).await
                     && let Ok(response) = serde_json::from_slice::<BridgeResponse>(&last_bytes)
                     && response.id == request.id
@@ -614,8 +663,6 @@ impl BridgeClient {
                     // Rust writes .cancel BEFORE checking .claim; bridge writes .claim BEFORE checking .cancel.
                     // .cancel is left on disk for the janitor so a late tick can never miss it.
                     let cancel_written = tokio::fs::write(&cancel_marker_path, b"1").await.is_ok();
-                    // Retry transient Windows sharing violations (bridge may still hold .json open in fgetc loop).
-                    // .cancel is already written first; bridge re-checks it before stage1.
                     let mut json_gone = false;
                     for attempt in 0..5 {
                         match tokio::fs::remove_file(&request_path).await {
@@ -651,17 +698,12 @@ impl BridgeClient {
                         outcome_unknown,
                     });
                 }
-                let done_exists = tokio::fs::try_exists(&done_marker_path)
-                    .await
-                    .unwrap_or(false);
-                let outcome_unknown = if done_exists {
-                    true
-                } else {
-                    match tokio::fs::remove_file(&request_path).await {
-                        Ok(()) => false,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                        Err(error) => return Err(error.into()),
-                    }
+                let outcome_unknown = match remove_json_with_retry(&request_path).await {
+                    true => false,
+                    false => match tokio::fs::try_exists(&request_path).await {
+                        Ok(true) => true,
+                        _ => true,
+                    },
                 };
                 let _ = tokio::fs::remove_file(&done_marker_path).await;
                 return Err(BridgeError::Timeout {
@@ -679,12 +721,49 @@ impl BridgeClient {
     }
 }
 
-async fn cleanup_completed_markers(inbox: &Path, id: Uuid, response_path: &Path) {
-    // Remove request first so bridge cannot re-list it while markers are removed; never delete .cancel here.
-    let _ = tokio::fs::remove_file(inbox.join(format!("{id}.json"))).await;
-    let _ = tokio::fs::remove_file(inbox.join(format!("{id}.json.done"))).await;
-    let _ = tokio::fs::remove_file(inbox.join(format!("{id}.json.claim"))).await;
+fn unsafe_eel2_override_enabled() -> bool {
+    match std::env::var("STAINLESS_REAPER_MCP_ALLOW_UNSAFE_EEL2") {
+        Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+        Err(_) => false,
+    }
+}
+
+async fn remove_json_with_retry(request_path: &Path) -> bool {
+    for attempt in 0..3 {
+        match tokio::fs::remove_file(request_path).await {
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => {
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+    false
+}
+
+async fn finalize_after_json_removal(
+    inbox: &Path,
+    id: Uuid,
+    response_path: &Path,
+    json_gone: bool,
+) {
+    if json_gone {
+        let _ = tokio::fs::remove_file(inbox.join(format!("{id}.json.done"))).await;
+        let _ = tokio::fs::remove_file(inbox.join(format!("{id}.json.claim"))).await;
+    } else {
+        // Never strip markers from a still-present executable .json after success:
+        // leave .done/.claim and write .cancel tombstone so bridge skips it and janitor cleans later.
+        let _ = tokio::fs::write(inbox.join(format!("{id}.json.cancel")), b"1").await;
+    }
     let _ = tokio::fs::remove_file(response_path).await;
+}
+
+async fn cleanup_completed_markers(inbox: &Path, id: Uuid, response_path: &Path) {
+    // Remove request first; only clear .done/.claim when removal succeeded or .json is gone.
+    let json_gone = remove_json_with_retry(&inbox.join(format!("{id}.json"))).await;
+    finalize_after_json_removal(inbox, id, response_path, json_gone).await;
 }
 
 async fn janitor_eel2_inbox_markers(inbox: &Path, min_age: Duration) {
@@ -697,25 +776,32 @@ async fn janitor_eel2_inbox_markers(inbox: &Path, min_age: Duration) {
                 break;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            for suffix in [".done", ".claim", ".cancel"] {
-                if let Some(base) = name.strip_suffix(suffix)
-                    && base.ends_with(".json")
-                    && !bases.iter().any(|b| b == base)
-                {
-                    bases.push(base.to_string());
+            if name.starts_with('.') {
+                continue;
+            }
+            if name.ends_with(".json") {
+                let base = name.clone();
+                if !bases.iter().any(|b| b == &base) {
+                    bases.push(base);
+                }
+            } else {
+                for suffix in [".done", ".claim", ".cancel"] {
+                    if let Some(base) = name.strip_suffix(suffix)
+                        && base.ends_with(".json")
+                        && !bases.iter().any(|b| b == base)
+                    {
+                        bases.push(base.to_string());
+                    }
                 }
             }
         }
     }
     for base_name in bases {
+        let req_path = inbox.join(&base_name);
         let done = inbox.join(format!("{base_name}.done"));
         let claim = inbox.join(format!("{base_name}.claim"));
         let cancel = inbox.join(format!("{base_name}.cancel"));
-        if tokio::fs::try_exists(inbox.join(&base_name))
-            .await
-            .unwrap_or(true)
-        {
-            // Orphaned .json still present after a timeout: only an aged .cancel disarms it.
+        if tokio::fs::try_exists(&req_path).await.unwrap_or(true) {
             let cancel_old = tokio::fs::metadata(&cancel)
                 .await
                 .ok()
@@ -724,20 +810,34 @@ async fn janitor_eel2_inbox_markers(inbox: &Path, min_age: Duration) {
                 .map(|age| age >= min_age)
                 .unwrap_or(false);
             if cancel_old {
-                for _ in 0..3 {
-                    match tokio::fs::remove_file(inbox.join(&base_name)).await {
-                        Ok(()) => break,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                        Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                // Aged .cancel already disarms bridge before stage1: sweep .json and markers once gone.
+                if remove_json_with_retry(&req_path).await {
+                    for p in [&done, &claim, &cancel] {
+                        let _ = tokio::fs::remove_file(p).await;
                     }
                 }
-            }
-            if tokio::fs::try_exists(inbox.join(&base_name))
-                .await
-                .unwrap_or(true)
-            {
                 continue;
             }
+            // Unmarked orphan .json (e.g. from a crashed client) older than min_age: disarm first, then delete.
+            let has_done_or_claim = tokio::fs::try_exists(&done).await.unwrap_or(false)
+                || tokio::fs::try_exists(&claim).await.unwrap_or(false);
+            let req_old = tokio::fs::metadata(&req_path)
+                .await
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .map(|age| age >= min_age)
+                .unwrap_or(false);
+            if !has_done_or_claim
+                && req_old
+                && tokio::fs::write(&cancel, b"1").await.is_ok()
+                && remove_json_with_retry(&req_path).await
+            {
+                for p in [&done, &claim, &cancel] {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+            }
+            continue;
         }
         let paths = [&done, &claim, &cancel];
         let mut old_enough = true;
@@ -1178,6 +1278,148 @@ mod tests {
         assert!(eel.contains("api_getset_should_undo(g_api_mid, g_api_arr)"));
         assert!(eel.contains(r#"arg_int(args, "take_index", 0, -1, 1000);"#));
         assert!(eel.contains("function api_arg_is_true(arr, pos)"));
+    }
+
+    #[test]
+    fn eel2_item_set_fade_rejects_fractional_negative_like_lua() {
+        let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
+        let i = eel.find("function ext1_1050(").unwrap();
+        let sub = &eel[i..i + 2500];
+        assert!(
+            sub.contains("(f1 == -1 || (f1 >= 0 && f1 <= 60))"),
+            "EEL2 fade_in must accept only -1 or 0..60"
+        );
+        assert!(
+            sub.contains("(f2 == -1 || (f2 >= 0 && f2 <= 60))"),
+            "EEL2 fade_out must accept only -1 or 0..60"
+        );
+        let lua = include_str!("../../bridge/stainless_reaper_mcp_bridge.lua");
+        assert!(
+            lua.contains("value ~= -1 and (value < 0 or value > 60)"),
+            "Lua item.set_fade contract reference"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_tombstones_when_json_removal_fails_so_no_reexecution() {
+        let temp = tempfile::tempdir().unwrap();
+        let inbox = temp.path().join("inbox");
+        tokio::fs::create_dir_all(&inbox).await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        tokio::fs::write(inbox.join(format!("{id}.json")), b"{}")
+            .await
+            .unwrap();
+        tokio::fs::write(inbox.join(format!("{id}.json.done")), b"1")
+            .await
+            .unwrap();
+        tokio::fs::write(inbox.join(format!("{id}.json.claim")), b"1")
+            .await
+            .unwrap();
+        let resp = temp.path().join("outbox.json");
+        tokio::fs::write(&resp, b"{}").await.unwrap();
+
+        finalize_after_json_removal(&inbox, id, &resp, false).await;
+        assert!(inbox.join(format!("{id}.json")).exists());
+        assert!(
+            inbox.join(format!("{id}.json.cancel")).exists(),
+            "cancel written when .json removal failed"
+        );
+        assert!(
+            inbox.join(format!("{id}.json.done")).exists(),
+            "done kept while .json exists"
+        );
+        assert!(
+            inbox.join(format!("{id}.json.claim")).exists(),
+            "claim kept while .json exists"
+        );
+        assert!(!resp.exists(), "response file removed after caller got it");
+
+        finalize_after_json_removal(&inbox, id, &resp, true).await;
+        assert!(!inbox.join(format!("{id}.json.done")).exists());
+        assert!(!inbox.join(format!("{id}.json.claim")).exists());
+        assert!(
+            inbox.join(format!("{id}.json.cancel")).exists(),
+            "cancel never deleted by cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn janitor_collects_unmarked_orphan_json_only_after_age() {
+        let temp = tempfile::tempdir().unwrap();
+        let inbox = temp.path().join("inbox");
+        tokio::fs::create_dir_all(&inbox).await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let base = format!("{id}.json");
+        tokio::fs::write(inbox.join(&base), b"{}").await.unwrap();
+        janitor_eel2_inbox_markers(&inbox, Duration::from_secs(30)).await;
+        assert!(
+            inbox.join(&base).exists(),
+            "fresh unmarked .json not deleted"
+        );
+        janitor_eel2_inbox_markers(&inbox, Duration::ZERO).await;
+        assert!(
+            !inbox.join(&base).exists(),
+            "aged unmarked orphan .json swept"
+        );
+        assert!(
+            !inbox.join(format!("{base}.cancel")).exists(),
+            "swept cancel removed once .json gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_eel2_mode_rejects_safety_fallback_command_with_explicit_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let client = BridgeClient::with_root(root.clone())
+            .with_adapter(BridgeAdapterMode::Eel2)
+            .with_eel2_fallback(false);
+        let resp = client
+            .execute(BridgeRequest::new("fx.set_param", json!({})))
+            .await
+            .unwrap();
+        assert!(!resp.ok);
+        let err = resp.error.unwrap();
+        assert_eq!(err.code, "EEL2_UNSAFE_HANDLER", "{err:?}");
+        let eel_inbox = root.join("adapters/eel2/inbox");
+        assert!(
+            !eel_inbox.exists()
+                || std::fs::read_dir(&eel_inbox).unwrap().all(|e| !e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".json")),
+            "unsafe strict request must not be queued to EEL2"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_eel2_unclaimed_timeout_fails_over_to_live_lua_when_fallback_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let client = BridgeClient::with_root(root.clone())
+            .with_adapter(BridgeAdapterMode::Eel2)
+            .with_eel2_fallback(true);
+        let lua_responder = spawn_one_shot_responder(root.clone(), "lua", true).await;
+        let resp = client
+            .execute_with_timeout(
+                BridgeRequest::new("bridge.ping", json!({})),
+                Duration::from_millis(120),
+            )
+            .await
+            .expect("unclaimed EEL2 timeout fails over to live Lua");
+        assert!(resp.ok);
+        assert_eq!(resp.engine.as_deref(), Some("lua"));
+        lua_responder.await.unwrap();
+        let eel_inbox = root.join("adapters/eel2/inbox");
+        let names: Vec<String> = std::fs::read_dir(&eel_inbox)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.ends_with(".json")),
+            "EEL2 inbox .json removed before failover: {names:?}"
+        );
     }
 
     #[test]

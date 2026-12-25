@@ -121,11 +121,23 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn read_heartbeat_retry(root: &Path) -> Option<MinimalHeartbeat> {
+    // EEL2 writes heartbeat.json in place via fopen("wb") — retry brief partial-write windows.
+    for attempt in 0..3 {
+        if let Ok(raw) = fs::read_to_string(root.join("heartbeat.json"))
+            && let Ok(hb) = serde_json::from_str::<MinimalHeartbeat>(&raw)
+        {
+            return Some(hb);
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    None
+}
+
 fn heartbeat_fresh(root: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(root.join("heartbeat.json")) else {
-        return false;
-    };
-    let Ok(hb) = serde_json::from_str::<MinimalHeartbeat>(&raw) else {
+    let Some(hb) = read_heartbeat_retry(root) else {
         return false;
     };
     let now = unix_now_ms();
@@ -134,10 +146,7 @@ fn heartbeat_fresh(root: &Path) -> bool {
 }
 
 fn read_heartbeat_script_sha(root: &Path) -> Option<String> {
-    let raw = fs::read_to_string(root.join("heartbeat.json")).ok()?;
-    serde_json::from_str::<MinimalHeartbeat>(&raw)
-        .ok()?
-        .script_sha256_prefix
+    read_heartbeat_retry(root)?.script_sha256_prefix
 }
 
 fn expected_sha_for_root(root: &Path) -> &'static str {
@@ -154,12 +163,20 @@ fn bridge_running_expected(root: &Path) -> bool {
 }
 
 fn read_lock_owner(root: &Path) -> Option<String> {
-    let raw = fs::read_to_string(root.join("bridge.lock")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    v.get("owner")
-        .and_then(|o| o.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    // Retry partial in-place lock writes by EEL2.
+    for attempt in 0..3 {
+        if let Some(owner) = fs::read_to_string(root.join("bridge.lock"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("owner").and_then(|o| o.as_str()).map(str::to_owned))
+        {
+            return Some(owner);
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    None
 }
 
 fn stale_alive_flags(bridge_root: &Path) -> (bool, bool) {
@@ -259,7 +276,9 @@ fn stop_eel2_bridge_cooperative(
     };
     let _ = fs::remove_file(&ack_path);
     let _ = fs::remove_file(&stop_path);
-    let token = format!("stop:{}", uuid::Uuid::new_v4());
+    // Owner-scoped token: only the bridge instance whose owner string is embedded obeys the flag;
+    // leftover stop.flag files from crashed servers or old bridge owners are ignored by new instances.
+    let token = format!("stop:{owner_before}:{}\n", uuid::Uuid::new_v4());
     fs::write(&stop_path, token.as_bytes()).map_err(|e| format!("writing EEL2 stop.flag: {e}"))?;
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -539,7 +558,7 @@ fn run_inner(
     };
     let bridge_root = match &opts.bridge_root {
         Some(p) => p.clone(),
-        None => default_bridge_root_for(&scripts_dir),
+        None => bridge_root_from_resource_scripts(),
     };
     let eel2_root = bridge_root.join("adapters").join("eel2");
 
@@ -708,6 +727,14 @@ fn run_inner(
                 }
 
                 fs::create_dir_all(&bridge_root)?;
+                // Disarm any leftover stop signals before starting/restarting bridge scripts on every bootstrap path.
+                if start_lua {
+                    let _ = fs::remove_file(bridge_root.join("stop.flag"));
+                }
+                if start_eel {
+                    let _ = fs::remove_file(eel2_root.join("stop.flag"));
+                    let _ = fs::remove_file(eel2_root.join("stop_ack.txt"));
+                }
                 let boot_path = bridge_root.join("bootstrap_start_bridges.lua");
                 let boot_code = build_bootstrap_lua(&lua_dest, &eel_dest, start_lua, start_eel)?;
                 fs::write(&boot_path, boot_code)?;
@@ -804,14 +831,20 @@ impl Drop for CrossProcessLock {
     }
 }
 
+fn bridge_root_from_resource_scripts() -> PathBuf {
+    if let Some(p) = env::var_os("REAPER_UNIFIED_BRIDGE_DIR") {
+        return PathBuf::from(p);
+    }
+    let scripts_root =
+        install::default_reaper_scripts_dir().unwrap_or_else(|_| PathBuf::from("Scripts"));
+    scripts_root.join("reaper_unified_bridge_data")
+}
+
 fn bridge_root_for_opts(opts: &SetupOptions) -> PathBuf {
     if let Some(p) = &opts.bridge_root {
         return p.clone();
     }
-    let scripts_dir = opts.scripts_dir.clone().unwrap_or_else(|| {
-        install::default_reaper_scripts_dir().unwrap_or_else(|_| PathBuf::from("."))
-    });
-    default_bridge_root_for(&scripts_dir)
+    bridge_root_from_resource_scripts()
 }
 
 fn lock_file_token(raw: &str) -> Option<String> {
@@ -1555,6 +1588,46 @@ mod tests {
         let report = run_inner(&opts, &spawn, &|| false).unwrap();
         assert!(report.ok, "{:?}", report.messages);
         assert!(!report.reaper_launched);
+    }
+
+    #[test]
+    fn eel2_coop_stop_writes_owner_scoped_token_in_stop_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("eel2_root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("bridge.lock"),
+            b"{\"owner\":\"eel2_test_owner_1\"}",
+        )
+        .unwrap();
+        let r2 = root.clone();
+        let h = thread::spawn(move || {
+            let sp = r2.join("stop.flag");
+            for _ in 0..200 {
+                if let Ok(raw) = fs::read_to_string(&sp)
+                    && raw.starts_with("stop:")
+                    && raw.trim().len() > 5
+                {
+                    let _ = fs::write(r2.join("stop.flag.captured"), raw);
+                    fs::write(r2.join("stop_ack.txt"), b"eel2_test_owner_1").unwrap();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let res = stop_eel2_bridge_cooperative(&root, Duration::from_millis(500));
+        h.join().unwrap();
+        assert!(res.is_ok(), "expected Ok: {res:?}");
+        let cap = fs::read_to_string(root.join("stop.flag.captured")).unwrap();
+        assert!(
+            cap.trim_start_matches("stop:")
+                .starts_with("eel2_test_owner_1:"),
+            "flag token must embed owner id: {cap}"
+        );
+        assert!(
+            !root.join("stop.flag").exists(),
+            "server disarmed stop.flag after ack"
+        );
     }
 
     #[test]

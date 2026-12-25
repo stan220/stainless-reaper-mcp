@@ -38,7 +38,7 @@ It verifies:
 - EEL2 cooperative stop (`stop.flag` + owner-bound `stop_ack.txt`) and `.cancel` tombstone at-most-once behavior after timeout and bridge restart;
 - official fixed-lane fields (`fixed_lanes` summary from `I_FREEMODE`/`C_LANEPLAYS:N`).
 
-Open issues confirmed by review are run as non-gating probes and reported separately in the JSON report (pass `--strict-known-issues` to gate on them once fixed; `--include-hang-probe` runs the destructive hang probe last and force-kills the isolated REAPER). Nothing is saved to `.rpp` and the temp directory is deleted on exit.
+Probes for formerly open issues (EEL2 `item.set_fade` fractional `-0.5` validation parity and leftover `stop.flag` killing a new EEL2 instance) are gated with `--strict-known-issues` in the workflow so any regression fails CI; both are expected to pass now. The workflow also passes `--include-hang-probe` to verify live that the script hang scenario now times out cleanly instead of hanging REAPER's main thread (the probe only force-kills isolated REAPER if it actually hangs). Nothing is saved to `.rpp` and the temp directory is deleted on exit.
 
 Local example:
 
