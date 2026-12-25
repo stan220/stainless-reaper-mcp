@@ -168,9 +168,17 @@ mod imp {
         let style = unsafe { GetWindowLongW(hwnd, -16) };
         let has_modal_caption = buttons.labels.iter().any(|b| {
             let bl = b.to_ascii_lowercase();
-            bl.starts_with("ok") || bl == "cancel" || bl == "close" || bl == "yes" || bl == "no"
-                || bl == "save" || bl.contains("don't save") || bl == "end script" || bl == "abort"
-                || bl == "ignore" || bl == "retry"
+            bl.starts_with("ok")
+                || bl == "cancel"
+                || bl == "close"
+                || bl == "yes"
+                || bl == "no"
+                || bl == "save"
+                || bl.contains("don't save")
+                || bl == "end script"
+                || bl == "abort"
+                || bl == "ignore"
+                || bl == "retry"
         });
         if (style & 0x0020_0000) == 0 && !has_modal_caption {
             return 1;
@@ -185,7 +193,10 @@ mod imp {
         let title_lower = title.to_ascii_lowercase();
         if title_lower.contains("building peaks")
             || title_lower.starts_with("about reaper")
-            || buttons.labels.iter().any(|b| b.eq_ignore_ascii_case("Hide Window"))
+            || buttons
+                .labels
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case("Hide Window"))
         {
             return 1;
         }

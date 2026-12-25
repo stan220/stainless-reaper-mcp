@@ -2443,10 +2443,7 @@ fn lua_project_open_avoids_unsaved_changes_modal_dialogs() {
     );
     assert_eq!(cancel["ok"], false, "{cancel}");
     assert!(
-        !command_log
-            .borrow()
-            .iter()
-            .any(|c| c.starts_with("open:")),
+        !command_log.borrow().iter().any(|c| c.starts_with("open:")),
         "blocked project.open must not call Main_openProject"
     );
 
@@ -5051,7 +5048,7 @@ fn lua_render_handlers_dry_run_restore_settings_and_read_back_outputs() {
           reaper.SetMediaTrackInfo_Value(reaper.GetTrack(0, i), "B_MUTE", 0)
         end
         reaper.SetMediaTrackInfo_Value(reaper.GetTrack(0, 0), "B_MUTE", 1)
-        "#
+        "#,
     )
     .exec()
     .unwrap();
@@ -5075,9 +5072,18 @@ fn lua_render_handlers_dry_run_restore_settings_and_read_back_outputs() {
         .load("local m = reaper.GetMediaTrackInfo_Value; return m(reaper.GetTrack(0, 0), 'B_MUTE'), m(reaper.GetTrack(0, 1), 'B_MUTE')")
         .eval::<(f64, f64)>()
         .unwrap();
-    assert!(excl_snap[1] > 0.5, "excluded track 1 should be muted during render: {excl_snap:?}");
-    assert_eq!(m1.0, 1.0, "track 0 original mute state should be restored: {m1:?}");
-    assert_eq!(m1.1, 0.0, "track 1 original mute state should be restored: {m1:?}");
+    assert!(
+        excl_snap[1] > 0.5,
+        "excluded track 1 should be muted during render: {excl_snap:?}"
+    );
+    assert_eq!(
+        m1.0, 1.0,
+        "track 0 original mute state should be restored: {m1:?}"
+    );
+    assert_eq!(
+        m1.1, 0.0,
+        "track 1 original mute state should be restored: {m1:?}"
+    );
 
     let ts_res = call_lua(
         &lua,
@@ -5094,7 +5100,10 @@ fn lua_render_handlers_dry_run_restore_settings_and_read_back_outputs() {
         .load("local b = __test_state.last_bounds; return b[1], b[2]")
         .eval()
         .unwrap();
-    assert!((ts_bounds.0 - 2.0).abs() < 1e-6 && (ts_bounds.1 - 9.0).abs() < 1e-6, "{ts_bounds:?}");
+    assert!(
+        (ts_bounds.0 - 2.0).abs() < 1e-6 && (ts_bounds.1 - 9.0).abs() < 1e-6,
+        "{ts_bounds:?}"
+    );
 
     // Stems render: explicit two tracks and pattern mismatch validation.
     let stems_out = format!("{root_str}/stems_real");
@@ -6512,7 +6521,13 @@ fn lua_fx_extended_and_take_fx_handlers_validate_dry_run_and_readback() {
     assert_eq!(sp_hz["ok"], true, "{sp_hz}");
     assert_eq!(sp_hz["data"]["success"], true, "{sp_hz}");
     assert_eq!(sp_hz["data"]["verified"], true, "{sp_hz}");
-    assert!(sp_hz["data"]["display_after"].as_str().unwrap_or("").contains("35.0 Hz"), "{sp_hz}");
+    assert!(
+        sp_hz["data"]["display_after"]
+            .as_str()
+            .unwrap_or("")
+            .contains("35.0 Hz"),
+        "{sp_hz}"
+    );
 
     let sp_uni_minus = call_lua(
         &lua,
@@ -6522,7 +6537,13 @@ fn lua_fx_extended_and_take_fx_handlers_validate_dry_run_and_readback() {
     );
     assert_eq!(sp_uni_minus["ok"], true, "{sp_uni_minus}");
     assert_eq!(sp_uni_minus["data"]["verified"], true, "{sp_uni_minus}");
-    assert!(sp_uni_minus["data"]["display_after"].as_str().unwrap_or("").contains("-6"), "{sp_uni_minus}");
+    assert!(
+        sp_uni_minus["data"]["display_after"]
+            .as_str()
+            .unwrap_or("")
+            .contains("-6"),
+        "{sp_uni_minus}"
+    );
 
     let sp_neg_inf = call_lua(
         &lua,
@@ -6532,7 +6553,10 @@ fn lua_fx_extended_and_take_fx_handlers_validate_dry_run_and_readback() {
     );
     assert_eq!(sp_neg_inf["ok"], true, "{sp_neg_inf}");
     assert_eq!(sp_neg_inf["data"]["verified"], true, "{sp_neg_inf}");
-    assert_eq!(sp_neg_inf["data"]["display_after"], "-inf dB", "{sp_neg_inf}");
+    assert_eq!(
+        sp_neg_inf["data"]["display_after"], "-inf dB",
+        "{sp_neg_inf}"
+    );
 
     let sp_raw = call_lua(
         &lua,
@@ -7504,14 +7528,18 @@ fn lua_items_and_routing_extended_handlers_validate_dry_run_and_readback() {
     assert_eq!(sed_dry["ok"], true, "{sed_dry}");
     assert_eq!(sed_dry["data"]["dry_run"], true, "{sed_dry}");
     assert_eq!(sed_dry["data"]["fields"]["I_SRCCHAN"], 1026, "{sed_dry}");
-    let sed_after_dry = call_lua(
-        &lua,
-        temp.path(),
-        "send.get_all",
-        json!({"track_index":0}),
+    let sed_after_dry = call_lua(&lua, temp.path(), "send.get_all", json!({"track_index":0}));
+    assert_eq!(
+        sed_after_dry["data"]["sends"][0]["volume_db"]
+            .as_f64()
+            .unwrap()
+            .round(),
+        -3.0
     );
-    assert_eq!(sed_after_dry["data"]["sends"][0]["volume_db"].as_f64().unwrap().round(), -3.0);
-    assert_eq!(sed_after_dry["data"]["sends"][0]["audio"]["source_channel_raw"], 1025);
+    assert_eq!(
+        sed_after_dry["data"]["sends"][0]["audio"]["source_channel_raw"],
+        1025
+    );
     let sed_bad_midi = call_lua(
         &lua,
         temp.path(),
@@ -8169,12 +8197,19 @@ fn lua_midi_extended_handlers_validate_dry_run_atomicity_and_transforms() {
     assert_eq!(bb["ok"], true, "{bb}");
 
     // midi.get_notes returns item-relative beats and project beats for round-trip.
-    let notes_b = call_lua(&lua, temp.path(), "midi.get_notes", json!({"item_index":0,"max_results":100}));
+    let notes_b = call_lua(
+        &lua,
+        temp.path(),
+        "midi.get_notes",
+        json!({"item_index":0,"max_results":100}),
+    );
     assert_eq!(notes_b["ok"], true, "{notes_b}");
     for n in notes_b["data"]["notes"].as_array().unwrap() {
         let st = n["start"].as_f64().unwrap();
         let sb = n["start_beats"].as_f64().expect("start_beats missing");
-        let db = n["duration_beats"].as_f64().expect("duration_beats missing");
+        let db = n["duration_beats"]
+            .as_f64()
+            .expect("duration_beats missing");
         assert!(close_f64(sb, (st - 2.0) * 2.0), "start_beats mismatch: {n}");
         assert!(db > 0.0, "duration_beats must be positive: {n}");
         assert!(n["start_project_beats"].is_number(), "{n}");
@@ -8213,14 +8248,25 @@ fn lua_midi_extended_handlers_validate_dry_run_atomicity_and_transforms() {
         .load("local c=0 for _,n in ipairs(__test_state.midi_notes) do local t=(n.sppq-3840)/1920+2.0 if t < 1.999 or t >= 2.999 then c=c+1 end end return c")
         .eval()
         .unwrap();
-    assert_eq!(before_outside, after_outside, "notes outside range must be preserved");
+    assert_eq!(
+        before_outside, after_outside,
+        "notes outside range must be preserved"
+    );
     let new_note_times: Vec<f64> = lua
         .load("local t={} for _,n in ipairs(__test_state.midi_notes) do if n.pitch==60 or n.pitch==64 then t[#t+1]=(n.sppq-3840)/1920+2.0 end end table.sort(t) return t")
         .eval()
         .unwrap();
-    assert!(new_note_times.contains(&2.0) && new_note_times.iter().any(|v| (v - 2.25).abs() < 1e-6), "{new_note_times:?}");
+    assert!(
+        new_note_times.contains(&2.0) && new_note_times.iter().any(|v| (v - 2.25).abs() < 1e-6),
+        "{new_note_times:?}"
+    );
 
-    let drum_map = call_lua(&lua, temp.path(), "instrument.drum_map", json!({"track_index":0}));
+    let drum_map = call_lua(
+        &lua,
+        temp.path(),
+        "instrument.drum_map",
+        json!({"track_index":0}),
+    );
     assert_eq!(drum_map["ok"], true, "{drum_map}");
     assert_eq!(drum_map["data"]["gm_role_pitches"]["kick"], 36);
 
@@ -9370,7 +9416,8 @@ fn lua_block11_drums_riffs_and_humanize() {
 
     // Deterministic pocket lane_offsets_ms on fresh clean notes (amount=0 disables random jitter).
     let fresh_setup = lua
-        .load(r#"
+        .load(
+            r#"
           local it = __test_add_item(__test_comp_tracks[2], 40, 4, true)
           __test_pocket_it = it
           local tk = it.take
@@ -9380,7 +9427,8 @@ fn lua_block11_drums_riffs_and_humanize() {
           }
           for i = 0, 200 do if reaper.GetMediaItem(0, i) == it then return i end end
           return -1
-        "#)
+        "#,
+        )
         .eval::<i64>()
         .unwrap();
     let fp = call_lua(
@@ -9391,7 +9439,8 @@ fn lua_block11_drums_riffs_and_humanize() {
     );
     assert_eq!(fp["ok"], true, "{fp}");
     let shifts_ms: (f64, f64) = lua
-        .load(r#"
+        .load(
+            r#"
           local tk = __test_pocket_it.take
           local arr = __test_notes_by_take[tk]
           local ks, ss
@@ -9402,18 +9451,28 @@ fn lua_block11_drums_riffs_and_humanize() {
           local ok0 = reaper.MIDI_GetProjTimeFromPPQPos(tk, 38400)
           local os0 = reaper.MIDI_GetProjTimeFromPPQPos(tk, 38880)
           return (ks - ok0) * 1000, (ss - os0) * 1000
-        "#)
+        "#,
+        )
         .eval()
         .unwrap();
-    assert!((shifts_ms.0 - 10.0).abs() < 0.2, "kick should shift +10ms: {shifts_ms:?}");
-    assert!((shifts_ms.1 + 10.0).abs() < 0.2, "snare should shift -10ms: {shifts_ms:?}");
+    assert!(
+        (shifts_ms.0 - 10.0).abs() < 0.2,
+        "kick should shift +10ms: {shifts_ms:?}"
+    );
+    assert!(
+        (shifts_ms.1 + 10.0).abs() < 0.2,
+        "snare should shift -10ms: {shifts_ms:?}"
+    );
     let bad_lane = call_lua(
         &lua,
         root,
         "drum.humanize_take",
         json!({"item_index": hum_gi, "amount": 0, "lane_offsets_ms": {"not_a_drum_lane": 5.0}}),
     );
-    assert_eq!(bad_lane["ok"], false, "unknown lane should fail cleanly: {bad_lane}");
+    assert_eq!(
+        bad_lane["ok"], false,
+        "unknown lane should fail cleanly: {bad_lane}"
+    );
 
     // Riff insert: demo guitar preset, bass key interpretation, keys arp, and validation failure.
     let r_gtr = call_lua(
@@ -10805,7 +10864,6 @@ async fn midi_analyze_harmony_crosses_real_lua_bridge_end_to_end() {
     lua_thread.join().unwrap().unwrap();
 }
 
-
 fn write_test_wav16(path: &std::path::Path, sr: u32, l: &[f32], r: &[f32]) {
     let n = l.len().min(r.len());
     let data_bytes = n * 4;
@@ -10833,8 +10891,8 @@ fn write_test_wav16(path: &std::path::Path, sr: u32, l: &[f32], r: &[f32]) {
 async fn mastering_measurement_tools_work_on_wav_files_and_reference() {
     use stainless_reaper_mcp::analysis_tools::{
         MasteringApplyParams, MasteringSourceParams, MeasureDynamicsParams,
-        MeasureSpectrumBandsParams, MeasureStereoWidthParams, mastering_apply,
-        measure_dynamics, measure_spectrum_bands, measure_stereo_width,
+        MeasureSpectrumBandsParams, MeasureStereoWidthParams, mastering_apply, measure_dynamics,
+        measure_spectrum_bands, measure_stereo_width,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -10933,7 +10991,10 @@ async fn mastering_measurement_tools_work_on_wav_files_and_reference() {
     let lufs_delta = sp_out["reference"]["lufs_delta_db_input_minus_ref"]
         .as_f64()
         .unwrap();
-    assert!((lufs_delta - 6.0).abs() < 0.6, "2x amplitude should give ~+6 LU delta, got {lufs_delta}");
+    assert!(
+        (lufs_delta - 6.0).abs() < 0.6,
+        "2x amplitude should give ~+6 LU delta, got {lufs_delta}"
+    );
 
     let both_sources = measure_dynamics(
         &client,
@@ -10987,9 +11048,7 @@ async fn mastering_measurement_tools_work_on_wav_files_and_reference() {
 
 #[test]
 fn mastering_planned_chain_applies_and_replaces_via_real_lua_fx_setup_chain() {
-    use stainless_reaper_mcp::mastering_dsp::{
-        MasteringTune, plan_mastering_chain,
-    };
+    use stainless_reaper_mcp::mastering_dsp::{MasteringTune, plan_mastering_chain};
 
     let temp = tempfile::tempdir().unwrap();
     let lua = start_lua(temp.path()).unwrap();
@@ -11136,7 +11195,10 @@ fn mastering_planned_chain_applies_and_replaces_via_real_lua_fx_setup_chain() {
         let ps = fa["params_set"].as_array().unwrap();
         assert!(!ps.is_empty(), "entry {ei} applied no params: {fa}");
         for item in ps {
-            assert!(item.get("error").is_none(), "entry {ei} param error: {item}");
+            assert!(
+                item.get("error").is_none(),
+                "entry {ei} param error: {item}"
+            );
         }
     }
 
@@ -11146,7 +11208,10 @@ fn mastering_planned_chain_applies_and_replaces_via_real_lua_fx_setup_chain() {
         .unwrap();
     let names1: String = names_fn.call(()).unwrap();
     assert!(names1.contains("UserComp"), "user plugin missing: {names1}");
-    assert!(names1.contains("[MIX] ReaEQ"), "MIX tag missing on EQ: {names1}");
+    assert!(
+        names1.contains("[MIX] ReaEQ"),
+        "MIX tag missing on EQ: {names1}"
+    );
     assert!(names1.contains("ReaLimit"), "limiter missing: {names1}");
 
     let count_first = fx_indices.len();
@@ -11165,10 +11230,19 @@ fn mastering_planned_chain_applies_and_replaces_via_real_lua_fx_setup_chain() {
     assert_eq!(r2["ok"], true, "second fx.setup_chain failed: {r2}");
     let names2: String = names_fn.call(()).unwrap();
     let mix_tags = names2.matches("[MIX] ").count();
-    assert_eq!(mix_tags, count_first, "clean=true must replace old [MIX] FX instead of stacking: {names2}");
+    assert_eq!(
+        mix_tags, count_first,
+        "clean=true must replace old [MIX] FX instead of stacking: {names2}"
+    );
     assert!(names2.contains("UserComp"));
 
-    let lfx2: i64 = r2["data"]["fx_indices"].as_array().unwrap().last().unwrap().as_i64().unwrap();
+    let lfx2: i64 = r2["data"]["fx_indices"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_i64()
+        .unwrap();
     let set_res = call_lua(
         &lua,
         temp.path(),
@@ -11180,15 +11254,20 @@ fn mastering_planned_chain_applies_and_replaces_via_real_lua_fx_setup_chain() {
             "formatted_value": "2.50 dB",
         }),
     );
-    assert_eq!(set_res["ok"], true, "fx.set_param formatted_value failed: {set_res}");
+    assert_eq!(
+        set_res["ok"], true,
+        "fx.set_param formatted_value failed: {set_res}"
+    );
     let gain_fn: mlua::Function = lua
         .globals()
         .get::<mlua::Function>("__fx_gain_val")
         .unwrap();
     let raw_after: f64 = gain_fn.call((lfx2, 3)).unwrap();
-    assert!((raw_after - 2.5).abs() < 0.15, "expected limiter gain ~2.5 dB, got {raw_after}");
+    assert!(
+        (raw_after - 2.5).abs() < 0.15,
+        "expected limiter gain ~2.5 dB, got {raw_after}"
+    );
 }
-
 
 #[test]
 fn lua_stamped_heartbeat_reports_build_identity_and_stop_flag_exits_loop_cleanly() {
@@ -11213,16 +11292,28 @@ fn lua_stamped_heartbeat_reports_build_identity_and_stop_flag_exits_loop_cleanly
 
     // Cooperative stop.flag handshake: bridge consumes flag, removes lock and does NOT reschedule defer.
     let deferred: Function = lua.globals().get("__unified_test_deferred").unwrap();
-    lua.globals().set("__unified_test_deferred", mlua::Value::Nil).unwrap();
+    lua.globals()
+        .set("__unified_test_deferred", mlua::Value::Nil)
+        .unwrap();
     fs::write(root.join("stop.flag"), b"stop\n").unwrap();
     deferred.call::<()>(()).unwrap();
 
-    assert!(!root.join("stop.flag").exists(), "bridge removed stop.flag on exit");
-    assert!(!root.join("bridge.lock").exists(), "bridge removed lock on exit");
-    assert!(lua.globals().get::<mlua::Value>("__unified_test_deferred").unwrap().is_nil(),
-        "stopped bridge loop must not schedule another defer tick");
+    assert!(
+        !root.join("stop.flag").exists(),
+        "bridge removed stop.flag on exit"
+    );
+    assert!(
+        !root.join("bridge.lock").exists(),
+        "bridge removed lock on exit"
+    );
+    assert!(
+        lua.globals()
+            .get::<mlua::Value>("__unified_test_deferred")
+            .unwrap()
+            .is_nil(),
+        "stopped bridge loop must not schedule another defer tick"
+    );
 }
-
 
 #[test]
 fn lua_item_get_lane_info_parses_chunks_and_track_peak_accepts_master() {

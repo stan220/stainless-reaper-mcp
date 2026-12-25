@@ -129,7 +129,9 @@ fn heartbeat_fresh(root: &Path) -> bool {
 
 fn read_heartbeat_script_sha(root: &Path) -> Option<String> {
     let raw = fs::read_to_string(root.join("heartbeat.json")).ok()?;
-    serde_json::from_str::<MinimalHeartbeat>(&raw).ok()?.script_sha256_prefix
+    serde_json::from_str::<MinimalHeartbeat>(&raw)
+        .ok()?
+        .script_sha256_prefix
 }
 
 fn stale_alive_flags(bridge_root: &Path) -> (bool, bool) {
@@ -160,7 +162,10 @@ fn stop_confirm_timeout() -> Duration {
     }
 }
 
-fn stop_lua_bridge_cooperative(bridge_root: &Path, timeout: Duration) -> std::result::Result<(), String> {
+fn stop_lua_bridge_cooperative(
+    bridge_root: &Path,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
     let stop_path = bridge_root.join("stop.flag");
     fs::create_dir_all(bridge_root).map_err(|e| format!("creating bridge root: {e}"))?;
     fs::write(&stop_path, b"stop\n").map_err(|e| format!("writing stop.flag: {e}"))?;
@@ -175,7 +180,10 @@ fn stop_lua_bridge_cooperative(bridge_root: &Path, timeout: Duration) -> std::re
     Err("stop.flag was not consumed by the Lua bridge in time (loop may be blocked by a modal dialog)".into())
 }
 
-fn stop_eel2_bridge_cooperative(eel2_root: &Path, timeout: Duration) -> std::result::Result<(), String> {
+fn stop_eel2_bridge_cooperative(
+    eel2_root: &Path,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
     let lock_path = eel2_root.join("bridge.lock");
     fs::create_dir_all(eel2_root).map_err(|e| format!("creating EEL2 bridge root: {e}"))?;
     fs::write(&lock_path, b"STOP").map_err(|e| format!("writing STOP to bridge.lock: {e}"))?;
@@ -189,7 +197,10 @@ fn stop_eel2_bridge_cooperative(eel2_root: &Path, timeout: Duration) -> std::res
         }
         thread::sleep(Duration::from_millis(15));
     }
-    Err("EEL2 bridge lock was not reset to '{}' in time (loop may be blocked by a modal dialog)".into())
+    Err(
+        "EEL2 bridge lock was not reset to '{}' in time (loop may be blocked by a modal dialog)"
+            .into(),
+    )
 }
 
 pub fn default_bridge_root_for(scripts_dir: &Path) -> PathBuf {
@@ -710,7 +721,12 @@ fn acquire_cross_process_lock(bridge_root: &Path) -> Option<CrossProcessLock> {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
                     .unwrap_or(0);
-                let _ = write!(f, "{{\"pid\":{},\"unix_ms\":{}}}", std::process::id(), now_ms);
+                let _ = write!(
+                    f,
+                    "{{\"pid\":{},\"unix_ms\":{}}}",
+                    std::process::id(),
+                    now_ms
+                );
                 return Some(CrossProcessLock { path: lock_path });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -765,10 +781,10 @@ fn run_auto_setup_inner(opts: &SetupOptions, bridge_root: &Path) -> Result<Setup
                 lua_bridge_started: false,
                 eel2_bridge_started: false,
                 autostart_ensured: opts.ensure_autostart,
-            restart_required: stale_here.0 || stale_here.1,
-            stale_lua_bridge: stale_here.0,
-            stale_eel2_bridge: stale_here.1,
-            bridges_reloaded: false,
+                restart_required: stale_here.0 || stale_here.1,
+                stale_lua_bridge: stale_here.0,
+                stale_eel2_bridge: stale_here.1,
+                bridges_reloaded: false,
                 messages: vec![format!(
                     "Auto-setup rate-limited: another MCP server ran setup {}s ago (limit {}s); skipped to avoid duplicate REAPER windows.",
                     (now_ms - prev_ms) / 1000,
@@ -1138,8 +1154,15 @@ mod tests {
         };
         let report = run_auto_setup(&opts).unwrap();
         assert!(!report.reaper_launched);
-        assert!(report.messages.iter().any(|m| m.contains("rate-limited")), "{:?}", report.messages);
-        assert!(!bridge_root.join("auto_setup.lock").exists(), "cross-process lock not released");
+        assert!(
+            report.messages.iter().any(|m| m.contains("rate-limited")),
+            "{:?}",
+            report.messages
+        );
+        assert!(
+            !bridge_root.join("auto_setup.lock").exists(),
+            "cross-process lock not released"
+        );
     }
 
     #[test]
@@ -1154,7 +1177,12 @@ mod tests {
         let calls: CallLog = std::rc::Rc::new(RefCell::new(Vec::new()));
         let calls_c = calls.clone();
         let spawn = move |exe: &Path, args: &[&OsStr]| -> io::Result<()> {
-            calls_c.borrow_mut().push((exe.to_path_buf(), args.iter().map(|a| a.to_string_lossy().into_owned()).collect()));
+            calls_c.borrow_mut().push((
+                exe.to_path_buf(),
+                args.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+            ));
             Ok(())
         };
         let opts = SetupOptions {
@@ -1170,8 +1198,16 @@ mod tests {
         assert!(report.restart_required);
         assert!(report.stale_lua_bridge && report.stale_eel2_bridge);
         assert!(!report.bridges_reloaded && !report.reaper_launched);
-        assert!(calls.borrow().is_empty(), "no bootstrap or plain launch allowed on stale alive bridges without opt-in");
-        assert!(report.messages.iter().any(|m| m.contains("reload_stale_bridges")));
+        assert!(
+            calls.borrow().is_empty(),
+            "no bootstrap or plain launch allowed on stale alive bridges without opt-in"
+        );
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|m| m.contains("reload_stale_bridges"))
+        );
 
         // dry_run with reload_stale_bridges=true still performs no stop flag or spawn
         let mut dry_opts = opts.clone();
@@ -1211,10 +1247,15 @@ mod tests {
                     lua_done = true;
                 }
                 let lock_p = eel_sim.join("bridge.lock");
-                if fs::read_to_string(&lock_p).map(|s| s == "STOP").unwrap_or(false) {
+                if fs::read_to_string(&lock_p)
+                    .map(|s| s == "STOP")
+                    .unwrap_or(false)
+                {
                     fs::write(&lock_p, b"{}").unwrap();
                 }
-                let eel_done = fs::read_to_string(&lock_p).map(|s| s.trim() == "{}").unwrap_or(false);
+                let eel_done = fs::read_to_string(&lock_p)
+                    .map(|s| s.trim() == "{}")
+                    .unwrap_or(false);
                 if lua_done && eel_done {
                     return true;
                 }
@@ -1228,12 +1269,28 @@ mod tests {
         let br_spawn = bridge_root.clone();
         let eel_spawn = eel_root.clone();
         let spawn = move |exe: &Path, args: &[&OsStr]| -> io::Result<()> {
-            let arg_strs: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-            assert_eq!(arg_strs.len(), 1, "reload must only delegate a bootstrap .lua script, never launch plain REAPER: {arg_strs:?}");
+            let arg_strs: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                arg_strs.len(),
+                1,
+                "reload must only delegate a bootstrap .lua script, never launch plain REAPER: {arg_strs:?}"
+            );
             assert!(arg_strs[0].ends_with(".lua"));
             // At delegation time both old loops must have already stopped (no two loops coexisting).
-            assert!(!br_spawn.join("stop.flag").exists(), "old Lua loop still active when bootstrap delegated");
-            assert_eq!(fs::read_to_string(eel_spawn.join("bridge.lock")).unwrap().trim(), "{}", "old EEL2 loop still active when bootstrap delegated");
+            assert!(
+                !br_spawn.join("stop.flag").exists(),
+                "old Lua loop still active when bootstrap delegated"
+            );
+            assert_eq!(
+                fs::read_to_string(eel_spawn.join("bridge.lock"))
+                    .unwrap()
+                    .trim(),
+                "{}",
+                "old EEL2 loop still active when bootstrap delegated"
+            );
             calls_c.borrow_mut().push((exe.to_path_buf(), arg_strs));
             // Simulate REAPER executing the bootstrap: new stamped bridge instances write heartbeats and locks.
             write_fresh_heartbeat_for_test(&br_spawn);
@@ -1253,7 +1310,10 @@ mod tests {
             ..Default::default()
         };
         let report = run_inner(&opts, &spawn, &|| true).unwrap();
-        assert!(simulator.join().unwrap(), "simulator bridges consumed cooperative stop signals");
+        assert!(
+            simulator.join().unwrap(),
+            "simulator bridges consumed cooperative stop signals"
+        );
         assert!(report.ok, "post-reload bridges alive: {report:?}");
         assert!(report.bridges_reloaded);
         assert!(!report.restart_required);
@@ -1274,7 +1334,12 @@ mod tests {
         let calls: CallLog = std::rc::Rc::new(RefCell::new(Vec::new()));
         let calls_c = calls.clone();
         let spawn = move |exe: &Path, args: &[&OsStr]| -> io::Result<()> {
-            calls_c.borrow_mut().push((exe.to_path_buf(), args.iter().map(|a| a.to_string_lossy().into_owned()).collect()));
+            calls_c.borrow_mut().push((
+                exe.to_path_buf(),
+                args.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+            ));
             Ok(())
         };
         let opts = SetupOptions {
@@ -1287,7 +1352,10 @@ mod tests {
         let report = run_inner(&opts, &spawn, &|| true).unwrap();
         assert!(report.restart_required);
         assert!(!report.bridges_reloaded);
-        assert!(calls.borrow().is_empty(), "must never start a second bridge copy when old loop did not confirm stop");
+        assert!(
+            calls.borrow().is_empty(),
+            "must never start a second bridge copy when old loop did not confirm stop"
+        );
         assert!(report.messages.iter().any(|m| m.contains("duplicate")));
     }
 }

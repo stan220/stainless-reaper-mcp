@@ -13,8 +13,10 @@ use serde_json::{Map, Value, json};
 pub const SERVER_KEY: &str = "stainless-reaper-mcp";
 pub const LUA_BRIDGE_NAME: &str = "stainless_reaper_mcp_bridge.lua";
 pub const EEL2_BRIDGE_NAME: &str = "stainless_reaper_mcp_bridge.eel";
-pub(crate) const EMBEDDED_LUA_BRIDGE: &str = include_str!("../bridge/stainless_reaper_mcp_bridge.lua");
-pub(crate) const EMBEDDED_EEL2_BRIDGE: &str = include_str!("../bridge/stainless_reaper_mcp_bridge.eel");
+pub(crate) const EMBEDDED_LUA_BRIDGE: &str =
+    include_str!("../bridge/stainless_reaper_mcp_bridge.lua");
+pub(crate) const EMBEDDED_EEL2_BRIDGE: &str =
+    include_str!("../bridge/stainless_reaper_mcp_bridge.eel");
 
 const STARTUP_BEGIN: &str = "-- === BEGIN STAINLESS REAPER MCP BRIDGES ===";
 const STARTUP_END: &str = "-- === END STAINLESS REAPER MCP BRIDGES ===";
@@ -561,8 +563,10 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
             (crate::bridge_identity::stamped_lua_bridge(), &lua_dest),
             (crate::bridge_identity::stamped_eel2_bridge(), &eel_dest),
         ] {
-            let identical =
-                dest.exists() && fs::read(dest).map(|b| b == content.as_bytes()).unwrap_or(false);
+            let identical = dest.exists()
+                && fs::read(dest)
+                    .map(|b| b == content.as_bytes())
+                    .unwrap_or(false);
             if !identical {
                 if opts.dry_run {
                     messages.push(format!("dry-run: would write bridge {}", dest.display()));
@@ -594,10 +598,10 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
         .map(|p| normalize_forward_slashes(&p))
         .unwrap_or_else(|_| SERVER_KEY.to_string());
     let mut entry = mcp_entry_json(&exe, &opts.adapter);
-    if !opts.surface_args.is_empty() {
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("args".into(), json!(opts.surface_args));
-        }
+    if !opts.surface_args.is_empty()
+        && let Some(obj) = entry.as_object_mut()
+    {
+        obj.insert("args".into(), json!(opts.surface_args));
     }
 
     for client in &opts.clients {
@@ -702,7 +706,9 @@ pub fn format_human_summary(report: &InstallReport) -> String {
         report.snippets["codex_cli"].as_str().unwrap_or("")
     ));
     out.push_str("  Kimi Code:    add the mcpServers JSON block to ~/.kimi-code/mcp.json (or run install --client kimi), then check with /mcp in Kimi.\n");
-    out.push_str("  Verify inside your agent: call `bridge_get_status` and expect `alive: true`.\n");
+    out.push_str(
+        "  Verify inside your agent: call `bridge_get_status` and expect `alive: true`.\n",
+    );
     out
 }
 

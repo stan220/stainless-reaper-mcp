@@ -281,7 +281,9 @@ fn apply_bridge_build_identity(
     eel_hb: Option<&Heartbeat>,
     eel_alive: bool,
 ) {
-    use crate::bridge_identity::{classify_bridge, expected_eel2_sha256_prefix, expected_lua_sha256_prefix};
+    use crate::bridge_identity::{
+        classify_bridge, expected_eel2_sha256_prefix, expected_lua_sha256_prefix,
+    };
 
     let expected_lua = expected_lua_sha256_prefix();
     let expected_eel = expected_eel2_sha256_prefix();
@@ -417,7 +419,8 @@ impl BridgeClient {
             match tokio::fs::read_to_string(path).await {
                 Ok(raw) => match serde_json::from_str::<Heartbeat>(&raw) {
                     Ok(hb) => {
-                        let alive = unix_time_ms().saturating_sub(hb.alive_at_unix_ms) <= HEARTBEAT_STALE_MS;
+                        let alive = unix_time_ms().saturating_sub(hb.alive_at_unix_ms)
+                            <= HEARTBEAT_STALE_MS;
                         (Some(hb), alive)
                     }
                     Err(_) => (None, false),
@@ -507,7 +510,13 @@ impl BridgeClient {
             }
             Err(error) => status.heartbeat_error = Some(error.to_string()),
         }
-        apply_bridge_build_identity(&mut status, lua_hb.as_ref(), lua_alive, eel_hb.as_ref(), eel_alive);
+        apply_bridge_build_identity(
+            &mut status,
+            lua_hb.as_ref(),
+            lua_alive,
+            eel_hb.as_ref(),
+            eel_alive,
+        );
         status
     }
 
@@ -521,7 +530,9 @@ impl BridgeClient {
         request: BridgeRequest,
         request_timeout: Duration,
     ) -> Result<BridgeResponse, BridgeError> {
-        let target_root = self.route_root_for_request(&request.command, &request.args).to_path_buf();
+        let target_root = self
+            .route_root_for_request(&request.command, &request.args)
+            .to_path_buf();
         let inbox = target_root.join("inbox");
         let outbox = target_root.join("outbox");
         tokio::fs::create_dir_all(&inbox).await?;
@@ -851,7 +862,6 @@ mod tests {
         assert_eq!(EEL2_NATIVE_COMMANDS.len(), 127);
     }
 }
-
 
 #[cfg(test)]
 mod bridge_identity_status_tests {

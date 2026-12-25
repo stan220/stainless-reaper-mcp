@@ -340,8 +340,7 @@ fn scan_journal_state(active_path: &Path) -> (u64, u64) {
 
 pub fn operation_kind(tool: &str) -> &'static str {
     match tool {
-        "bridge_ping"
-        | "bridge_get_status" => "diagnostic",
+        "bridge_ping" | "bridge_get_status" => "diagnostic",
         "action_list"
         | "analyze_chop_set"
         | "analyze_file"

@@ -41,9 +41,7 @@ pub fn decode_soloed_lanes(lanesolo_raw: i64, lanes_total: i64) -> Vec<i64> {
     } else {
         64
     };
-    (0..max_bit)
-        .filter(|b| (bits >> *b) & 1 != 0)
-        .collect()
+    (0..max_bit).filter(|b| (bits >> *b) & 1 != 0).collect()
 }
 
 pub fn build_fixed_lanes_summary(

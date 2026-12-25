@@ -343,7 +343,9 @@ async fn lane_silence_warning_for_track(
     let items_all = all_items(bridge, track_index).await.unwrap_or_default();
     let has_unmuted = items_all.iter().any(|it| {
         it.get("mute").and_then(Value::as_bool) != Some(true)
-            && item_span(it).map(|(a, b)| b > start && a < end).unwrap_or(false)
+            && item_span(it)
+                .map(|(a, b)| b > start && a < end)
+                .unwrap_or(false)
     });
 
     let lane_res = bridge_call(
@@ -356,15 +358,41 @@ async fn lane_silence_warning_for_track(
     )
     .await;
     let Ok(d) = lane_res else {
-        return crate::lanes::silence_lane_warning(crate::lanes::LaneTrackContext::default(), &[], start, end, has_unmuted);
+        return crate::lanes::silence_lane_warning(
+            crate::lanes::LaneTrackContext::default(),
+            &[],
+            start,
+            end,
+            has_unmuted,
+        );
     };
-    let tracks = d.get("tracks").and_then(Value::as_array).cloned().unwrap_or_default();
-    let items = d.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-    let meta = tracks.iter().find(|m| m.get("track_index").and_then(Value::as_i64) == Some(track_index));
-    let freemode = meta.and_then(|m| m.get("freemode")).and_then(Value::as_i64).unwrap_or(0);
-    let lanes_total = meta.and_then(|m| m.get("lanes_total")).and_then(Value::as_i64).unwrap_or(0);
-    let lanesolo_raw = meta.and_then(|m| m.get("lanesolo_raw")).and_then(Value::as_i64);
-    let lane_height = meta.and_then(|m| m.get("lane_height")).and_then(Value::as_f64);
+    let tracks = d
+        .get("tracks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let items = d
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let meta = tracks
+        .iter()
+        .find(|m| m.get("track_index").and_then(Value::as_i64) == Some(track_index));
+    let freemode = meta
+        .and_then(|m| m.get("freemode"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let lanes_total = meta
+        .and_then(|m| m.get("lanes_total"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let lanesolo_raw = meta
+        .and_then(|m| m.get("lanesolo_raw"))
+        .and_then(Value::as_i64);
+    let lane_height = meta
+        .and_then(|m| m.get("lane_height"))
+        .and_then(Value::as_f64);
 
     crate::lanes::silence_lane_warning(
         crate::lanes::LaneTrackContext {
@@ -625,7 +653,9 @@ async fn measure_inner(
         o.insert("start_time".into(), json!(win.start));
         o.insert("end_time".into(), json!(win.end));
     }
-    if !want_spectrum && out.get("silent").and_then(Value::as_bool) == Some(true) && ti >= 0
+    if !want_spectrum
+        && out.get("silent").and_then(Value::as_bool) == Some(true)
+        && ti >= 0
         && let Some(extra) = lane_silence_warning_for_track(bridge, ti, win.start, win.end).await
         && let Some(o) = out.as_object_mut()
         && let Some(eo) = extra.as_object()
@@ -740,7 +770,8 @@ pub async fn measure_tracks(
                     );
                 }
                 if entry.get("silent").and_then(Value::as_bool) == Some(true)
-                    && let Some(extra) = lane_silence_warning_for_track(bridge, ti, win.start, win.end).await
+                    && let Some(extra) =
+                        lane_silence_warning_for_track(bridge, ti, win.start, win.end).await
                     && let Some(o) = entry.as_object_mut()
                     && let Some(eo) = extra.as_object()
                 {
@@ -881,12 +912,27 @@ fn mix_recommendations(l: &Value, sp: &Value, resonances: &Value, zones: &Value)
     let mid = band_db_at(sp, 250.0)
         .max(band_db_at(sp, 500.0))
         .max(band_db_at(sp, 1000.0));
-    let peak_db = l.get("sample_peak_dbfs").and_then(Value::as_f64).unwrap_or(-120.0);
-    let lufs = l.get("integrated_lufs").and_then(Value::as_f64).unwrap_or(-70.0);
-    let lra = l.get("loudness_range_lu").and_then(Value::as_f64).unwrap_or(0.0);
+    let peak_db = l
+        .get("sample_peak_dbfs")
+        .and_then(Value::as_f64)
+        .unwrap_or(-120.0);
+    let lufs = l
+        .get("integrated_lufs")
+        .and_then(Value::as_f64)
+        .unwrap_or(-70.0);
+    let lra = l
+        .get("loudness_range_lu")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
     let corr = sp.get("correlation").and_then(Value::as_f64).unwrap_or(1.0);
-    let low_corr = sp.get("low_correlation").and_then(Value::as_f64).unwrap_or(1.0);
-    let flat_top = l.get("flat_top_ratio").and_then(Value::as_f64).unwrap_or(0.0);
+    let low_corr = sp
+        .get("low_correlation")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+    let flat_top = l
+        .get("flat_top_ratio")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
 
     let sub_share = zone_share(zones, "sub");
     let low_mid_share = zone_share(zones, "low_mid");
@@ -929,15 +975,21 @@ fn mix_recommendations(l: &Value, sp: &Value, resonances: &Value, zones: &Value)
         )
         && ex_db >= 6.0
     {
-        let q = top.get("estimated_q").and_then(Value::as_f64).unwrap_or(4.0);
-        let bw_oct = (2.0 / std::f64::consts::LN_2) * ((1.0 / (2.0 * q)) + ((1.0 / (2.0 * q)).powi(2) + 1.0).sqrt()).ln();
+        let q = top
+            .get("estimated_q")
+            .and_then(Value::as_f64)
+            .unwrap_or(4.0);
+        let bw_oct = (2.0 / std::f64::consts::LN_2)
+            * ((1.0 / (2.0 * q)) + ((1.0 / (2.0 * q)).powi(2) + 1.0).sqrt()).ln();
         recs.push(format!(
             "Narrow resonance candidate: {:.0} Hz stands +{:.1} dB above local spectrum median (Q≈{:.1}). Consider a notch/band cut around {:.0} Hz (-{:.1} dB, ~{:.2} octaves BW).",
             f_hz, ex_db, q, f_hz, (ex_db * 0.4).clamp(1.5, 6.0), bw_oct.clamp(0.15, 2.0)
         ));
     }
     if peak_db > -0.5 {
-        recs.push("Sample peak is very close to or above 0 dBFS; check headroom before limiting.".into());
+        recs.push(
+            "Sample peak is very close to or above 0 dBFS; check headroom before limiting.".into(),
+        );
     }
     if flat_top > 0.35 && peak_db < -0.5 {
         recs.push(format!(
@@ -970,7 +1022,10 @@ fn analyze_wav_all(wav: &audio_dsp::WavData, resolution: &str) -> Value {
     let recs = mix_recommendations(&l, &sp, &resonances, &zones);
     let key = audio_dsp::detect_key(&wav.channels, wav.sample_rate);
     let rms_db = sp.get("rms_dbfs").and_then(Value::as_f64).unwrap_or(-120.0);
-    let peak_db = l.get("sample_peak_dbfs").and_then(Value::as_f64).unwrap_or(-120.0);
+    let peak_db = l
+        .get("sample_peak_dbfs")
+        .and_then(Value::as_f64)
+        .unwrap_or(-120.0);
     json!({
         "ok": true, "engine": "rust_native_dsp",
         "loudness": l, "spectrum": sp,
@@ -1126,12 +1181,24 @@ pub async fn compare_to_reference(
     .await
     .map_err(|e| format!("Mix analysis task failed: {e}"))??;
 
-    let ref_lufs = ref_an["loudness"]["integrated_lufs"].as_f64().unwrap_or(-70.0);
-    let mix_lufs = mix_an_owned["loudness"]["integrated_lufs"].as_f64().unwrap_or(-70.0);
-    let ref_lra = ref_an["loudness"]["loudness_range_lu"].as_f64().unwrap_or(0.0);
-    let mix_lra = mix_an_owned["loudness"]["loudness_range_lu"].as_f64().unwrap_or(0.0);
-    let ref_crest = ref_an["dynamics"]["crest_factor_db"].as_f64().unwrap_or(0.0);
-    let mix_crest = mix_an_owned["dynamics"]["crest_factor_db"].as_f64().unwrap_or(0.0);
+    let ref_lufs = ref_an["loudness"]["integrated_lufs"]
+        .as_f64()
+        .unwrap_or(-70.0);
+    let mix_lufs = mix_an_owned["loudness"]["integrated_lufs"]
+        .as_f64()
+        .unwrap_or(-70.0);
+    let ref_lra = ref_an["loudness"]["loudness_range_lu"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let mix_lra = mix_an_owned["loudness"]["loudness_range_lu"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let ref_crest = ref_an["dynamics"]["crest_factor_db"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let mix_crest = mix_an_owned["dynamics"]["crest_factor_db"]
+        .as_f64()
+        .unwrap_or(0.0);
     let lufs_delta = mix_lufs - ref_lufs;
     let suggested_offset = ref_lufs - mix_lufs;
 
@@ -1152,13 +1219,23 @@ pub async fn compare_to_reference(
         let ref_sh = rz.get("share_pct").and_then(Value::as_f64).unwrap_or(0.0);
         let mix_sh = mz.get("share_pct").and_then(Value::as_f64).unwrap_or(0.0);
         let tonal_delta = (mix_db - mix_lufs) - (ref_db - ref_lufs);
-        zones_cmp.insert(name.to_string(), json!({
-            "range_hz": rz.get("range_hz"),
-            "mix_share_pct": r1(mix_sh), "reference_share_pct": r1(ref_sh),
-            "share_delta_pp": r1(mix_sh - ref_sh),
-            "tonal_delta_db_vs_ref_loudness": r1(tonal_delta),
-        }));
-        zone_diffs.push((tonal_delta.abs(), name.to_string(), freq_hz, bw_oct, tonal_delta, mix_sh));
+        zones_cmp.insert(
+            name.to_string(),
+            json!({
+                "range_hz": rz.get("range_hz"),
+                "mix_share_pct": r1(mix_sh), "reference_share_pct": r1(ref_sh),
+                "share_delta_pp": r1(mix_sh - ref_sh),
+                "tonal_delta_db_vs_ref_loudness": r1(tonal_delta),
+            }),
+        );
+        zone_diffs.push((
+            tonal_delta.abs(),
+            name.to_string(),
+            freq_hz,
+            bw_oct,
+            tonal_delta,
+            mix_sh,
+        ));
     }
     zone_diffs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -1174,7 +1251,11 @@ pub async fn compare_to_reference(
         let gain = (-0.5 * delta).clamp(-6.0, 6.0);
         let gain = (gain * 10.0).round() / 10.0;
         let bw = (bw_oct * 100.0).round() / 100.0;
-        let action = if gain < 0.0 { "reduce excess" } else { "add missing" };
+        let action = if gain < 0.0 {
+            "reduce excess"
+        } else {
+            "add missing"
+        };
         let mut calls = vec![
             json!({"track_index": mix_ti_for_eq, "band": slot, "freq_hz": freq_hz}),
             json!({"track_index": mix_ti_for_eq, "band": slot, "gain_db": gain}),
@@ -1202,9 +1283,11 @@ pub async fn compare_to_reference(
             }
             let ex = r.get("excess_db").and_then(Value::as_f64).unwrap_or(0.0);
             let f_hz = r.get("freq_hz").and_then(Value::as_f64).unwrap_or(1000.0);
-            if ex < 7.0 || eq_suggestions.iter().any(|s| {
-                (s["freq_hz"].as_f64().unwrap_or(0.0) - f_hz).abs() / f_hz < 0.2
-            }) {
+            if ex < 7.0
+                || eq_suggestions
+                    .iter()
+                    .any(|s| (s["freq_hz"].as_f64().unwrap_or(0.0) - f_hz).abs() / f_hz < 0.2)
+            {
                 continue;
             }
             let q = r.get("estimated_q").and_then(Value::as_f64).unwrap_or(5.0);
@@ -1816,7 +1899,14 @@ pub async fn fx_tune_param(bridge: &BridgeClient, p: TuneParamParams) -> Result<
         .unwrap_or("lufs_i");
     if !matches!(
         metric,
-        "lufs_i" | "lufs_s_max" | "rms_db" | "peak_db" | "true_peak" | "centroid_hz" | "lra" | "band_db"
+        "lufs_i"
+            | "lufs_s_max"
+            | "rms_db"
+            | "peak_db"
+            | "true_peak"
+            | "centroid_hz"
+            | "lra"
+            | "band_db"
     ) {
         return Err("target.metric must be one of lufs_i, lufs_s_max, rms_db, peak_db, true_peak, centroid_hz, lra, band_db".into());
     }
@@ -2887,8 +2977,11 @@ pub struct MasteringApplyParams {
 fn validate_source_times(s: &MasteringSourceParams) -> Result<(), String> {
     finite_opt(s.start_time, "start_time")?;
     finite_opt(s.end_time, "end_time")?;
-    if s.path.is_some() && (s.track_index.is_some() || s.track.is_some() || s.item_index.is_some()) {
-        return Err("Give either path OR a REAPER target (track_index/track/item_index), not both".into());
+    if s.path.is_some() && (s.track_index.is_some() || s.track.is_some() || s.item_index.is_some())
+    {
+        return Err(
+            "Give either path OR a REAPER target (track_index/track/item_index), not both".into(),
+        );
     }
     if s.track.is_some() && s.track_index.is_some() {
         return Err("Give either track_index or track, not both".into());
@@ -2962,7 +3055,15 @@ async fn load_mastering_source(
         if gi < 0 {
             return Err("item_index must be >= 0".into());
         }
-        let it = bridge_call(bridge, "item.get_info", json!({"item_index": gi}), None, false, 20).await?;
+        let it = bridge_call(
+            bridge,
+            "item.get_info",
+            json!({"item_index": gi}),
+            None,
+            false,
+            20,
+        )
+        .await?;
         let track_idx = it
             .get("track_index")
             .and_then(Value::as_i64)
@@ -3004,7 +3105,11 @@ async fn load_mastering_source(
     ))
 }
 
-fn load_reference_wav(path: &str, start: Option<f64>, end: Option<f64>) -> Result<audio_dsp::WavData, String> {
+fn load_reference_wav(
+    path: &str,
+    start: Option<f64>,
+    end: Option<f64>,
+) -> Result<audio_dsp::WavData, String> {
     finite_opt(start, "reference_start_time")?;
     finite_opt(end, "reference_end_time")?;
     if !std::path::Path::new(path).is_file() {
@@ -3027,10 +3132,14 @@ pub async fn measure_dynamics(
     p: MeasureDynamicsParams,
 ) -> Result<Value, String> {
     let (wav, meta) = load_mastering_source(bridge, &p.source).await?;
-    if p.timeline_seconds.map(|t| !t.is_finite() || t <= 0.0).unwrap_or(false) {
+    if p.timeline_seconds
+        .map(|t| !t.is_finite() || t <= 0.0)
+        .unwrap_or(false)
+    {
         return Err("timeline_seconds must be a positive finite number".into());
     }
-    let mut out = mastering_dsp::dynamics_analysis(&wav.channels, wav.sample_rate, p.timeline_seconds);
+    let mut out =
+        mastering_dsp::dynamics_analysis(&wav.channels, wav.sample_rate, p.timeline_seconds);
     insert_into_value_obj(&mut out, meta);
     Ok(out)
 }
@@ -3046,10 +3155,14 @@ pub async fn measure_stereo_width(
         p.crossover_hz.as_deref(),
         wav.sample_rate,
     )?;
-    if p.timeline_seconds.map(|t| !t.is_finite() || t <= 0.0).unwrap_or(false) {
+    if p.timeline_seconds
+        .map(|t| !t.is_finite() || t <= 0.0)
+        .unwrap_or(false)
+    {
         return Err("timeline_seconds must be a positive finite number".into());
     }
-    let mut out = mastering_dsp::stereo_analysis(&wav.channels, wav.sample_rate, &bands, p.timeline_seconds);
+    let mut out =
+        mastering_dsp::stereo_analysis(&wav.channels, wav.sample_rate, &bands, p.timeline_seconds);
     insert_into_value_obj(&mut out, meta);
     Ok(out)
 }
@@ -3070,11 +3183,23 @@ pub async fn measure_spectrum_bands(
     if !(-6.0..=6.0).contains(&tilt) {
         return Err("target_tilt_db_per_oct must be between -6 and 6 dB/oct".into());
     }
-    if p.timeline_seconds.map(|t| !t.is_finite() || t <= 0.0).unwrap_or(false) {
+    if p.timeline_seconds
+        .map(|t| !t.is_finite() || t <= 0.0)
+        .unwrap_or(false)
+    {
         return Err("timeline_seconds must be a positive finite number".into());
     }
-    let ref_wav = match p.reference_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(rp) => Some(load_reference_wav(rp, p.reference_start_time, p.reference_end_time)?),
+    let ref_wav = match p
+        .reference_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rp) => Some(load_reference_wav(
+            rp,
+            p.reference_start_time,
+            p.reference_end_time,
+        )?),
         None => None,
     };
     let mut out = mastering_dsp::spectrum_bands_analysis(
@@ -3087,8 +3212,14 @@ pub async fn measure_spectrum_bands(
         p.include_stereo.unwrap_or(true),
     );
     let mut m = meta.as_object().cloned().unwrap_or_default();
-    m.insert("preset".into(), json!(p.preset.as_deref().unwrap_or("mastering_8")));
-    m.insert("custom_bands".into(), json!(p.bands.is_some() || p.crossover_hz.is_some()));
+    m.insert(
+        "preset".into(),
+        json!(p.preset.as_deref().unwrap_or("mastering_8")),
+    );
+    m.insert(
+        "custom_bands".into(),
+        json!(p.bands.is_some() || p.crossover_hz.is_some()),
+    );
     if let Some(rp) = &p.reference_path {
         m.insert("reference_path".into(), json!(rp));
     }
@@ -3203,7 +3334,9 @@ fn build_measured_summary(
         true_peak_dbtp: dyn_v["true_peak_dbtp"].as_f64().unwrap_or(-1.0),
         short_term_max_lufs: dyn_v["short_term_max_lufs"].as_f64().unwrap_or(-12.0),
         lra: dyn_v["loudness_range_lu"].as_f64().unwrap_or(8.0),
-        dc_offset_percent_fs: dyn_v["dc_offset"]["max_abs_percent_fs"].as_f64().unwrap_or(0.0),
+        dc_offset_percent_fs: dyn_v["dc_offset"]["max_abs_percent_fs"]
+            .as_f64()
+            .unwrap_or(0.0),
         bands: b_brief,
         resonances,
     }
@@ -3223,10 +3356,18 @@ async fn find_limiter_gain_param(
         20,
     )
     .await?;
-    let params = res.get("params").and_then(Value::as_array).cloned().unwrap_or_default();
+    let params = res
+        .get("params")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let mut best: Option<(u8, &Value)> = None;
     for p in &params {
-        let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let name = p
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if name.contains("makeup") || name.contains("wet") || name.contains("dry") {
             continue;
         }
@@ -3323,7 +3464,11 @@ pub async fn mastering_apply(
         idx
     };
     let is_master = ti == -1;
-    let target_label = if is_master { "master".to_string() } else { format!("track {ti}") };
+    let target_label = if is_master {
+        "master".to_string()
+    } else {
+        format!("track {ti}")
+    };
     let win = compute_window(bridge, ti, None, p.start_time, p.end_time, None).await?;
 
     let before_wav = render_target_seconds(
@@ -3335,7 +3480,8 @@ pub async fn mastering_apply(
         p.exclude_track_indices.as_deref(),
     )
     .await?;
-    let internal_bands = mastering_dsp::resolve_bands(Some("mastering_8"), None, None, before_wav.sample_rate)?;
+    let internal_bands =
+        mastering_dsp::resolve_bands(Some("mastering_8"), None, None, before_wav.sample_rate)?;
     let measured = build_measured_summary(&before_wav, &internal_bands, tilt);
 
     let tune = mastering_dsp::MasteringTune {
@@ -3352,7 +3498,9 @@ pub async fn mastering_apply(
     };
     let plan = mastering_dsp::plan_mastering_chain(&tune, Some(&measured))?;
     let before_metrics = master_brief_metrics(&before_wav, &internal_bands, tilt);
-    let before_lufs = before_metrics["integrated_lufs"].as_f64().unwrap_or(target_lufs);
+    let before_lufs = before_metrics["integrated_lufs"]
+        .as_f64()
+        .unwrap_or(target_lufs);
     let before_lra = before_metrics["loudness_range_lu"].as_f64().unwrap_or(0.0);
     let mut warnings: Vec<String> = Vec::new();
     if let Some(sp_arr) = before_metrics["bands"].as_array() {
@@ -3437,7 +3585,10 @@ pub async fn mastering_apply(
                 }
             }
         } else {
-            warnings.push("ReaLimit index not found in fx.setup_chain result; loudness trim loop skipped".into());
+            warnings.push(
+                "ReaLimit index not found in fx.setup_chain result; loudness trim loop skipped"
+                    .into(),
+            );
         }
     }
 
@@ -3451,7 +3602,9 @@ pub async fn mastering_apply(
     )
     .await?;
     let mut after_metrics = master_brief_metrics(&after_wav, &internal_bands, tilt);
-    let mut after_lufs = after_metrics["integrated_lufs"].as_f64().unwrap_or(before_lufs);
+    let mut after_lufs = after_metrics["integrated_lufs"]
+        .as_f64()
+        .unwrap_or(before_lufs);
 
     if verify && limiter_enabled {
         if let (Some(lfx), Some(gp)) = (limiter_fx_index, &gain_param_info) {
@@ -3462,7 +3615,9 @@ pub async fn mastering_apply(
                     if err.abs() <= tolerance_lu {
                         break;
                     }
-                    let after_lra = after_metrics["loudness_range_lu"].as_f64().unwrap_or(before_lra);
+                    let after_lra = after_metrics["loudness_range_lu"]
+                        .as_f64()
+                        .unwrap_or(before_lra);
                     if err > 0.0 && (before_lra - after_lra) >= max_lra_drop {
                         lra_guard_triggered = true;
                         warnings.push(format!(
@@ -3493,13 +3648,17 @@ pub async fn mastering_apply(
                     )
                     .await?;
                     after_metrics = master_brief_metrics(&after_wav, &internal_bands, tilt);
-                    after_lufs = after_metrics["integrated_lufs"].as_f64().unwrap_or(after_lufs);
+                    after_lufs = after_metrics["integrated_lufs"]
+                        .as_f64()
+                        .unwrap_or(after_lufs);
                 }
             }
         }
     }
 
-    let after_lra_final = after_metrics["loudness_range_lu"].as_f64().unwrap_or(before_lra);
+    let after_lra_final = after_metrics["loudness_range_lu"]
+        .as_f64()
+        .unwrap_or(before_lra);
     let deltas = json!({
         "lufs_db": r2(after_lufs - before_lufs),
         "true_peak_db": r2(after_metrics["true_peak_dbtp"].as_f64().unwrap_or(0.0) - before_metrics["true_peak_dbtp"].as_f64().unwrap_or(0.0)),
@@ -3508,7 +3667,8 @@ pub async fn mastering_apply(
         "side_to_mid_db": r2(after_metrics["side_to_mid_db"].as_f64().unwrap_or(0.0) - before_metrics["side_to_mid_db"].as_f64().unwrap_or(0.0)),
         "mono_folddown_loss_db": r2(after_metrics["mono_folddown_loss_db"].as_f64().unwrap_or(0.0) - before_metrics["mono_folddown_loss_db"].as_f64().unwrap_or(0.0)),
     });
-    let target_reached = limiter_enabled && (target_lufs - after_lufs).abs() <= tolerance_lu.max(0.6);
+    let target_reached =
+        limiter_enabled && (target_lufs - after_lufs).abs() <= tolerance_lu.max(0.6);
 
     Ok(json!({
         "ok": true,
@@ -3604,7 +3764,10 @@ mod tests {
         assert_eq!(res["ok"], true, "{res}");
         assert_eq!(res["spectrum"]["resolution"], "1/3");
         assert_eq!(res["spectrum"]["bands"].as_array().unwrap().len(), 31);
-        assert!(res["loudness"]["integrated_lufs"].as_f64().unwrap() > -30.0, "{res}");
+        assert!(
+            res["loudness"]["integrated_lufs"].as_f64().unwrap() > -30.0,
+            "{res}"
+        );
         assert!(res["loudness"]["flat_top_ratio"].is_number());
         assert_eq!(res["perceptual_zones"]["sub"]["range_hz"][0], 20.0);
         assert!(res["harmonics"]["f0_hz"].is_number());

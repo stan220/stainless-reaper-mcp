@@ -437,9 +437,9 @@ const OCTAVE_CENTERS: [f64; 10] = [
 ];
 
 const THIRD_OCTAVE_CENTERS: [f64; 31] = [
-    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0,
-    630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0,
-    10000.0, 12500.0, 16000.0, 20000.0,
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0,
+    500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0,
+    8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
 ];
 
 fn band_power(psd: &[f64], bin_hz: f64, lo: f64, hi: f64) -> f64 {
@@ -636,7 +636,9 @@ pub fn spectrum_with_resolution(channels: &[Vec<f32>], sr: u32, resolution: &str
         }
         let sum = band_power(&psd, bin_hz, lo, hi);
         let level = db10(sum);
-        bands.push(json!({ "hz": c, "center_hz": c, "dbfs": r1(level), "lo_hz": r1(lo), "hi_hz": r1(hi) }));
+        bands.push(
+            json!({ "hz": c, "center_hz": c, "dbfs": r1(level), "lo_hz": r1(lo), "hi_hz": r1(hi) }),
+        );
         if (63.0..=8000.0).contains(&c) && sum > 1e-20 {
             xs.push((c / 1000.0).log2());
             ys.push(level);
@@ -699,7 +701,11 @@ pub fn spectrum_with_resolution(channels: &[Vec<f32>], sr: u32, resolution: &str
     };
 
     out["bands"] = json!(bands);
-    out["resolution"] = json!(if matches!(resolution, "1/3" | "1/6") { resolution } else { "1/1" });
+    out["resolution"] = json!(if matches!(resolution, "1/3" | "1/6") {
+        resolution
+    } else {
+        "1/1"
+    });
     out["centroid_hz"] = json!((centroid * 10.0).round() / 10.0);
     out["tilt_db_per_octave"] = json!(r1(tilt));
     out["perceptual_zones"] = Value::Object(zones);
@@ -1731,8 +1737,7 @@ pub fn transcribe_drums(
 }
 
 pub fn read_audio_file(path: &str) -> Result<WavData, String> {
-    let magic = std::fs::read(path)
-        .map_err(|e| format!("Cannot read audio file {path}: {e}"))?;
+    let magic = std::fs::read(path).map_err(|e| format!("Cannot read audio file {path}: {e}"))?;
     if magic.len() >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
         return read_wav(path);
     }
@@ -1758,7 +1763,12 @@ fn decode_with_symphonia(path: &str) -> Result<WavData, String> {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| format!("Unsupported audio container/codec in {path}: {e}"))?;
     let mut format = probed.format;
     let track = format
@@ -1777,9 +1787,7 @@ fn decode_with_symphonia(path: &str) -> Result<WavData, String> {
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(SymphError::IoError(ref e))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
+            Err(SymphError::IoError(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
             }
             Err(SymphError::ResetRequired) => break,
@@ -1850,7 +1858,11 @@ pub fn trim_wav(wav: &WavData, start: Option<f64>, end: Option<f64>) -> Result<W
     }
     Ok(WavData {
         sample_rate: wav.sample_rate,
-        channels: wav.channels.iter().map(|ch| ch[s_idx..e_idx].to_vec()).collect(),
+        channels: wav
+            .channels
+            .iter()
+            .map(|ch| ch[s_idx..e_idx].to_vec())
+            .collect(),
     })
 }
 
@@ -1970,7 +1982,10 @@ pub fn analyze_harmonics(channels: &[Vec<f32>], sr: u32) -> Value {
     let step = (win_len / 8).max(1);
     let mut s = 0usize;
     while s + win_len <= n {
-        let e: f64 = mono[s..s + win_len].iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let e: f64 = mono[s..s + win_len]
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum();
         if e > best_energy {
             best_energy = e;
             best_start = s;
@@ -2016,7 +2031,11 @@ pub fn analyze_harmonics(channels: &[Vec<f32>], sr: u32) -> Value {
     let y1 = mag[b - 1];
     let y2 = mag[b + 1];
     let denom = y1 - 2.0 * y0 + y2;
-    let delta = if denom.abs() > 1e-12 { 0.5 * (y1 - y2) / denom } else { 0.0 };
+    let delta = if denom.abs() > 1e-12 {
+        0.5 * (y1 - y2) / denom
+    } else {
+        0.0
+    };
     let f0 = ((b as f64 + delta.clamp(-0.5, 0.5)) * bin_hz).clamp(25.0, 5000.0);
 
     let psd: Vec<f64> = mag.iter().map(|m| m * m).collect();
@@ -2047,7 +2066,11 @@ pub fn analyze_harmonics(channels: &[Vec<f32>], sr: u32) -> Value {
         }
     }
     all_p.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median_p = if all_p.is_empty() { 1e-20 } else { all_p[all_p.len() / 2] };
+    let median_p = if all_p.is_empty() {
+        1e-20
+    } else {
+        all_p[all_p.len() / 2]
+    };
     let noise_est = (median_p * all_p.len().max(1) as f64 * 0.15).max(1e-20);
     let hnr = (10.0 * (harm_power_sum.max(1e-20) / noise_est).log10()).clamp(-20.0, 60.0);
 
@@ -2162,7 +2185,10 @@ pub fn detect_audio_bpm(wav: &WavData) -> Value {
     scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut peaks: Vec<(usize, f64)> = Vec::new();
     for (lag, sc) in scores {
-        if peaks.iter().all(|(l, _)| (*l as f64 - lag as f64).abs() > lag as f64 * 0.03) {
+        if peaks
+            .iter()
+            .all(|(l, _)| (*l as f64 - lag as f64).abs() > lag as f64 * 0.03)
+        {
             peaks.push((lag, sc));
             if peaks.len() == 4 {
                 break;
@@ -2227,7 +2253,11 @@ pub fn detect_key(channels: &[Vec<f32>], sr: u32) -> Value {
             va += da * da;
             vb += db * db;
         }
-        if va > 0.0 && vb > 0.0 { num / (va * vb).sqrt() } else { 0.0 }
+        if va > 0.0 && vb > 0.0 {
+            num / (va * vb).sqrt()
+        } else {
+            0.0
+        }
     };
     let mut matches = Vec::new();
     for tonic in 0..12 {
@@ -2324,7 +2354,9 @@ pub fn render_spectrogram_png(
     let sr_f = sr.max(1) as f64;
     let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
     if n < 256 {
-        return Err("Audio segment is too short to render a spectrogram (need >= 256 samples)".into());
+        return Err(
+            "Audio segment is too short to render a spectrogram (need >= 256 samples)".into(),
+        );
     }
     let width = width.clamp(128, 4096);
     let height = height.clamp(128, 2048);
@@ -2348,7 +2380,11 @@ pub fn render_spectrogram_png(
                 / channels.len().max(1) as f32
         })
         .collect();
-    let step = if width > 1 { n.saturating_sub(n_fft) / (width - 1).max(1) } else { 0 };
+    let step = if width > 1 {
+        n.saturating_sub(n_fft) / (width - 1).max(1)
+    } else {
+        0
+    };
     for x in 0..width {
         let start = (if width > 1 { x * step } else { 0 }).min(n.saturating_sub(n_fft));
         let mut buf = vec![Complex::new(0.0, 0.0); n_fft];
@@ -2380,7 +2416,8 @@ pub fn render_spectrogram_png(
     for y in 0..height {
         raw.push(0u8);
         for x in 0..width {
-            let v = ((col_db[x][y] - floor_db) / (global_max_db - floor_db).max(1.0)).clamp(0.0, 1.0);
+            let v =
+                ((col_db[x][y] - floor_db) / (global_max_db - floor_db).max(1.0)).clamp(0.0, 1.0);
             let (r, g, b) = heat_color(v);
             raw.push(r);
             raw.push(g);
@@ -2409,7 +2446,8 @@ pub fn render_spectrogram_png(
     push_png_chunk(&mut png, b"IHDR", &ihdr);
     push_png_chunk(&mut png, b"IDAT", &zlib);
     push_png_chunk(&mut png, b"IEND", &[]);
-    std::fs::write(out_path, &png).map_err(|e| format!("Cannot write spectrogram PNG {out_path}: {e}"))?;
+    std::fs::write(out_path, &png)
+        .map_err(|e| format!("Cannot write spectrogram PNG {out_path}: {e}"))?;
 
     let lufs = loudness(channels, sr)["integrated_lufs"].clone();
     Ok(json!({
@@ -2448,7 +2486,12 @@ mod extended_dsp_tests {
         let c = sp["centroid_hz"].as_f64().unwrap();
         assert!(c > 200.0 && c < 600.0, "unexpected centroid {c}");
         assert_eq!(sp["resolution"], "1/3");
-        assert!(sp["perceptual_zones"]["low_mid"]["share_pct"].as_f64().unwrap() > 30.0);
+        assert!(
+            sp["perceptual_zones"]["low_mid"]["share_pct"]
+                .as_f64()
+                .unwrap()
+                > 30.0
+        );
     }
 
     #[test]
@@ -2468,11 +2511,17 @@ mod extended_dsp_tests {
         let arr = res.as_array().unwrap();
         assert!(!arr.is_empty(), "no resonances found");
         let top_f = arr[0]["freq_hz"].as_f64().unwrap();
-        assert!((top_f - 850.0).abs() < 40.0, "unexpected top resonance {top_f}");
+        assert!(
+            (top_f - 850.0).abs() < 40.0,
+            "unexpected top resonance {top_f}"
+        );
 
         let h = analyze_harmonics(&[x], sr);
         let f0 = h["f0_hz"].as_f64().unwrap();
-        assert!((f0 - 220.0).abs() < 8.0, "unexpected f0 {f0} (hps picked 2nd harmonic?) {h}");
+        assert!(
+            (f0 - 220.0).abs() < 8.0,
+            "unexpected f0 {f0} (hps picked 2nd harmonic?) {h}"
+        );
     }
 
     #[test]
@@ -2494,11 +2543,15 @@ mod extended_dsp_tests {
                 if start + j < clicks.len() {
                     let jj = j as f64;
                     let tj = jj / sr as f64;
-                    clicks[start + j] = ((1.0 - jj / 600.0) * (2.0 * PI * 1800.0 * tj).sin()) as f32;
+                    clicks[start + j] =
+                        ((1.0 - jj / 600.0) * (2.0 * PI * 1800.0 * tj).sin()) as f32;
                 }
             }
         }
-        let bpm = detect_audio_bpm(&WavData { sample_rate: sr, channels: vec![clicks] });
+        let bpm = detect_audio_bpm(&WavData {
+            sample_rate: sr,
+            channels: vec![clicks],
+        });
         let got = bpm["bpm"].as_f64().unwrap();
         assert!((got - 120.0).abs() < 3.0, "expected ~120 BPM got {bpm}");
 
@@ -2543,7 +2596,16 @@ mod extended_dsp_tests {
         let trimmed = trim_wav(&w, Some(0.01), Some(0.02)).unwrap();
         assert_eq!(trimmed.channels[0].len(), 441);
         let out = tmp.path().join("spec.png");
-        let info = render_spectrogram_png(&w.channels, w.sample_rate, 20.0, 20_000.0, 320, 200, out.to_str().unwrap()).unwrap();
+        let info = render_spectrogram_png(
+            &w.channels,
+            w.sample_rate,
+            20.0,
+            20_000.0,
+            320,
+            200,
+            out.to_str().unwrap(),
+        )
+        .unwrap();
         assert_eq!(info["width"], 320);
         let bytes = std::fs::read(&out).unwrap();
         assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
