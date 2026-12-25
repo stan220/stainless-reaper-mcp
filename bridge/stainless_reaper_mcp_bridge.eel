@@ -27297,13 +27297,13 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   ok = 1;
   (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
   ok == 1 ? (
-    resolve_track_i(args, 0);
+    resolve_track_i(args, 1);
     (g_arg_err == 0) ? (
       g_s_num1 = Track_GetPeakInfo(g_tr_res, 0);
       g_s_num2 = Track_GetPeakInfo(g_tr_res, 1);
       g_s_num3 = Track_GetPeakHoldDB(g_tr_res, 0, 0);
       g_s_num4 = Track_GetPeakHoldDB(g_tr_res, 1, 0);
-    ) : ( set_err("track.get_peak: track_index must be >= 0"); ok = 0 );
+    ) : ( set_err("track.get_peak: track_index must be >= -1 (-1 = master)"); ok = 0 );
   );
   ok;
 );

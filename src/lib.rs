@@ -9,6 +9,7 @@ pub mod guide;
 pub mod host;
 pub mod install;
 pub mod legacy_aliases;
+pub mod lanes;
 pub mod logging;
 pub mod logs;
 pub mod mastering_dsp;

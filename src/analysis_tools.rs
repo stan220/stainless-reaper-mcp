@@ -334,6 +334,43 @@ async fn all_items(bridge: &BridgeClient, track_index: i64) -> Result<Vec<Value>
         .unwrap_or_default())
 }
 
+async fn lane_silence_warning_for_track(
+    bridge: &BridgeClient,
+    track_index: i64,
+    start: f64,
+    end: f64,
+) -> Option<Value> {
+    let items_all = all_items(bridge, track_index).await.unwrap_or_default();
+    let has_unmuted = items_all.iter().any(|it| {
+        it.get("mute").and_then(Value::as_bool) != Some(true)
+            && item_span(it).map(|(a, b)| b > start && a < end).unwrap_or(false)
+    });
+
+    let lane_res = bridge_call(
+        bridge,
+        "item.get_lane_info",
+        json!({"track_index": track_index}),
+        None,
+        false,
+        30,
+    )
+    .await;
+    let Ok(d) = lane_res else {
+        return crate::lanes::silence_lane_warning(0, None, None, 0, &[], start, end, has_unmuted);
+    };
+    let tracks = d.get("tracks").and_then(Value::as_array).cloned().unwrap_or_default();
+    let items = d.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    let meta = tracks.iter().find(|m| m.get("track_index").and_then(Value::as_i64) == Some(track_index));
+    let freemode = meta.and_then(|m| m.get("freemode")).and_then(Value::as_i64).unwrap_or(0);
+    let lanes_total = meta.and_then(|m| m.get("lanes_total")).and_then(Value::as_i64).unwrap_or(0);
+    let lanesolo_raw = meta.and_then(|m| m.get("lanesolo_raw")).and_then(Value::as_i64);
+    let lane_height = meta.and_then(|m| m.get("lane_height")).and_then(Value::as_f64);
+
+    crate::lanes::silence_lane_warning(
+        freemode, lanesolo_raw, lane_height, lanes_total, &items, start, end, has_unmuted,
+    )
+}
+
 fn item_span(item: &Value) -> Option<(f64, f64)> {
     let p = item.get("position")?.as_f64()?;
     let l = item.get("length")?.as_f64()?;
@@ -579,6 +616,15 @@ async fn measure_inner(
         o.insert("start_time".into(), json!(win.start));
         o.insert("end_time".into(), json!(win.end));
     }
+    if !want_spectrum && out.get("silent").and_then(Value::as_bool) == Some(true) && ti >= 0
+        && let Some(extra) = lane_silence_warning_for_track(bridge, ti, win.start, win.end).await
+        && let Some(o) = out.as_object_mut()
+        && let Some(eo) = extra.as_object()
+    {
+        for (k, v) in eo {
+            o.insert(k.clone(), v.clone());
+        }
+    }
     Ok(out)
 }
 
@@ -683,6 +729,15 @@ pub async fn measure_tracks(
                         "name".into(),
                         st.get("track_name").cloned().unwrap_or(json!("")),
                     );
+                }
+                if entry.get("silent").and_then(Value::as_bool) == Some(true)
+                    && let Some(extra) = lane_silence_warning_for_track(bridge, ti, win.start, win.end).await
+                    && let Some(o) = entry.as_object_mut()
+                    && let Some(eo) = extra.as_object()
+                {
+                    for (k, v) in eo {
+                        o.insert(k.clone(), v.clone());
+                    }
                 }
                 out_tracks.push(entry);
             }

@@ -45,7 +45,7 @@ pub enum TrackReadAction {
 pub struct TrackReadParams {
     /// list = all tracks; get = one track by track_index; mixer_state = mixer snapshot; peak = peak meters for track_index; instruments = tracks with instrument FX. Read-only.
     pub action: TrackReadAction,
-    /// Zero-based track index. Required for action="get" and "peak".
+    /// Zero-based track index (or -1 for master on action="peak"). Required for action="get" and "peak".
     #[serde(default)]
     pub track_index: Option<i64>,
 }
@@ -311,8 +311,8 @@ pub fn plan_track_read(params: &TrackReadParams) -> Result<BridgePlan, PlanError
         TrackReadAction::MixerState => ("track.get_mixer_state", json!({})),
         TrackReadAction::Peak => {
             let ti = req_i64(params.track_index, "track_index", "peak")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
+            if ti < -1 {
+                return Err(PlanError::range("track_index must be >= -1 (-1 = master)"));
             }
             ("track.get_peak", json!({"track_index": ti}))
         }

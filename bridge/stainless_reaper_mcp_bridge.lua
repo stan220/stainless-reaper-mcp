@@ -1586,8 +1586,8 @@ end
 
 handlers["track.get_peak"] = function(request)
   local index = request.args.track_index
-  if type(index) ~= "number" or index < 0 or index % 1 ~= 0 then
-    return nil, "track_index must be >= 0"
+  if type(index) ~= "number" or index < -1 or index % 1 ~= 0 then
+    return nil, "track_index must be >= -1 (-1 = master)"
   end
   local track, resolved_index, err = resolve_track(request.args)
   if not track then return nil, err end
@@ -3327,6 +3327,81 @@ handlers["item.get_all"] = function(request)
     end
   end
   return { items = items, total_items = total, returned = returned, truncated = candidates > returned }
+end
+
+handlers["item.get_lane_info"] = function(request)
+  local args = request.args or {}
+  local filter_ti = -1
+  if args.track_index ~= nil and args.track_index ~= json.null then
+    local v, err = checked_integer(args.track_index, "track_index", -1)
+    if not v then return nil, err end
+    filter_ti = v
+  end
+  local track_meta = {}
+  local item_rows = {}
+  local track_count = reaper.CountTracks(0)
+  local total_items = reaper.CountMediaItems(0)
+  local index_by_item = {}
+  for gi = 0, total_items - 1 do
+    index_by_item[reaper.GetMediaItem(0, gi)] = gi
+  end
+  for ti = 0, track_count - 1 do
+    if filter_ti < 0 or ti == filter_ti then
+      local track = reaper.GetTrack(0, ti)
+      if track then
+        local freemode = math.floor(reaper.GetMediaTrackInfo_Value(track, "I_FREEMODE") or 0)
+        local lanes_total = math.floor(reaper.GetMediaTrackInfo_Value(track, "I_NUMFIXEDLANES") or 0)
+        local lanesolo_raw = json.null
+        local lane_height = json.null
+        if freemode == 2 then
+          local ok_c, tchunk = reaper.GetTrackStateChunk(track, "", false)
+          if ok_c and type(tchunk) == "string" then
+            for line in tchunk:gmatch("[^\r\n]+") do
+              local key, tok = line:match("^%s*(%S+)%s+(%S+)")
+              if key == "LANESOLO" and type(tonumber(tok)) == "number" then
+                lanesolo_raw = tonumber(tok)
+              elseif key == "LANEHEIGHT" and type(tonumber(tok)) == "number" then
+                lane_height = tonumber(tok)
+              end
+            end
+          end
+        end
+        track_meta[#track_meta + 1] = {
+          track_index = ti,
+          freemode = freemode,
+          lanes_total = lanes_total,
+          lanesolo_raw = lanesolo_raw,
+          lane_height = lane_height,
+        }
+        local n_items = reaper.CountTrackMediaItems(track)
+        for i = 0, n_items - 1 do
+          local item = reaper.GetTrackMediaItem(track, i)
+          local ypos = json.null
+          if freemode == 2 then
+            local ok_chunk, chunk = reaper.GetItemStateChunk(item, "", false)
+            if ok_chunk and type(chunk) == "string" then
+              for line in chunk:gmatch("[^\r\n]+") do
+                local tok = line:match("^%s*YPOS%s+(%S+)")
+                if tok and type(tonumber(tok)) == "number" then
+                  ypos = tonumber(tok)
+                  break
+                end
+              end
+            end
+          end
+          item_rows[#item_rows + 1] = {
+            item_index = index_by_item[item] or -1,
+            track_index = ti,
+            ypos = ypos,
+            position = reaper.GetMediaItemInfo_Value(item, "D_POSITION"),
+            length = reaper.GetMediaItemInfo_Value(item, "D_LENGTH"),
+            mute = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1,
+          }
+        end
+      end
+    end
+  end
+  return { tracks = track_meta, items = item_rows, track_count = #track_meta, item_count = #item_rows }
 end
 
 handlers["item.get_info"] = function(request)

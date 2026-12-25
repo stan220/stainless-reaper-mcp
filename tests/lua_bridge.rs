@@ -11222,3 +11222,65 @@ fn lua_stamped_heartbeat_reports_build_identity_and_stop_flag_exits_loop_cleanly
     assert!(lua.globals().get::<mlua::Value>("__unified_test_deferred").unwrap().is_nil(),
         "stopped bridge loop must not schedule another defer tick");
 }
+
+
+#[test]
+fn lua_item_get_lane_info_parses_chunks_and_track_peak_accepts_master() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = start_lua(root).unwrap();
+
+    lua.load(
+        r#"
+        reaper.CountTracks = function() return 1 end
+        reaper.GetMasterTrack = function() return 102 end
+        reaper.Track_GetPeakInfo = function(_, ch) if ch == 0 then return 0.5 else return 0.25 end end
+        reaper.GetTrack = function(_, index) if index == 0 then return 101 else return nil end end
+        reaper.CountMediaItems = function() return 1 end
+        reaper.GetMediaItem = function(_, i) if i == 0 then return 201 else return nil end end
+        reaper.CountTrackMediaItems = function(t) if t == 101 then return 1 else return 0 end end
+        reaper.GetTrackMediaItem = function(t, i) if t == 101 and i == 0 then return 201 else return nil end end
+        reaper.GetMediaItemInfo_Value = function(_, key)
+          if key == "D_POSITION" then return 1.5 end
+          if key == "D_LENGTH" then return 2.0 end
+          if key == "B_MUTE" then return 0 end
+          return 0
+        end
+        local orig_info = reaper.GetMediaTrackInfo_Value
+        reaper.GetMediaTrackInfo_Value = function(track, key)
+          if key == "I_FREEMODE" then return 2 end
+          if key == "I_NUMFIXEDLANES" then return 4 end
+          return orig_info(track, key)
+        end
+        reaper.GetItemStateChunk = function(item)
+          local y = item == 201 and 182.5 or 0
+          return true, "POSITION 1.5\nLENGTH 2.0\nYPOS " .. tostring(y) .. "\nB_MUTE 0\n"
+        end
+        reaper.GetTrackStateChunk = function(track)
+          return true, "TRACK 0\nITEMLANES 4\nLANEHEIGHT 60\nLANESOLO 8\n"
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let r = call_lua(&lua, root, "item.get_lane_info", json!({"track_index": 0}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["tracks"][0]["freemode"], 2);
+    assert_eq!(r["data"]["tracks"][0]["lanes_total"], 4);
+    assert_eq!(r["data"]["tracks"][0]["lanesolo_raw"], 8);
+    assert_eq!(r["data"]["tracks"][0]["lane_height"], 60.0);
+    assert_eq!(r["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(r["data"]["items"][0]["item_index"], 0);
+    assert_eq!(r["data"]["items"][0]["ypos"], 182.5);
+
+    // Master track peak meter via track_index = -1 must succeed and report track_index -1.
+    let pk = call_lua(&lua, root, "track.get_peak", json!({"track_index": -1}));
+    assert_eq!(pk["ok"], true, "{pk}");
+    assert_eq!(pk["data"]["track_index"], -1);
+    assert_eq!(pk["data"]["peak_l_linear"], 0.5);
+    assert!(pk["data"]["peak_l_db"].as_f64().unwrap() < 0.0);
+
+    let pk_bad = call_lua(&lua, root, "track.get_peak", json!({"track_index": -2}));
+    assert_eq!(pk_bad["ok"], false, "{pk_bad}");
+}

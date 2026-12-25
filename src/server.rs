@@ -3266,6 +3266,130 @@ impl ReaperUnifiedServer {
     async fn execute_planned(&self, plan: crate::consolidated::BridgePlan) -> String {
         self.execute_bridge(plan.command, plan.args, plan.undo_label).await
     }
+
+    async fn item_lane_info_data(&self) -> Option<Value> {
+        let raw = self
+            .execute_read_only("item.get_lane_info", json!({"track_index": -1}))
+            .await;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        if v.get("success").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        v.get("data").cloned()
+    }
+
+    async fn enrich_track_read_lanes(&self, response: String, is_list: bool) -> String {
+        let Ok(mut v) = serde_json::from_str::<Value>(&response) else {
+            return response;
+        };
+        if v.get("success").and_then(Value::as_bool) != Some(true) {
+            return response;
+        }
+        let has_items_target = if is_list {
+            v.get("data").and_then(|d| d.get("tracks")).and_then(Value::as_array).is_some()
+        } else {
+            v.get("data").map(Value::is_object).unwrap_or(false)
+        };
+        if !has_items_target {
+            return response;
+        }
+        let lane_data = self.item_lane_info_data().await;
+        let empty_tracks = Vec::new();
+        let empty_items = Vec::new();
+        let lane_tracks = lane_data.as_ref().and_then(|d| d.get("tracks")).and_then(Value::as_array).unwrap_or(&empty_tracks);
+        let lane_items = lane_data.as_ref().and_then(|d| d.get("items")).and_then(Value::as_array).unwrap_or(&empty_items);
+
+        let enrich_obj = |t: &mut serde_json::Map<String, Value>| {
+            let ti = t.get("index").and_then(Value::as_i64).unwrap_or(-1);
+            let meta = lane_tracks.iter().find(|m| m.get("track_index").and_then(Value::as_i64) == Some(ti));
+            let freemode = meta.and_then(|m| m.get("freemode")).and_then(Value::as_i64).unwrap_or(0);
+            let lanes_total = meta.and_then(|m| m.get("lanes_total")).and_then(Value::as_i64).unwrap_or(0);
+            if freemode != 2 {
+                t.insert("fixed_lanes".into(), Value::Null);
+                return;
+            }
+            let lanesolo_raw = meta.and_then(|m| m.get("lanesolo_raw")).and_then(Value::as_i64);
+            let lane_height = meta.and_then(|m| m.get("lane_height")).and_then(Value::as_f64);
+            let track_items: Vec<Value> = lane_items
+                .iter()
+                .filter(|it| it.get("track_index").and_then(Value::as_i64) == Some(ti))
+                .cloned()
+                .collect();
+            t.insert(
+                "fixed_lanes".into(),
+                crate::lanes::build_fixed_lanes_summary(freemode, lanes_total, lanesolo_raw, &track_items, lane_height),
+            );
+        };
+
+        if is_list {
+            if let Some(arr) = v.get_mut("data").and_then(|d| d.get_mut("tracks")).and_then(Value::as_array_mut) {
+                for t in arr {
+                    if let Some(obj) = t.as_object_mut() {
+                        enrich_obj(obj);
+                    }
+                }
+            }
+        } else if let Some(obj) = v.get_mut("data").and_then(Value::as_object_mut) {
+            enrich_obj(obj);
+        }
+        serde_json::to_string_pretty(&v).unwrap_or(response)
+    }
+
+    async fn enrich_items_lane_index(&self, response: String) -> String {
+        let Ok(mut v) = serde_json::from_str::<Value>(&response) else {
+            return response;
+        };
+        if v.get("success").and_then(Value::as_bool) != Some(true) {
+            return response;
+        }
+        let is_all = v.get("data").and_then(|d| d.get("items")).and_then(Value::as_array).is_some();
+        let mut items: Vec<Value> = if is_all {
+            v["data"]["items"].as_array().cloned().unwrap_or_default()
+        } else {
+            match v.get("data") {
+                Some(d) if d.is_object() => vec![d.clone()],
+                _ => Vec::new(),
+            }
+        };
+        if items.is_empty() {
+            return response;
+        }
+        let lane_data = self.item_lane_info_data().await;
+        let empty_arr = Vec::new();
+        let lane_tracks = lane_data.as_ref().and_then(|d| d.get("tracks")).and_then(Value::as_array).unwrap_or(&empty_arr);
+        let lane_rows = lane_data.as_ref().and_then(|d| d.get("items")).and_then(Value::as_array).unwrap_or(&empty_arr);
+
+        for item in &mut items {
+            let ti = item.get("track_index").and_then(Value::as_i64).unwrap_or(-1);
+            let ii = item.get("index").and_then(Value::as_i64)
+                .or_else(|| item.get("item_index").and_then(Value::as_i64))
+                .unwrap_or(-1);
+            let meta = lane_tracks.iter().find(|m| m.get("track_index").and_then(Value::as_i64) == Some(ti));
+            let freemode = meta.and_then(|m| m.get("freemode")).and_then(Value::as_i64).unwrap_or(0);
+            let lanes_total = meta.and_then(|m| m.get("lanes_total")).and_then(Value::as_i64).unwrap_or(0);
+            let lane_height = meta.and_then(|m| m.get("lane_height")).and_then(Value::as_f64);
+            let ypos = if freemode == 2 {
+                lane_rows
+                    .iter()
+                    .find(|r| r.get("item_index").and_then(Value::as_i64) == Some(ii))
+                    .and_then(|r| r.get("ypos"))
+                    .and_then(Value::as_f64)
+            } else {
+                None
+            };
+            let lane_index = crate::lanes::lane_index_from_ypos(ypos, lane_height, freemode, lanes_total);
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("lane_index".into(), json!(lane_index));
+            }
+        }
+
+        if is_all {
+            v["data"]["items"] = Value::Array(items);
+        } else {
+            v["data"] = items.into_iter().next().unwrap_or(Value::Null);
+        }
+        serde_json::to_string_pretty(&v).unwrap_or(response)
+    }
 }
 
 #[tool_router]
@@ -3512,20 +3636,24 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(name = "item_get_all",
-        description = r#"List media items across the whole project (track_index=-1 default) or on one track (track_index>=0) with position, length, gain, take name, source path and fades, capped by max_results. For full detail on one known item use item_get_info; for only selected items use selection_read with action="items". Read-only."#)]
+        description = r#"List media items across the whole project (track_index=-1 default) or on one track (track_index>=0) with position, length, gain, take name, source path and fades, capped by max_results. Adds lane_index (0-based fixed lane on I_FREEMODE=2 tracks, null otherwise). For full detail on one known item use item_get_info; for only selected items use selection_read with action="items". Read-only."#)]
     async fn item_get_all(&self, Parameters(params): Parameters<ItemListParams>) -> String {
-        self.execute_read_only(
-            "item.get_all",
-            json!({"track_index": params.track_index, "max_results": params.max_results}),
-        )
-        .await
+let raw = self
+            .execute_read_only(
+                "item.get_all",
+                json!({"track_index": params.track_index, "max_results": params.max_results}),
+            )
+            .await;
+        self.enrich_items_lane_index(raw).await
     }
 
     #[tool(name = "item_get_info",
-        description = r#"Get full detail and audio source path for ONE media item by global item_index. Use item_get_all to list and discover item indices, or selection_read (action="items") for currently selected items. Read-only."#)]
+        description = r#"Get full detail (including lane_index on fixed-lane tracks) and audio source path for ONE media item by global item_index. Use item_get_all to list and discover item indices, or selection_read (action="items") for currently selected items. Read-only."#)]
     async fn item_get_info(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
-        self.execute_read_only("item.get_info", json!({"item_index": params.item_index}))
-            .await
+let raw = self
+            .execute_read_only("item.get_info", json!({"item_index": params.item_index}))
+            .await;
+        self.enrich_items_lane_index(raw).await
     }
 
     #[tool(description = "List all takes on an item with active and MIDI status. Read-only.")]
@@ -6328,11 +6456,26 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Read track state in one read-only tool. action="list" = all tracks; "get" = one track by track_index; "mixer_state" = mixer snapshot; "peak" = peak levels for track_index; "instruments" = tracks with instrument plugins. Replaces track_get_* tools."#
+        description = r#"Read track state in one read-only tool. action="list" = all tracks (with fixed_lanes summary on I_FREEMODE=2 tracks); "get" = one track by track_index (with fixed_lanes); "mixer_state" = mixer snapshot; "peak" = peak levels for track_index (-1 = master track meter); "instruments" = tracks with instrument plugins. Replaces track_get_* tools."#
     )]
     async fn track_read(&self, Parameters(params): Parameters<crate::consolidated::TrackReadParams>) -> String {
-        match crate::consolidated::plan_track_read(&params) {
-            Ok(plan) => self.execute_planned(plan).await,
+match crate::consolidated::plan_track_read(&params) {
+            Ok(plan) => {
+                let is_lanes_target = matches!(
+                    params.action,
+                    crate::consolidated::TrackReadAction::List | crate::consolidated::TrackReadAction::Get
+                );
+                let raw = self.execute_planned(plan).await;
+                if is_lanes_target {
+                    self.enrich_track_read_lanes(
+                        raw,
+                        matches!(params.action, crate::consolidated::TrackReadAction::List),
+                    )
+                    .await
+                } else {
+                    raw
+                }
+            }
             Err(e) => command_error(e.code, e.message),
         }
     }

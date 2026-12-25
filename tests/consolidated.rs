@@ -19,7 +19,8 @@ fn track_read_maps_actions_and_validates_index() {
     assert!(g.read_only);
     assert!(plan_track_read(&p(TrackReadAction::Get, None)).is_err());
     assert!(plan_track_read(&p(TrackReadAction::Peak, None)).is_err());
-    assert!(plan_track_read(&p(TrackReadAction::Peak, Some(-1))).is_err());
+    assert_eq!(plan_track_read(&p(TrackReadAction::Peak, Some(-1))).unwrap().args, json!({"track_index": -1}));
+    assert!(plan_track_read(&p(TrackReadAction::Peak, Some(-2))).is_err());
     assert_eq!(
         plan_track_read(&p(TrackReadAction::MixerState, None))
             .unwrap()
