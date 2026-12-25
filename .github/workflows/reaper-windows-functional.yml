@@ -1,0 +1,79 @@
+name: REAPER Windows Functional
+
+on:
+  push:
+    branches: [main, fix/code-review-fixes]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reaper-windows-functional-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-unit-tests:
+    name: Unit tests and clippy (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-windows-latest
+
+      - name: Run tests on Windows
+        run: cargo test --locked
+
+      - name: Run clippy on Windows
+        run: cargo clippy --all-targets -- -D warnings
+
+  live-reaper-e2e:
+    name: Live REAPER E2E (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-latest
+
+      - name: Build release MCP binary
+        run: cargo build --release --locked
+
+      - name: Run isolated live REAPER functional checks
+        shell: bash
+        env:
+          REAPER_E2E_REAPER_VERSION: "7.86"
+        run: |
+          python tests/live/reaper_windows_e2e.py \
+            --binary target/release/stainless-reaper-mcp.exe \
+            --report "${{ runner.temp }}/reaper-windows-e2e/report.json"
+
+      - name: Upload live E2E JSON report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reaper-windows-e2e-report-${{ github.run_id }}
+          path: ${{ runner.temp }}/reaper-windows-e2e/report.json
+          if-no-files-found: warn
+          retention-days: 14

@@ -26,6 +26,28 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+### Live Windows REAPER functional tests
+
+`tests/live/reaper_windows_e2e.py` (stdlib Python 3 on Windows) exercises the compiled MCP server against a real, isolated Windows REAPER instance. It downloads the REAPER x64 installer and extracts it with `7z` without running the installer (or copies an existing install via `--reaper-exe`), passes `-cfgfile` pointing to a temporary resource directory and isolated `APPDATA` so bridge roots never overlap the user's real `%APPDATA%\REAPER`, dismisses startup/evaluation dialogs via Win32, and drives MCP over stdio.
+
+It verifies:
+- bridge liveness and `script_sha256_prefix` match on both Lua and EEL2 adapters;
+- native EEL2 routing vs safety Lua fallback (`item.take_set_pitch`/`take_rename`, `marker.add_region`, `project.undo`, `transport.set_metronome`);
+- `reaper_tool_call` `dry_run` guards (`DRY_RUN_UNSUPPORTED`, `DESCRIBE_REQUIRED`) and `transport_control` dry-run;
+- `script.run` timeout and bridge recovery, legacy tool aliases and `reaper_setup` on live bridges;
+- EEL2 cooperative stop (`stop.flag` + owner-bound `stop_ack.txt`) and `.cancel` tombstone at-most-once behavior after timeout and bridge restart;
+- official fixed-lane fields (`fixed_lanes` summary from `I_FREEMODE`/`C_LANEPLAYS:N`).
+
+Open issues confirmed by review are run as non-gating probes and reported separately in the JSON report (pass `--strict-known-issues` to gate on them once fixed; `--include-hang-probe` runs the destructive hang probe last and force-kills the isolated REAPER). Nothing is saved to `.rpp` and the temp directory is deleted on exit.
+
+Local example:
+
+```bash
+cargo build --release --locked
+python tests/live/reaper_windows_e2e.py --binary target/release/stainless-reaper-mcp.exe --reaper-exe "C:/path/to/reaper.exe"
+# Omit --reaper-exe to download and 7z-extract the installer (requires 7-Zip; version via REAPER_E2E_REAPER_VERSION, default 7.86).
+```
+
 ## Tool-surface benchmark
 
 **UTF-8 everywhere on stdio and bridge JSON:** MCP stdio and the bridge file JSON protocol use UTF-8 exclusively. On Windows Python, `subprocess.Popen(..., text=True)` defaults to locale encoding (`cp1251` on Russian Windows), which decodes UTF-8 `—` into mojibake `вЂ”` — always pass `encoding="utf-8"` explicitly when spawning the server or reading bridge JSON files from Python.
@@ -39,7 +61,11 @@ python3 scripts/mcp_surface_eval.py --mode static
 
 ## CI builds and releases (GitHub Actions)
 
-Two workflows under `.github/workflows/`:
+Three workflows under `.github/workflows/`:
+
+- **`reaper-windows-functional.yml` (REAPER Windows Functional)** — runs on pushes to `main` and `fix/code-review-fixes`, pull requests and manually:
+  - runs `cargo test --locked` and `cargo clippy --all-targets -- -D warnings` on `windows-latest` (the native Windows unit-test job complements Linux-only tests in `build.yml`);
+  - builds the release MCP binary on `windows-latest`, downloads REAPER Windows x64, and runs `tests/live/reaper_windows_e2e.py` against an isolated REAPER instance on the runner, uploading the JSON report as an artifact.
 
 - **`build.yml` (Build)** — runs on pushes to `main`/`master`, pull requests and manually (`workflow_dispatch`), and is reusable (`workflow_call`).
   - Runs unit/integration tests (`cargo test --locked`) on Linux.
