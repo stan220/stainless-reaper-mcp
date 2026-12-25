@@ -630,15 +630,28 @@ pub fn search_tools(query: &str, limit: usize, tools: &[Tool]) -> Vec<Value> {
         (1.0 + n_docs / (1.0 + df)).ln()
     };
 
-    let mut scored: Vec<(f64, &Tool)> = Vec::new();
+    let q_norm = q_trimmed.replace('-', "_");
+    let mut scored: Vec<(f64, &Tool, &'static str)> = Vec::new();
     for (tool, name_set, desc_set, prop_set) in &indexed {
         let name_lower = tool.name.to_lowercase();
         let mut score: f64 = 0.0;
-        if name_lower == q_trimmed {
-            score += 1000.0;
-        } else if q_trimmed.len() >= 4 && name_lower.contains(&q_trimmed) {
-            score += 30.0;
-        }
+        let kind: &'static str = if name_lower == q_trimmed {
+            score += 20000.0;
+            "exact_name"
+        } else if !q_trimmed.is_empty() && name_lower.replace('-', "_") == q_norm {
+            score += 19000.0;
+            "exact_name"
+        } else if name_lower.starts_with(&q_trimmed) {
+            if q_trimmed.len() >= 4 {
+                score += 30.0;
+            }
+            "name_prefix"
+        } else {
+            if q_trimmed.len() >= 4 && name_lower.contains(&q_trimmed) {
+                score += 30.0;
+            }
+            "tokens"
+        };
         for t in &tokens {
             let w = idf(t);
             if name_set.contains(t.as_str()) {
@@ -662,10 +675,10 @@ pub fn search_tools(query: &str, limit: usize, tools: &[Tool]) -> Vec<Value> {
             }
         }
         if score > 0.0 {
-            scored.push((score, tool));
+            scored.push((score, tool, kind));
         }
     }
-    scored.sort_by(|(sa, a), (sb, b)| {
+    scored.sort_by(|(sa, a, _), (sb, b, _)| {
         sb.partial_cmp(sa)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.name.cmp(&b.name))
@@ -673,7 +686,13 @@ pub fn search_tools(query: &str, limit: usize, tools: &[Tool]) -> Vec<Value> {
     scored
         .into_iter()
         .take(limit.clamp(1, 25))
-        .map(|(_, t)| compact_tool_summary(t))
+        .map(|(_, t, kind)| {
+            let mut summary = compact_tool_summary(t);
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("match_kind".into(), json!(kind));
+            }
+            summary
+        })
         .collect()
 }
 
@@ -771,4 +790,52 @@ pub fn cli_surface_args(base: &SurfaceConfig, current: &SurfaceConfig) -> Vec<St
         out.push("--read-only".into());
     }
     out
+}
+
+fn levenshtein(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur: Vec<usize> = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+pub fn did_you_mean(query: &str, candidates: &[&str], limit: usize) -> Vec<String> {
+    if limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let q = query.trim().to_ascii_lowercase().replace('-', "_");
+    let qc: Vec<char> = q.chars().collect();
+    let q_tokens: HashSet<&str> = q.split('_').filter(|t| t.len() > 1).collect();
+    let mut scored: Vec<(usize, std::cmp::Reverse<usize>, &str)> = candidates
+        .iter()
+        .map(|cand| {
+            let c = cand.to_ascii_lowercase();
+            let cc: Vec<char> = c.chars().collect();
+            let dist = levenshtein(&qc, &cc);
+            let shared = c
+                .split('_')
+                .filter(|t| t.len() > 1 && q_tokens.contains(t))
+                .count();
+            (dist, std::cmp::Reverse(shared), *cand)
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, name)| name.to_string())
+        .collect()
 }

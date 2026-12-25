@@ -6392,7 +6392,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(name = "reaper_tool_search",
-        description = r#"Discover domain tools not listed in tools/list (compact surface). Search by natural language or keywords over tool names and descriptions within the active profile. Returns {query, count, tools: [{name, description, read_only, required, properties}]}. Use reaper_tool_describe(name) for exact input_schema, then reaper_tool_call(name, arguments). Read-only."#)]
+        description = r#"Discover domain tools not listed in tools/list (compact surface). Search by natural language or keywords over tool names and descriptions within the active profile. Returns {query, count, tools: [{name, description, read_only, required, properties, match_kind}]}. Exact tool names and legacy 1.4.0 tool names (returned with replaced_from and a note) always rank #1. Use reaper_tool_describe(name) for exact input_schema, then reaper_tool_call(name, arguments). Read-only."#)]
     async fn reaper_tool_search(&self, Parameters(params): Parameters<crate::surface::ToolSearchParams>) -> String {
         let query = params.query.trim();
         if query.is_empty() {
@@ -6402,7 +6402,24 @@ impl ReaperUnifiedServer {
             .into_iter()
             .filter(|t| crate::surface::domain_tool_allowed(&self.surface, &t.name, crate::surface::tool_is_read_only(t)))
             .collect();
-        let results = crate::surface::search_tools(query, params.limit.unwrap_or(8), &allowed);
+        let limit = params.limit.unwrap_or(8).clamp(1, 25);
+        let mut results = crate::surface::search_tools(query, limit, &allowed);
+        if let Some(alias) = crate::legacy_aliases::find_legacy_alias(query)
+            && let Some(target) = allowed.iter().find(|t| t.name == alias.new_name)
+        {
+            let mut summary = crate::surface::compact_tool_summary(target);
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("match_kind".into(), json!("legacy_alias"));
+                obj.insert("replaced_from".into(), json!(alias.old_name));
+                obj.insert("note".into(), json!(format!(
+                    "Legacy tool '{}' was removed and replaced by '{}'. Its arguments are translated automatically when called via reaper_tool_call (or direct tools/call).",
+                    alias.old_name, alias.new_name
+                )));
+            }
+            results.retain(|r| r["name"].as_str() != Some(alias.new_name));
+            results.insert(0, summary);
+            results.truncate(limit);
+        }
         serde_json::to_string_pretty(&json!({
             "query": query,
             "count": results.len(),
@@ -6413,7 +6430,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(name = "reaper_tool_describe",
-        description = r#"Get the exact description, inputSchema and read_only flag for one or more domain tool names (pass name or names array, up to 20 per call). Returns {count, tools: [{name, description, read_only, input_schema, annotations}], not_found, not_allowed}. Tools outside the active profile are listed in not_allowed without schemas. Describing a tool also unlocks mutating calls via reaper_tool_call. Read-only."#)]
+        description = r#"Get the exact description, inputSchema and read_only flag for one or more domain tool names (pass name or names array, up to 20 per call). Returns {count, tools: [{name, description, read_only, input_schema, annotations}], not_found, not_allowed}. Tools outside the active profile are listed in not_allowed without schemas. Legacy 1.4.0 tool names are also accepted and return the replacement schema with replaced_from and argument_map. Describing a tool (or its legacy alias) unlocks mutating calls via reaper_tool_call. Read-only."#)]
     async fn reaper_tool_describe(&self, Parameters(params): Parameters<crate::surface::ToolDescribeParams>) -> String {
         let mut names: Vec<String> = Vec::new();
         if let Some(n) = &params.name {
@@ -6461,6 +6478,30 @@ impl ReaperUnifiedServer {
                     "input_schema": t.input_schema,
                     "annotations": t.annotations,
                 }));
+            } else if let Some(alias) = crate::legacy_aliases::find_legacy_alias(&name) {
+                if let Some(t) = domain.iter().find(|t| t.name == alias.new_name) {
+                    if crate::surface::domain_tool_allowed(&self.surface, &t.name, crate::surface::tool_is_read_only(t)) {
+                        if let Ok(mut described) = self.described_tools.lock() {
+                            described.insert(t.name.to_string());
+                        }
+                        tools.push(json!({
+                            "name": t.name,
+                            "requested_name": name,
+                            "description": t.description,
+                            "read_only": crate::surface::tool_is_read_only(t),
+                            "input_schema": t.input_schema,
+                            "annotations": t.annotations,
+                            "replaced_from": alias.old_name,
+                            "deprecation_warning": format!("Tool '{}' is a legacy alias of '{}'; describe or call '{}' directly in new code.", alias.old_name, alias.new_name, alias.new_name),
+                            "argument_map": crate::legacy_aliases::argument_map_value(alias),
+                            "example_arguments": crate::legacy_aliases::example_target_arguments(alias),
+                        }));
+                    } else {
+                        not_allowed.push(name);
+                    }
+                } else {
+                    not_found.push(name);
+                }
             } else {
                 not_found.push(name);
             }
@@ -6475,7 +6516,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(name = "reaper_tool_call",
-        description = r#"Execute a domain tool by exact name discovered via reaper_tool_search. Pass name and arguments (object matching input_schema from reaper_tool_describe). Non-read-only target tools must first be passed to reaper_tool_describe (or given dry_run: true); an unreviewed mutation returns DESCRIBE_REQUIRED with its input_schema without executing. Respects the active profile and read-only restrictions (never bypasses them). Logs journal entries and undo labels under the real target tool name. Annotations refer to potential mutating targets."#)]
+        description = r#"Execute a domain tool by exact name discovered via reaper_tool_search. Pass name and arguments (object matching input_schema from reaper_tool_describe). Non-read-only target tools must first be passed to reaper_tool_describe (or given dry_run: true); an unreviewed mutation returns DESCRIBE_REQUIRED with its input_schema without executing. Respects the active profile and read-only restrictions (never bypasses them). Legacy 1.4.0 tool names (e.g. track_set_volume, send_set_volume) are also accepted and translated automatically with a deprecation_warning field in the returned JSON. Unknown names return TOOL_NOT_FOUND with did_you_mean suggestions. Logs journal entries and undo labels under the real target tool name. Annotations refer to potential mutating targets."#)]
     async fn reaper_tool_call(&self, Parameters(params): Parameters<crate::surface::ToolCallParams>) -> String {
         let _ = params;
         command_error(
@@ -8154,6 +8195,21 @@ impl ServerHandler for ReaperUnifiedServer {
     ) -> Result<CallToolResponse, McpError> {
         use crate::surface as s;
 
+        let domain = Self::domain_catalog();
+        let mut request = request;
+        let orig_name = request.name.to_string();
+        if orig_name != s::META_CALL
+            && !s::is_meta_tool(&orig_name)
+            && !domain.iter().any(|t| t.name == orig_name)
+            && crate::legacy_aliases::find_legacy_alias(&orig_name).is_some()
+        {
+            let outer = json!({"name": orig_name, "arguments": Value::Object(request.arguments.clone().unwrap_or_default())});
+            let mut rewritten = CallToolRequestParams::default();
+            rewritten.name = s::META_CALL.into();
+            rewritten.arguments = outer.as_object().cloned();
+            rewritten.meta = request.meta.clone();
+            request = rewritten;
+        }
         let raw_tool = request.name.to_string();
         let raw_args = Value::Object(request.arguments.clone().unwrap_or_default());
         let request_meta = serde_json::to_value(&request.meta)
@@ -8161,7 +8217,7 @@ impl ServerHandler for ReaperUnifiedServer {
         let mcp_request_id = serde_json::to_value(&context.id)
             .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
 
-        let domain = Self::domain_catalog();
+        let mut alias_used: Option<(String, String)> = None;
         let mut log_tool = raw_tool.clone();
         let mut log_args = raw_args.clone();
         let mut effective_request = request.clone();
@@ -8177,7 +8233,15 @@ impl ServerHandler for ReaperUnifiedServer {
                     ));
                 }
                 Ok(p) => {
-                    let target_name = p.name.trim().to_string();
+                    let requested_name = p.name.trim().to_string();
+                    let alias = if domain.iter().any(|t| t.name == requested_name) {
+                        None
+                    } else {
+                        crate::legacy_aliases::find_legacy_alias(&requested_name)
+                    };
+                    let target_name = alias
+                        .map(|a| a.new_name.to_string())
+                        .unwrap_or_else(|| requested_name.clone());
                     log_tool = if target_name.is_empty() { raw_tool.clone() } else { target_name.clone() };
                     if target_name.is_empty() || s::is_meta_tool(&target_name) {
                         pre_blocked = Some(tool_error_json(
@@ -8200,12 +8264,26 @@ impl ServerHandler for ReaperUnifiedServer {
                                 ),
                                 Some(json!({"surface": s::config_json(&self.surface), "read_only": target_ro})),
                             ));
+                        } else if let Some(a) = alias.filter(|a| !a.auto_execute) {
+                            pre_blocked = Some(tool_error_json(
+                                "REPLACED_TOOL",
+                                &format!("Legacy tool '{requested_name}' cannot be auto-executed safely; use its replacement directly."),
+                                Some(json!({
+                                    "replaced_from": requested_name,
+                                    "replacement": crate::legacy_aliases::replacement_details(a),
+                                })),
+                            ));
                         } else {
                             match s::parse_arguments_object(p.arguments.as_ref()) {
                                 Err(msg) => {
                                     pre_blocked = Some(tool_error_json("INVALID_PARAMETER", &msg, None));
                                 }
-                                Ok(map) => {
+                                Ok(caller_map) => {
+                                    let map = if let Some(a) = alias {
+                                        crate::legacy_aliases::translate_alias_args(a, &caller_map)
+                                    } else {
+                                        caller_map
+                                    };
                                     log_args = Value::Object(map.clone());
                                     let is_dry_run = map.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
                                     let already_described = self
@@ -8217,18 +8295,25 @@ impl ServerHandler for ReaperUnifiedServer {
                                         if let Ok(mut set) = self.described_tools.lock() {
                                             set.insert(target_name.clone());
                                         }
+                                        let mut extra = json!({
+                                            "input_schema": target.input_schema,
+                                            "description": target.description,
+                                            "read_only": false,
+                                        });
+                                        if let Some(a) = alias {
+                                            extra["replaced_from"] = json!(a.old_name);
+                                        }
                                         pre_blocked = Some(tool_error_json(
                                             "DESCRIBE_REQUIRED",
                                             &format!(
-                                                "Tool '{target_name}' modifies REAPER and was not described first. Review input_schema included in this response, then retry reaper_tool_call with the same name and corrected arguments (or pass dry_run: true first)."
+                                                "Tool '{target_name}' modifies REAPER and was not described first. Review input_schema included in this response, then retry reaper_tool_call with the same name and arguments (or pass dry_run: true first)."
                                             ),
-                                            Some(json!({
-                                                "input_schema": target.input_schema,
-                                                "description": target.description,
-                                                "read_only": false,
-                                            })),
+                                            Some(extra),
                                         ));
                                     } else {
+                                        if let Some(a) = alias {
+                                            alias_used = Some((a.old_name.to_string(), target_name.clone()));
+                                        }
                                         let mut inner_req = request.clone();
                                         inner_req.name = target_name.into();
                                         inner_req.arguments = Some(map);
@@ -8238,10 +8323,12 @@ impl ServerHandler for ReaperUnifiedServer {
                             }
                         }
                     } else {
+                        let names: Vec<&str> = domain.iter().map(|t| t.name.as_ref()).collect();
+                        let hints = s::did_you_mean(&requested_name, &names, 3);
                         pre_blocked = Some(tool_error_json(
                             "TOOL_NOT_FOUND",
-                            &format!("Unknown tool '{target_name}'. Use reaper_tool_search to discover valid tool names."),
-                            None,
+                            &format!("Unknown tool '{requested_name}'. Did you mean: {}? Use reaper_tool_search to discover valid tool names.", hints.join(", ")),
+                            Some(json!({"did_you_mean": hints})),
                         ));
                     }
                 }
@@ -8284,6 +8371,31 @@ impl ServerHandler for ReaperUnifiedServer {
                 Some(json!({"tool": log_tool})),
             )),
         };
+
+        let mut result = result;
+        if let Some((old_name, new_name)) = &alias_used
+            && let Ok(CallToolResponse::Complete(res)) = result.as_mut()
+        {
+            let warning = format!(
+                "Legacy tool '{old_name}' was replaced by '{new_name}'. Arguments were translated automatically; call '{new_name}' directly in future."
+            );
+            for block in &mut res.content {
+                if let ContentBlock::Text(t) = block
+                    && let Ok(mut v) = serde_json::from_str::<Value>(&t.text)
+                    && let Some(obj) = v.as_object_mut()
+                {
+                    obj.insert("deprecation_warning".into(), json!(warning));
+                    obj.insert("meta".into(), json!({
+                        "deprecation_warning": warning,
+                        "replaced_from": old_name,
+                        "replaced_by": new_name,
+                    }));
+                    if let Ok(serialized) = serde_json::to_string_pretty(&v) {
+                        t.text = serialized;
+                    }
+                }
+            }
+        }
 
         let project_after = serde_json::to_value(self.bridge.status().await)
             .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
@@ -9102,5 +9214,76 @@ mod surface_handler_tests {
         assert!(!listed.is_empty());
         let (p, _) = core.call("mastering_apply", json!({})).await;
         assert_eq!(p["error"]["code"], "TOOL_NOT_IN_PROFILE");
+    }
+
+    #[tokio::test]
+    async fn legacy_aliases_search_describe_call_and_guards_over_wire() {
+        let mut pipe = McpPipe::start(SurfaceConfig::default()).await;
+
+        let (sp, _) = pipe.call("reaper_tool_search", json!({"query": "send_set_volume", "limit": 3})).await;
+        assert_eq!(sp["tools"][0]["name"], "send_edit", "{sp}");
+        assert_eq!(sp["tools"][0]["replaced_from"], "send_set_volume");
+        assert!(sp["tools"][0]["note"].as_str().unwrap_or("").len() > 10);
+
+        let (dp, _) = pipe.call("reaper_tool_describe", json!({"name": "track_set_volume"})).await;
+        assert_eq!(dp["count"], 1, "{dp}");
+        assert_eq!(dp["tools"][0]["name"], "track_write");
+        assert_eq!(dp["tools"][0]["replaced_from"], "track_set_volume");
+        assert_eq!(dp["tools"][0]["argument_map"]["fixed_args"]["action"], "volume");
+        assert!(dp["tools"][0]["input_schema"]["properties"]["action"].is_object());
+        assert_eq!(dp["not_found"], json!([]));
+        assert_eq!(dp["not_allowed"], json!([]));
+
+        // Alias for an undescribed mutating target (item_take_edit) still hits DESCRIBE_REQUIRED.
+        let (p, is_err) = pipe.call("reaper_tool_call", json!({
+            "name": "item_take_delete",
+            "arguments": {"item_index": 0, "take_index": 0}
+        })).await;
+        assert!(is_err);
+        assert_eq!(p["error"]["code"], "DESCRIBE_REQUIRED", "{p}");
+        assert!(p["error"]["input_schema"]["properties"]["action"].is_object());
+
+        // Describing the alias unlocks its target; translated args reach real planner validation.
+        let (dp2, _) = pipe.call("reaper_tool_describe", json!({"name": "track_set_channels"})).await;
+        assert_eq!(dp2["count"], 1);
+        let (p2, _) = pipe.call("reaper_tool_call", json!({
+            "name": "track_set_channels",
+            "arguments": {"track_index": 0, "channels": 3}
+        })).await;
+        assert_eq!(p2["error"]["code"], "VALUE_OUT_OF_RANGE", "{p2}");
+        assert!(p2["deprecation_warning"].as_str().unwrap_or("").contains("track_write"), "{p2}");
+
+        // dry_run=true on alias skips describe guard and still translates args.
+        let (p3, _) = pipe.call("reaper_tool_call", json!({
+            "name": "send_set_channels",
+            "arguments": {"track_index": 0, "send_index": 0, "src_chan": -5, "dry_run": true}
+        })).await;
+        assert_eq!(p3["error"]["code"], "VALUE_OUT_OF_RANGE", "{p3}");
+        assert!(p3["deprecation_warning"].is_string());
+
+        // Unknown non-alias name returns did_you_mean.
+        let (p4, _) = pipe.call("reaper_tool_call", json!({"name": "marker_ad", "arguments": {}})).await;
+        assert_eq!(p4["error"]["code"], "TOOL_NOT_FOUND");
+        let hints = p4["error"]["did_you_mean"].as_array().unwrap();
+        assert!(!hints.is_empty() && hints.len() <= 3);
+        assert!(hints.iter().any(|h| h.as_str() == Some("marker_add")));
+
+        // Read-only mode blocks mutating legacy aliases on describe, search and call.
+        let mut ro = McpPipe::start(SurfaceConfig {
+            profiles: vec![ProfileName::All], read_only: true, surface: ToolSurfaceMode::Compact,
+        }).await;
+        let (rdp, _) = ro.call("reaper_tool_describe", json!({"name": "track_set_volume"})).await;
+        assert_eq!(rdp["not_allowed"], json!(["track_set_volume"]));
+        let (rp, _) = ro.call("reaper_tool_call", json!({
+            "name": "track_set_volume", "arguments": {"track_index": 0, "volume_db": -3, "dry_run": true}
+        })).await;
+        assert_eq!(rp["error"]["code"], "READ_ONLY_PROFILE");
+        let (rsp, _) = ro.call("reaper_tool_search", json!({"query": "track_set_volume"})).await;
+        assert!(rsp["tools"].as_array().unwrap().iter().all(|t| t["name"] != "track_write"));
+
+        // Read-only legacy alias works in read-only mode.
+        let (rro, _) = ro.call("reaper_tool_describe", json!({"name": "track_get_info"})).await;
+        assert_eq!(rro["count"], 1, "{rro}");
+        assert_eq!(rro["tools"][0]["replaced_from"], "track_get_info");
     }
 }
