@@ -14,6 +14,10 @@ const HEARTBEAT_FILE: &str = "heartbeat.json";
 const HEARTBEAT_STALE_MS: u64 = 5_000;
 
 /// Bridge commands executed natively by bridge/stainless_reaper_mcp_bridge.eel.
+/// Bridge commands routed to the EEL2 adapter by default.
+/// EEL2 implements additional commands natively (see bridge dispatch table), but
+/// EEL2_SAFETY_LUA_FALLBACK commands intentionally run on the tested Lua adapter in
+/// default Eel2 mode for correctness/parity; strict EEL2-only mode still uses EEL2.
 pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "bridge.ping",
     "project.get_info",
@@ -27,7 +31,6 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "marker.delete",
     "bridge.capabilities",
     "track.get_all",
-    "track.create",
     "track.set_volume",
     "track.get_info",
     "track.get_peak",
@@ -40,7 +43,6 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "track.set_color",
     "track.select",
     "track.set_input",
-    "track.set_monitor",
     "track.set_master_send",
     "track.set_phase",
     "track.set_channels",
@@ -61,17 +63,11 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "transport.pause",
     "transport.stop",
     "transport.record",
-    "transport.set_metronome",
-    "transport.set_repeat",
     "transport.set_playrate",
     "transport.set_time_signature",
     "project.get_notes",
-    "project.get_undo_state",
-    "project.undo",
-    "project.redo",
     "item.get_all",
     "item.get_info",
-    "item.create_midi",
     "item.set_volume",
     "item.set_mute",
     "item.set_fade",
@@ -81,11 +77,7 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "item.select",
     "item.take_list",
     "item.take_set_active",
-    "item.take_rename",
-    "item.take_set_pitch",
-    "item.take_set_playrate",
     "send.get_all",
-    "send.create",
     "send.remove",
     "send.set_volume",
     "send.set_mute",
@@ -96,22 +88,17 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "fx.get_params",
     "fx.get_preset",
     "fx.get_instrument",
-    "fx.find",
     "fx.enable",
     "fx.disable",
     "fx.show_ui",
-    "fx.set_preset",
     "fx.navigate_preset",
     "fx.move",
     "fx.rename",
-    "fx.set_oversampling",
-    "fx.set_param",
     "midi.get_notes",
     "midi.count_events",
     "midi.get_note_names",
     "midi.list_inputs",
     "midi.insert_note",
-    "midi.insert_notes_batch",
     "midi.insert_cc",
     "midi.set_note",
     "midi.delete_note",
@@ -120,15 +107,10 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "midi.sort",
     "midi.insert_program_change",
     "marker.go_to",
-    "marker.add_region",
-    "tempo.delete_marker",
     "view.zoom",
-    "fx.add",
     "item.split",
     "item.move_to_track",
-    "fx.copy_to_track",
     "track.get_instruments",
-    "track.get_mixer_state",
     "take_fx.get_list",
     "take_fx.get_params",
     "take_fx.add",
@@ -138,10 +120,38 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "reaper.api_list",
     "reaper.api_call",
     "config.list_keys",
-    "config.get",
+    "config.backups",
+];
+
+/// Commands implemented in EEL2 but routed to Lua in default Eel2 mode to avoid
+/// verified EEL2 bugs (take target ignores, arg_* error clobbering, missing undo,
+/// wrong parameter scale/range handling, fake meter readbacks, config validation).
+pub const EEL2_SAFETY_LUA_FALLBACK: &[&str] = &[
+    "item.take_set_pitch",
+    "item.take_set_playrate",
+    "item.take_rename",
+    "marker.add_region",
+    "send.create",
+    "project.undo",
+    "project.redo",
+    "transport.set_metronome",
+    "transport.set_repeat",
+    "fx.add",
+    "fx.copy_to_track",
+    "fx.set_param",
+    "tempo.delete_marker",
+    "track.set_monitor",
     "config.set",
     "config.restore",
-    "config.backups",
+    "track.create",
+    "item.create_midi",
+    "fx.set_preset",
+    "fx.find",
+    "fx.set_oversampling",
+    "track.get_mixer_state",
+    "midi.insert_notes_batch",
+    "project.get_undo_state",
+    "config.get",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,17 +389,6 @@ impl BridgeClient {
         }
     }
 
-    fn route_root_for_request(&self, command: &str, args: &Value) -> &Path {
-        if command == "fx.set_param"
-            && args.get("item_index").is_some_and(|v| !v.is_null())
-            && self.adapter == BridgeAdapterMode::Eel2
-            && self.eel2_fallback
-        {
-            return &self.root;
-        }
-        self.route_root(command)
-    }
-
     pub async fn status(&self) -> BridgeStatus {
         let active_root = self.active_root().to_path_buf();
         let heartbeat_path = active_root.join(HEARTBEAT_FILE);
@@ -530,9 +529,7 @@ impl BridgeClient {
         request: BridgeRequest,
         request_timeout: Duration,
     ) -> Result<BridgeResponse, BridgeError> {
-        let target_root = self
-            .route_root_for_request(&request.command, &request.args)
-            .to_path_buf();
+        let target_root = self.route_root(&request.command).to_path_buf();
         let inbox = target_root.join("inbox");
         let outbox = target_root.join("outbox");
         tokio::fs::create_dir_all(&inbox).await?;
@@ -802,6 +799,34 @@ mod tests {
         assert!(EEL2_NATIVE_COMMANDS.contains(&"reaper.api_call"));
         assert!(EEL2_NATIVE_COMMANDS.contains(&"reaper.api_list"));
         assert!(!EEL2_NATIVE_COMMANDS.contains(&"project.set_notes"));
+        let lua_src = include_str!("../../bridge/stainless_reaper_mcp_bridge.lua");
+        assert_eq!(EEL2_SAFETY_LUA_FALLBACK.len(), 25);
+        for name in EEL2_SAFETY_LUA_FALLBACK {
+            assert!(
+                !EEL2_NATIVE_COMMANDS.contains(name),
+                "{name} must route to Lua by default"
+            );
+            assert!(
+                lua_src.contains(&format!("handlers[\"{name}\"]")),
+                "Lua adapter must implement fallback command {name}"
+            );
+        }
+        let r = client_for_route_test();
+        assert_eq!(
+            r.route_root("fx.set_param"),
+            r.root(),
+            "fx.set_param routes to Lua root in default Eel2 mode"
+        );
+        assert_eq!(r.route_root("item.take_set_pitch"), r.root());
+        assert_eq!(r.route_root("bridge.ping"), r.eel2_root());
+        let strict = r.with_eel2_fallback(false);
+        assert_eq!(strict.route_root("fx.set_param"), strict.eel2_root());
+    }
+
+    fn client_for_route_test() -> BridgeClient {
+        BridgeClient::with_root(PathBuf::from("target/tmp/test-lua-root"))
+            .with_adapter(BridgeAdapterMode::Eel2)
+            .with_eel2_fallback(true)
     }
 
     #[test]
@@ -1056,10 +1081,46 @@ mod tests {
     }
 
     #[test]
+    fn eel2_api_metadata_flags_match_pure_methods_and_guards_present() {
+        let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
+        for name in [
+            "TimeMap_GetMeasureInfo",
+            "TimeMap_GetTimeSigAtTime",
+            "TimeMap_GetDividedBpmAtTime",
+            "TimeMap_GetMetronomePattern",
+            "resolve_fn",
+            "resolve_fn2",
+            "stringToGuid",
+        ] {
+            let needle = format!("\\\"name\\\":\\\"{name}\\\"");
+            let mut found = false;
+            for line in eel.lines() {
+                if line.contains(&needle) && line.contains("emit_lit") {
+                    assert!(
+                        line.contains("\\\"mutating\\\":false"),
+                        "{name} literal still mutating"
+                    );
+                    found = true;
+                }
+            }
+            assert!(found, "EEL2 api_list literal for {name} not found");
+        }
+        for mid in [454u32, 455, 456, 457, 566, 567, 569] {
+            assert!(
+                !eel.contains(&format!("(mid == {mid}) ? ( r = 1 );")),
+                "mid {mid} still in api_is_mutating"
+            );
+        }
+        assert!(eel.contains("api_getset_should_undo(g_api_mid, g_api_arr)"));
+        assert!(eel.contains(r#"arg_int(args, "take_index", 0, -1, 1000);"#));
+        assert!(eel.contains("function api_arg_is_true(arr, pos)"));
+    }
+
+    #[test]
     fn adapter_mode_and_lists_are_consistent() {
         let mode = BridgeAdapterMode::Eel2;
         assert_eq!(mode.as_str(), "eel2");
-        assert_eq!(EEL2_NATIVE_COMMANDS.len(), 127);
+        assert_eq!(EEL2_NATIVE_COMMANDS.len(), 102);
     }
 }
 

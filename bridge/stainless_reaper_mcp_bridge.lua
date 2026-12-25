@@ -1708,6 +1708,10 @@ function proj_kit.paths_match(a, b)
   return proj_kit.norm_cmp(a) == proj_kit.norm_cmp(b)
 end
 
+function proj_kit.is_abs(p)
+  return p:match("^%a:[/\\]") ~= nil or p:sub(1, 1) == "/" or p:sub(1, 1) == "\\"
+end
+
 function proj_kit.readable(path)
   local f = io.open(path, "rb")
   if not f then return false end
@@ -1768,6 +1772,7 @@ handlers["project.open"] = mutating("MCP: project_open", function(request)
   local path = args.path
   if type(path) ~= "string" or path == "" then return nil, "Missing parameter: path" end
   if path:find("[\r\n%z]") then return nil, "path contains control characters" end
+  if not proj_kit.is_abs(path) then return nil, "path must be an absolute .rpp file path" end
   local mode = (args.on_unsaved_changes ~= nil and args.on_unsaved_changes ~= json.null) and args.on_unsaved_changes or nil
   if mode ~= nil and mode ~= "save" and mode ~= "discard" and mode ~= "cancel" then
     return nil, "on_unsaved_changes must be 'save', 'discard' or 'cancel'"
@@ -1837,6 +1842,7 @@ handlers["project.save_as"] = mutating("MCP: project_save_as", function(request)
   local path = request.args.path
   if type(path) ~= "string" or path == "" then return nil, "Missing parameter: path" end
   if path:find("[\r\n%z]") then return nil, "path contains control characters" end
+  if not proj_kit.is_abs(path) then return nil, "path must be an absolute .rpp file path" end
   if request.dry_run then return dry_run_result(request, { path = path }) end
   reaper.Main_SaveProjectEx(0, path, 8)
   if proj_kit.is_dirty() then
@@ -1853,6 +1859,7 @@ end, false, false)
 handlers["project.backup"] = mutating("MCP: project_backup", function(request)
   local path = request.args.path
   if type(path) ~= "string" or path == "" then return nil, "Missing parameter: path" end
+  if path:find("[\r\n%z]") or not proj_kit.is_abs(path) then return nil, "path must be an absolute .rpp file path without control characters" end
   if request.dry_run then return dry_run_result(request, { path = path }) end
   reaper.Main_SaveProjectEx(0, path, 0)
   if not proj_kit.written_nonempty(path) then
@@ -20908,10 +20915,10 @@ local API_CATALOG = {
 {["name"] = "TimeMap2_beatsToTime", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "convert a beat position (or optionally a beats+measures if measures is non-NULL) to time.", ["eel"] = "double TimeMap2_beatsToTime(ReaProject proj, tpos, optional int measuresIn)", ["lua"] = "number reaper.TimeMap2_beatsToTime(ReaProject proj, number tpos, optional integer measuresIn)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "measuresIn", ["kind"] = "int", ["position"] = 1, ["optional"] = true, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"project", "num", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap2_timeToBeats", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "convert a time into beats. if measures is non-NULL, measures will be set to the measure count, return value will be beats since measure. if cml is non-NULL, will be set to current measure length in beats (i.e. time signature numerator) if f", ["eel"] = "double TimeMap2_timeToBeats(ReaProject proj, tpos, optional int &measures, optional int &cml, optional &fullbeats, optional int &cdenom)", ["lua"] = "number retval, optional integer measures, optional integer cml, optional number fullbeats, optional integer cdenom = reaper.TimeMap2_timeToBeats(ReaProject proj, number tpos)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"measures", "cml", "fullbeats", "cdenom"}, ["out_kinds"] = {"out_num", "out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num", "out_num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap2_timeToQN", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "converts project time position to QN position.", ["eel"] = "double TimeMap2_timeToQN(ReaProject proj, tpos)", ["lua"] = "number reaper.TimeMap2_timeToQN(ReaProject proj, number tpos)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap_GetDividedBpmAtTime", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "get the effective BPM at the time (seconds) position (i.e. 2x in /8 signatures)", ["eel"] = "double TimeMap_GetDividedBpmAtTime(time)", ["lua"] = "number reaper.TimeMap_GetDividedBpmAtTime(number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap_GetMeasureInfo", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Get the QN position and time signature information for the start of a measure. Return the time in seconds of the measure start.", ["eel"] = "double TimeMap_GetMeasureInfo(ReaProject proj, int measure, &qn_start, &qn_end, int &timesig_num, int &timesig_denom, &tempo)", ["lua"] = "number retval, number qn_start, number qn_end, integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetMeasureInfo(ReaProject proj, integer measure)", ["inputs"] = {{["name"] = "measure", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"qn_start", "qn_end", "timesig_num", "timesig_denom", "tempo"}, ["out_kinds"] = {"out_num", "out_num", "out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "int", "out_num", "out_num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap_GetMetronomePattern", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Fills in a string representing the active metronome pattern. For example, in a 7/8 measure divided 3+4, the pattern might be \"ABCABCD\". For backwards compatibility, by default the function will return 1 for each primary beat and 2 for each ", ["eel"] = "int TimeMap_GetMetronomePattern(ReaProject proj, time, #pattern)", ["lua"] = "integer retval, string pattern = reaper.TimeMap_GetMetronomePattern(ReaProject proj, number time, string pattern)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"pattern"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"project", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap_GetTimeSigAtTime", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "get the effective time signature and tempo", ["eel"] = "TimeMap_GetTimeSigAtTime(ReaProject proj, time, int &timesig_num, int &timesig_denom, &tempo)", ["lua"] = "integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetTimeSigAtTime(ReaProject proj, number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"timesig_num", "timesig_denom", "tempo"}, ["out_kinds"] = {"out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "TimeMap_GetDividedBpmAtTime", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "get the effective BPM at the time (seconds) position (i.e. 2x in /8 signatures)", ["eel"] = "double TimeMap_GetDividedBpmAtTime(time)", ["lua"] = "number reaper.TimeMap_GetDividedBpmAtTime(number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap_GetMeasureInfo", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Get the QN position and time signature information for the start of a measure. Return the time in seconds of the measure start.", ["eel"] = "double TimeMap_GetMeasureInfo(ReaProject proj, int measure, &qn_start, &qn_end, int &timesig_num, int &timesig_denom, &tempo)", ["lua"] = "number retval, number qn_start, number qn_end, integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetMeasureInfo(ReaProject proj, integer measure)", ["inputs"] = {{["name"] = "measure", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"qn_start", "qn_end", "timesig_num", "timesig_denom", "tempo"}, ["out_kinds"] = {"out_num", "out_num", "out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "int", "out_num", "out_num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap_GetMetronomePattern", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Fills in a string representing the active metronome pattern. For example, in a 7/8 measure divided 3+4, the pattern might be \"ABCABCD\". For backwards compatibility, by default the function will return 1 for each primary beat and 2 for each ", ["eel"] = "int TimeMap_GetMetronomePattern(ReaProject proj, time, #pattern)", ["lua"] = "integer retval, string pattern = reaper.TimeMap_GetMetronomePattern(ReaProject proj, number time, string pattern)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"pattern"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"project", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap_GetTimeSigAtTime", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "get the effective time signature and tempo", ["eel"] = "TimeMap_GetTimeSigAtTime(ReaProject proj, time, int &timesig_num, int &timesig_denom, &tempo)", ["lua"] = "integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetTimeSigAtTime(ReaProject proj, number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"timesig_num", "timesig_denom", "tempo"}, ["out_kinds"] = {"out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "TimeMap_QNToMeasures", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Find which measure the given QN position falls in.", ["eel"] = "int TimeMap_QNToMeasures(ReaProject proj, qn, optional &qnMeasureStart, optional &qnMeasureEnd)", ["lua"] = "integer retval, optional number qnMeasureStart, optional number qnMeasureEnd = reaper.TimeMap_QNToMeasures(ReaProject proj, number qn)", ["inputs"] = {{["name"] = "qn", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"qnMeasureStart", "qnMeasureEnd"}, ["out_kinds"] = {"out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap_QNToTime", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "converts project QN position to time.", ["eel"] = "double TimeMap_QNToTime(qn)", ["lua"] = "number reaper.TimeMap_QNToTime(number qn)", ["inputs"] = {{["name"] = "qn", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap_QNToTime_abs", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Converts project quarter note count (QN) to time. QN is counted from the start of the project, regardless of any partial measures. See TimeMap2_QNToTime", ["eel"] = "double TimeMap_QNToTime_abs(ReaProject proj, qn)", ["lua"] = "number reaper.TimeMap_QNToTime_abs(ReaProject proj, number qn)", ["inputs"] = {{["name"] = "qn", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -21020,10 +21027,10 @@ local API_CATALOG = {
 {["name"] = "parsepanstr", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double parsepanstr(\"str\")", ["lua"] = "number reaper.parsepanstr(string str)", ["inputs"] = {{["name"] = "str", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "reduce_open_files", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "garbage-collects extra open files and closes them. if flags has 1 set, this is done incrementally (call this from a regular timer, if desired). if flags has 2 set, files are aggressively closed (they may need to be re-opened very soon). ret", ["eel"] = "int reduce_open_files(int flags)", ["lua"] = "integer reaper.reduce_open_files(integer flags)", ["inputs"] = {{["name"] = "flags", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "relative_fn", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Makes a filename \"in\" relative to the current project, if any.", ["eel"] = "relative_fn(\"in\", #out)", ["lua"] = "string out = reaper.relative_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "resolve_fn", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "See resolve_fn2.", ["eel"] = "resolve_fn(\"in\", #out)", ["lua"] = "string out = reaper.resolve_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "resolve_fn2", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Resolves a filename \"in\" by using project settings etc. If no file found, out will be a copy of in.", ["eel"] = "resolve_fn2(\"in\", #out, optional \"checkSubDir\")", ["lua"] = "string out = reaper.resolve_fn2(string in, string out, optional string checkSubDir)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "checkSubDir", ["kind"] = "in_string", ["position"] = 1, ["optional"] = true, ["pi"] = 2}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "out_string", "in_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "resolve_fn", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "See resolve_fn2.", ["eel"] = "resolve_fn(\"in\", #out)", ["lua"] = "string out = reaper.resolve_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "resolve_fn2", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Resolves a filename \"in\" by using project settings etc. If no file found, out will be a copy of in.", ["eel"] = "resolve_fn2(\"in\", #out, optional \"checkSubDir\")", ["lua"] = "string out = reaper.resolve_fn2(string in, string out, optional string checkSubDir)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "checkSubDir", ["kind"] = "in_string", ["position"] = 1, ["optional"] = true, ["pi"] = 2}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "out_string", "in_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "set_config_var_string", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "sets ini configuration variable value as string (converted to the appropriate type), in memory. Return value is 0 if failed, 1 if global preference, 2 if project setting. If persist is set to the correct type (1=global preference, 2=project", ["eel"] = "int set_config_var_string(\"name\", \"value\", int persist)", ["lua"] = "integer reaper.set_config_var_string(string name, string value, integer persist)", ["inputs"] = {{["name"] = "name", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "value", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "persist", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "in_string", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "stringToGuid", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "stringToGuid(\"str\", #gGUID)", ["lua"] = "string gGUID = reaper.stringToGuid(string str, string gGUID)", ["inputs"] = {{["name"] = "str", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"gGUID"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false}
+{["name"] = "stringToGuid", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "stringToGuid(\"str\", #gGUID)", ["lua"] = "string gGUID = reaper.stringToGuid(string str, string gGUID)", ["inputs"] = {{["name"] = "str", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"gGUID"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false}
 }
 local API_BY_NAME = {}
 for _, e in ipairs(API_CATALOG) do API_BY_NAME[e.name] = e end
@@ -21130,6 +21137,8 @@ local function api_lua_validate_args(entry, raw_args)
     local pkind = entry.param_kinds[pi + 1]
     if pkind == "out_string" then
       call_args[i] = ""
+    elseif pkind == "out_num" then
+      call_args[i] = vals_by_pi[pi] or 0
     else
       call_args[i] = vals_by_pi[pi]
     end
@@ -21200,6 +21209,35 @@ handlers["reaper.api_list"] = function(request)
   return { total = #API_CATALOG, matched = matched, count = #items, offset = offset, methods = items }
 end
 
+local function api_effective_mutating(entry, raw_args)
+  if not entry.mutating then return false end
+  if type(entry.name) == "string" and entry.name:sub(1, 6) == "GetSet" then
+    local a = raw_args
+    if type(a) == "string" then
+      local ok, dec = pcall(json.decode, a)
+      a = ok and dec or nil
+    end
+    if entry.name == "GetSetRepeat" or entry.name == "GetSetRepeatEx" then
+      for _, in_spec in ipairs(entry.inputs or {}) do
+        if in_spec.name == "val" then
+          local v = type(a) == "table" and a[in_spec.position + 1] or nil
+          if v == nil or v == json.null then return true end
+          return tonumber(v) ~= -1
+        end
+      end
+    end
+    for _, in_spec in ipairs(entry.inputs or {}) do
+      local nm = in_spec.name
+      if in_spec.kind == "bool" and (nm == "set" or nm == "isSet" or nm == "is_set") then
+        local v = type(a) == "table" and a[in_spec.position + 1] or nil
+        if type(v) == "number" then v = v ~= 0 end
+        return v == true
+      end
+    end
+  end
+  return entry.mutating == true
+end
+
 handlers["reaper.api_call"] = function(request)
   local args = (request and request.args) or {}
   if type(args.method) ~= "string" or args.method == "" then
@@ -21214,7 +21252,7 @@ handlers["reaper.api_call"] = function(request)
   local n_call = n_or_err
   if request.dry_run then
     return dry_run_result(request, {
-      method = entry.name, mutating = entry.mutating,
+      method = entry.name, mutating = api_effective_mutating(entry, args.args),
       lua_signature = entry.lua, eel2_signature = entry.eel,
     })
   end
@@ -21240,7 +21278,7 @@ handlers["reaper.api_call"] = function(request)
   elseif entry.ret_kind == "ptr_MediaItem_Take" then ret_val = api_lua_take_index(packed[2])
   end
   if ret_val == nil then ret_val = json.null end
-  if entry.mutating then
+  if api_effective_mutating(entry, args.args) then
     pcall(reaper.Undo_OnStateChangeEx2, 0, request.undo_label or "MCP: reaper_api_call", -1, -1)
     reaper.UpdateArrange()
   end

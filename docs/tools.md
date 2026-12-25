@@ -107,7 +107,7 @@ In LLM mode domain tool executions are **intercepted and validated against their
 
 ## Global REAPER settings (Preferences, `config_*`)
 
-Global Preferences (REAPER **Preferences** / `reaper.ini` values: CPU worker threads, buffer/loopback settings, default project/BPM/metronome/save settings, render defaults, plugins/UI flags, etc.) are **not project settings** and are **NOT covered by project undo**. Five tools expose them natively in both Lua and EEL2 bridges (all five are in the 127 native EEL2 commands):
+Global Preferences (REAPER **Preferences** / `reaper.ini` values: CPU worker threads, buffer/loopback settings, default project/BPM/metronome/save settings, render defaults, plugins/UI flags, etc.) are **not project settings** and are **NOT covered by project undo**. Five tools expose them via bridge handlers in both Lua and EEL2 bridges (`config.list_keys`, `config.backups` run natively on EEL2; `config.get`, `config.set` and `config.restore` are routed to Lua in default Eel2 mode for bool-false/readback/snapshot safety and run in EEL2 under strict `EEL2_FALLBACK=false` mode):
 
 | Tool | Bridge command | Kind | Purpose |
 |---|---|---|---|

@@ -25,7 +25,7 @@ MCP client ──(stdio, MCP JSON-RPC)──> stainless-reaper-mcp (Rust)
                                      REAPER ReaScript API
 ```
 
-By default, commands supported natively by the EEL2 bridge (127 bridge commands) run there; the remaining commands automatically fall back to the Lua bridge. Both bridges run inside REAPER using the deferred script model. Set `STAINLESS_REAPER_MCP_EEL2_FALLBACK=false` to enforce strict native-only EEL2 routing (commands without an EEL2 native handler then return `UNKNOWN_COMMAND` instead of running in Lua).
+By default, commands in the native EEL2 routing set (102 bridge commands) run there; the remaining commands automatically fall back to the Lua bridge. Additionally, 25 commands that the EEL2 bridge implements natively (`EEL2_SAFETY_LUA_FALLBACK`) are intentionally routed to Lua in default `Eel2` mode because the EEL2 versions had verified correctness/validation/undo bugs; strict mode still dispatches them in EEL2. Both bridges run inside REAPER using the deferred script model. Set `STAINLESS_REAPER_MCP_EEL2_FALLBACK=false` to enforce strict native-only EEL2 routing (commands without an EEL2 native handler then return `UNKNOWN_COMMAND` instead of running in Lua).
 
 ## Bridge build identity, stale bridge detection and safe reload
 

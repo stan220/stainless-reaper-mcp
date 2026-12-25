@@ -11919,3 +11919,156 @@ fn wave3_config_set_and_restore_report_verification_failures_honestly() {
     assert_eq!(skipped["data"]["skipped_originally_absent"], 1, "{skipped}");
     assert_eq!(cfg_mem_val(&lua, "workthreads").as_deref(), Some("33"));
 }
+
+#[test]
+fn wave5_api_call_out_num_getset_undo_and_pure_flags_and_relative_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (lua, _u, _c) = mutation_lua(root).unwrap();
+
+    lua.load(
+        r#"
+        __gs_undo = 0
+        __gs_last = nil
+        reaper.Undo_OnStateChangeEx2 = function() __gs_undo = __gs_undo + 1 end
+        reaper.UpdateArrange = function() end
+        reaper.GetSet_LoopTimeRange = function(isSet, isLoop, s, e, allowSeek)
+          __gs_last = { isSet, isLoop, s, e, allowSeek }
+          return 11, 22
+        end
+        reaper.TimeMap_GetDividedBpmAtTime = function(t) return 128.5 end
+    "#,
+    )
+    .exec()
+    .unwrap();
+
+    // Query mode set=false must NOT create undo; out_num args are 0 (numbers, never nil).
+    let q = call_lua(
+        &lua,
+        root,
+        "reaper.api_call",
+        json!({"method": "GetSet_LoopTimeRange", "args": [false, false, true]}),
+    );
+    assert_eq!(q["ok"], true, "{q}");
+    assert_eq!(q["data"]["out"]["start"], 11, "{q}");
+    assert_eq!(q["data"]["out"]["end"], 22, "{q}");
+    assert_eq!(
+        lua.globals().get::<i64>("__gs_undo").unwrap(),
+        0,
+        "set=false GetSet must not create undo"
+    );
+    let captured: Vec<f64> = lua
+        .load("local t = __gs_last; return {t[1], t[2], t[3], t[4], t[5]}")
+        .eval()
+        .unwrap();
+    assert_eq!(
+        captured,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0],
+        "allowautoseek mapped to native slot 5, out_num slots 3,4 zero-filled"
+    );
+
+    // Set mode set=true records undo and passes allowautoseek slot properly.
+    let s = call_lua(
+        &lua,
+        root,
+        "reaper.api_call",
+        json!({"method": "GetSet_LoopTimeRange", "args": [true, false, false]}),
+    );
+    assert_eq!(s["ok"], true, "{s}");
+    assert_eq!(
+        lua.globals().get::<i64>("__gs_undo").unwrap(),
+        1,
+        "set=true GetSet records one undo"
+    );
+
+    // dry_run of GetSet with set=false reports mutating=false.
+    let dq = dry_run_lua(
+        &lua,
+        root,
+        "reaper.api_call",
+        json!({"method": "GetSet_LoopTimeRange", "args": [false, false, true]}),
+        "MCP: reaper_api_call",
+    );
+    assert_eq!(dq["data"]["mutating"], false, "{dq}");
+
+    let pure = call_lua(
+        &lua,
+        root,
+        "reaper.api_call",
+        json!({"method": "TimeMap_GetDividedBpmAtTime", "args": [1.0]}),
+    );
+    assert_eq!(pure["ok"], true, "{pure}");
+    assert_eq!(pure["data"]["ret"], 128.5);
+    assert_eq!(
+        lua.globals().get::<i64>("__gs_undo").unwrap(),
+        1,
+        "pure getter still zero undo"
+    );
+
+    for name in [
+        "TimeMap_GetMeasureInfo",
+        "TimeMap_GetTimeSigAtTime",
+        "TimeMap_GetDividedBpmAtTime",
+        "TimeMap_GetMetronomePattern",
+        "resolve_fn",
+        "resolve_fn2",
+        "stringToGuid",
+    ] {
+        let m = call_lua(&lua, root, "reaper.api_list", json!({"method": name}));
+        assert_eq!(
+            m["data"]["methods"][0]["mutating"], false,
+            "{name} should have mutating=false: {m}"
+        );
+    }
+
+    // Relative project.open path rejected (absolute required, matching host::safe_path and MCP schema).
+    lua.load("reaper.Main_openProject = function(p) _G.__rel_open_called = (p ~= nil) end; _G.__rel_open_called = false")
+        .exec()
+        .unwrap();
+    let ro = call_lua(
+        &lua,
+        root,
+        "project.open",
+        json!({"path": "relative_song.rpp"}),
+    );
+    assert_eq!(ro["ok"], false, "relative path must be rejected: {ro}");
+    assert!(
+        ro["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("absolute"),
+        "{ro}"
+    );
+    assert_eq!(
+        lua.globals().get::<bool>("_G.__rel_open_called").unwrap(),
+        false
+    );
+
+    // GetSetRepeat(-1) is documented query -> no undo; GetSetRepeat(1) is mutation -> undo.
+    lua.load(
+        r#"
+        reaper.GetSetRepeat = function(v) return v == -1 and 1 or v end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let q_rep = call_lua(
+        &lua,
+        root,
+        "reaper.api_call",
+        json!({"method": "GetSetRepeat", "args": [-1]}),
+    );
+    assert_eq!(q_rep["ok"], true, "{q_rep}");
+    let m_rep = call_lua(
+        &lua,
+        root,
+        "reaper.api_call",
+        json!({"method": "GetSetRepeat", "args": [1]}),
+    );
+    assert_eq!(m_rep["ok"], true, "{m_rep}");
+    assert_eq!(
+        lua.globals().get::<i64>("__gs_undo").unwrap(),
+        2,
+        "GetSetRepeat(-1) no undo, GetSetRepeat(1) one undo"
+    );
+}

@@ -7527,7 +7527,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "reaper_api_call",
-        description = r#"Escape hatch: call a single ReaScript API method from the verified catalog by name with positional args (native in Lua and EEL2). Use ONLY when no dedicated domain tool covers the operation — prefer dedicated tools, which validate units, wrap undo and read back results. Validates all inputs before execution; read-only methods never create undo steps; mutating methods support dry_run. Result shape: {method, ret, out}. Discover methods via reaper_api_list."#
+        description = r#"Escape hatch: call a single ReaScript API method from the verified catalog by name with positional args matching reaper_api_list `inputs` positions (note `inputs` omits implicit project/out_num/out_string slots — pass values at the compacted `position` indices listed in `inputs`; missing out_num pointer inputs are initialized to 0 and returned in `out`). Use ONLY when no dedicated domain tool covers the operation. Validates all inputs before execution; read-only methods and GetSet* calls with their set/isSet flag false never create undo steps; mutating methods support dry_run. Result shape: {method, ret, out}. Discover methods via reaper_api_list."#
     )]
     async fn reaper_api_call(&self, Parameters(params): Parameters<ReaperApiCallParams>) -> String {
         if params.method.trim().is_empty() {
@@ -7647,6 +7647,7 @@ impl ReaperUnifiedServer {
             "success": true,
             "active_adapter": status.get("adapter").cloned().unwrap_or(Value::Null),
             "native_eel2_routed_commands": EEL2_NATIVE_COMMANDS.len(),
+            "eel2_safety_lua_fallback_commands": crate::bridge::EEL2_SAFETY_LUA_FALLBACK,
             "lua": lua_json,
             "eel2": eel_json,
         });

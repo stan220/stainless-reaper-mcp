@@ -1239,6 +1239,12 @@ local(tk)
       TakeIsMIDI(tk) ? ( g_tk_res = tk ) : ( g_arg_err = 1; set_err("Target item is not a MIDI item"); tk = 0 );
     ) : ( g_arg_err = 1; set_err("Target item has no take") );
   );
+  (g_arg_err == 0 && g_tk_res != 0) ? (
+    arg_int(args, "track_index", 0, -1, 1000000);
+    (g_arg_err == 0 && g_val_found && g_val_int >= 0 && GetMediaItemTrack(g_it_res) != GetTrack(0, g_val_int)) ? (
+      g_arg_err = 1; set_err("track_index does not match MIDI item's track"); g_tk_res = 0; tk = 0;
+    );
+  );
   tk;
 );
 
@@ -1716,7 +1722,7 @@ local(t_ix, tk, j, found)
   g_arg_err = 0; g_tk_res = 0; g_tf_tidx = -1; g_tf_itidx = -1;
   resolve_item_i(args);
   (g_arg_err == 0) ? (
-    arg_int(args, "take_index", 0, 0, 1000);
+    arg_int(args, "take_index", 0, -1, 1000);
     (g_arg_err == 0 && g_val_found) ? ( t_ix = g_val_int ) : ( t_ix = -1 );
     (g_arg_err == 0 && t_ix >= 0 && t_ix >= CountTakes(g_it_res)) ? ( g_arg_err = 1 );
     (g_arg_err == 0) ? (
@@ -1729,6 +1735,12 @@ local(t_ix, tk, j, found)
         );
       );
       (tk != 0 && g_tf_tidx >= 0) ? ( g_tk_res = tk; g_tf_itidx = g_it_idx ) : ( g_arg_err = 1 );
+    );
+  );
+  (g_arg_err == 0 && g_tk_res != 0) ? (
+    arg_int(args, "track_index", 0, -1, 1000000);
+    (g_arg_err == 0 && g_val_found && g_val_int >= 0 && GetMediaItemTrack(g_it_res) != GetTrack(0, g_val_int)) ? (
+      g_arg_err = 1; set_err("track_index does not match target item's track"); g_tk_res = 0;
     );
   );
   (g_arg_err != 0) ? ( set_err("take target invalid") );
@@ -1817,7 +1829,7 @@ local(nd, v)
 (
   g_api_bad = 0; g_apn_tmp = def_v;
   nd = (pos < json_arr_len(arr) ? json_arr_at(arr, pos) : 0);
-  nd == 0 ? (
+  (nd == 0 || node_type(nd) == 1) ? (
     req != 0 ? ( g_api_bad = 1 ) : ( g_apn_tmp = def_v );
   ) : (
     kind_code == 1 ? (
@@ -1839,7 +1851,7 @@ local(nd)
 (
   g_api_bad = 0;
   nd = (pos < json_arr_len(arr) ? json_arr_at(arr, pos) : 0);
-  nd == 0 ? (
+  (nd == 0 || node_type(nd) == 1) ? (
     req != 0 ? ( g_api_bad = 1 ) : ( strcpy(dst_h, "") );
   ) : (
     (node_type(nd) == 5 && strlen(node_str(nd)) <= 16000) ? ( strcpy(dst_h, node_str(nd)) ) : ( g_api_bad = 1 );
@@ -1851,7 +1863,7 @@ local(nd, ti, tr_p)
 (
   g_api_bad = 0; g_ap_ptr_tmp = 0;
   nd = (pos < json_arr_len(arr) ? json_arr_at(arr, pos) : 0);
-  nd == 0 ? (
+  (nd == 0 || node_type(nd) == 1) ? (
     req != 0 ? ( g_api_bad = 1 );
   ) : (
     (node_type(nd) == 4 && int_val(node_num(nd))) ? (
@@ -1868,7 +1880,7 @@ local(nd, ii, it_p)
 (
   g_api_bad = 0; g_ap_ptr_tmp = 0;
   nd = (pos < json_arr_len(arr) ? json_arr_at(arr, pos) : 0);
-  nd == 0 ? (
+  (nd == 0 || node_type(nd) == 1) ? (
     req != 0 ? ( g_api_bad = 1 );
   ) : (
     (node_type(nd) == 4 && int_val(node_num(nd))) ? (
@@ -1886,7 +1898,7 @@ local(nd, ii, ti, it_p, tk_p, t_node, i_node, use_active)
 (
   g_api_bad = 0; g_ap_ptr_tmp = 0; use_active = 1; ti = 0;
   nd = (pos < json_arr_len(arr) ? json_arr_at(arr, pos) : 0);
-  nd == 0 ? (
+  (nd == 0 || node_type(nd) == 1) ? (
     req != 0 ? ( g_api_bad = 1 ) : ( g_ap_ptr_tmp = 0 );
   ) : (
     it_p = 0; tk_p = 0;
@@ -1916,6 +1928,7 @@ local(nd, ii, ti, it_p, tk_p, t_node, i_node, use_active)
 
 function api_is_mutating(mid)
 local(r)
+
 (
   r = 0;
   (mid == 2) ? ( r = 1 );
@@ -2172,10 +2185,6 @@ local(r)
   (mid == 451) ? ( r = 1 );
   (mid == 452) ? ( r = 1 );
   (mid == 453) ? ( r = 1 );
-  (mid == 454) ? ( r = 1 );
-  (mid == 455) ? ( r = 1 );
-  (mid == 456) ? ( r = 1 );
-  (mid == 457) ? ( r = 1 );
   (mid == 461) ? ( r = 1 );
   (mid == 464) ? ( r = 1 );
   (mid == 465) ? ( r = 1 );
@@ -2241,11 +2250,35 @@ local(r)
   (mid == 563) ? ( r = 1 );
   (mid == 564) ? ( r = 1 );
   (mid == 565) ? ( r = 1 );
-  (mid == 566) ? ( r = 1 );
-  (mid == 567) ? ( r = 1 );
   (mid == 568) ? ( r = 1 );
-  (mid == 569) ? ( r = 1 );
   r;
+);
+
+function api_arg_is_true(arr, pos)
+local(nd)
+(
+  arr == 0 ? ( 0 ) : (
+    pos < json_arr_len(arr) ? (
+      nd = json_arr_at(arr, pos);
+      (nd != 0 && (node_type(nd) == 3 || (node_type(nd) == 4 && node_num(nd) == 1))) ? ( 1 ) : ( 0 )
+    ) : ( 0 )
+  );
+);
+
+function api_arg_not_minus_one(arr, pos)
+local(nd)
+(
+  arr == 0 ? ( 1 ) : (
+    pos < json_arr_len(arr) ? (
+      nd = json_arr_at(arr, pos);
+      (nd != 0 && node_type(nd) == 4 && node_num(nd) == -1) ? ( 0 ) : ( 1 )
+    ) : ( 1 )
+  );
+);
+
+function api_getset_should_undo(mid, arr)
+(
+  api_is_mutating(mid) == 0 ? ( 0 ) : ( (mid == 186) ? ( api_arg_not_minus_one(arr, 0) ) : ( (mid == 187) ? ( api_arg_not_minus_one(arr, 0) ) : ( (mid == 184) ? ( api_arg_is_true(arr, 0) ) : ( (mid == 185) ? ( api_arg_is_true(arr, 2) ) : ( (mid == 188) ? ( api_arg_is_true(arr, 2) ) : ( (mid == 189) ? ( api_arg_is_true(arr, 2) ) : ( (mid == 193) ? ( api_arg_is_true(arr, 0) ) : ( (mid == 194) ? ( api_arg_is_true(arr, 0) ) : ( (mid == 195) ? ( api_arg_is_true(arr, 0) ) : ( 1 ) ) ) ) ) ) ) ) ) );
 );
 
 function api_mi_g0(s)
@@ -2256,6 +2289,7 @@ local(m)
   strcmp(s, "APITest") == 0 ? ( m = 2 );
   strcmp(s, "AddMediaItemToTrack") == 0 ? ( m = 3 );
   strcmp(s, "AddProjectMarker") == 0 ? ( m = 4 );
+
   strcmp(s, "AddProjectMarker2") == 0 ? ( m = 5 );
   strcmp(s, "AddTakeToMediaItem") == 0 ? ( m = 6 );
   strcmp(s, "AddTempoTimeSigMarker") == 0 ? ( m = 7 );
@@ -23194,7 +23228,7 @@ local(ok_e)
     g_api_l_seen += 1;
     (g_api_l_seen > g_api_q_off && g_api_l_emit < g_api_q_lim) ? (
       (g_api_l_emit > 0) ? ( emit_lit(","));
-      emit_lit("{\"name\":\"TimeMap_GetDividedBpmAtTime\",\"category\":\"tempo_time\",\"mutating\":true,\"ret_type\":\"double\",\"description\":\"get the effective BPM at the time (seconds) position (i.e. 2x in /8 signatures)\",\"eel2\":\"double TimeMap_GetDividedBpmAtTime(time)\",\"lua\":\"number reaper.TimeMap_GetDividedBpmAtTime(number time)\",\"inputs\":[{\"name\":\"time\",\"kind\":\"num\",\"position\":0,\"optional\":false}],\"out\":[]}");
+      emit_lit("{\"name\":\"TimeMap_GetDividedBpmAtTime\",\"category\":\"tempo_time\",\"mutating\":false,\"ret_type\":\"double\",\"description\":\"get the effective BPM at the time (seconds) position (i.e. 2x in /8 signatures)\",\"eel2\":\"double TimeMap_GetDividedBpmAtTime(time)\",\"lua\":\"number reaper.TimeMap_GetDividedBpmAtTime(number time)\",\"inputs\":[{\"name\":\"time\",\"kind\":\"num\",\"position\":0,\"optional\":false}],\"out\":[]}");
       g_api_l_emit += 1;
     );
   );
@@ -23204,7 +23238,7 @@ local(ok_e)
     g_api_l_seen += 1;
     (g_api_l_seen > g_api_q_off && g_api_l_emit < g_api_q_lim) ? (
       (g_api_l_emit > 0) ? ( emit_lit(","));
-      emit_lit("{\"name\":\"TimeMap_GetMeasureInfo\",\"category\":\"tempo_time\",\"mutating\":true,\"ret_type\":\"double\",\"description\":\"Get the QN position and time signature information for the start of a measure. Return the time in seconds of the measure start.\",\"eel2\":\"double TimeMap_GetMeasureInfo(ReaProject proj, int measure, &qn_start, &qn_end, int &timesig_num, int &timesig_denom, &tempo)\",\"lua\":\"number retval, number qn_start, number qn_end, integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetMeasureInfo(ReaProject proj, integer measure)\",\"inputs\":[{\"name\":\"measure\",\"kind\":\"int\",\"position\":0,\"optional\":false}],\"out\":[\"qn_start\",\"qn_end\",\"timesig_num\",\"timesig_denom\",\"tempo\"]}");
+      emit_lit("{\"name\":\"TimeMap_GetMeasureInfo\",\"category\":\"tempo_time\",\"mutating\":false,\"ret_type\":\"double\",\"description\":\"Get the QN position and time signature information for the start of a measure. Return the time in seconds of the measure start.\",\"eel2\":\"double TimeMap_GetMeasureInfo(ReaProject proj, int measure, &qn_start, &qn_end, int &timesig_num, int &timesig_denom, &tempo)\",\"lua\":\"number retval, number qn_start, number qn_end, integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetMeasureInfo(ReaProject proj, integer measure)\",\"inputs\":[{\"name\":\"measure\",\"kind\":\"int\",\"position\":0,\"optional\":false}],\"out\":[\"qn_start\",\"qn_end\",\"timesig_num\",\"timesig_denom\",\"tempo\"]}");
       g_api_l_emit += 1;
     );
   );
@@ -23214,7 +23248,7 @@ local(ok_e)
     g_api_l_seen += 1;
     (g_api_l_seen > g_api_q_off && g_api_l_emit < g_api_q_lim) ? (
       (g_api_l_emit > 0) ? ( emit_lit(","));
-      emit_lit("{\"name\":\"TimeMap_GetMetronomePattern\",\"category\":\"tempo_time\",\"mutating\":true,\"ret_type\":\"int\",\"description\":\"Fills in a string representing the active metronome pattern. For example, in a 7/8 measure divided 3+4, the pattern might be \\\"ABCABCD\\\". For backwards compatibility, by default the function will return 1 for each primary beat and 2 for each \",\"eel2\":\"int TimeMap_GetMetronomePattern(ReaProject proj, time, #pattern)\",\"lua\":\"integer retval, string pattern = reaper.TimeMap_GetMetronomePattern(ReaProject proj, number time, string pattern)\",\"inputs\":[{\"name\":\"time\",\"kind\":\"num\",\"position\":0,\"optional\":false}],\"out\":[\"pattern\"]}");
+      emit_lit("{\"name\":\"TimeMap_GetMetronomePattern\",\"category\":\"tempo_time\",\"mutating\":false,\"ret_type\":\"int\",\"description\":\"Fills in a string representing the active metronome pattern. For example, in a 7/8 measure divided 3+4, the pattern might be \\\"ABCABCD\\\". For backwards compatibility, by default the function will return 1 for each primary beat and 2 for each \",\"eel2\":\"int TimeMap_GetMetronomePattern(ReaProject proj, time, #pattern)\",\"lua\":\"integer retval, string pattern = reaper.TimeMap_GetMetronomePattern(ReaProject proj, number time, string pattern)\",\"inputs\":[{\"name\":\"time\",\"kind\":\"num\",\"position\":0,\"optional\":false}],\"out\":[\"pattern\"]}");
       g_api_l_emit += 1;
     );
   );
@@ -23224,7 +23258,7 @@ local(ok_e)
     g_api_l_seen += 1;
     (g_api_l_seen > g_api_q_off && g_api_l_emit < g_api_q_lim) ? (
       (g_api_l_emit > 0) ? ( emit_lit(","));
-      emit_lit("{\"name\":\"TimeMap_GetTimeSigAtTime\",\"category\":\"tempo_time\",\"mutating\":true,\"ret_type\":\"void\",\"description\":\"get the effective time signature and tempo\",\"eel2\":\"TimeMap_GetTimeSigAtTime(ReaProject proj, time, int &timesig_num, int &timesig_denom, &tempo)\",\"lua\":\"integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetTimeSigAtTime(ReaProject proj, number time)\",\"inputs\":[{\"name\":\"time\",\"kind\":\"num\",\"position\":0,\"optional\":false}],\"out\":[\"timesig_num\",\"timesig_denom\",\"tempo\"]}");
+      emit_lit("{\"name\":\"TimeMap_GetTimeSigAtTime\",\"category\":\"tempo_time\",\"mutating\":false,\"ret_type\":\"void\",\"description\":\"get the effective time signature and tempo\",\"eel2\":\"TimeMap_GetTimeSigAtTime(ReaProject proj, time, int &timesig_num, int &timesig_denom, &tempo)\",\"lua\":\"integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetTimeSigAtTime(ReaProject proj, number time)\",\"inputs\":[{\"name\":\"time\",\"kind\":\"num\",\"position\":0,\"optional\":false}],\"out\":[\"timesig_num\",\"timesig_denom\",\"tempo\"]}");
       g_api_l_emit += 1;
     );
   );
@@ -24322,7 +24356,7 @@ local(ok_e)
     g_api_l_seen += 1;
     (g_api_l_seen > g_api_q_off && g_api_l_emit < g_api_q_lim) ? (
       (g_api_l_emit > 0) ? ( emit_lit(","));
-      emit_lit("{\"name\":\"resolve_fn\",\"category\":\"misc\",\"mutating\":true,\"ret_type\":\"void\",\"description\":\"See resolve_fn2.\",\"eel2\":\"resolve_fn(\\\"in\\\", #out)\",\"lua\":\"string out = reaper.resolve_fn(string in, string out)\",\"inputs\":[{\"name\":\"in\",\"kind\":\"in_string\",\"position\":0,\"optional\":false}],\"out\":[\"out\"]}");
+      emit_lit("{\"name\":\"resolve_fn\",\"category\":\"misc\",\"mutating\":false,\"ret_type\":\"void\",\"description\":\"See resolve_fn2.\",\"eel2\":\"resolve_fn(\\\"in\\\", #out)\",\"lua\":\"string out = reaper.resolve_fn(string in, string out)\",\"inputs\":[{\"name\":\"in\",\"kind\":\"in_string\",\"position\":0,\"optional\":false}],\"out\":[\"out\"]}");
       g_api_l_emit += 1;
     );
   );
@@ -24332,7 +24366,7 @@ local(ok_e)
     g_api_l_seen += 1;
     (g_api_l_seen > g_api_q_off && g_api_l_emit < g_api_q_lim) ? (
       (g_api_l_emit > 0) ? ( emit_lit(","));
-      emit_lit("{\"name\":\"resolve_fn2\",\"category\":\"misc\",\"mutating\":true,\"ret_type\":\"void\",\"description\":\"Resolves a filename \\\"in\\\" by using project settings etc. If no file found, out will be a copy of in.\",\"eel2\":\"resolve_fn2(\\\"in\\\", #out, optional \\\"checkSubDir\\\")\",\"lua\":\"string out = reaper.resolve_fn2(string in, string out, optional string checkSubDir)\",\"inputs\":[{\"name\":\"in\",\"kind\":\"in_string\",\"position\":0,\"optional\":false},{\"name\":\"checkSubDir\",\"kind\":\"in_string\",\"position\":1,\"optional\":true}],\"out\":[\"out\"]}");
+      emit_lit("{\"name\":\"resolve_fn2\",\"category\":\"misc\",\"mutating\":false,\"ret_type\":\"void\",\"description\":\"Resolves a filename \\\"in\\\" by using project settings etc. If no file found, out will be a copy of in.\",\"eel2\":\"resolve_fn2(\\\"in\\\", #out, optional \\\"checkSubDir\\\")\",\"lua\":\"string out = reaper.resolve_fn2(string in, string out, optional string checkSubDir)\",\"inputs\":[{\"name\":\"in\",\"kind\":\"in_string\",\"position\":0,\"optional\":false},{\"name\":\"checkSubDir\",\"kind\":\"in_string\",\"position\":1,\"optional\":true}],\"out\":[\"out\"]}");
       g_api_l_emit += 1;
     );
   );
@@ -24352,7 +24386,7 @@ local(ok_e)
     g_api_l_seen += 1;
     (g_api_l_seen > g_api_q_off && g_api_l_emit < g_api_q_lim) ? (
       (g_api_l_emit > 0) ? ( emit_lit(","));
-      emit_lit("{\"name\":\"stringToGuid\",\"category\":\"misc\",\"mutating\":true,\"ret_type\":\"void\",\"description\":\"\",\"eel2\":\"stringToGuid(\\\"str\\\", #gGUID)\",\"lua\":\"string gGUID = reaper.stringToGuid(string str, string gGUID)\",\"inputs\":[{\"name\":\"str\",\"kind\":\"in_string\",\"position\":0,\"optional\":false}],\"out\":[\"gGUID\"]}");
+      emit_lit("{\"name\":\"stringToGuid\",\"category\":\"misc\",\"mutating\":false,\"ret_type\":\"void\",\"description\":\"\",\"eel2\":\"stringToGuid(\\\"str\\\", #gGUID)\",\"lua\":\"string gGUID = reaper.stringToGuid(string str, string gGUID)\",\"inputs\":[{\"name\":\"str\",\"kind\":\"in_string\",\"position\":0,\"optional\":false}],\"out\":[\"gGUID\"]}");
       g_api_l_emit += 1;
     );
   );
@@ -31164,7 +31198,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   );
   (ok == 1 && g_dry == 0) ? (
     api_exec_dispatch(g_api_mid);
-    (api_is_mutating(g_api_mid) != 0) ? ( apply_undo_label("MCP: reaper_api_call"); UpdateArrange(); );
+    (api_getset_should_undo(g_api_mid, g_api_arr) != 0) ? ( apply_undo_label("MCP: reaper_api_call"); UpdateArrange(); );
   ) : (0);
   ok;
 );
@@ -31173,7 +31207,7 @@ function ext2_1112()
 local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
 (
   g_dry == 1 ? (
-    obj_begin(); kv_bool("dry_run", 1); kv_str("method", #ap_meth); kv_bool("mutating", api_is_mutating(g_api_mid) != 0); obj_end();
+    obj_begin(); kv_str("method", #ap_meth); kv_bool("mutating", api_getset_should_undo(g_api_mid, g_api_arr) != 0); finish_obj();
   ) : (
     emit_api_call_result_eel();
   );
@@ -31396,6 +31430,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err != 0) ? ( set_err_code("INVALID_PARAMETER", "limit must be 1..50"); ok = 0 );
     strcpy(#g_cfg_bk_id, "");
     arg_str(args, "backup_id", 0, 0, #g_cfg_bk_id);
+    (g_arg_err != 0) ? ( set_err_code("INVALID_PARAMETER", "backup_id must be a string"); ok = 0 );
     (ok == 1 && strlen(#g_cfg_bk_id) > 0) ? (
       (cfg_backup_id_valid(#g_cfg_bk_id) == 0) ? (
         ok = 0; set_err_code("BACKUP_NOT_FOUND", "BACKUP_NOT_FOUND: invalid backup_id format");
