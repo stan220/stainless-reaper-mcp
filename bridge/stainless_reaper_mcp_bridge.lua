@@ -509,7 +509,7 @@ local function resolve_source(take)
   end
   local filename = reaper.GetMediaSourceFileName(root_source, "")
   if type(filename) ~= "string" or filename == "" then
-    local _, fallback = reaper.GetMediaSourceFileName(root_source, "")
+    local fallback = reaper.GetMediaSourceFileName(root_source)
     filename = fallback or ""
   end
   return root_source, (filename or "")
@@ -655,7 +655,7 @@ local function build_item_info(item, index)
   local name, is_midi, source_file = "", false, ""
   local pitch, playrate = 0.0, 1.0
   if take then
-    _, name = reaper.GetTakeName(take)
+    name = reaper.GetTakeName(take)
     is_midi = reaper.TakeIsMIDI(take)
     pitch = reaper.GetMediaItemTakeInfo_Value(take, "D_PITCH")
     playrate = reaper.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE")
@@ -10605,7 +10605,7 @@ handlers["item.take_crop"] = mutating("MCP: item_take_crop", function(request)
   local take = reaper.GetActiveTake(item)
   if not take then return nil, "Item has no active take" end
   local before_takes = reaper.CountTakes(item)
-  local _, active_name = reaper.GetTakeName(take)
+  local active_name = reaper.GetTakeName(take)
   if request.dry_run then
     return dry_run_result(request, { item_index = gi, takes_before = before_takes, kept_take = active_name or "" })
   end
@@ -11758,8 +11758,8 @@ handlers["track.set_monitor"] = mutating("MCP: track_set_monitor", function(requ
     if c > 16 then return nil, "channel must be 0..16" end
     channel = c
     if device < 62 and reaper.GetMIDIInputName then
-      local iname = reaper.GetMIDIInputName(device, "")
-      if not iname or iname == "" then return nil, "MIDI input device " .. device .. " is not available" end
+      local ok_in, iname = reaper.GetMIDIInputName(device, "")
+      if not ok_in or type(iname) ~= "string" or iname == "" then return nil, "MIDI input device " .. device .. " is not available" end
     end
   end
   if is_present(args.arm) and type(args.arm) ~= "boolean" then return nil, "arm must be a boolean" end

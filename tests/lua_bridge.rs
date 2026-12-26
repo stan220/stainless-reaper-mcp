@@ -323,7 +323,7 @@ fn detailed_lua(root: &Path) -> mlua::Result<Lua> {
     api.set("TakeIsMIDI", lua.create_function(|_, _: i64| Ok(false))?)?;
     api.set(
         "GetTakeName",
-        lua.create_function(|_, _: i64| Ok((true, "Verse take")))?,
+        lua.create_function(|_, _: i64| Ok("Verse take".to_string()))?,
     )?;
     api.set(
         "GetSetMediaItemTakeInfo_String",
@@ -1141,7 +1141,7 @@ fn item_mutation_lua(root: &Path) -> mlua::Result<(Lua, SharedLog, SharedLog)> {
           local take = assert(item_by_id(id)).takes[index + 1] return take and take.id or nil
         end
         reaper.TakeIsMIDI = function(id) local _, take = take_by_id(id) return take.is_midi end
-        reaper.GetTakeName = function(id) local _, take = take_by_id(id) return true, take.name end
+        reaper.GetTakeName = function(id) local _, take = take_by_id(id) return take.name end
         reaper.GetSetMediaItemTakeInfo_String = function(id, key, value, set)
           local _, take = take_by_id(id) assert(key == "P_NAME")
           if set then take.name = value __test_command("take_name:" .. value) end
@@ -3159,7 +3159,7 @@ fn lua_midi_mutations_validate_dry_run_and_read_back_notes_and_cc() {
         end
         reaper.GetActiveTake = function(item) return item == 501 and 777 or nil end
         reaper.TakeIsMIDI = function(take) return take == 777 end
-        reaper.GetTakeName = function(_) return true, "MIDI fixture" end
+        reaper.GetTakeName = function(_) return "MIDI fixture" end
         reaper.GetMediaItemTakeInfo_Value = function(_, key)
           if key == "D_PITCH" then return 0.0 end
           if key == "D_PLAYRATE" then return 1.0 end
@@ -6976,7 +6976,7 @@ fn lua_items_and_routing_extended_handlers_validate_dry_run_and_readback() {
           if it.active == 0 then it.active = 1 end
           return tk
         end
-        reaper.GetTakeName = function(tk) return true, tk.name end
+        reaper.GetTakeName = function(tk) return tk.name end
         reaper.GetSetMediaItemTakeInfo_String = function(tk, key, val, set) if set then tk.name = val end return true, tk.name end
         reaper.GetMediaItemTakeInfo_Value = function(tk, key)
           if key == "IP_TAKENUMBER" then
@@ -7145,7 +7145,7 @@ fn lua_items_and_routing_extended_handlers_validate_dry_run_and_readback() {
           return true
         end
 
-        reaper.GetMIDIInputName = function(dev, _) if dev == 3 then return "" end return "MIDI Port " .. dev end
+        reaper.GetMIDIInputName = function(dev, _) if dev == 3 then return false, "" end return true, "MIDI Port " .. dev end
 
         -- Main_OnCommand simulation for item/take/click/clipboard actions
         state.clipboard = {}
@@ -10847,7 +10847,7 @@ async fn midi_analyze_harmony_crosses_real_lua_bridge_end_to_end() {
               return 0
             end
             reaper.GetActiveTake = function(it) return it == 201 and 301 or 302 end
-            reaper.GetTakeName = function(tk) return true, tk == 301 and "chords" or "melody" end
+            reaper.GetTakeName = function(tk) return tk == 301 and "chords" or "melody" end
             reaper.TakeIsMIDI = function() return true end
             reaper.GetMediaItemTakeInfo_Value = function(_, k) if k == "D_PLAYRATE" then return 1.0 end return 0 end
             reaper.GetMediaItemInfo_Value = function(it, k)
@@ -11781,6 +11781,79 @@ fn wave3_project_open_and_save_verify_files_and_readback() {
             .contains("did not switch"),
         "{r4}"
     );
+}
+
+#[test]
+fn lua_item_info_and_take_crop_return_real_take_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = detailed_lua(temp.path()).unwrap();
+
+    let info = call_lua(&lua, temp.path(), "item.get_info", json!({"item_index": 0}));
+    assert_eq!(info["ok"], true, "{info}");
+    assert_eq!(
+        info["data"]["name"], "Verse take",
+        "item.get_info must return GetTakeName string, got: {info}"
+    );
+
+    let all = call_lua(&lua, temp.path(), "item.get_all", json!({}));
+    assert_eq!(all["ok"], true, "{all}");
+    assert_eq!(all["data"]["items"][0]["name"], "Verse take");
+
+    let crop = dry_run_lua(
+        &lua,
+        temp.path(),
+        "item.take_crop",
+        json!({"item_index": 0}),
+        "MCP: item_take_crop",
+    );
+    assert_eq!(crop["ok"], true, "{crop}");
+    assert_eq!(crop["data"]["kept_take"], "Verse take", "{crop}");
+}
+
+#[test]
+fn lua_track_set_monitor_rejects_unavailable_or_empty_midi_device() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _undo, _commands) = mutation_lua(temp.path()).unwrap();
+
+    lua.load(
+        r#"
+        reaper.GetMIDIInputName = function(dev)
+          if dev == 9 then return true, "" end
+          if dev == 10 then return false, "" end
+          return true, "Port " .. dev
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    for bad_device in [9, 10] {
+        let r = call_lua(
+            &lua,
+            temp.path(),
+            "track.set_monitor",
+            json!({"track_index": 0, "device": bad_device, "monitor": 1}),
+        );
+        assert_eq!(
+            r["ok"], false,
+            "device {bad_device} must be rejected: {r}"
+        );
+        assert!(
+            r["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("MIDI input device"),
+            "expected MIDI input validation error for device {bad_device}, got: {r}"
+        );
+    }
+
+    let ok = call_lua(
+        &lua,
+        temp.path(),
+        "track.set_monitor",
+        json!({"track_index": 0, "device": 0, "monitor": 1}),
+    );
+    assert_eq!(ok["ok"], true, "{ok}");
 }
 
 #[test]

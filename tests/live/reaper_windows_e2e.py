@@ -3,7 +3,8 @@
 
 Runs a disposable REAPER instance with an isolated -cfgfile resource directory and isolated APPDATA
 for the MCP child processes. Never touches the user's %APPDATA%\\REAPER scripts, bridge data, or .rpp files.
-All project edits happen in an unsaved Untitled project in the isolated temp directory and are discarded.
+Project edits happen in the isolated temp project; the Lua name check saves one test .rpp inside that
+same isolated temp directory and everything is removed on teardown.
 
 Core checks fail with exit code 1 on any failure. Known-issue probes report open bugs separately and only
 fail the run when --strict-known-issues is passed.
@@ -857,6 +858,101 @@ reaper.defer(tick)
                     "lane_index_1": (ii1.get("data") or {}).get("lane_index")}
 
         self.check("fixed_lanes_official_fields_live", t_fixed_lanes)
+
+        def t_lua_adapter_names() -> dict[str, Any]:
+            # Force Lua adapter so bridge responses cannot silently come from EEL2.
+            c_lua = self.client(env_extra={
+                "STAINLESS_REAPER_MCP_BRIDGE_ADAPTER": "lua",
+                "STAINLESS_REAPER_MCP_EEL2_FALLBACK": "false",
+            })
+            for tool in ("item_take_edit", "project_save_as", "project_read"):
+                c_lua.call("reaper_tool_describe", {"name": tool})
+
+            prep = self.run_lua(c_lua, """
+            local tr = reaper.GetTrack(0, 0)
+            if not tr then return { error = "no track 0" } end
+            local it = reaper.CreateNewMIDIItemInProj(tr, 30.0, 32.0, false)
+            local tk = reaper.GetActiveTake(it)
+            reaper.GetSetMediaItemTakeInfo_String(tk, "P_NAME", "E2ELuaTakeName", true)
+            reaper.SetActiveTake(tk)
+            local gi = -1
+            for i = 0, reaper.CountMediaItems(0) - 1 do
+              if reaper.GetMediaItem(0, i) == it then gi = i; break end
+            end
+            return { item_index = gi, take_name = reaper.GetTakeName(tk), nret = select("#", reaper.GetTakeName(tk)) }
+            """)
+            require(prep.get("take_name") == "E2ELuaTakeName" and prep.get("nret") == 1,
+                    f"GetTakeName signature check failed: {prep}")
+            ii = prep["item_index"]
+            require(isinstance(ii, int) and ii >= 0, f"item_index not found: {prep}")
+
+            ii_info, _ = self.call_meta(c_lua, "item_get_info", {"item_index": ii})
+            require(ii_info.get("success") is True and ii_info.get("engine") == "lua",
+                    f"item_get_info did not run on lua engine: {ii_info}")
+            ii_data = ii_info.get("data") or {}
+            require(ii_data.get("name") == "E2ELuaTakeName",
+                    f"item_get_info name mismatch: {ii_data}")
+
+            ii_all, _ = self.call_meta(c_lua, "item_get_all", {"track_index": -1, "max_results": 200})
+            require(ii_all.get("success") is True and ii_all.get("engine") == "lua",
+                    f"item_get_all did not run on lua engine: {ii_all}")
+            all_items = as_list((ii_all.get("data") or {}).get("items"))
+            found_item = [it for it in all_items if isinstance(it, dict) and it.get("index") == ii]
+            require(found_item and found_item[0].get("name") == "E2ELuaTakeName",
+                    f"item_get_all missing real take name for index {ii}: {found_item}")
+
+            crop, _ = self.call_meta(
+                c_lua, "item_take_edit",
+                {"action": "crop", "item_index": ii, "dry_run": True},
+            )
+            require(crop.get("success") is True and crop.get("engine") == "lua",
+                    f"item_take_edit crop dry_run failed on lua: {crop}")
+            crop_data = crop.get("data") or {}
+            require(crop_data.get("kept_take") == "E2ELuaTakeName",
+                    f"item_take_crop dry_run kept_take mismatch: {crop_data}")
+
+            proj_filename = "e2e_lua_name.rpp"
+            proj_path = (self.res / proj_filename).as_posix()
+            saved, _ = self.call_meta(c_lua, "project_save_as", {"path": proj_path})
+            require(saved.get("success") is True and saved.get("engine") == "lua",
+                    f"project_save_as failed on lua engine: {saved}")
+            require((saved.get("data") or {}).get("name") == proj_filename,
+                    f"project_save_as name mismatch: {saved.get('data')}")
+
+            lhb_path = self.bridge_root / "heartbeat.json"
+            deadline = time.time() + 10.0
+            hb_name = None
+            while time.time() < deadline:
+                try:
+                    hb_name = json.loads(lhb_path.read_text(encoding="utf-8")).get("project_name")
+                except Exception:
+                    hb_name = None
+                if hb_name == proj_filename:
+                    break
+                time.sleep(0.5)
+            require(hb_name == proj_filename,
+                    f"lua heartbeat project_name should be {proj_filename!r}, got {hb_name!r}")
+
+            pinfo, _ = self.call_meta(c_lua, "project_get_info", {})
+            require(pinfo.get("success") is True and pinfo.get("engine") == "lua",
+                    f"project_get_info did not run on lua engine: {pinfo}")
+            require((pinfo.get("data") or {}).get("name") == proj_filename,
+                    f"project_get_info name mismatch: {pinfo.get('data')}")
+
+            pov, _ = self.call_meta(c_lua, "project_read", {"section": "overview"})
+            require(pov.get("success") is True and pov.get("engine") == "lua",
+                    f"project_read overview did not run on lua engine: {pov}")
+            require((pov.get("data") or {}).get("name") == proj_filename,
+                    f"project_read overview name mismatch: {pov.get('data')}")
+
+            return {
+                "heartbeat_project_name": hb_name,
+                "project_get_info_name": (pinfo.get("data") or {}).get("name"),
+                "item_get_info_name": ii_data.get("name"),
+                "crop_dry_run_kept_take": crop_data.get("kept_take"),
+            }
+
+        self.check("lua_adapter_project_and_take_names_live", t_lua_adapter_names)
 
         # ---------------- Non-gating known-issue probes ----------------
         def p_item_set_fade_frac() -> dict[str, Any]:
