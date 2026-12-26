@@ -389,8 +389,8 @@ local function unix_ms()
 end
 
 local function project_name()
-  local ok, name = reaper.GetProjectName(0, "")
-  if ok and type(name) == "string" and name ~= "" then
+  local name = reaper.GetProjectName(0)
+  if type(name) == "string" and name ~= "" then
     return name:match("[^/\\]+$") or name
   end
   return "Untitled"
@@ -1264,7 +1264,7 @@ handlers["transport.get_state"] = function(_request)
 end
 
 handlers["project.get_info"] = function(_request)
-  local _, name = reaper.GetProjectName(0, "")
+  local name = reaper.GetProjectName(0)
   local path = reaper.GetProjectPath("")
   local _, file_path = reaper.EnumProjects(-1, "")
   local sample_rate = reaper.GetSetProjectInfo(0, "PROJECT_SRATE", 0, false)
@@ -1288,7 +1288,7 @@ handlers["project.get_change_count"] = function(_request)
 end
 
 handlers["project.get_overview"] = function(_request)
-  local _, name = reaper.GetProjectName(0, "")
+  local name = reaper.GetProjectName(0)
   local track_count = reaper.CountTracks(0)
   local item_count = reaper.CountMediaItems(0)
   local marker_count = reaper.CountProjectMarkers(0)
@@ -1764,13 +1764,13 @@ handlers["project.new"] = mutating("MCP: project_new", function(request)
         fp:write("<REAPER_PROJECT 0.1 6.00 0.0000000000\n>\n")
         fp:close()
         reaper.Main_openProject("noprompt:" .. empty_rpp)
-        local _, n_name = reaper.GetProjectName(0, "")
+        local n_name = reaper.GetProjectName(0)
         return { name = n_name, track_count = reaper.CountTracks(0), opened_clean_template = true }
       end
     end
   end
   reaper.Main_OnCommand(40023, 0)
-  local _, name = reaper.GetProjectName(0, "")
+  local name = reaper.GetProjectName(0)
   return { name = name, track_count = reaper.CountTracks(0) }
 end, false, false)
 
@@ -1818,7 +1818,7 @@ handlers["project.open"] = mutating("MCP: project_open", function(request)
   if not proj_kit.paths_match(open_fn, path) then
     return nil, "Project open did not switch to the requested file (REAPER reported: " .. tostring(open_fn) .. "); refusing to claim success"
   end
-  local _, name = reaper.GetProjectName(0, "")
+  local name = reaper.GetProjectName(0)
   return {
     name = name,
     file_path = open_fn,
@@ -1841,7 +1841,7 @@ handlers["project.save"] = mutating("MCP: project_save", function(request)
   if proj_kit.is_dirty() or not proj_kit.written_nonempty(cur_fn) then
     return nil, "Project save did not clear unsaved-changes state or verify written project file"
   end
-  local _, name = reaper.GetProjectName(0, "")
+  local name = reaper.GetProjectName(0)
   return { name = name, path = cur_fn, saved = true }
 end, false, false)
 
@@ -1862,7 +1862,7 @@ handlers["project.save_as"] = mutating("MCP: project_save_as", function(request)
   if not proj_kit.written_nonempty(path) then
     return nil, "project.save_as could not verify written project file at " .. path
   end
-  local _, name = reaper.GetProjectName(0, "")
+  local name = reaper.GetProjectName(0)
   return { name = name, path = path, saved = true }
 end, false, false)
 
@@ -19438,7 +19438,7 @@ end)()
     end
     local num, denom, bpm = reaper.TimeMap_GetTimeSigAtTime(proj, 0)
     return {
-      format = "reaper-mix-recipe-v1", source_project = (reaper.GetProjectName and select(2, reaper.GetProjectName(proj, ""))) or "",
+      format = "reaper-mix-recipe-v1", source_project = (reaper.GetProjectName and reaper.GetProjectName(proj)) or "",
       tracks = tracks,
       sample_rate = reaper.GetSetProjectInfo(proj, "PROJECT_SRATE", 0, false),
       sample_rate_use = reaper.GetSetProjectInfo(proj, "PROJECT_SRATE_USE", 0, false),

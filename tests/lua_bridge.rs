@@ -75,9 +75,7 @@ fn mock_lua(root: &Path) -> mlua::Result<Lua> {
     )?;
     api.set(
         "GetProjectName",
-        lua.create_function(|_, (_project, _buffer): (i32, String)| {
-            Ok((true, "offline-test.rpp"))
-        })?,
+        lua.create_function(|_, _project: i32| Ok("offline-test.rpp".to_string()))?,
     )?;
     api.set(
         "GetProjectStateChangeCount",
@@ -1319,6 +1317,7 @@ fn lua_read_only_handlers_cover_project_transport_and_track_details() {
     assert_eq!(info["data"]["track_count"], 1);
 
     let overview = call_lua(&lua, temp.path(), "project.get_overview", json!({}));
+    assert_eq!(overview["data"]["name"], "offline-test.rpp");
     assert_eq!(overview["data"]["change_count"], 7);
     assert_eq!(overview["data"]["regions"], json!([]));
     assert_eq!(
@@ -9870,7 +9869,7 @@ fn block11_multi_lua(root: &Path) -> Lua {
       end
 
       reaper.GetPlayState = function() return 0 end
-      reaper.GetProjectName = function(p) return true, P(p).name end
+      reaper.GetProjectName = function(p) return P(p).name end
       reaper.EnumProjects = function(i)
         if i == -1 then return __test_b11_cur, "" end
         return nil, ""
@@ -10038,6 +10037,9 @@ fn lua_block11_mix_recipe_engine_links_and_song_plan() {
     );
     assert_eq!(cap["ok"], true, "{cap}");
     assert!(std::path::Path::new(&recipe_path).exists());
+    let recipe_json: Value =
+        serde_json::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+    assert_eq!(recipe_json["source_project"], "Original.rpp", "{recipe_json}");
     let sha = cap["data"]["sha256"].as_str().unwrap_or("");
     assert_eq!(sha.len(), 64);
     let cap_dup = call_lua(
@@ -11779,6 +11781,102 @@ fn wave3_project_open_and_save_verify_files_and_readback() {
             .contains("did not switch"),
         "{r4}"
     );
+}
+
+#[test]
+fn lua_project_lifecycle_handlers_return_real_project_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _undo, _commands) = mutation_lua(temp.path()).unwrap();
+
+    lua.load(
+        r#"
+        reaper.GetProjectName = function(proj)
+          assert(proj == 0, 'expected current project handle 0')
+          local p = _G.__test_project_path or ''
+          local base = p:match('[^/\\]+$') or p
+          if base == '' then return 'Untitled' end
+          return base
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let song = temp
+        .path()
+        .join("MySong.rpp")
+        .to_string_lossy()
+        .replace('\\', "/");
+    fs::write(&song, "<REAPER_PROJECT 0.1>\n>\n").unwrap();
+    lua.globals().set("__test_project_path", song).unwrap();
+
+    let info = call_lua(&lua, temp.path(), "project.get_info", json!({}));
+    assert_eq!(info["ok"], true, "{info}");
+    assert_eq!(info["data"]["name"], "MySong.rpp");
+
+    let overview = call_lua(&lua, temp.path(), "project.get_overview", json!({}));
+    assert_eq!(overview["data"]["name"], "MySong.rpp");
+
+    let saved = call_lua(&lua, temp.path(), "project.save", json!({}));
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["data"]["name"], "MySong.rpp");
+
+    let save_as_path = temp
+        .path()
+        .join("SavedAs.rpp")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let saved_as = call_lua(
+        &lua,
+        temp.path(),
+        "project.save_as",
+        json!({"path": save_as_path}),
+    );
+    assert_eq!(saved_as["ok"], true, "{saved_as}");
+    assert_eq!(saved_as["data"]["name"], "SavedAs.rpp");
+
+    let opened_path = temp
+        .path()
+        .join("Opened.rpp")
+        .to_string_lossy()
+        .replace('\\', "/");
+    fs::write(&opened_path, "<REAPER_PROJECT 0.1>\n>\n").unwrap();
+    let opened = call_lua(
+        &lua,
+        temp.path(),
+        "project.open",
+        json!({"path": opened_path}),
+    );
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(opened["data"]["name"], "Opened.rpp");
+
+    lua.load("__test_state.dirty = 1").exec().unwrap();
+    let new_discard = call_lua(
+        &lua,
+        temp.path(),
+        "project.new",
+        json!({"on_unsaved_changes": "discard"}),
+    );
+    assert_eq!(new_discard["ok"], true, "{new_discard}");
+    assert_eq!(
+        new_discard["data"]["name"],
+        "mcp_empty_project_template.rpp"
+    );
+    assert_eq!(new_discard["data"]["opened_clean_template"], true);
+
+    lua.load(
+        r#"
+        __test_state.dirty = 0
+        reaper.Main_OnCommand = function(cmd)
+          if cmd == 40023 then _G.__test_project_path = "" end
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let new_default = call_lua(&lua, temp.path(), "project.new", json!({}));
+    assert_eq!(new_default["ok"], true, "{new_default}");
+    assert_eq!(new_default["data"]["name"], "Untitled");
 }
 
 #[test]
