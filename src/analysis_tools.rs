@@ -1183,7 +1183,9 @@ fn attach_source_window_and_loudest_offsets(out: &mut Value, meta: &Value, wav: 
     if let Some(obj) = out.as_object_mut() {
         obj.insert("source_window".into(), sw);
         for key in ["loudest_3s_window", "loudest_10s_window", "loudest_30s_window"] {
-            if let Some(w) = obj.get_mut(key).and_then(Value::as_object_mut) {
+            if let Some(w) = obj.get_mut(key).and_then(Value::as_object_mut)
+                && w.get("start_seconds").and_then(Value::as_f64).is_some()
+            {
                 let rel = w.get("start_seconds").and_then(Value::as_f64).unwrap_or(0.0);
                 let abs_s = slice_start + rel;
                 w.insert("window_start_in_source_seconds".into(), json!(round2(abs_s)));
@@ -5655,5 +5657,57 @@ mod issue4_tests {
             tune_multi_metric_value(&m, "band_side_mid", None, Some("low_mid")).unwrap(),
             -12.5
         );
+    }
+
+    #[tokio::test]
+    async fn measure_dynamics_source_window_and_loudest_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let pa = dir.path().join("dyn4s.wav");
+        let sr = 48_000u32;
+        let n = (sr as f64 * 4.0) as usize;
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let v = (0.25 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()) as f32;
+            l[i] = v;
+            r[i] = v * 0.8;
+        }
+        write_stereo_wav(&pa, sr, &l, &r);
+        let bridge = BridgeClient::with_root(dir.path().to_path_buf());
+
+        let out = measure_dynamics(
+            &bridge,
+            MeasureDynamicsParams {
+                source: MasteringSourceParams {
+                    path: Some(pa.to_string_lossy().into_owned()),
+                    track_index: None, track: None, item_index: None,
+                    start_time: Some(0.5), end_time: Some(3.5), exclude_track_indices: None,
+                },
+                timeline_seconds: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["source_window"]["start_seconds_in_file"], 0.5);
+        assert_eq!(out["source_window"]["end_seconds_in_file"], 3.5);
+        let l3 = &out["loudest_3s_window"];
+        assert!(l3["offset_in_file_seconds"].as_f64().unwrap() >= 0.5);
+
+        let short = measure_dynamics(
+            &bridge,
+            MeasureDynamicsParams {
+                source: MasteringSourceParams {
+                    path: Some(pa.to_string_lossy().into_owned()),
+                    track_index: None, track: None, item_index: None,
+                    start_time: Some(0.0), end_time: Some(1.0), exclude_track_indices: None,
+                },
+                timeline_seconds: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(short["loudest_3s_window"], Value::Null);
+        assert!(short["source_window"]["duration_seconds"].as_f64().unwrap() > 0.9);
     }
 }

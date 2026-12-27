@@ -1125,8 +1125,8 @@ reaper.defer(tick)
 
             pa = self.work / "issue4_ref_a.wav"
             pb = self.work / "issue4_ref_b_plus3db.wav"
-            write_tone(pa, 0.5)
-            write_tone(pb, 0.5 * (10.0 ** (3.0 / 20.0)))
+            write_tone(pa, 0.5, seconds=4.0)
+            write_tone(pb, 0.5 * (10.0 ** (3.0 / 20.0)), seconds=4.0)
 
             cmp_body, cmp_err = self.call_meta(c, "compare_audio_files", {
                 "path_a": pa.as_posix(), "path_b": pb.as_posix(), "normalize": "lufs",
@@ -1141,7 +1141,7 @@ reaper.defer(tick)
                     "compare_audio_files missing center_hz octave bands")
 
             md_body, _ = self.call_meta(c, "measure_dynamics", {
-                "path": pa.as_posix(), "start_time": 0.2, "end_time": 1.4,
+                "path": pa.as_posix(), "start_time": 0.2, "end_time": 3.4,
             })
             require(md_body.get("success") is True, f"measure_dynamics failed: {str(md_body)[:500]}")
             md = md_body.get("data") or {}
