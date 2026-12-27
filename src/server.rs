@@ -32,6 +32,13 @@ struct TrackInfoParams {
     track_index: i64,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GuideParams {
+    /// Optional section topic to return only a small slice of the guide instead of the full text: overview (compact quick guide), safety, conventions, concepts, tools, adapters, api, config, workflows, troubleshooting, logs, reporting, install. Omit for full guide.
+    #[serde(default)]
+    topic: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema, Default)]
 struct ProjectStructureParams {
     /// Include up to 256 parameter values per FX in each fx_chain entry (default false).
@@ -46,18 +53,33 @@ struct ProjectStructureParams {
 struct TrackFreezeParams {
     /// Zero-based track index (>= 0).
     track_index: i64,
-    /// Required true for real runs: freeze writes rendered audio files to disk.
+    /// Required true for real runs that render: freeze writes rendered audio files to disk.
     #[serde(default)]
     allow_disk_write: bool,
+    /// Stack another freeze even if track already has I_FREEZECOUNT > 0 (default false: already-frozen track returns already_frozen=true without re-rendering).
+    #[serde(default)]
+    stack: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackUnfreezeParams {
+    /// Zero-based track index (>= 0).
+    track_index: i64,
+    /// Unfreeze down to this I_FREEZECOUNT (default 0 = fully unfreeze stacked freezes; max 8 unfreeze steps per track).
+    #[serde(default)]
+    target_freeze_count: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TrackFreezeBatchParams {
     /// Zero-based track indices to freeze sequentially (1-200 unique indices >= 0).
     track_indices: Vec<i64>,
-    /// Required true for real runs with renderable tracks: freeze writes audio files to disk.
+    /// Required true for real runs with newly frozen tracks: freeze writes audio files to disk.
     #[serde(default)]
     allow_disk_write: bool,
+    /// Stack another freeze on tracks with I_FREEZECOUNT > 0 (default false: already-frozen tracks are idempotent no-ops reported with already_frozen=true).
+    #[serde(default)]
+    stack: bool,
     /// Continue freezing remaining tracks if one fails (default true).
     #[serde(default)]
     continue_on_error: Option<bool>,
@@ -70,6 +92,9 @@ struct TrackFreezeBatchParams {
 struct TrackUnfreezeBatchParams {
     /// Zero-based track indices to unfreeze sequentially (1-200 unique indices >= 0).
     track_indices: Vec<i64>,
+    /// Unfreeze each track down to this I_FREEZECOUNT (default 0 = fully unfreeze stacked freezes; max 8 steps per track).
+    #[serde(default)]
+    target_freeze_count: Option<i64>,
     /// Continue unfreezing remaining tracks if one fails (default true).
     #[serde(default)]
     continue_on_error: Option<bool>,
@@ -881,6 +906,24 @@ struct FxParamsParams {
     /// Maximum post-filter parameters to return, from 1 to 2000.
     #[serde(default = "default_fx_param_limit")]
     max_results: i64,
+    /// Return only these parameter indices (preserving real index numbers; disables default junk-band filtering).
+    #[serde(default)]
+    param_indices: Option<Vec<i64>>,
+    /// Return a single parameter by index (alternative to param_indices).
+    #[serde(default)]
+    param: Option<i64>,
+    /// Case-insensitive substring filter on parameter name (also disables default junk-band filtering).
+    #[serde(default)]
+    name_contains: Option<String>,
+    /// Skip this many matched parameters before returning results (pagination without re-reading earlier pages; default 0).
+    #[serde(default)]
+    offset: Option<i64>,
+    /// Minimum parameter index (inclusive) to include.
+    #[serde(default)]
+    min_index: Option<i64>,
+    /// Maximum parameter index (inclusive) to include.
+    #[serde(default)]
+    max_index: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1295,7 +1338,7 @@ struct FxSetParamParams {
     fx_index: i64,
     /// Parameter index (integer) or parameter name / substring (string).
     param: FxParamSelector,
-    /// Parameter value: formatted number ("-16 dB" or number in display units) unless normalized/raw is true, or formatted string ("Bell", "on").
+    /// Parameter value in DISPLAY units (dB/Hz, e.g. 8.7 or "+8.70 dB") unless normalized=true or raw=true; or formatted label string ("Bell", "on"). Never pass a 0..1 position from raw_param_value here without normalized=true — use normalized_value.
     #[serde(default)]
     value: Option<FxParamInput>,
     /// Explicit normalized value 0..1 (mutually exclusive with value/formatted_value/relative).
@@ -3521,6 +3564,38 @@ fn tool_error_json(code: &str, message: &str, extra: Option<Value>) -> CallToolR
     CallToolResult::error(vec![ContentBlock::text(text)]).into()
 }
 
+fn normalize_fx_set_param_response(raw: String) -> String {
+    if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+        && payload.get("success").and_then(Value::as_bool) == Some(true)
+    {
+        let mismatch = payload
+            .get("data")
+            .and_then(|d| d.get("verified"))
+            .and_then(Value::as_bool)
+            == Some(false);
+        if mismatch {
+            let data = payload.get("data").cloned().unwrap_or(json!({}));
+            let code = data
+                .get("error_code")
+                .and_then(Value::as_str)
+                .unwrap_or("PARAM_READBACK_MISMATCH")
+                .to_string();
+            let msg = data
+                .get("warning")
+                .and_then(Value::as_str)
+                .unwrap_or("Parameter value changed but readback did not match target")
+                .to_string();
+            payload["success"] = json!(false);
+            payload["error"] = json!({
+                "code": code, "message": msg, "retryable": true,
+                "verification_scope": "host_parameter_readback",
+            });
+            return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+        }
+    }
+    raw
+}
+
 fn command_error(code: &str, message: impl Into<String>) -> String {
     serde_json::to_string_pretty(&json!({
         "success": false,
@@ -4172,15 +4247,37 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_get_params",
-        description = r#"Get parameter names, normalized values and formatted displays for one TRACK insert FX (track_index + fx_index, -1 = master), filtering MIDI/junk parameters and capping results. For FX on a media item's take use take_fx_get_params. Read-only."#
+        description = r#"Get parameters of one TRACK insert FX (track_index + fx_index, -1 = master). Each entry has value (in DISPLAY units, or display string for non-numeric params — round-trip safe to pass back as fx_set_param value), display, normalized_value (0..1 position for fx_set_param normalized_value), raw_param_value (raw TrackFX_GetParam for fx_set_param value with raw=true) and param_min/param_max. Filters: param_indices array, param (single index), name_contains substring, min_index/max_index window and offset pagination with real index numbers preserved. For take FX use take_fx_get_params. Read-only."#
     )]
     async fn fx_get_params(&self, Parameters(params): Parameters<FxParamsParams>) -> String {
+        if params.offset.is_some_and(|v| v < 0)
+            || params.min_index.is_some_and(|v| v < 0)
+            || params.max_index.is_some_and(|v| v < 0)
+            || params.param.is_some_and(|v| v < 0)
+            || params.param_indices.as_ref().is_some_and(|list| list.iter().any(|&v| v < 0))
+        {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "offset, param, min_index, max_index and param_indices values must be >= 0",
+            );
+        }
+        if let (Some(lo), Some(hi)) = (params.min_index, params.max_index)
+            && hi < lo
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "max_index must be >= min_index");
+        }
         self.execute_read_only(
             "fx.get_params",
             json!({
                 "track_index": params.track_index,
                 "fx_index": params.fx_index,
                 "max_results": params.max_results,
+                "param_indices": params.param_indices,
+                "param": params.param,
+                "name_contains": params.name_contains,
+                "offset": params.offset,
+                "min_index": params.min_index,
+                "max_index": params.max_index,
             }),
         )
         .await
@@ -5538,28 +5635,28 @@ impl ReaperUnifiedServer {
         result
     }
 
-    #[tool(description = "Freeze a track to stereo audio using REAPER action 41223. Requires allow_disk_write=true for real runs (writes audio files). Refuses tracks with no renderable items to avoid the modal 'Nothing to render' dialog, restores previous track selection and verifies track state changed. Readback verified. For many tracks prefer track_freeze_batch.")]
+    #[tool(description = "Freeze a track to stereo audio using REAPER action 41223 with I_FREEZECOUNT readback. Idempotent by default: if I_FREEZECOUNT > 0 and stack=false (default), returns already_frozen=true without re-running freeze or stacking I_FREEZECOUNT. For a new freeze: requires allow_disk_write=true (writes audio files), refuses tracks with no renderable non-muted items to avoid modal 'Nothing to render!', restores previous track selection after Main_OnCommand returns (render modal closed on main thread) and verifies freeze_count_after > freeze_count_before (never fakes success from selection/chunk diffs). While render modal is open, other bridge tools are unavailable — never blind-retry with stack=true. For many tracks use track_freeze_batch.")]
     async fn track_freeze(&self, Parameters(params): Parameters<TrackFreezeParams>) -> String {
         self.execute_bridge_with_timeout(
             "track.freeze",
-            json!({"track_index": params.track_index, "allow_disk_write": params.allow_disk_write}),
+            json!({"track_index": params.track_index, "allow_disk_write": params.allow_disk_write, "stack": params.stack}),
             Some("MCP: track_freeze".into()),
             Duration::from_secs(600),
         )
         .await
     }
 
-    #[tool(description = "Unfreeze a track using REAPER action 41644 (restores previous track selection afterwards).")]
-    async fn track_unfreeze(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
+    #[tool(description = "Unfreeze a track via REAPER action 41644 down to target_freeze_count (default 0). If track has stacked freezes (I_FREEZECOUNT > 1 from earlier repeated freezes) it repeats unfreeze up to 8 steps until I_FREEZECOUNT <= target_freeze_count, verifying counter decrease each step, and restores previous track selection. Already at/below target returns already_unfrozen=true without running the action.")]
+    async fn track_unfreeze(&self, Parameters(params): Parameters<TrackUnfreezeParams>) -> String {
         self.execute_mutation(
             "track.unfreeze",
-            json!({"track_index": params.track_index}),
+            json!({"track_index": params.track_index, "target_freeze_count": params.target_freeze_count}),
             "track_unfreeze",
         )
         .await
     }
 
-    #[tool(description = "Freeze a list of tracks sequentially in ONE bridge call (up to 200 unique track_indices). Pre-validates all indices and renderable content up front: tracks with no non-muted items with an active take are put in skipped rather than triggering REAPER's modal 'Nothing to render' dialog. Snapshots and restores track selection once for the whole batch, uses per-step native freeze undo (not one giant undo block) and verifies each frozen track state changed. Requires allow_disk_write=true for real runs when any track is renderable. Returns per-track results and succeeded/failed/skipped counts. Use dry_run=true to preview.")]
+    #[tool(description = "Freeze a list of tracks sequentially in ONE bridge call (up to 200 unique track_indices) with I_FREEZECOUNT verification and idempotency. Tracks with I_FREEZECOUNT > 0 (and stack=false default) return already_frozen=true without re-rendering or stacking. Other non-renderable tracks go to skipped instead of opening modal 'Nothing to render'. Verifies freeze_count_after > freeze_count_before per newly frozen track (no chunk-string false positives), restores track selection once for the batch, per-step native freeze undo. Requires allow_disk_write=true for real runs when any track still needs a new freeze. Returns freeze_count_before/after per track and succeeded/newly_frozen/already_frozen_count/failed/skipped counts. Use dry_run=true to preview.")]
     async fn track_freeze_batch(&self, Parameters(params): Parameters<TrackFreezeBatchParams>) -> String {
         if params.track_indices.is_empty() || params.track_indices.len() > 200 {
             return command_error("INVALID_PARAMETER", "track_indices must contain 1-200 indices");
@@ -5569,6 +5666,7 @@ impl ReaperUnifiedServer {
             json!({
                 "track_indices": params.track_indices,
                 "allow_disk_write": params.allow_disk_write,
+                "stack": params.stack,
                 "continue_on_error": params.continue_on_error,
                 "dry_run": params.dry_run,
             }),
@@ -5578,7 +5676,7 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Unfreeze a list of tracks sequentially in ONE bridge call (up to 200 unique track_indices) with continue_on_error, selection save/restore and per-track results. Supports dry_run.")]
+    #[tool(description = "Unfreeze a list of tracks sequentially in ONE bridge call (up to 200 unique track_indices) down to target_freeze_count (default 0, fully unfreezing stacked I_FREEZECOUNT layers up to 8 steps per track) with continue_on_error, selection save/restore, per-track freeze_count_before/after and dry_run support.")]
     async fn track_unfreeze_batch(&self, Parameters(params): Parameters<TrackUnfreezeBatchParams>) -> String {
         if params.track_indices.is_empty() || params.track_indices.len() > 200 {
             return command_error("INVALID_PARAMETER", "track_indices must contain 1-200 indices");
@@ -5587,6 +5685,7 @@ impl ReaperUnifiedServer {
             "track.unfreeze_batch",
             json!({
                 "track_indices": params.track_indices,
+                "target_freeze_count": params.target_freeze_count,
                 "continue_on_error": params.continue_on_error,
                 "dry_run": params.dry_run,
             }),
@@ -5842,7 +5941,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_set_param",
-        description = r#"Primary tool for setting FX parameter values with readback verification: accepts parameter name or index, formatted strings ('-16 dB', 'Bell', 'on'), display-unit numbers, normalized_value 0..1 or relative delta. Targets track insert FX (track_index + fx_index, -1 = master) or take FX when item_index is given. Use take_fx_set_param only for raw numeric TakeFX_SetParam writes."#
+        description = r#"Set an FX parameter with host readback verification. UNITS: numeric `value` (and string numbers like '8.7' or '-16 dB') is in DISPLAY units (dB/Hz) unless normalized=true or raw=true; for a 0..1 position pass normalized_value (NOT value). Round-trip: fx_get_params `value` is now display units and round-trips directly into `value`; fx_get_params `normalized_value` goes to `normalized_value`; fx_get_params `raw_param_value` goes to `value` ONLY with raw=true. Response `value` is also display units; `normalized_value`/`raw_param_value` give the other representations. Bounded post-write refinement retries up to 3 extra writes when a plugin lags/quantizes the first write. `success`/`verified` are true ONLY when host readback matches (`PARAM_READBACK_MISMATCH` with top-level success=false otherwise), and `verified` proves ONLY host parameter readback — in modular plugins (e.g. Ozone) parameters of modules NOT loaded in the chain or disabled bands can report verified=true while audio does not change (check with a short isolated render / fx_tune_param when critical). Emits `warning` when a small [0..1] value looks like a mistaken normalized position. Targets track insert FX (track_index + fx_index, -1 = master) or take FX when item_index is given."#
     )]
     async fn fx_set_param(&self, Parameters(params): Parameters<FxSetParamParams>) -> String {
         if params.track_index < -1 {
@@ -5915,8 +6014,10 @@ impl ReaperUnifiedServer {
         if let Some(rv) = params.relative {
             args["relative"] = json!(rv);
         }
-        self.execute_mutation("fx.set_param", args, "fx_set_param")
-            .await
+        let raw = self
+            .execute_mutation("fx.set_param", args, "fx_set_param")
+            .await;
+        normalize_fx_set_param_response(raw)
     }
 
     #[tool(
@@ -7887,9 +7988,34 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Read the agent guide: what REAPER is, project/track/item/take/FX/routing concepts, unit and index conventions, Lua vs EEL2 adapters, safety and undo rules, and step-by-step workflows. Read-only, served directly by the MCP server."
+        description = "Read the agent guide. Pass topic to fetch ONE small section (~2-12 KB) instead of the full ~57 KB guide: overview (compact quick guide: topic index + safety rules + unit conventions), safety, conventions, concepts, tools, adapters, api, config, workflows, troubleshooting, logs, reporting, install. Omit topic only when you need the entire guide. Read-only, served directly from memory."
     )]
-    async fn reaper_guide(&self) -> String {
+    async fn reaper_guide(&self, Parameters(params): Parameters<GuideParams>) -> String {
+        let topic_keys = guide::GUIDE_TOPIC_KEYS;
+        if let Some(topic) = params.topic.as_deref()
+            && !topic.trim().is_empty()
+        {
+            match guide::guide_for_topic(topic) {
+                Some(section) => {
+                    return serde_json::to_string_pretty(&json!({
+                        "success": true,
+                        "format": "markdown",
+                        "topic": topic,
+                        "available_topics": topic_keys,
+                        "guide_markdown": section,
+                    }))
+                    .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+                }
+                None => {
+                    return serde_json::to_string_pretty(&json!({
+                        "success": false,
+                        "error": {"code": "UNKNOWN_TOPIC", "message": format!("Unknown reaper_guide topic '{topic}'"), "available_topics": topic_keys},
+                        "available_topics": topic_keys,
+                    }))
+                    .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+                }
+            }
+        }
         let payload = json!({
             "success": true,
             "format": "markdown",
@@ -7898,6 +8024,8 @@ impl ReaperUnifiedServer {
                 "adapters_lua_eel2", "safety_rules", "reaper_api_catalog",
                 "workflows", "troubleshooting"
             ],
+            "section_topics": topic_keys,
+            "tip": "Call reaper_guide with topic='overview' (or another section topic) to read only a small slice instead of this full guide.",
             "guide_markdown": guide::REAPER_USAGE_GUIDE,
         });
         serde_json::to_string_pretty(&payload)
@@ -8121,7 +8249,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "script_run",
-        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with full ReaScript and io/os API. Not a security sandbox: run only trusted code. Use ONLY for custom multi-step logic that no dedicated domain tool or single reaper_api_call covers. Captures print and ShowConsoleMsg output and return value, exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute), enforces timeout via instruction hooks on the main coroutine and script-created coroutines that keep raising past deadline (inner pcall cannot swallow timeout to continue a bare loop), and groups changes into one undo block (partial edits on timeout/error can be reverted via project_undo). dry_run checks file readability and Lua syntax and previews execution WITHOUT running the code. If debug.sethook is unavailable the script refuses to run unless allow_no_timeout=true is passed."#
+        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with ReaScript API. Exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute) plus pure json.encode/json.decode. Enforces timeout via instruction hooks on main and script-created coroutines, groups changes into one undo block (partial edits on timeout/error reverted via project_undo). dry_run checks file readability and Lua syntax without running. OUTPUT SHAPE: read data.return_value (FIRST Lua return value; return one value/table — data.return_count shows how many were returned) and data.output (captured print and ShowConsoleMsg), plus data.ran, data.return_count. TABLES IN return_value: contiguous Lua arrays (keys 1..n) become real JSON arrays; other tables become JSON objects with string keys. Lua multi-return trap: reaper.GetTrackName, TrackFX_GetFXName, GetSetMediaTrackInfo_String return (boolean_ok, string) — always write `local _, name = reaper.GetTrackName(tr)`, never `local name = ...` (which is boolean true). Global `args` and vararg carry `args` input. Prefer dedicated tools or reaper_api_call for single calls."#
     )]
     async fn script_run(&self, Parameters(params): Parameters<ScriptRunParams>) -> String {
         let path = params.path.or(params.script_path);
@@ -8460,7 +8588,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "measure_compare_to_reference",
-        description = "Compare mix output (master with optional exclude_track_indices, or a track via isolated stem render) against an external reference audio file decoded outside the project. Returns LUFS delta and suggested master offset dB, LRA/crest comparison, 5 perceptual-zone tonal deltas (loudness-compensated), and concrete ReaEQ settings with ready-to-call fx_eq_set_band argument lists."
+        description = "Compare mix output (master with optional exclude_track_indices, or a track via isolated stem render) against an external reference audio file decoded outside the project. Window priority: explicit mix_start_time/mix_end_time win over seconds (seconds is reported in ignored_arguments, never truncates explicit window). When mix window is explicit and reference window is omitted, a reference window of the same duration closest in LUFS is auto-matched (reference_matched_window). LRA bus-compression advice is suppressed unless both windows are >=30s and similar duration (lra_comparison_meaningful flag + effective_window shown). Returns LUFS delta, crest comparison, 5 perceptual-zone tonal deltas (loudness-compensated) and concrete ReaEQ suggestions."
     )]
     async fn measure_compare_to_reference(
         &self,
@@ -9239,6 +9367,47 @@ impl Default for ReaperUnifiedServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fx_set_param_outer_success_matches_readback_verified_and_schemas_expose_new_fields() {
+        let mismatch_raw = json!({
+            "success": true, "engine": "lua", "id": "x",
+            "data": {"verified": false, "success": false, "error_code": "PARAM_READBACK_MISMATCH",
+                     "display_after": "-6.6 dB", "warning": "mismatch", "normalized_after": 0.52}
+        })
+        .to_string();
+        let mapped: Value =
+            serde_json::from_str(&normalize_fx_set_param_response(mismatch_raw)).unwrap();
+        assert_eq!(mapped["success"], false);
+        assert_eq!(mapped["error"]["code"], "PARAM_READBACK_MISMATCH");
+        assert_eq!(mapped["data"]["display_after"], "-6.6 dB");
+
+        let ok_raw = json!({"success": true, "data": {"verified": true, "success": true}}).to_string();
+        let ok_mapped: Value =
+            serde_json::from_str(&normalize_fx_set_param_response(ok_raw)).unwrap();
+        assert_eq!(ok_mapped["success"], true);
+        assert!(ok_mapped.get("error").is_none());
+
+        let dry_raw = json!({"success": true, "data": {"dry_run": true}}).to_string();
+        let dry_mapped: Value =
+            serde_json::from_str(&normalize_fx_set_param_response(dry_raw)).unwrap();
+        assert_eq!(dry_mapped["success"], true);
+
+        let router = ReaperUnifiedServer::tool_router();
+        let gp = router.get("fx_get_params").unwrap();
+        for key in ["param_indices", "param", "name_contains", "offset", "min_index", "max_index"] {
+            assert!(gp.input_schema["properties"].get(key).is_some(), "missing {key}");
+        }
+        let guide = router.get("reaper_guide").unwrap();
+        assert!(guide.input_schema["properties"].get("topic").is_some());
+        assert!(guide.input_schema.get("required").is_none()
+            || guide.input_schema["required"] == json!([]));
+
+        assert!(crate::guide::guide_for_topic("safety").unwrap().contains("dry_run"));
+        let overview = crate::guide::guide_for_topic("overview").unwrap();
+        assert!(overview.len() < crate::guide::REAPER_USAGE_GUIDE.len() / 2);
+        assert!(crate::guide::guide_for_topic("does_not_exist").is_none());
+    }
 
     #[test]
     fn batch_expansion_tools_registered_with_expected_schemas() {

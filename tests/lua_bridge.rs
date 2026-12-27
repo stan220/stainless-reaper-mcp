@@ -2443,7 +2443,7 @@ fn lua_file_operations_export_and_freeze_avoid_extra_undo_steps() {
           if command == 41223 or command == 41644 then
             for _, tr in ipairs(state.tracks) do
               if tr.selected then
-                tr.chunk = (command == 41223 and "\nFROZEN 1\n" or "\nUNFROZEN\n") .. tostring(math.random())
+                tr.I_FREEZECOUNT = math.max(0, (tr.I_FREEZECOUNT or 0) + (command == 41223 and 1 or -1))
               end
             end
           end
@@ -12886,23 +12886,20 @@ fn lua_track_freeze_batch_and_hardened_freeze_behaviors() {
 
         local actions = { freeze = 0, unfreeze = 0 }
         __test_freeze_actions = actions
-        local counter = 0
         local prev_fallback = reaper.Main_OnCommand
         reaper.Main_OnCommand = function(cmd, ...)
           if cmd == 41223 then
             actions.freeze = actions.freeze + 1
             for _, tr in ipairs(state.tracks) do
               if tr.selected and tr.id ~= 1003 then
-                counter = counter + 1
-                tr.chunk = "<TRACK>\nFROZEN " .. counter .. "\n"
+                tr.I_FREEZECOUNT = (tr.I_FREEZECOUNT or 0) + 1
               end
             end
           elseif cmd == 41644 then
             actions.unfreeze = actions.unfreeze + 1
             for _, tr in ipairs(state.tracks) do
-              if tr.selected and tr.chunk then
-                counter = counter + 1
-                tr.chunk = "<TRACK>\nUNFROZEN " .. counter .. "\n"
+              if tr.selected then
+                tr.I_FREEZECOUNT = math.max(0, (tr.I_FREEZECOUNT or 0) - 1)
               end
             end
           else
@@ -12952,6 +12949,25 @@ fn lua_track_freeze_batch_and_hardened_freeze_behaviors() {
     assert_eq!(good["data"]["skipped"], 1);
     assert_eq!(good["data"]["failed"], 0);
     assert_eq!(good["data"]["success"], true);
+    let fcount_before_idem: i64 = lua
+        .load("return __test_freeze_actions.freeze")
+        .eval()
+        .unwrap();
+    let idem = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze",
+        json!({"track_index": 0, "allow_disk_write": true}),
+    );
+    assert_eq!(idem["ok"], true, "{idem}");
+    assert_eq!(idem["data"]["already_frozen"], true);
+    assert_eq!(idem["data"]["freeze_count_after"], 1);
+    assert_eq!(idem["data"]["freeze_count_before"], 1);
+    let fcount_after_idem: i64 = lua
+        .load("return __test_freeze_actions.freeze")
+        .eval()
+        .unwrap();
+    assert_eq!(fcount_after_idem, fcount_before_idem, "repeat freeze must not stack");
     let rows = good["data"]["results"].as_array().unwrap();
     assert_eq!(rows[0]["track_index"], 0);
     assert_eq!(rows[1]["track_index"], 1);
@@ -12995,6 +13011,9 @@ fn lua_track_freeze_batch_and_hardened_freeze_behaviors() {
     assert_eq!(cont["data"]["aborted"], false);
     assert_eq!(selected_indices(&lua), vec![2]);
 
+    lua.load("local tr = __test_state.tracks[3] tr.I_FREEZECOUNT = 0")
+        .exec()
+        .unwrap();
     let fcount_before: i64 = lua
         .load("return __test_freeze_actions.freeze")
         .eval()
@@ -13040,6 +13059,28 @@ fn lua_track_freeze_batch_and_hardened_freeze_behaviors() {
         json!({"track_indices": [0, 1], "dry_run": true}),
     );
     assert_eq!(unf_dry["data"]["dry_run"], true);
+
+    lua.load("local t = __test_state.tracks[3] t.I_FREEZECOUNT = 3")
+        .exec()
+        .unwrap();
+    let stack_unf = call_lua(
+        &lua,
+        temp.path(),
+        "track.unfreeze",
+        json!({"track_index": 2}),
+    );
+    assert_eq!(stack_unf["ok"], true, "{stack_unf}");
+    assert_eq!(stack_unf["data"]["freeze_count_before"], 3);
+    assert_eq!(stack_unf["data"]["freeze_count_after"], 0);
+    assert_eq!(stack_unf["data"]["unfreeze_steps"], 3);
+    let again_unf = call_lua(
+        &lua,
+        temp.path(),
+        "track.unfreeze",
+        json!({"track_index": 2}),
+    );
+    assert_eq!(again_unf["data"]["already_unfrozen"], true);
+    assert_eq!(again_unf["data"]["unfreeze_steps"], 0);
 }
 
 #[test]
@@ -13427,4 +13468,175 @@ fn lua_tempo_batch_apply_validates_and_applies_in_block() {
         .borrow()
         .iter()
         .any(|l| l == "MCP: tempo_batch_apply"));
+}
+
+#[test]
+fn lua_fx_value_roundtrip_mismatch_and_param_filters_and_script_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _undo_log, _command_log) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local store = {
+          [0] = {
+            p = { [0] = 0.29, [1] = 0.2, [2] = 0.5, [3] = 0.1, [4] = 0.7 },
+            names = { [0] = "Gain", [1] = "MIDI CC: Volume", [2] = "Mix", [3] = "Output", [4] = "Threshold" },
+          },
+          [1] = {
+            p = { [0] = 0.5 },
+            names = { [0] = "Gain" },
+          },
+        }
+        __test_pstore = store
+        reaper.TrackFX_GetCount = function(_) return 2 end
+        reaper.TrackFX_GetNumParams = function(_, fx) return fx == 0 and 5 or 1 end
+        reaper.TrackFX_GetFXName = function(_, fx) return true, fx == 0 and "VST: Limiter" or "VST: Stubborn" end
+        reaper.TrackFX_GetPreset = function() return true, "" end
+        reaper.TrackFX_GetEnabled = function() return true end
+        reaper.TrackFX_GetParamName = function(_, fx, pi) return true, store[fx].names[pi] end
+        reaper.TrackFX_GetParam = function(_, fx, pi) return store[fx].p[pi] or 0.0, 0.0, 1.0 end
+        reaper.TrackFX_GetParamNormalized = function(_, fx, pi) return store[fx].p[pi] or 0.0 end
+        reaper.TrackFX_SetParam = function(_, fx, pi, v)
+          if fx == 1 then return true end
+          store[fx].p[pi] = v
+          return true
+        end
+        reaper.TrackFX_SetParamNormalized = function(_, fx, pi, v)
+          if fx == 1 then return true end
+          store[fx].p[pi] = v
+          return true
+        end
+        reaper.TrackFX_FormatParamValue = function(_, _, _, v) return true, string.format("%+.2f dB", v * 30.0) end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, _, v) return true, string.format("%+.2f dB", v * 30.0) end
+        reaper.TrackFX_GetParameterStepSizes = function() return false, 0, 0, 0, false end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let got = call_lua(&lua, temp.path(), "fx.get_params", json!({"track_index": 0, "fx_index": 0}));
+    assert_eq!(got["ok"], true, "{got}");
+    let p0 = &got["data"]["params"][0];
+    assert_eq!(p0["name"], "Gain");
+    let v_round = p0["value"].as_f64().unwrap();
+    assert!((v_round - 8.7).abs() < 1e-6, "value must be display units, got {v_round}");
+    let norm0 = p0["normalized_value"].as_f64().unwrap();
+    assert!((norm0 - 0.29).abs() < 1e-9);
+    let raw0 = p0["raw_param_value"].as_f64().unwrap();
+    assert!((raw0 - 0.29).abs() < 1e-9);
+    assert_eq!(p0["param_min"], 0.0);
+    assert_eq!(p0["param_max"], 1.0);
+
+    // 1. Round-trip display-unit value back into fx_set_param.value: display unchanged.
+    let rt1 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param": 0, "value": p0["value"]}),
+    );
+    assert_eq!(rt1["ok"], true, "{rt1}");
+    assert_eq!(rt1["data"]["verified"], true, "{rt1}");
+    assert_eq!(rt1["data"]["success"], true);
+    assert_eq!(rt1["data"]["display_after"], "+8.70 dB");
+    let rv_after = rt1["data"]["value"].as_f64().unwrap();
+    assert!((rv_after - 8.7).abs() < 1e-6);
+    assert!(rt1["data"].get("warning").is_none());
+
+    // 2. Round-trip normalized_value and raw_param_value (raw=true).
+    let rt2 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param": 0, "normalized_value": norm0}),
+    );
+    assert_eq!(rt2["data"]["display_after"], "+8.70 dB");
+    let rt3 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param": 0, "value": raw0, "raw": true}),
+    );
+    assert_eq!(rt3["data"]["display_after"], "+8.70 dB");
+
+    // 3. Bare value 0.29 on a +8.7 dB gain param warns about display units vs normalized.
+    let bare = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param": 0, "value": 0.29}),
+    );
+    assert_eq!(bare["data"]["verified"], true);
+    assert!(bare["data"]["warning"].as_str().unwrap().contains("display units"));
+
+    // Restore for filter checks unaffected.
+    // 4. P1-3: plugin ignores writes -> verified=false AND data.success=false, bounded attempts.
+    let stubborn = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 1, "param": 0, "value": 8.7}),
+    );
+    assert_eq!(stubborn["ok"], true, "{stubborn}");
+    assert_eq!(stubborn["data"]["verified"], false);
+    assert_eq!(stubborn["data"]["success"], false);
+    assert_eq!(stubborn["data"]["exact"], false);
+    assert_eq!(stubborn["data"]["error_code"], "PARAM_READBACK_MISMATCH");
+    let attempts = stubborn["data"]["attempts"].as_i64().unwrap();
+    assert!((1..=4).contains(&attempts), "{attempts}");
+
+    // 5. P2-1 filters on fx.get_params.
+    let by_idx = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "param_indices": [3, 0]}),
+    );
+    assert_eq!(by_idx["ok"], true, "{by_idx}");
+    assert_eq!(by_idx["data"]["params"].as_array().unwrap().len(), 2);
+    assert_eq!(by_idx["data"]["params"][0]["index"], 0);
+    assert_eq!(by_idx["data"]["params"][1]["index"], 3);
+
+    let by_name = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "name_contains": "output"}),
+    );
+    assert_eq!(by_name["data"]["params_shown"], 1);
+    assert_eq!(by_name["data"]["params"][0]["index"], 3);
+
+    let window = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "min_index": 2, "max_index": 4, "offset": 1}),
+    );
+    assert_eq!(window["data"]["params_shown"], 2);
+    assert_eq!(window["data"]["params"][0]["index"], 3);
+    assert_eq!(window["data"]["params"][1]["index"], 4);
+
+    let bad_idx = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "param_indices": [99]}),
+    );
+    assert_eq!(bad_idx["ok"], false);
+
+    // 6. script.run JSON module, real array serialization and return_count.
+    let s = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "local arr = {1, 2, 3}; return { arr = arr, dict = { k = 1 }, dec = json.decode('[10,20]'), raw_type = type(json), enc = json.encode({ a = 2 }) }"}),
+    );
+    assert_eq!(s["ok"], true, "{s}");
+    let rv = &s["data"]["return_value"];
+    assert_eq!(rv["arr"], json!([1, 2, 3]));
+    assert_eq!(rv["dict"], json!({"k": 1}));
+    assert_eq!(rv["dec"], json!([10, 20]));
+    assert_eq!(rv["raw_type"], "table");
+
+    let multi = call_lua(&lua, temp.path(), "script.run", json!({"code": "return 11, 22"}));
+    assert_eq!(multi["data"]["return_value"], 11);
+    assert_eq!(multi["data"]["return_count"], 2);
 }

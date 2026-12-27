@@ -230,7 +230,9 @@ Consolidated action-based tools (the fine-grained `track_set_*`/`track_get_*`/`s
 - **Booleans**: use JSON `true`/`false` (`mute`, `solo`, `selected`, `arm`, `dry_run`), not strings.
 - **MIDI**: `pitch` 0..127 (60 = C4 middle C), `velocity` typically 1..127 (0 = note-off), `channel` per tool schema (MIDI note tools usually use 0..15; send MIDI channel flags use REAPER's 0..31 mapping where `0`=all, `1..16`=specific channel and `31`=disabled — read `send_edit` schema: `midi_source_channel`/`midi_dest_channel`).
 - **Colors**: some tools take `{r, g, b}` integers 0..255 and convert internally, others use REAPER native color integers — check the specific `inputSchema` (`track_write` with `action="color"` uses `r`, `g`, `b` in 0..255).
-- **FX parameters (`fx_set_param`)**: pass `param` as integer index or name/substring. Choose exactly ONE mode: `formatted_value` (e.g. `"-16 dB"`, `"80 Hz"`, `"Bell"`), `normalized_value` (0..1), `value` in display units with `normalized: false` (default — e.g. `value: 35` on a Hz parameter sets 35 Hz via display readback, NOT 35 raw), `relative` delta, or `value` with `raw: true` for raw `TrackFX_SetParam`. Handles `-inf dB` and Unicode minus `−` safely. Works on both Lua and EEL2 bridges and returns `success`, `display_before`, `display_after`, `normalized_after` and `verified`. Never write your own binary-search loops over `normalized_value` — use `fx_set_param` or `fx_tune_param`.
+- **FX parameters (`fx_set_param`)**: pass `param` as integer index or name/substring. Choose exactly ONE mode: `formatted_value` (e.g. `"-16 dB"`, `"80 Hz"`, `"Bell"`), `normalized_value` (0..1), `value` in display units with `normalized: false` (default — e.g. `value: 35` on a Hz parameter sets 35 Hz via display readback, NOT 35 raw), `relative` delta, or `value` with `raw: true` for raw `TrackFX_SetParam`. Round-trip units: in `fx_get_params`, `value` is **display units** (or display string for non-numeric params) and round-trips directly into `fx_set_param value`; pass `fx_get_params.normalized_value` only to `fx_set_param.normalized_value`, and `fx_get_params.raw_param_value` only with `raw: true`. `success`/`verified` are `false` (`PARAM_READBACK_MISMATCH`) when readback does not match target (bounded post-write refinement tries up to 3 extra writes first). **`verified` proves host parameter readback ONLY**: modular plugins (e.g. Ozone) expose parameters for modules not loaded in the chain or disabled internal bands — those can return `verified: true` with zero audio change. Check critical edits with a short isolated render (`fx_tune_param` / `measure_compare_to_reference`). Never write your own binary-search loops over `normalized_value` — use `fx_set_param` or `fx_tune_param`.
+- **Lua multi-return in `script_run` / inline Lua**: `reaper.GetTrackName(tr)`, `TrackFX_GetFXName`, `GetSetMediaTrackInfo_String` return `(boolean_ok, string)` — always use `local _, name = ...` (a single `local name = reaper.GetTrackName(tr)` binds boolean `true`). `script_run` puts the first Lua return value at `data.return_value` (subsequent returns not included; `data.return_count` shows count), `print` text at `data.output`; arrays `1..n` become JSON arrays, other tables JSON objects with string keys, and pure `json.encode`/`json.decode` are available in script scope.
+- **Freeze state and idempotency**: tracks report `freeze_count` (`I_FREEZECOUNT`) and `recmon` (`I_RECMON`) in `track_read` (`action="list"` or `action="get"`). `track_freeze` / `track_freeze_batch` are idempotent by default (`stack=false`): an already-frozen track returns `already_frozen: true` without stacking another freeze; success is verified by `freeze_count_after > freeze_count_before` (not chunk-string diffs). `track_unfreeze` / `track_unfreeze_batch` unfreeze down to `target_freeze_count` (default 0) with up to 8 steps to clear stacked freezes. During modal freeze rendering, bridge calls are unavailable — do not blind-retry.
 - **ReaEQ (`fx_eq_set_band`)**: prefer `band` (or alias `band_index`, 0-based band position) plus ONE physical field `freq_hz`, `gain_db` or `bw_octaves` (octaves) and/or `enabled` / `band_type` (filter shape name like `"High Pass"`). Legacy `paramtype` (0=Hz, 1=dB, 2=octaves) + `value` also converts real units via calibrated display search unless `is_normalized: true`. `bandtype`/`bandidx` address by numeric filter type + instance within type — avoid mixing `bandidx` up with `band` position.
 - **Dry run and nulls**: omit unused optional fields rather than sending empty strings where a name/path is expected. The server strips null optional fields before forwarding.
 
@@ -420,6 +422,55 @@ If you notice a bug in this MCP server or its bridges — wrong return values, s
 - If the user consents and you have GitHub access (for example `gh issue create --repo stan220/stainless-reaper-mcp --title ... --body ...`), submit a concise report and give the user the resulting issue URL; otherwise give them the report text to paste manually.
 
 "#;
+
+pub const GUIDE_TOPIC_KEYS: &[&str] = &[
+    "overview", "safety", "conventions", "concepts", "tools", "adapters", "api", "config",
+    "workflows", "troubleshooting", "logs", "reporting", "install",
+];
+
+fn extract_heading_section<'a>(full: &'a str, heading_prefix: &str) -> Option<&'a str> {
+    let start = full.find(heading_prefix)?;
+    let rest = &full[start..];
+    let after_heading = rest.find('\n').map(|i| i + 1).unwrap_or(rest.len());
+    let end = rest[after_heading..]
+        .find("\n## ")
+        .map(|i| start + after_heading + i + 1)
+        .unwrap_or(full.len())
+        .min(full.len());
+    Some(full[start..end].trim_end())
+}
+
+pub fn guide_for_topic(topic: &str) -> Option<String> {
+    let t = topic.trim().to_lowercase();
+    let prefix = match t.as_str() {
+        "install" | "installation" => "## Installing",
+        "concepts" | "what_is_reaper" | "reaper" => "## 1. What REAPER is",
+        "tools" | "tool_map" => "## 2. Key tool map",
+        "conventions" | "units" => "## 3. Units",
+        "adapters" | "lua_eel2" | "adapters_lua_eel2" => "## 4. Adapters",
+        "safety" | "safety_rules" => "## 5. Safety rules",
+        "api" | "reaper_api_catalog" => "## 6. Universal ReaScript API",
+        "config" | "preferences" => "## 6.5 Global REAPER Preferences",
+        "workflows" | "recipes" => "## 7. Step-by-step recipes",
+        "troubleshooting" => "## 8. Quick troubleshooting",
+        "logs" | "error_history" => "## 9. Reading error history",
+        "reporting" | "bugs" => "## 10. Reporting bugs",
+        _ => {
+            if matches!(t.as_str(), "overview" | "compact") {
+                let safety = extract_heading_section(REAPER_USAGE_GUIDE, "## 5. Safety rules")?;
+                let units = extract_heading_section(REAPER_USAGE_GUIDE, "## 3. Units")?;
+                return Some(format!(
+                    "# Stainless REAPER MCP quick guide (overview)\n\nPass `topic` to `reaper_guide` for one section ({}) or omit `topic` for the full guide.\n\n{}\n\n{}\n",
+                    GUIDE_TOPIC_KEYS.join(", "),
+                    safety,
+                    units
+                ));
+            }
+            return None;
+        }
+    };
+    extract_heading_section(REAPER_USAGE_GUIDE, prefix).map(|s| s.to_string())
+}
 
 #[cfg(test)]
 mod tests {
