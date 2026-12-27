@@ -1250,7 +1250,7 @@ reaper.defer(tick)
                 # Disk-only status read from a SECOND MCP client while job runs (no bridge roundtrip).
                 snap, snap_err = c_typed.call("track_job_status", {"job_id": job_id}, timeout=20)
                 require(snap.get("success") is True and (snap.get("data") or {}).get("job_id") == job_id,
-                        f"track_job_status immediate disk read failed: err={snap_err} {str(snap)[:500]}")
+                        f"track_job_status immediate disk read failed: err={snap_err} {str(snap)[:500]} expected_job_file={fz_async.get('data', {}).get('job_file')} engine={fz_async.get('engine')} start_data={str(fz_async.get('data'))[:300]}")
 
                 done, done_err = self.call_meta(c, "track_job_status", {
                     "job_id": job_id, "wait": True, "timeout_seconds": 120,

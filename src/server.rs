@@ -5747,11 +5747,20 @@ impl ReaperUnifiedServer {
         let deadline = std::time::Instant::now() + Duration::from_secs_f64(timeout);
 
         if !params.wait {
-            let raw = tokio::fs::read_to_string(&job_path).await;
-            let Ok(text) = raw else {
+            // Windows atomic rename fallback briefly removes the target file while replacing
+            // status (queued -> rendering); retry briefly on NotFound before reporting JOB_NOT_FOUND.
+            let mut read_result = tokio::fs::read_to_string(&job_path).await;
+            for _ in 0..5 {
+                if read_result.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                read_result = tokio::fs::read_to_string(&job_path).await;
+            }
+            let Ok(text) = read_result else {
                 return command_error(
                     "JOB_NOT_FOUND",
-                    format!("Job file not found for job_id {job_id} (job may not have been started on Lua bridge root {})", self.bridge.lua_root().display()),
+                    format!("Job file not found at {} for job_id {job_id} (job may not have been started on Lua bridge root {})", job_path.display(), self.bridge.lua_root().display()),
                 );
             };
             match serde_json::from_str::<Value>(&text) {
