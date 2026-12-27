@@ -85,7 +85,7 @@ jobs:
           chmod +x "$czb_bin"
           mkdir -p "$HOME/.cargo/bin"
           cp "$czb_bin" "$HOME/.cargo/bin/cargo-zigbuild"
-          cargo zigbuild --version
+          cargo-zigbuild --version
 
       - name: Build macOS arm64 release binary (cross via cargo-zigbuild)
         if: ${{ matrix.target == 'aarch64-apple-darwin' }}
