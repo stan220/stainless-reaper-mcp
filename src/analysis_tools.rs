@@ -1657,6 +1657,7 @@ pub async fn compare_tracks(
 fn mcp_to_bridge_command(command_type: &str) -> String {
     match command_type {
         "item_batch_apply" => return "item.apply_batch".to_string(),
+        "tempo_batch_apply" => return "tempo.apply_batch".to_string(),
         "marker_batch_apply" => return "markers.apply".to_string(),
         "track_batch_configure" => return "tracks.configure".to_string(),
         "envelope_batch_apply" => return "automation.apply".to_string(),

@@ -7,7 +7,7 @@ Architecture: MCP client -> Rust MCP server (stdio) -> atomic file JSON protocol
 Before complex work call `reaper_guide` (full REAPER concepts, units, safety rules and recipes). Use `tools/list` inputSchema for listed tools, or `reaper_tool_search` -> `reaper_tool_describe` -> `reaper_tool_call` to reach any non-listed tool in default compact mode.
 
 Golden rules:
-1. Read before you write: inspect project/tracks/items/FX first (`project_read` (section=`overview`), `track_read` (action=`list`), `item_get_all`, `fx_get_chain`).
+1. Read before you write: inspect project/tracks/items/FX first (`project_get_structure` for full hierarchy/groups/sidechains/FX in one call, or `project_read` (section=`overview`), `track_read` (action=`list`), `item_get_all`, `fx_get_chain`).
 2. Prefer `dry_run: true` for mutating plans when supported. Real edits use named undo points (`MCP: ...`).
 3. NEVER blindly retry a mutating call after a timeout or unknown outcome: it may already have executed. Read actual state (`track_read` (action=`list`), `item_get_all`, `fx_get_chain`, `send_get_all`, `marker_get_all`) first and only act on what is missing.
 4. Avoid actions that can open modal dialogs (e.g. freezing/rendering an empty track opens "Render Error: Nothing to render!"; file-open/save prompts block bridges). Do not open/save/overwrite user project files or delete user tracks/items unless the user explicitly asked.
@@ -206,17 +206,18 @@ Consolidated action-based tools (the fine-grained `track_set_*`/`track_get_*`/`s
 | Domain | Useful tools |
 |---|---|
 | Health / guidance / discovery | `bridge_get_status`, `bridge_ping`, `bridge_get_capabilities`, `reaper_guide`, `reaper_tool_search`, `reaper_tool_describe`, `reaper_tool_call` |
-| Project inspection | `project_get_info`, `project_read` (`section`) |
+| Project inspection | `project_get_info`, `project_read` (`section`), `project_get_structure` (folders/groups, FX chains, sends & sidechains in one call) |
 | Project mutation | `project_new`, `project_open`, `project_save`, `project_save_as`, `project_backup`, `project_set_notes`, `project_set_grid`, `project_set_ripple_mode` |
 | Tracks | `track_read`, `track_write`, `track_batch_configure`, `track_create`, `track_move`, `track_delete_batch` (`entries` is a JSON string like `"[{\"track_index\":2}]"`), `track_delete_batch` with `{"all":true}` |
 | Track templates / buses | `track_template_list`, `track_template_save`, `track_template_apply`, `track_template_delete`, `track_create_bus`, `track_create_click` |
-| Items & takes | `item_get_all`, `item_get_info`, `item_create_midi`, `item_insert_media`, `item_split`, `item_move`, `item_set_length`, `item_set_volume`, `item_set_mute`, `item_duplicate`, `item_glue`, `item_delete`, `item_take_list`, `item_take_edit` |
+| Items & takes | `item_get_all`, `item_get_info`, `item_create_midi`, `item_insert_media`, `item_split`, `item_move`, `item_set_length`, `item_set_volume`, `item_set_mute`, `item_duplicate`, `item_batch_apply` (native array of edits/`move_to_track`/`duplicate`/deletes in one undo), `item_glue`, `item_delete`, `item_take_list`, `item_take_edit` |
 | Selection | `selection_read`, `selection_write` |
 | MIDI | `midi_insert_events_batch` (full parts in `time_unit: "beats"` with one item per song/part), `midi_insert_note` / `midi_insert_notes_batch` (`time_unit` `"seconds"` default or `"beats"` from item start), `midi_get_notes` (returns seconds AND `start_beats`/`duration_beats` item-relative + `start_project_beats` project beats), `midi_replace_range` (atomic range replace without wiping items/regions), `midi_quantize`, `midi_humanize`, `midi_transpose` |
 | Drums & pocket | `drum_insert_groove`, `drum_humanize_take` (`lane_offsets_ms: {"kick": -4, "snare": 10}` for deterministic per-lane pocket/layback offsets), `instrument_drum_map` (GM reference + instrument param hints), `audio_transcribe_drums` |
-| Track & take FX | `fx_get_chain`, `fx_get_params`, `fx_set_param` (returns `success`, `display_before`, `display_after`, `normalized_after`, `verified`), `fx_eq_set_band` (`band`/`band_index` + `freq_hz`/`gain_db`/`bw_octaves`), `fx_remove_batch` (protects VSTi instrument by default), `fx_set_preset`, `fx_add`, `fx_scan_params` |
-| Routing & sends | `send_get_all`, `send_get_routing_diagram`, `send_create` (`source_track`, `dest_track`), `send_remove`, `send_edit` (volume/pan/mute/mode/channels/MIDI channels), `send_batch_create` |
-| Markers, regions, tempo | `marker_get_all`, `marker_add` (`position` seconds or `bar`, `name`), `marker_add_region`, `marker_edit`, `marker_delete`, `tempo_list_markers`, `tempo_add_marker`, `tempo_edit_marker`, `tempo_delete_marker` |
+| Track & take FX | `fx_get_chain`, `fx_get_params`, `fx_set_param` (returns `success`, `display_before`, `display_after`, `normalized_after`, `verified`), `fx_eq_set_band` (`band`/`band_index` + `freq_hz`/`gain_db`/`bw_octaves`), `fx_remove_batch` (protects VSTi instrument by default), `fx_set_preset`, `fx_add`, `fx_batch_add` (FX/preset onto many tracks), `fx_batch_set_enabled` / `fx_batch_set_preset` (by targets, slot or FX name), `fx_scan_params` |
+| Routing & sends | `send_get_all`, `send_get_routing_diagram`, `send_create` (`source_track`, `dest_track`), `send_remove`, `send_edit` (volume/pan/mute/mode/channels/MIDI channels), `send_batch_create`, `send_batch_edit` (levels/modes/channels incl. sidechain `dest_chan`), `send_batch_delete` (descending per track) |
+| Markers, regions, tempo | `marker_get_all`, `marker_add` (`position` seconds or `bar`, `name`), `marker_add_region`, `marker_edit`, `marker_delete`, `marker_batch_apply`, `tempo_list_markers`, `tempo_add_marker`, `tempo_batch_apply` (tempo/TS markers and ramps in one undo), `tempo_edit_marker`, `tempo_delete_marker` |
+| Freeze (disk-writing) | `track_freeze` (`allow_disk_write: true`), `track_freeze_batch` (sequential in one bridge call, skips non-renderable tracks, restores selection), `track_unfreeze`, `track_unfreeze_batch` |
 | Transport & project tempo | `transport_get_state`, `transport_control` (`play`/`stop`/`pause`/`record`/`set_position`/`set_bpm`/`set_time_signature`/`set_playrate`/`set_metronome`/`set_repeat`) |
 
 ## 3. Units, indices and value conventions
@@ -252,7 +253,7 @@ Consolidated action-based tools (the fine-grained `track_set_*`/`track_get_*`/`s
    Then decide what (if anything) remains to be done. The bridge protocol never auto-requeues stranded requests for this reason.
 2. **Use `dry_run: true`** on mutating tools when planning multi-step or destructive edits. A proper dry run returns a plan and does not modify project state, selection or undo history.
 3. **Prevent modal dialogs.** REAPER modal dialogs block both Lua and EEL2 defer loops and can make every subsequent tool time out. Known traps:
-   - Freezing/rendering a track with nothing to render can open `Render Error → Nothing to render!` (`track_freeze` on an empty track). Avoid freeze in automated tests or verify renderable content first.
+   - Freezing/rendering a track with nothing to render can open `Render Error → Nothing to render!`. `track_freeze` and `track_freeze_batch` pre-check renderable items and refuse/skip empty tracks (plus require `allow_disk_write: true`), but raw `action_run` with freeze command IDs (e.g. 41223) bypasses this guard — never run it on empty or silent tracks.
    - File pickers, preset save prompts, plugin external editors or confirmation prompts can block. Avoid `project_open`/`render_project` paths that trigger overwrite prompts (`overwrite: true` where supported and user requested).
    - `project_open` and `project_new` refuse to prompt when the current project has unsaved changes: they fail with code `UNSAVED_CHANGES` unless you pass `on_unsaved_changes: "save"` (saves first, using a safety copy for untitled projects), `"discard"` (`Main_openProject("noprompt:...")`) or `"cancel"`. Call `project_backup` BEFORE `project_open` so autosave never overwrites a backup snapshot. If REAPER is already showing a modal dialog, tools return `REAPER_MODAL_DIALOG_OPEN` with `error.modal_dialogs` (window title + button labels) — close that dialog in REAPER rather than restarting REAPER.
    - `fx_remove_batch` (`all: true` or explicit indices) **protects the track's VSTi instrument slot** by default: it skips the instrument, lists it in `skipped_instruments`, and returns `removed_names` / `removed_fx` of removed effects. Only set `include_instrument: true` when you explicitly want the instrument deleted. This prevents accidentally silencing drum/piano tracks.
@@ -320,8 +321,8 @@ How to use them safely:
 ### A. Understand a project safely (read-only)
 
 1. `bridge_get_status` → confirm `alive: true` and note `adapter` / `track_count` / `item_count`.
-2. `project_get_info` and `project_read` (`section="overview"`) → name, BPM, sample rate, length, regions, selection summary.
-3. `track_read` (`action="list"`) → indices, names, volume_db, pan, mute/solo, `fx_count`, `send_count`, `item_count`.
+2. `project_get_structure` → one-call snapshot of folder groups/hierarchy, per-track FX chains (with sidechain/aux pins), master FX, sends and sidechains with consuming FX. For tempo/selection summaries use `project_get_info` and `project_read` (`section="overview"`).
+3. `track_read` (`action="list"`) → indices, names, volume_db, pan, mute/solo, `fx_count`, `send_count`, `item_count` (when only mixer properties are needed).
 4. For interesting tracks call `fx_get_chain` (`track_index`) and `item_get_all` (optionally filter by `track_index`).
 
 ### B. Build a MIDI part from scratch

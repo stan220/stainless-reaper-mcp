@@ -32,6 +32,196 @@ struct TrackInfoParams {
     track_index: i64,
 }
 
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+struct ProjectStructureParams {
+    /// Include up to 256 parameter values per FX in each fx_chain entry (default false).
+    #[serde(default)]
+    include_fx_params: bool,
+    /// Include lightweight per-track item lists (item_index, name, position, length, is_midi) (default false).
+    #[serde(default)]
+    include_items: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackFreezeParams {
+    /// Zero-based track index (>= 0).
+    track_index: i64,
+    /// Required true for real runs: freeze writes rendered audio files to disk.
+    #[serde(default)]
+    allow_disk_write: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackFreezeBatchParams {
+    /// Zero-based track indices to freeze sequentially (1-200 unique indices >= 0).
+    track_indices: Vec<i64>,
+    /// Required true for real runs with renderable tracks: freeze writes audio files to disk.
+    #[serde(default)]
+    allow_disk_write: bool,
+    /// Continue freezing remaining tracks if one fails (default true).
+    #[serde(default)]
+    continue_on_error: Option<bool>,
+    /// Preview plan and skipped tracks without writing files (default false).
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackUnfreezeBatchParams {
+    /// Zero-based track indices to unfreeze sequentially (1-200 unique indices >= 0).
+    track_indices: Vec<i64>,
+    /// Continue unfreezing remaining tracks if one fails (default true).
+    #[serde(default)]
+    continue_on_error: Option<bool>,
+    /// Preview plan without changing tracks (default false).
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxBatchAddParams {
+    /// Target zero-based track indices (-1 allowed for master; 1-100 unique).
+    track_indices: Vec<i64>,
+    /// Plugin name to add to every track (or give fx_names).
+    #[serde(default)]
+    fx_name: Option<String>,
+    /// Multiple plugin names added in order to every track (or give fx_name).
+    #[serde(default)]
+    fx_names: Option<Vec<String>>,
+    /// Optional preset name applied to each added FX and verified.
+    #[serde(default)]
+    preset_name: Option<String>,
+    /// Enabled state for each added FX (default true).
+    #[serde(default)]
+    enabled: Option<bool>,
+    /// Continue after a failed add/preset on a track (default true).
+    #[serde(default)]
+    continue_on_error: Option<bool>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct FxTargetEntry {
+    track_index: i64,
+    fx_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxBatchSetEnabledParams {
+    /// Explicit {track_index, fx_index} targets (or use track_indices + fx_index / fx_name).
+    #[serde(default)]
+    targets: Option<Vec<FxTargetEntry>>,
+    /// Track indices (-1 master allowed) when using fx_index or fx_name mode.
+    #[serde(default)]
+    track_indices: Option<Vec<i64>>,
+    /// FX slot index applied to each track in track_indices.
+    #[serde(default)]
+    fx_index: Option<i64>,
+    /// Case-insensitive FX name substring resolved per track in track_indices.
+    #[serde(default)]
+    fx_name: Option<String>,
+    /// New enabled state for all resolved targets.
+    enabled: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxBatchSetPresetParams {
+    #[serde(default)]
+    targets: Option<Vec<FxTargetEntry>>,
+    #[serde(default)]
+    track_indices: Option<Vec<i64>>,
+    #[serde(default)]
+    fx_index: Option<i64>,
+    #[serde(default)]
+    fx_name: Option<String>,
+    /// Exact plugin preset name (verified against active preset readback).
+    preset_name: String,
+    #[serde(default)]
+    include_params: bool,
+    #[serde(default)]
+    continue_on_error: Option<bool>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct SendBatchEditEntry {
+    track_index: i64,
+    send_index: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pan: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mute: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase_inverted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mono: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    src_chan: Option<i64>,
+    /// Destination channel pair start: 0=ch1/2, 2=ch3/4 (sidechain), etc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dest_chan: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendBatchEditParams {
+    /// 1-200 send edits on distinct (track_index, send_index) pairs; all validated before any write.
+    sends: Vec<SendBatchEditEntry>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct SendBatchDeleteEntry {
+    track_index: i64,
+    send_index: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendBatchDeleteParams {
+    /// 1-200 distinct {track_index, send_index} targets; deleted per track in descending send_index order.
+    sends: Vec<SendBatchDeleteEntry>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct TempoBatchMarkerSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bar: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_sig_num: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_sig_denom: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linear: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_audio_in_place: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ramp_to_bpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ramp_to_bar: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TempoBatchApplyParams {
+    /// 1-200 tempo/time-signature marker specs (same fields as tempo_add_marker; distinct resolved times).
+    markers: Vec<TempoBatchMarkerSpec>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
 fn default_all_tracks() -> i64 {
     -1
 }
@@ -383,13 +573,73 @@ struct ItemMoveToTrackParams {
     dest_track_index: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct ItemBatchEntrySpec {
+    /// Project-global zero-based item index (from item_get_all).
+    item_index: i64,
+    /// Set true to delete this item (deletes run last in descending index order).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    length: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mute: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fade_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fade_out: Option<f64>,
+    /// Move the item to this destination zero-based track index (position preserved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    move_to_track: Option<i64>,
+    /// Set true to create one chunk-cloned copy after the source item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duplicate: Option<bool>,
+    /// Optional destination track for the duplicated copy (defaults to source/move target track).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duplicate_track: Option<i64>,
+    /// Offset of the duplicate from source position in seconds (defaults to source length).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spacing_sec: Option<f64>,
+}
+
+fn string_or_array_schema<T: JsonSchema>(
+    _generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    let mut settings = schemars::generate::SchemaSettings::default();
+    settings.inline_subschemas = true;
+    let mut generator = schemars::SchemaGenerator::new(settings);
+    let array_schema = generator.subschema_for::<Vec<T>>();
+    let value = serde_json::json!({
+        "anyOf": [
+            array_schema,
+            { "type": "string", "description": "Legacy JSON-encoded array string (native array preferred)" }
+        ]
+    });
+    serde_json::from_value(value).expect("valid schema")
+}
+
+fn items_apply_entries_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    string_or_array_schema::<ItemBatchEntrySpec>(generator)
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemsApplyParams {
-    /// JSON array of item edits or {item_index, delete:true} entries.
-    entries: String,
+    /// Native array (preferred, or JSON-encoded string) of up to 200 item edits/moves/duplicates or {item_index, delete:true} entries.
+    #[schemars(schema_with = "items_apply_entries_schema")]
+    entries: Value,
     /// By default any invalid entry aborts the whole batch before writing. Pass true to apply valid entries and return success=true with partial=true and per-entry errors.
     #[serde(default)]
     allow_partial: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemTakeParams {
+    item_index: i64,
+    take_index: i64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -407,12 +657,44 @@ struct MidiInsertNoteParams {
     time_unit: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct FxRemoveBatchEntrySpec {
+    track_index: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    all: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fx_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fx_indices: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    include_instrument: Option<bool>,
+}
+
+fn fx_remove_entries_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    string_or_array_schema::<FxRemoveBatchEntrySpec>(generator)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct MidiBatchNoteSpec {
+    pitch: i64,
+    velocity: i64,
+    start: f64,
+    end: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<i64>,
+}
+
+fn midi_notes_batch_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    string_or_array_schema::<MidiBatchNoteSpec>(generator)
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertNotesBatchParams {
     track_index: i64,
     item_index: i64,
-    /// JSON array of {pitch, velocity, start, end, channel} note objects.
-    notes: String,
+    /// Native array (preferred, or JSON-encoded string) of {pitch, velocity, start, end, channel} note objects.
+    #[schemars(schema_with = "midi_notes_batch_schema")]
+    notes: Value,
     /// "seconds" (default) or "beats" (note start/end interpreted as beats from item start).
     #[serde(default)]
     time_unit: Option<String>,
@@ -550,8 +832,9 @@ struct FxScanParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxRemoveBatchParams {
-    /// JSON array with track_index and exactly one of all, fx_index or fx_indices. Entries may set include_instrument=true to override instrument protection.
-    entries: String,
+    /// Native array (preferred, or JSON-encoded string) with track_index and exactly one of all, fx_index or fx_indices. Entries may set include_instrument=true to override instrument protection.
+    #[schemars(schema_with = "fx_remove_entries_schema")]
+    entries: Value,
     /// Allow removing the track's VSTi instrument slot (default false: instrument is skipped and reported in skipped_instruments).
     #[serde(default)]
     include_instrument: bool,
@@ -3580,6 +3863,23 @@ impl ReaperUnifiedServer {
         self.execute_read_only("project.get_info", json!({})).await
     }
 
+    #[tool(name = "project_get_structure",
+        description = r#"Full project structure in one read-only call: folder hierarchy (root_track_indices, parent_index, children, level, groups with bus tracks and member tracks), per-track FX chains (with aux/sidechain input pins and ReaComp detector mode), master FX chain, all sends/receives and sidechains (sends to channels >= 3 with volume_db, channels, mute and consuming FX). Also includes project tempo/metadata, regions/markers and a unique FX summary. Prefer this over separate track_read, fx_get_chain, send_get_all and sidechain lookups when you need the whole routing/group/FX picture. Use include_fx_params/include_items to opt into heavier detail."#)]
+    async fn project_get_structure(
+        &self,
+        Parameters(params): Parameters<ProjectStructureParams>,
+    ) -> String {
+        self.execute_read_only(
+            "project.get_structure",
+            json!({
+                "include_fx_params": params.include_fx_params,
+                "include_items": params.include_items,
+            }),
+        )
+        .await
+    }
+
+
     #[tool(
         description = "Get transport play/record state, position, BPM, time signature, repeat, playrate and project length. Read-only."
     )]
@@ -3776,6 +4076,19 @@ impl ReaperUnifiedServer {
         .await
     }
 
+    #[tool(description = "Add or update 1-200 tempo and/or time-signature markers (and BPM ramps) in ONE undo block. Each marker entry takes the same fields as tempo_add_marker (position or bar, bpm, time_sig_num/time_sig_denom, linear, keep_audio_in_place, ramp_to_bpm/ramp_to_bar). Every entry is validated against project state before writing and entries must resolve to distinct times; results report marker_index and success/failure per entry. Supports dry_run.")]
+    async fn tempo_batch_apply(&self, Parameters(params): Parameters<TempoBatchApplyParams>) -> String {
+        if params.markers.is_empty() || params.markers.len() > 200 {
+            return command_error("INVALID_PARAMETER", "markers must contain 1-200 entries");
+        }
+        self.execute_mutation(
+            "tempo.apply_batch",
+            json!({"markers": params.markers, "dry_run": params.dry_run}),
+            "tempo_batch_apply",
+        )
+        .await
+    }
+
     #[tool(
         description = "Edit an existing tempo marker by marker_index: only provided fields change (bpm, time signature, position/bar, linear flag). Supports keep_audio_in_place. One undoable step."
     )]
@@ -3885,7 +4198,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Remove FX from one or more chains in a single undoable batch. Entries are a JSON array with track_index and exactly one selector: all=true, fx_index or fx_indices. Protects the VSTi instrument slot by default (set include_instrument=true to remove it) and returns removed_names/removed_fx plus skipped_instruments."
+        description = "Remove FX from one or more chains in a single undoable batch. Entries is a native array (preferred) or JSON string with track_index and exactly one selector: all=true, fx_index or fx_indices. Protects the VSTi instrument slot by default (set include_instrument=true to remove it) and returns removed_names/removed_fx plus skipped_instruments."
     )]
     async fn fx_remove_batch(&self, Parameters(params): Parameters<FxRemoveBatchParams>) -> String {
         let entries = match host::normalize_fx_remove_entries(&params.entries) {
@@ -3896,6 +4209,69 @@ impl ReaperUnifiedServer {
             "fx.remove_batch",
             json!({"entries": entries, "include_instrument": params.include_instrument}),
             "fx_remove_batch",
+        )
+        .await
+    }
+
+    #[tool(description = "Add one FX (fx_name) or several FX in order (fx_names) to multiple tracks (-1 master allowed) in one named undo step. Optionally applies and verifies preset_name and sets enabled state on every added FX. All tracks validated before any add; returns actual new fx_index per added FX plus per-track added/errors lists. Prefer over repeated fx_add or bridge_batch_execute.")]
+    async fn fx_batch_add(&self, Parameters(params): Parameters<FxBatchAddParams>) -> String {
+        if params.track_indices.is_empty() || params.track_indices.len() > 100 {
+            return command_error("INVALID_PARAMETER", "track_indices must contain 1-100 indices");
+        }
+        if params.fx_name.is_some() == params.fx_names.is_some() {
+            return command_error("INVALID_PARAMETER", "Give exactly one of fx_name or fx_names");
+        }
+        self.execute_mutation(
+            "fx.batch_add",
+            json!({
+                "track_indices": params.track_indices,
+                "fx_name": params.fx_name,
+                "fx_names": params.fx_names,
+                "preset_name": params.preset_name,
+                "enabled": params.enabled,
+                "continue_on_error": params.continue_on_error,
+                "dry_run": params.dry_run,
+            }),
+            "fx_batch_add",
+        )
+        .await
+    }
+
+    #[tool(description = "Enable or bypass FX on many tracks at once in one named undo step. Target via targets=[{track_index, fx_index}], or track_indices + fx_index (slot on each track), or track_indices + fx_name (case-insensitive name substring matched per track; -1 allowed for master). All targets resolved and validated before any write; returns verified enabled readback per FX.")]
+    async fn fx_batch_set_enabled(&self, Parameters(params): Parameters<FxBatchSetEnabledParams>) -> String {
+        self.execute_mutation(
+            "fx.batch_set_enabled",
+            json!({
+                "targets": params.targets,
+                "track_indices": params.track_indices,
+                "fx_index": params.fx_index,
+                "fx_name": params.fx_name,
+                "enabled": params.enabled,
+                "dry_run": params.dry_run,
+            }),
+            "fx_batch_set_enabled",
+        )
+        .await
+    }
+
+    #[tool(description = "Apply a preset to FX across multiple tracks in one named undo step, with preset readback verification per FX. Target via targets=[{track_index, fx_index}], or track_indices + fx_index, or track_indices + fx_name substring. All targets validated before applying; continue_on_error defaults to true.")]
+    async fn fx_batch_set_preset(&self, Parameters(params): Parameters<FxBatchSetPresetParams>) -> String {
+        if params.preset_name.is_empty() {
+            return command_error("INVALID_PARAMETER", "preset_name must be non-empty");
+        }
+        self.execute_mutation(
+            "fx.batch_set_preset",
+            json!({
+                "targets": params.targets,
+                "track_indices": params.track_indices,
+                "fx_index": params.fx_index,
+                "fx_name": params.fx_name,
+                "preset_name": params.preset_name,
+                "include_params": params.include_params,
+                "continue_on_error": params.continue_on_error,
+                "dry_run": params.dry_run,
+            }),
+            "fx_batch_set_preset",
         )
         .await
     }
@@ -4554,7 +4930,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Apply up to 200 item edits/deletes across the project in one batch undo step; deletes run last in descending index order. By default every entry's fields are validated before any write and any invalid entry aborts the whole batch with BATCH_VALIDATION_FAILED (no partial writes); allow_partial=true applies valid entries and returns success=true with partial=true and per-entry errors (so MCP isError stays false for an explicitly requested partial apply). Prefer this over bridge_batch_execute or script_run for multi-item edits."#
+        description = r#"Apply up to 200 item edits/moves/duplicates/deletes across the project in one batch undo step. Entries is a native array (preferred) or legacy JSON string of {item_index, position?, length?, volume_db?, mute?, fade_in?, fade_out?, move_to_track?, duplicate?, duplicate_track?, spacing_sec?} or {item_index, delete:true}; deletes run last in descending index order and global item_index is resolved to item pointers up front so moves/duplicates do not shift subsequent operations. By default every entry is validated before any write and any invalid entry aborts the whole batch with BATCH_VALIDATION_FAILED (no partial writes); allow_partial=true applies valid entries and returns success=true with partial=true and per-entry errors. Prefer this over bridge_batch_execute or script_run for multi-item edits."#
     )]
     async fn item_batch_apply(&self, Parameters(params): Parameters<ItemsApplyParams>) -> String {
         let entries = match host::normalize_items_apply_entries(&params.entries) {
@@ -4600,7 +4976,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Validate and batch-insert MIDI notes from a JSON array in one undoable operation."
+        description = "Validate and batch-insert MIDI notes (native array preferred, or JSON array string) in one undoable operation."
     )]
     async fn midi_insert_notes_batch(
         &self,
@@ -5162,22 +5538,60 @@ impl ReaperUnifiedServer {
         result
     }
 
-    #[tool(description = "Freeze a track to stereo audio using REAPER action 41223.")]
-    async fn track_freeze(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
-        self.execute_mutation(
+    #[tool(description = "Freeze a track to stereo audio using REAPER action 41223. Requires allow_disk_write=true for real runs (writes audio files). Refuses tracks with no renderable items to avoid the modal 'Nothing to render' dialog, restores previous track selection and verifies track state changed. Readback verified. For many tracks prefer track_freeze_batch.")]
+    async fn track_freeze(&self, Parameters(params): Parameters<TrackFreezeParams>) -> String {
+        self.execute_bridge_with_timeout(
             "track.freeze",
-            json!({"track_index": params.track_index}),
-            "track_freeze",
+            json!({"track_index": params.track_index, "allow_disk_write": params.allow_disk_write}),
+            Some("MCP: track_freeze".into()),
+            Duration::from_secs(600),
         )
         .await
     }
 
-    #[tool(description = "Unfreeze a track using REAPER action 41644.")]
+    #[tool(description = "Unfreeze a track using REAPER action 41644 (restores previous track selection afterwards).")]
     async fn track_unfreeze(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
         self.execute_mutation(
             "track.unfreeze",
             json!({"track_index": params.track_index}),
             "track_unfreeze",
+        )
+        .await
+    }
+
+    #[tool(description = "Freeze a list of tracks sequentially in ONE bridge call (up to 200 unique track_indices). Pre-validates all indices and renderable content up front: tracks with no non-muted items with an active take are put in skipped rather than triggering REAPER's modal 'Nothing to render' dialog. Snapshots and restores track selection once for the whole batch, uses per-step native freeze undo (not one giant undo block) and verifies each frozen track state changed. Requires allow_disk_write=true for real runs when any track is renderable. Returns per-track results and succeeded/failed/skipped counts. Use dry_run=true to preview.")]
+    async fn track_freeze_batch(&self, Parameters(params): Parameters<TrackFreezeBatchParams>) -> String {
+        if params.track_indices.is_empty() || params.track_indices.len() > 200 {
+            return command_error("INVALID_PARAMETER", "track_indices must contain 1-200 indices");
+        }
+        self.execute_bridge_with_timeout(
+            "track.freeze_batch",
+            json!({
+                "track_indices": params.track_indices,
+                "allow_disk_write": params.allow_disk_write,
+                "continue_on_error": params.continue_on_error,
+                "dry_run": params.dry_run,
+            }),
+            Some("MCP: track_freeze_batch".into()),
+            Duration::from_secs(1800),
+        )
+        .await
+    }
+
+    #[tool(description = "Unfreeze a list of tracks sequentially in ONE bridge call (up to 200 unique track_indices) with continue_on_error, selection save/restore and per-track results. Supports dry_run.")]
+    async fn track_unfreeze_batch(&self, Parameters(params): Parameters<TrackUnfreezeBatchParams>) -> String {
+        if params.track_indices.is_empty() || params.track_indices.len() > 200 {
+            return command_error("INVALID_PARAMETER", "track_indices must contain 1-200 indices");
+        }
+        self.execute_bridge_with_timeout(
+            "track.unfreeze_batch",
+            json!({
+                "track_indices": params.track_indices,
+                "continue_on_error": params.continue_on_error,
+                "dry_run": params.dry_run,
+            }),
+            Some("MCP: track_unfreeze_batch".into()),
+            Duration::from_secs(900),
         )
         .await
     }
@@ -6756,8 +7170,58 @@ impl ReaperUnifiedServer {
         .await
     }
 
+    #[tool(description = "Edit many existing track sends in ONE named undo step (up to 200 entries). Each entry has track_index (source track >= 0), send_index and any of volume_db, pan, mute, mode (post-fader/pre-fx/post-fx/pre-receive), phase_inverted, mono, src_chan, dest_chan (0=1/2, 2=3/4 sidechain...). All entries and values validated before writing; includes verified readback (channels, volume, mode). Use dest_chan=2 to move a sidechain target pair in batch. Supports dry_run.")]
+    async fn send_batch_edit(&self, Parameters(params): Parameters<SendBatchEditParams>) -> String {
+        if params.sends.is_empty() || params.sends.len() > 200 {
+            return command_error("INVALID_PARAMETER", "sends must contain 1-200 entries");
+        }
+        for (i, s) in params.sends.iter().enumerate() {
+            if s.track_index < 0 || s.send_index < 0 {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    format!("sends[{i}]: track_index and send_index must be >= 0"),
+                );
+            }
+            if s.volume_db.is_some_and(|v| !v.is_finite())
+                || s.pan.is_some_and(|v| !(-1.0..=1.0).contains(&v))
+            {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    format!("sends[{i}]: volume_db must be finite and pan in -1..1"),
+                );
+            }
+        }
+        self.execute_mutation(
+            "send.batch_edit",
+            json!({"sends": params.sends, "dry_run": params.dry_run}),
+            "send_batch_edit",
+        )
+        .await
+    }
+
+    #[tool(description = "Delete many track sends in ONE named undo step (up to 200 distinct {track_index, send_index} targets). All pairs validated before any removal and deleted per track in descending send_index order so indices cannot shift; verified by send-count readback. Supports dry_run.")]
+    async fn send_batch_delete(&self, Parameters(params): Parameters<SendBatchDeleteParams>) -> String {
+        if params.sends.is_empty() || params.sends.len() > 200 {
+            return command_error("INVALID_PARAMETER", "sends must contain 1-200 entries");
+        }
+        for (i, s) in params.sends.iter().enumerate() {
+            if s.track_index < 0 || s.send_index < 0 {
+                return command_error(
+                    "VALUE_OUT_OF_RANGE",
+                    format!("sends[{i}]: track_index and send_index must be >= 0"),
+                );
+            }
+        }
+        self.execute_mutation(
+            "send.batch_delete",
+            json!({"sends": params.sends, "dry_run": params.dry_run}),
+            "send_batch_delete",
+        )
+        .await
+    }
+
     #[tool(
-        description = r#"Configure multiple tracks at once (name, volume_db, pan, mute, solo, color RGB/hex, folder_depth, master_send) in one named undo with full track info readback. All tracks validated before writing unless create_missing=true. Prefer this over repeated track_set_* calls or bridge_batch_execute for multi-track setup."#
+        description = r#"Configure multiple tracks at once (name, volume_db, pan, mute, solo, color RGB/hex, folder_depth, master_send) in one named undo with full track info readback. All tracks validated before writing unless create_missing=true. Prefer this over repeated track_write or bridge_batch_execute for multi-track setup."#
     )]
     async fn track_batch_configure(
         &self,
@@ -8777,6 +9241,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_expansion_tools_registered_with_expected_schemas() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in [
+            "track_freeze_batch",
+            "track_unfreeze_batch",
+            "fx_batch_add",
+            "fx_batch_set_enabled",
+            "fx_batch_set_preset",
+            "send_batch_edit",
+            "send_batch_delete",
+            "tempo_batch_apply",
+        ] {
+            assert!(router.get(name).is_some(), "missing tool {name}");
+        }
+
+        let freeze = router.get("track_freeze").unwrap();
+        assert_eq!(freeze.input_schema["required"], json!(["track_index"]));
+
+        for (tool_name, prop, required_first_field) in [
+            ("item_batch_apply", "entries", "item_index"),
+            ("fx_remove_batch", "entries", "track_index"),
+            ("midi_insert_notes_batch", "notes", "pitch"),
+        ] {
+            let tool = router.get(tool_name).unwrap();
+            let schema = &tool.input_schema["properties"][prop];
+            let any_of = schema["anyOf"].as_array().unwrap_or_else(|| {
+                panic!("{tool_name}.{prop} must expose native-array-or-string anyOf: {schema}")
+            });
+            assert_eq!(any_of.len(), 2);
+            assert_eq!(any_of[0]["type"], "array");
+            assert_eq!(any_of[1]["type"], "string");
+            assert!(
+                any_of[0]["items"]["properties"][required_first_field].is_object(),
+                "{tool_name}.{prop} array items schema must expose {required_first_field}: {schema}"
+            );
+        }
+
+        let batch_apply = router.get("item_batch_apply").unwrap();
+        let item_props = &batch_apply.input_schema["properties"]["entries"]["anyOf"][0]["items"]
+            ["properties"];
+        assert!(item_props.get("move_to_track").is_some());
+        assert!(item_props.get("duplicate").is_some());
+    }
+
+    #[test]
+    fn project_get_structure_registered_without_required_params() {
+        let router = ReaperUnifiedServer::tool_router();
+        let tool = router.get("project_get_structure").unwrap();
+        assert_eq!(tool.name.as_ref(), "project_get_structure");
+        assert!(
+            tool.input_schema.get("required").is_none()
+                || tool.input_schema["required"] == json!([])
+        );
+        assert_eq!(
+            tool.input_schema["properties"]["include_fx_params"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            tool.input_schema["properties"]["include_items"]["type"],
+            "boolean"
+        );
+    }
+
+    #[test]
     fn reaper_api_tools_registered_with_expected_schemas() {
         let router = ReaperUnifiedServer::tool_router();
         let names = router.list_all();
@@ -8820,8 +9348,8 @@ mod tests {
         );
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 242);
-        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 239);
+        assert_eq!(router.list_all().len(), 251);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 248);
         assert_eq!(ReaperUnifiedServer::meta_catalog().len(), 3);
         assert!(router.get("midi_replace_range").is_some());
         assert!(router.get("instrument_drum_map").is_some());
@@ -9366,7 +9894,7 @@ mod block11_tests {
             );
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 242);
+        assert_eq!(listed.len(), 251);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
