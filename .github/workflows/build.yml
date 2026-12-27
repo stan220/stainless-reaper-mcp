@@ -44,7 +44,9 @@ jobs:
             binary_name: stainless-reaper-mcp
             raw_asset: stainless-reaper-mcp-linux-x86_64
             archive: stainless-reaper-mcp-linux-x86_64.tar.gz
-          - os: macos-15
+          # Cross-compile arm64 binary on x86_64 macOS runner: macOS arm64 hosted pool
+          # hits GitHub capacity shortages (jobs cancelled unstarted after 15 min in queue).
+          - os: macos-13
             target: aarch64-apple-darwin
             artifact: stainless-reaper-mcp-macos
             binary: target/aarch64-apple-darwin/release/stainless-reaper-mcp
