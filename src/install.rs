@@ -491,7 +491,7 @@ fn startup_block_for(lua_path: &Path, eel_path: &Path) -> Result<String> {
     let lua_lit = lua_long_string(&normalize_forward_slashes(lua_path))?;
     let eel_lit = lua_long_string(&normalize_forward_slashes(eel_path))?;
     Ok(format!(
-        "{STARTUP_BEGIN}\ndo\n  local bridge_scripts = {{ {lua_lit}, {eel_lit} }}\n  for _, script_path in ipairs(bridge_scripts) do\n    local cmd_id = reaper.AddRemoveReaScript(true, 0, script_path, false)\n    if cmd_id and cmd_id > 0 then reaper.Main_OnCommand(cmd_id, 0) end\n  end\nend\n{STARTUP_END}"
+        "{STARTUP_BEGIN}\ndo\n  local resource_path = reaper.GetResourcePath and reaper.GetResourcePath() or \"\"\n  local data_root = os.getenv(\"REAPER_UNIFIED_BRIDGE_DIR\") or (resource_path .. \"/Scripts/reaper_unified_bridge_data\")\n  local function hb_fresh(p)\n    local f = io.open(p, \"rb\")\n    if not f then return false end\n    local s = f:read(\"*a\") or \"\"\n    f:close()\n    local ms = tonumber(string.match(s, '\"alive_at_unix_ms\":(%d+)'))\n    if not ms then return false end\n    local age = os.time() * 1000 - ms\n    return age >= -2000 and age < 5000\n  end\n  local bridge_scripts = {{ {{ path = {lua_lit}, hb = data_root .. \"/heartbeat.json\" }}, {{ path = {eel_lit}, hb = data_root .. \"/adapters/eel2/heartbeat.json\" }} }}\n  for _, item in ipairs(bridge_scripts) do\n    if not hb_fresh(item.hb) then\n      local cmd_id = reaper.AddRemoveReaScript(true, 0, item.path, false)\n      if cmd_id and cmd_id > 0 then reaper.Main_OnCommand(cmd_id, 0) end\n    end\n  end\nend\n{STARTUP_END}"
     ))
 }
 

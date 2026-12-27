@@ -14,7 +14,7 @@ const HEARTBEAT_FILE: &str = "heartbeat.json";
 const HEARTBEAT_STALE_MS: u64 = 5_000;
 
 /// Bridge commands executed natively by bridge/stainless_reaper_mcp_bridge.eel.
-/// Bridge commands routed to the EEL2 adapter by default (`102` commands).
+/// Bridge commands routed to the EEL2 adapter by default (`103` commands).
 /// `EEL2_SAFETY_LUA_FALLBACK` commands run on Lua by default; in strict EEL2 mode they
 /// return `EEL2_UNSAFE_HANDLER` unless `STAINLESS_REAPER_MCP_ALLOW_UNSAFE_EEL2=1` is set.
 pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
@@ -120,6 +120,7 @@ pub const EEL2_NATIVE_COMMANDS: &[&str] = &[
     "reaper.api_call",
     "config.list_keys",
     "config.backups",
+    "script.run_top_level",
 ];
 
 /// Commands implemented in EEL2 but routed to Lua in default Eel2 mode to avoid
@@ -392,6 +393,18 @@ impl BridgeClient {
         }
     }
 
+    fn route_root_for(&self, command: &str, args: &Value) -> &Path {
+        if let Some(engine) = args.get("engine").and_then(Value::as_str) {
+            if engine.eq_ignore_ascii_case("lua") {
+                return &self.root;
+            }
+            if engine.eq_ignore_ascii_case("eel2") {
+                return &self.eel2_root;
+            }
+        }
+        self.route_root(command)
+    }
+
     pub async fn status(&self) -> BridgeStatus {
         let active_root = self.active_root().to_path_buf();
         let heartbeat_path = active_root.join(HEARTBEAT_FILE);
@@ -561,7 +574,9 @@ impl BridgeClient {
             });
         }
 
-        let initial_root = self.route_root(&request.command).to_path_buf();
+        let initial_root = self
+            .route_root_for(&request.command, &request.args)
+            .to_path_buf();
         let first = self
             .execute_on_root(&request, &initial_root, request_timeout)
             .await;
@@ -983,6 +998,31 @@ mod tests {
             assert_eq!(client.route_root(cmd), client.eel2_root(), "{cmd}");
         }
         assert_eq!(client.route_root("project.set_notes"), root.as_path());
+        assert_eq!(
+            client.route_root_for("script.run_top_level", &serde_json::json!({})),
+            client.eel2_root()
+        );
+        assert_eq!(
+            client.route_root_for(
+                "script.run_top_level",
+                &serde_json::json!({"engine": "lua"})
+            ),
+            client.root()
+        );
+        assert_eq!(
+            client.route_root_for(
+                "bridge.ping",
+                &serde_json::json!({"engine": "eel2"})
+            ),
+            client.eel2_root()
+        );
+        assert_eq!(
+            client.route_root_for(
+                "project.set_notes",
+                &serde_json::json!({"engine": "eel2"})
+            ),
+            client.eel2_root()
+        );
         let strict = client.with_eel2_fallback(false);
         assert_eq!(strict.route_root("project.set_notes"), strict.eel2_root());
     }
@@ -1430,7 +1470,7 @@ mod tests {
     fn adapter_mode_and_lists_are_consistent() {
         let mode = BridgeAdapterMode::Eel2;
         assert_eq!(mode.as_str(), "eel2");
-        assert_eq!(EEL2_NATIVE_COMMANDS.len(), 102);
+        assert_eq!(EEL2_NATIVE_COMMANDS.len(), 103);
     }
 }
 

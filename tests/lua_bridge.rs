@@ -2142,8 +2142,17 @@ fn lua_rejects_unknown_commands_and_a_second_instance() {
     assert_eq!(response["ok"], false);
     assert_eq!(response["error"]["code"], "UNKNOWN_COMMAND");
 
-    let error = start_lua(temp.path()).expect_err("second bridge must refuse to start");
-    assert!(error.to_string().contains("BRIDGE_ALREADY_RUNNING"));
+    let lock_before = fs::read_to_string(temp.path().join("bridge.lock")).unwrap();
+    let lua2 = start_lua(temp.path()).expect("second bridge must exit quietly without error dialog");
+    assert!(
+        lua2.globals()
+            .get::<Option<Function>>("__unified_test_deferred")
+            .unwrap()
+            .is_none(),
+        "second instance must not register a defer loop"
+    );
+    let lock_after = fs::read_to_string(temp.path().join("bridge.lock")).unwrap();
+    assert_eq!(lock_before, lock_after, "second instance must not overwrite live lock");
 }
 
 #[tokio::test]
@@ -8795,6 +8804,66 @@ fn lua_block10_and_script_handlers_validate_dry_run_and_safety() {
         .eval::<bool>()
         .unwrap();
     assert!(!ran_flag, "script dry_run executed code");
+
+    lua.load(
+        r#"
+        __test_state.top_level_added = {}
+        __test_state.top_level_ran = {}
+        reaper.AddRemoveReaScript = function(add, sec, path, persist)
+          __test_state.top_level_added[#__test_state.top_level_added + 1] = { add = add, sec = sec, path = path, persist = persist }
+          return 4242
+        end
+        reaper.Main_OnCommand = function(cmd, flag)
+          __test_state.top_level_ran[#__test_state.top_level_ran + 1] = cmd
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let script_path = temp.path().join("top_level_fixture.lua");
+    fs::write(&script_path, "return 1\n").unwrap();
+    let sp_str = script_path.to_string_lossy().replace('\\', "/");
+
+    let guard_err = call_lua(
+        &lua,
+        temp.path(),
+        "script.run_top_level",
+        json!({"script_path": "C:/x/stainless_reaper_mcp_bridge.lua"}),
+    );
+    assert_eq!(guard_err["ok"], false, "{guard_err}");
+    assert_eq!(guard_err["error"]["code"], "BRIDGE_SCRIPT_GUARD", "{guard_err}");
+
+    let bad_ext = call_lua(
+        &lua,
+        temp.path(),
+        "script.run_top_level",
+        json!({"script_path": "C:/x/evil.txt"}),
+    );
+    assert_eq!(bad_ext["ok"], false);
+
+    let sdry_top = dry_run_lua(
+        &lua,
+        temp.path(),
+        "script.run_top_level",
+        json!({"script_path": sp_str}),
+        "MCP: bridge_run_script_file",
+    );
+    assert_eq!(sdry_top["ok"], true, "{sdry_top}");
+    assert_eq!(sdry_top["data"]["dry_run"], true);
+    let added_count: usize = lua.load("return #__test_state.top_level_added").eval().unwrap();
+    assert_eq!(added_count, 0, "dry_run must not call AddRemoveReaScript");
+
+    let ok_top = call_lua(
+        &lua,
+        temp.path(),
+        "script.run_top_level",
+        json!({"script_path": sp_str}),
+    );
+    assert_eq!(ok_top["ok"], true, "{ok_top}");
+    assert_eq!(ok_top["data"]["ran"], true, "{ok_top}");
+    assert_eq!(ok_top["data"]["command_id"], 4242, "{ok_top}");
+    let first_cmd: i64 = lua.load("return __test_state.top_level_ran[1]").eval().unwrap();
+    assert_eq!(first_cmd, 4242);
 }
 
 fn comp_test_lua(root: &Path) -> (Lua, SharedLog) {

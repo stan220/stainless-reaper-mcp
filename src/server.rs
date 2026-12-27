@@ -2720,6 +2720,58 @@ struct ReaperSetupParams {
     allow_reaper_restart: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct BridgeRunScriptFileParams {
+    /// Absolute path (or path relative to REAPER resource folder, without '..') to a .lua or .eel file. Bridge scripts require allow_bridge_script=true.
+    script_path: String,
+    /// Which bridge executes registration + Main_OnCommand: "auto" (default: EEL2 native with Lua failover), "lua", or "eel2". Use the surviving bridge to run scripts or recover a dead bridge.
+    #[serde(default)]
+    engine: Option<String>,
+    /// Keep script registered in REAPER Action List after REAPER restart (default false).
+    #[serde(default)]
+    persist: Option<bool>,
+    /// Allow script_path to reference stainless_reaper_mcp_bridge scripts (default false guard). Prefer reaper_setup(reload_stale_bridges=true) for normal reloads; use true deliberately to recover a stopped bridge via the surviving bridge.
+    #[serde(default)]
+    allow_bridge_script: Option<bool>,
+    /// Preview validation and planned script registration without executing. Also usable via reaper_tool_call dry_run gate.
+    #[serde(default)]
+    dry_run: bool,
+    /// Bridge response timeout in seconds (default 30, max 650).
+    #[serde(default)]
+    timeout_seconds: Option<f64>,
+}
+
+fn bridge_script_file_args(params: &BridgeRunScriptFileParams) -> Result<Value, String> {
+    let path = params.script_path.trim();
+    if path.is_empty() || path.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err("script_path must be non-empty and contain no control characters".into());
+    }
+    let lower = path.to_ascii_lowercase();
+    if !lower.ends_with(".lua") && !lower.ends_with(".eel") {
+        return Err("script_path must end with .lua or .eel".into());
+    }
+    let engine = params.engine.as_deref().unwrap_or("auto").trim();
+    if !matches!(engine, "auto" | "lua" | "eel2") {
+        return Err("engine must be one of auto, lua, eel2".into());
+    }
+    if params
+        .timeout_seconds
+        .is_some_and(|t| !t.is_finite() || t < 0.1 || t > 650.0)
+    {
+        return Err("timeout_seconds must be finite and between 0.1 and 650".into());
+    }
+    let mut args = json!({
+        "script_path": path,
+        "persist": params.persist.unwrap_or(false),
+        "allow_bridge_script": params.allow_bridge_script.unwrap_or(false),
+        "dry_run": params.dry_run,
+    });
+    if engine != "auto" {
+        args["engine"] = json!(engine);
+    }
+    Ok(args)
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct GetOperationLogParams {
     /// Max operations to return (1..500, default 50), ordered newest_first.
@@ -8352,7 +8404,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Ensure REAPER bridges are installed, registered for REAPER startup and running with current build. Safe on already-running REAPER: delegates a tiny bootstrap script without restarting REAPER or touching project tracks. Detects stale running bridge builds via heartbeat script hashes; when stale and reload_stale_bridges is false (default), returns restart_required=true with instructions instead of silently claiming everything is fine. Pass reload_stale_bridges=true to cooperatively stop stale bridge loops and reload updated scripts in place (never restarts REAPER). allow_reaper_restart defaults false and full REAPER process restarts are never forced. Also runs automatically in the background on server start."#
+        description = r#"Ensure REAPER bridges are installed, registered for REAPER startup and running with current build. Safe on already-running REAPER: delegates a tiny heartbeat-checking bootstrap script without restarting REAPER or touching project tracks, after a short startup grace window so concurrent __startup.lua starts are not duplicated. Detects stale running bridge builds via heartbeat script hashes; when stale and reload_stale_bridges is false (default), returns restart_required=true with instructions instead of silently claiming everything is fine. Pass reload_stale_bridges=true to cooperatively stop stale bridge loops and reload updated scripts in place (uses a separate bridge_reload.lock with a 3s wait, skips auto-setup rate-limit and never launches or restarts REAPER; stale/dead/0-byte auto_setup.lock files are reclaimed automatically). If Lua bridge is dead and reload via spawn fails, bridge_run_script_file can also launch scripts through the surviving bridge. allow_reaper_restart defaults false and full REAPER process restarts are never forced. Also runs automatically in the background on server start."#
     )]
     async fn reaper_setup(&self, Parameters(params): Parameters<ReaperSetupParams>) -> String {
         let opts = setup::SetupOptions {
@@ -8520,7 +8572,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "script_run",
-        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with ReaScript API. Exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute) plus pure json.encode/json.decode. Enforces timeout via instruction hooks on main and script-created coroutines, groups changes into one undo block (partial edits on timeout/error reverted via project_undo). dry_run checks file readability and Lua syntax without running. OUTPUT SHAPE: read data.return_value (FIRST Lua return value; return one value/table — data.return_count shows how many were returned) and data.output (captured print and ShowConsoleMsg), plus data.ran, data.return_count. TABLES IN return_value: contiguous Lua arrays (keys 1..n) become real JSON arrays; other tables become JSON objects with string keys. Lua multi-return trap: reaper.GetTrackName, TrackFX_GetFXName, GetSetMediaTrackInfo_String return (boolean_ok, string) — always write `local _, name = reaper.GetTrackName(tr)`, never `local name = ...` (which is boolean true). Global `args` and vararg carry `args` input. Prefer dedicated tools or reaper_api_call for single calls."#
+        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with ReaScript API. NEVER use script_run to start, restart or reload bridge scripts — its sandbox blocks reaper.defer, so a bridge launched or removed here dies and cannot restart (use reaper_setup(reload_stale_bridges=true) or bridge_run_script_file with engine="lua"/"eel2" on the surviving bridge instead). Exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute) plus pure json.encode/json.decode. Enforces timeout via instruction hooks on main and script-created coroutines, groups changes into one undo block (partial edits on timeout/error reverted via project_undo). dry_run checks file readability and Lua syntax without running. OUTPUT SHAPE: read data.return_value (FIRST Lua return value; return one value/table — data.return_count shows how many were returned) and data.output (captured print and ShowConsoleMsg), plus data.ran, data.return_count. TABLES IN return_value: contiguous Lua arrays (keys 1..n) become real JSON arrays; other tables become JSON objects with string keys. Lua multi-return trap: reaper.GetTrackName, TrackFX_GetFXName, GetSetMediaTrackInfo_String return (boolean_ok, string) — always write `local _, name = reaper.GetTrackName(tr)`, never `local name = ...` (which is boolean true). Global `args` and vararg carry `args` input. Prefer dedicated tools or reaper_api_call for single calls."#
     )]
     async fn script_run(&self, Parameters(params): Parameters<ScriptRunParams>) -> String {
         let path = params.path.or(params.script_path);
@@ -8550,6 +8602,28 @@ impl ReaperUnifiedServer {
             }),
             Some("MCP: script_run".into()),
             Duration::from_secs(650),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "bridge_run_script_file",
+        description = r#"Run a .lua or .eel script FILE at top level of REAPER (AddRemoveReaScript + Main_OnCommand), OUTSIDE the script_run sandbox (reaper.defer works; scripts must not assume global `args`). Runs via the chosen bridge (`engine`: auto/lua/eel2), so it still works when one bridge is dead — e.g. engine="lua" when only Lua bridge is alive, or engine="eel2" when only EEL2 bridge is alive. To recover a completely stopped bridge script you may pass allow_bridge_script=true deliberately (prefer reaper_setup(reload_stale_bridges=true) for normal stale reloads; bridge scripts themselves refuse duplicate instances quietly). NEVER use script_run to start/restart bridges (sandbox blocks defer). Non-persistent by default (persist=false). Returns {ran, command_id, script_path, persist, runner} (or dry_run plan)."#
+    )]
+    async fn bridge_run_script_file(
+        &self,
+        Parameters(params): Parameters<BridgeRunScriptFileParams>,
+    ) -> String {
+        let args = match bridge_script_file_args(&params) {
+            Ok(v) => v,
+            Err(msg) => return command_error("INVALID_PARAMETER", msg),
+        };
+        let timeout_s = params.timeout_seconds.unwrap_or(30.0).clamp(0.1, 650.0);
+        self.execute_bridge_with_timeout(
+            "script.run_top_level",
+            args,
+            Some("MCP: bridge_run_script_file".into()),
+            Duration::from_secs_f64(timeout_s),
         )
         .await
     }
@@ -9902,8 +9976,46 @@ mod tests {
         );
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 254);
-        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 251);
+        assert_eq!(router.list_all().len(), 255);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 252);
+        let brs = router.get("bridge_run_script_file").unwrap();
+        for f in ["script_path", "engine", "persist", "allow_bridge_script", "dry_run"] {
+            assert!(brs.input_schema["properties"].get(f).is_some(), "missing {f}");
+        }
+        let base = BridgeRunScriptFileParams {
+            script_path: "C:/tmp/probe.lua".into(),
+            engine: Some("lua".into()),
+            persist: None,
+            allow_bridge_script: None,
+            dry_run: false,
+            timeout_seconds: None,
+        };
+        let a = bridge_script_file_args(&base).unwrap();
+        assert_eq!(a["engine"], "lua");
+        assert_eq!(a["persist"], false);
+        let auto = BridgeRunScriptFileParams {
+            engine: None,
+            script_path: "C:/tmp/probe.EEL".into(),
+            ..base.clone()
+        };
+        let a_auto = bridge_script_file_args(&auto).unwrap();
+        assert!(a_auto.get("engine").is_none());
+        for bad in [
+            BridgeRunScriptFileParams {
+                script_path: "C:/tmp/probe.txt".into(),
+                ..base.clone()
+            },
+            BridgeRunScriptFileParams {
+                engine: Some("python".into()),
+                ..base.clone()
+            },
+            BridgeRunScriptFileParams {
+                script_path: "C:/tmp/bad\nname.lua".into(),
+                ..base.clone()
+            },
+        ] {
+            assert!(bridge_script_file_args(&bad).is_err());
+        }
         assert_eq!(ReaperUnifiedServer::meta_catalog().len(), 3);
         assert!(router.get("midi_replace_range").is_some());
         assert!(router.get("instrument_drum_map").is_some());
@@ -10448,7 +10560,7 @@ mod block11_tests {
             );
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 254);
+        assert_eq!(listed.len(), 255);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
@@ -10605,7 +10717,7 @@ mod surface_handler_tests {
             surface: ToolSurfaceMode::Typed,
         })
         .await;
-        assert_eq!(typed.list_tools().await.len(), 251);
+        assert_eq!(typed.list_tools().await.len(), 252);
     }
 
     #[tokio::test]
