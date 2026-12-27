@@ -219,6 +219,7 @@ Consolidated action-based tools (the fine-grained `track_set_*`/`track_get_*`/`s
 | Markers, regions, tempo | `marker_get_all`, `marker_add` (`position` seconds or `bar`, `name`), `marker_add_region`, `marker_edit`, `marker_delete`, `marker_batch_apply`, `tempo_list_markers`, `tempo_add_marker`, `tempo_batch_apply` (tempo/TS markers and ramps in one undo), `tempo_edit_marker`, `tempo_delete_marker` |
 | Freeze (disk-writing) | `track_freeze` (`allow_disk_write: true`), `track_freeze_batch` (sequential in one bridge call, skips non-renderable tracks, restores selection), `track_unfreeze`, `track_unfreeze_batch` |
 | Transport & project tempo | `transport_get_state`, `transport_control` (`play`/`stop`/`pause`/`record`/`set_position`/`set_bpm`/`set_time_signature`/`set_playrate`/`set_metronome`/`set_repeat`) |
+| Multi-tune, offline A/B & async freeze jobs | `fx_tune_multi` (multi-param LM tuning to metric targets under render budget, `dry_run` supported), `compare_audio_files` (pure-Rust offline A/B of 2 WAV/audio files, LUFS-normalized tonal deltas, stereo bands), `track_freeze` with `async: true` + `track_job_status` (reads job JSON from disk during render modal; `wait: true` blocks Rust-side with `I_FREEZECOUNT`/file-size/selection verification), `fx_set_param` with `verify_audio: true` (2 isolated renders for `audible_effect`, `revert_if_silent`) |
 
 ## 3. Units, indices and value conventions
 

@@ -59,6 +59,24 @@ struct TrackFreezeParams {
     /// Stack another freeze even if track already has I_FREEZECOUNT > 0 (default false: already-frozen track returns already_frozen=true without re-rendering).
     #[serde(default)]
     stack: bool,
+    /// Start freeze asynchronously as a background job and return immediately with job_id (Lua schedules the freeze on next defer tick and writes status to a job JSON file). Poll track_job_status(job_id) from disk during render modal, or track_job_status(job_id, wait=true) to block Rust-side until verified completion.
+    #[serde(default, rename = "async")]
+    run_async: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TrackJobStatusParams {
+    /// Job id returned by track_freeze with async=true (1-64 chars of [A-Za-z0-9_-]).
+    job_id: String,
+    /// When true, block in Rust (polling job JSON on disk and Win32 modal windows, never sending bridge commands during modal render) until job finishes/fails, a Render Error modal appears, or timeout_seconds elapses. Default false returns immediately from disk.
+    #[serde(default)]
+    wait: bool,
+    /// Maximum wait time in seconds for wait=true (default 600, clamped 1..3600).
+    #[serde(default)]
+    timeout_seconds: Option<f64>,
+    /// For wait=true only: close a Render Error modal window via Win32 WM_CLOSE if one appears (never closes windows without this explicit flag and never blind-retries the freeze). Default false.
+    #[serde(default)]
+    close_modal_on_error: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1358,6 +1376,21 @@ struct FxSetParamParams {
     /// Optional take index on the item (default -1 = active take) when item_index is given.
     #[serde(default)]
     take_index: Option<i64>,
+    /// After host readback verification, measure audible effect via two isolated renders (before and after write) and add audible_effect, metric_delta and warning if the audio did not change (catches unloaded plugin modules / disabled bands). Adds render time.
+    #[serde(default)]
+    verify_audio: bool,
+    /// Window start on project timeline in seconds for audio verification renders (give with verify_end_time; default computed from target items).
+    #[serde(default)]
+    verify_start_time: Option<f64>,
+    /// Window end on project timeline in seconds for audio verification renders (must be > verify_start_time).
+    #[serde(default)]
+    verify_end_time: Option<f64>,
+    /// Audio verification window length in seconds when explicit verify_start_time/end_time omitted (default 8, clamped 1..60).
+    #[serde(default)]
+    verify_seconds: Option<f64>,
+    /// When verify_audio finds no audible effect, revert parameter back to normalized_before and verify revert readback (fields reverted and revert_display).
+    #[serde(default)]
+    revert_if_silent: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3560,6 +3593,11 @@ fn tool_error_json(code: &str, message: &str, extra: Option<Value>) -> CallToolR
     CallToolResult::error(vec![ContentBlock::text(text)]).into()
 }
 
+fn round3_timeout_wait(timeout_s: f64, deadline: std::time::Instant) -> f64 {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
+    ((timeout_s - remaining).max(0.0) * 100.0).round() / 100.0
+}
+
 fn normalize_fx_set_param_response(raw: String) -> String {
     if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
         && payload.get("success").and_then(Value::as_bool) == Some(true)
@@ -5633,6 +5671,43 @@ impl ReaperUnifiedServer {
 
     #[tool(description = "Freeze a track to stereo audio using REAPER action 41223 with I_FREEZECOUNT readback. Idempotent by default: if I_FREEZECOUNT > 0 and stack=false (default), returns already_frozen=true without re-running freeze or stacking I_FREEZECOUNT. For a new freeze: requires allow_disk_write=true (writes audio files), refuses tracks with no renderable non-muted items to avoid modal 'Nothing to render!', restores previous track selection after Main_OnCommand returns (render modal closed on main thread) and verifies freeze_count_after > freeze_count_before (never fakes success from selection/chunk diffs). While render modal is open, other bridge tools are unavailable — never blind-retry with stack=true. For many tracks use track_freeze_batch.")]
     async fn track_freeze(&self, Parameters(params): Parameters<TrackFreezeParams>) -> String {
+        if params.run_async {
+            if params.track_index < 0 {
+                return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
+            }
+            let job_id = uuid::Uuid::new_v4().to_string();
+            let raw = self
+                .execute_bridge_with_timeout(
+                    "track.freeze_start",
+                    json!({
+                        "job_id": job_id, "track_index": params.track_index,
+                        "allow_disk_write": params.allow_disk_write, "stack": params.stack,
+                        "action": "freeze",
+                    }),
+                    Some("MCP: track_freeze".into()),
+                    Duration::from_secs(30),
+                )
+                .await;
+            if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+                && payload.get("success").and_then(Value::as_bool) == Some(true)
+            {
+                let job_file = self
+                    .bridge
+                    .lua_root()
+                    .join("jobs")
+                    .join(format!("{job_id}.json"));
+                if let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) {
+                    data.insert("job_file".into(), json!(job_file.to_string_lossy()));
+                    data.insert("status_tool".into(), json!("track_job_status"));
+                    data.insert(
+                        "note".into(),
+                        json!("Async freeze job started. Poll track_job_status(job_id) — it reads status from disk and answers even while the render modal blocks the bridge — or call track_job_status(job_id, wait=true)."),
+                    );
+                }
+                return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+            }
+            return raw;
+        }
         self.execute_bridge_with_timeout(
             "track.freeze",
             json!({"track_index": params.track_index, "allow_disk_write": params.allow_disk_write, "stack": params.stack}),
@@ -5640,6 +5715,182 @@ impl ReaperUnifiedServer {
             Duration::from_secs(600),
         )
         .await
+    }
+
+    #[tool(description = "Read status of an asynchronous freeze job started by track_freeze(async=true). Reads the job status JSON directly from disk (jobs/<job_id>.json) so it keeps answering DURING modal render when normal bridge tools are busy, and attaches current Win32 modal dialog info. Default returns immediately. With wait=true blocks only in Rust until job state finished/failed, a 'Render Error' modal appears (reported with code RENDER_MODAL_ERROR, never blind-retried) or timeout_seconds (default 600) expires; on finished verifies I_FREEZECOUNT counter result, freeze file size stability across two reads and selection_restored from job data. close_modal_on_error=true (opt-in) sends WM_CLOSE to Render Error modal windows on detection.")]
+    async fn track_job_status(
+        &self,
+        Parameters(params): Parameters<TrackJobStatusParams>,
+    ) -> String {
+        let job_id = params.job_id.trim();
+        if job_id.is_empty()
+            || job_id.len() > 64
+            || !job_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "job_id must be 1-64 characters of [A-Za-z0-9_-]",
+            );
+        }
+        let job_path = self
+            .bridge
+            .lua_root()
+            .join("jobs")
+            .join(format!("{job_id}.json"));
+        let timeout_secs = params.timeout_seconds.unwrap_or(600.0);
+        if !timeout_secs.is_finite() || timeout_secs <= 0.0 {
+            return command_error("INVALID_PARAMETER", "timeout_seconds must be > 0");
+        }
+        let timeout = timeout_secs.clamp(1.0, 3600.0);
+        let deadline = std::time::Instant::now() + Duration::from_secs_f64(timeout);
+
+        if !params.wait {
+            // Windows atomic rename fallback briefly removes the target file while replacing
+            // status (queued -> rendering); retry briefly on NotFound before reporting JOB_NOT_FOUND.
+            let mut read_result = tokio::fs::read_to_string(&job_path).await;
+            for _ in 0..5 {
+                if read_result.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                read_result = tokio::fs::read_to_string(&job_path).await;
+            }
+            let Ok(text) = read_result else {
+                return command_error(
+                    "JOB_NOT_FOUND",
+                    format!("Job file not found at {} for job_id {job_id} (job may not have been started on Lua bridge root {})", job_path.display(), self.bridge.lua_root().display()),
+                );
+            };
+            match serde_json::from_str::<Value>(&text) {
+                Ok(job) => {
+                    let dialogs = crate::win32::find_reaper_modal_dialogs();
+                    return serde_json::to_string_pretty(&json!({
+                        "success": true, "engine": "rust_disk",
+                        "data": {
+                            "job_id": job_id, "job_state": job.get("state"),
+                            "job": job, "modal_dialogs": crate::win32::modal_dialogs_json(&dialogs),
+                            "modal_dialog_count": dialogs.len(),
+                            "source": "job_json_on_disk",
+                        },
+                    }))
+                    .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+                }
+                Err(e) => {
+                    return command_error(
+                        "JOB_STATUS_INVALID_JSON",
+                        format!("Job file for {job_id} unreadable as JSON: {e}"),
+                    );
+                }
+            }
+        }
+
+        let mut last_job: Option<Value> = None;
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(&job_path).await
+                && let Ok(j) = serde_json::from_str::<Value>(&text)
+            {
+                last_job = Some(j.clone());
+                let state = j.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                let dialogs = crate::win32::find_reaper_modal_dialogs();
+                let err_dlg = dialogs.iter().find(|d| {
+                    let t = d.title.to_ascii_lowercase();
+                    t.contains("render error") || t.contains("nothing to render")
+                });
+                if let Some(ed) = err_dlg {
+                    let mut closed = 0usize;
+                    if params.close_modal_on_error {
+                        closed = crate::win32::close_modal_dialogs_matching(&[
+                            "render error",
+                            "nothing to render",
+                        ]);
+                    }
+                    return serde_json::to_string_pretty(&json!({
+                        "success": false,
+                        "error": {
+                            "code": "RENDER_MODAL_ERROR", "retryable": false,
+                            "message": format!("REAPER opened a render error modal dialog: '{}' (never blind-retrying freeze)", ed.title),
+                            "modal_dialog": ed, "closed_modal_dialogs": closed,
+                            "job": j,
+                        },
+                    }))
+                    .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+                }
+
+                if state == "finished" || state == "failed" {
+                    let verified_flag = j.get("verified").and_then(Value::as_bool) == Some(true);
+                    let mut file_size_stable: Option<bool> = None;
+                    if state == "finished"
+                        && j.get("action").and_then(Value::as_str) == Some("freeze")
+                        && let Some(files) = j.get("source_files_after").and_then(Value::as_array)
+                        && !files.is_empty()
+                    {
+                        let proj_dir = j
+                            .get("project_dir")
+                            .and_then(Value::as_str)
+                            .map(std::string::ToString::to_string);
+                        let snap_sizes = |paths: &[Value]| -> Vec<(std::path::PathBuf, u64)> {
+                            paths
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter_map(|p| {
+                                    let raw = std::path::Path::new(p);
+                                    let resolved = if raw.is_absolute() {
+                                        raw.to_path_buf()
+                                    } else if let Some(pd) = proj_dir.as_deref().filter(|s| !s.is_empty())
+                                    {
+                                        std::path::Path::new(pd).join(raw)
+                                    } else {
+                                        raw.to_path_buf()
+                                    };
+                                    std::fs::metadata(&resolved).ok().map(|m| (resolved, m.len()))
+                                })
+                                .collect()
+                        };
+                        let s1 = snap_sizes(files);
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let s2 = snap_sizes(files);
+                        if !s1.is_empty() {
+                            file_size_stable = Some(s1 == s2);
+                        }
+                    }
+                    let size_ok = file_size_stable.unwrap_or(true);
+                    let selection_ok = j
+                        .get("selection_restored")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let success = state == "finished" && verified_flag && size_ok && selection_ok;
+                    return serde_json::to_string_pretty(&json!({
+                        "success": success, "engine": "rust_disk",
+                        "data": {
+                            "job_id": job_id, "job_state": state, "job": j,
+                            "verified_freeze_count": verified_flag,
+                            "file_size_stable": file_size_stable,
+                            "selection_restored": selection_ok,
+                            "waited_seconds": round3_timeout_wait(timeout, deadline),
+                            "source": "job_json_on_disk",
+                        },
+                    }))
+                    .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+                }
+            }
+
+            if std::time::Instant::now() >= deadline {
+                return serde_json::to_string_pretty(&json!({
+                    "success": false,
+                    "error": {
+                        "code": "JOB_WAIT_TIMEOUT", "retryable": false,
+                        "message": format!("Async freeze job {job_id} still not finished after {timeout}s (job state on disk is not lost; query track_job_status without wait)"),
+                        "outcome_unknown": false,
+                        "last_known_job": last_job,
+                        "modal_dialogs": crate::win32::modal_dialogs_json(&crate::win32::find_reaper_modal_dialogs()),
+                    },
+                }))
+                .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
     }
 
     #[tool(description = "Unfreeze a track via REAPER action 41644 down to target_freeze_count (default 0). If track has stacked freezes (I_FREEZECOUNT > 1 from earlier repeated freezes) it repeats unfreeze up to 8 steps until I_FREEZECOUNT <= target_freeze_count, verifying counter decrease each step, and restores previous track selection. Already at/below target returns already_unfrozen=true without running the action.")]
@@ -5937,7 +6188,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_set_param",
-        description = r#"Set an FX parameter with host readback verification. UNITS: numeric `value` (and string numbers like '8.7' or '-16 dB') is in DISPLAY units (dB/Hz) unless normalized=true or raw=true; for a 0..1 position pass normalized_value (NOT value). Round-trip: fx_get_params `value` is now display units and round-trips directly into `value`; fx_get_params `normalized_value` goes to `normalized_value`; fx_get_params `raw_param_value` goes to `value` ONLY with raw=true. Response `value` is also display units; `normalized_value`/`raw_param_value` give the other representations. Bounded post-write refinement retries up to 3 extra writes when a plugin lags/quantizes the first write. `success`/`verified` are true ONLY when host readback matches (`PARAM_READBACK_MISMATCH` with top-level success=false otherwise), and `verified` proves ONLY host parameter readback — in modular plugins (e.g. Ozone) parameters of modules NOT loaded in the chain or disabled bands can report verified=true while audio does not change (check with a short isolated render / fx_tune_param when critical). Emits `warning` when a small [0..1] value looks like a mistaken normalized position. Targets track insert FX (track_index + fx_index, -1 = master) or take FX when item_index is given."#
+        description = r#"Set an FX parameter with host readback verification (and optional verify_audio audible-effect renders). UNITS: numeric `value` (and string numbers like '8.7' or '-16 dB') is in DISPLAY units (dB/Hz) unless normalized=true or raw=true; for a 0..1 position pass normalized_value (NOT value). Round-trip: fx_get_params `value` is now display units and round-trips directly into `value`; `normalized_value` goes to `normalized_value`; `raw_param_value` goes to `value` ONLY with raw=true. Bounded post-write refinement retries up to 3 extra writes. `success`/`verified` are true ONLY when host readback matches (`PARAM_READBACK_MISMATCH` otherwise). `verified` alone proves ONLY host readback — modular plugins (Ozone etc.) can report verified=true for unloaded modules/bands. Pass verify_audio=true to render an isolated window before and after the write and measure audible_effect + metric_delta (LUFS >=0.05 LU or >=0.1 dB in any of 5 zones/rms/side-to-mid counts as audible); revert_if_silent=true restores normalized_before when silent. Window via verify_start_time/end_time or verify_seconds (default 8s). Targets track insert FX (track_index + fx_index, -1 = master) or take FX with item_index."#
     )]
     async fn fx_set_param(&self, Parameters(params): Parameters<FxSetParamParams>) -> String {
         if params.track_index < -1 {
@@ -6009,6 +6260,30 @@ impl ReaperUnifiedServer {
         }
         if let Some(rv) = params.relative {
             args["relative"] = json!(rv);
+        }
+        if params.verify_audio {
+            let verify_req = crate::analysis_tools::FxAudioVerifyRequest {
+                track_index: params.track_index,
+                fx_index: params.fx_index,
+                args,
+                item_index: params.item_index,
+                verify_start_time: params.verify_start_time,
+                verify_end_time: params.verify_end_time,
+                verify_seconds: params.verify_seconds,
+                revert_if_silent: params.revert_if_silent,
+            };
+            return match crate::analysis_tools::verify_audio_fx_set_param(&self.bridge, verify_req)
+                .await
+            {
+                Ok(data) => {
+                    let raw = json!({
+                        "success": true, "engine": "lua+rust_audio_verify", "data": data,
+                    })
+                    .to_string();
+                    normalize_fx_set_param_response(raw)
+                }
+                Err(msg) => command_error("FX_VERIFY_AUDIO_FAILED", msg),
+            };
         }
         let raw = self
             .execute_mutation("fx.set_param", args, "fx_set_param")
@@ -8523,7 +8798,33 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Analyze loudness and dynamics (read-only, native Rust DSP, no external processes). Source is either path (WAV/FLAC/MP3/OGG file on disk) OR REAPER track/master/item (isolated render, track_index -1 or omitted = master, optional exclude_track_indices). Returns integrated/short-term/momentary LUFS, LRA, true peak 4x, sample peak, PLR (peak-to-loudness ratio), crest factor and micro-crest (20 ms windows), short-term loudness percentiles P10/P50/P95 and macro range, loudest 3s/10s/30s windows with timestamps (what the limiter actually sees), transient rate, flat-top/clipping runs, per-channel DC offset, compact LUFS timeline and dynamics class. Use before master limiting or to compare loudness sections."
+        name = "fx_tune_multi",
+        description = "Multi-parameter closed-loop tuner: adjust 1..8 FX parameters together to hit a vector of target metrics (weighted) while respecting optional hard constraints (min/max), within a STRICT audio-render budget max_renders (counts baseline + Jacobian probe renders + candidate renders; parameter writes/readbacks cost zero audio renders). Metrics: lufs_i, lufs_s_max, lra, true_peak, peak_db, rms_db, band_db (freq_hz), band_side_mid / band_correlation (band_name from mastering_8: sub, bass, low_mid, mid, upper_mid, presence, brilliance, air). Algorithm: baseline render + finite-difference Jacobian probe per param (step_norm), then damped Levenberg-Marquardt steps projected to [min_norm, max_norm] with penalty-weighted constraint violations; multiple outer rounds while budget remains. At end writes best-found values (restore_best=true default) with host readback verification (or restores initial values when restore_best=false), restores track selection, and reports baseline/best/final scores, target achieved vs target, constraints_satisfied and renders_done. On failure restores initial parameter values. dry_run=true resolves parameters and window and returns budget plan WITHOUT renders or parameter writes."
+    )]
+    async fn fx_tune_multi(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::FxTuneMultiParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::fx_tune_multi(&self.bridge, params).await,
+        )
+    }
+
+    #[tool(
+        name = "compare_audio_files",
+        description = "Offline A/B comparison of TWO already-rendered audio files on disk (path_a, path_b) without re-rendering from REAPER (pure native Rust DSP, read-only, works even if REAPER bridge is offline). Optional per-file windows start_time_a/end_time_a, start_time_b/end_time_b in seconds from beginning of each file. Returns compact LUFS/LRA/micro-crest/crest/PLR/true peak table with A, B and B-A delta, normalized 5 perceptual-zone tonal deltas and octave array with center_hz (normalize='lufs' default, 'power' or 'none'), stereo side_to_mid/correlation on the 8 mastering stereo bands (explicit range_hz and profile names — 5 zones and 8 stereo bands have different band edges), source_window per file and window_mismatch_warning when durations differ by >5%."
+    )]
+    async fn compare_audio_files(
+        &self,
+        Parameters(params): Parameters<crate::analysis_tools::CompareAudioFilesParams>,
+    ) -> String {
+        crate::analysis_tools::to_pretty_result(
+            crate::analysis_tools::compare_audio_files(params).await,
+        )
+    }
+
+    #[tool(
+        description = "Analyze loudness and dynamics (read-only, native Rust DSP, no external processes). Source is either path (WAV/FLAC/MP3/OGG file on disk) OR REAPER track/master/item (isolated render, track_index -1 or omitted = master, optional exclude_track_indices). Returns integrated/short-term/momentary LUFS, LRA, true peak 4x, sample peak, PLR (peak-to-loudness ratio), crest factor and micro-crest (20 ms windows), short-term loudness percentiles P10/P50/P95 and macro range, loudest 3s/10s/30s windows (their start_seconds are relative to the analyzed slice start — use source_window / offset_in_file_seconds / offset_in_project_seconds for absolute file/project position), transient rate, flat-top/clipping runs, per-channel DC offset, compact LUFS timeline and dynamics class."
     )]
     async fn measure_dynamics(
         &self,
@@ -9405,6 +9706,94 @@ mod tests {
         assert!(crate::guide::guide_for_topic("does_not_exist").is_none());
     }
 
+    #[tokio::test]
+    async fn issue4_tools_registered_read_only_and_job_status_disk_read() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in ["compare_audio_files", "fx_tune_multi", "track_job_status"] {
+            assert!(router.get(name).is_some(), "missing {name}");
+        }
+        assert!(crate::logging::is_read_only_tool("compare_audio_files"));
+        assert!(crate::logging::is_read_only_tool("track_job_status"));
+        assert!(!crate::logging::is_read_only_tool("fx_tune_multi"));
+
+        let domain = ReaperUnifiedServer::domain_catalog();
+        let ro = |n: &str| {
+            domain
+                .iter()
+                .find(|t| t.name.as_ref() == n)
+                .and_then(|t| t.annotations.as_ref())
+                .and_then(|a| a.read_only_hint)
+        };
+        assert_eq!(ro("compare_audio_files"), Some(true));
+        assert_eq!(ro("track_job_status"), Some(true));
+        assert_eq!(ro("fx_tune_multi"), Some(false));
+
+        let fsp = router.get("fx_set_param").unwrap();
+        for k in ["verify_audio", "revert_if_silent", "verify_seconds", "verify_start_time", "verify_end_time"] {
+            assert!(fsp.input_schema["properties"].get(k).is_some(), "fx_set_param missing {k}");
+        }
+        let tf = router.get("track_freeze").unwrap();
+        assert!(tf.input_schema["properties"].get("async").is_some(), "track_freeze must expose 'async' param");
+        let tjs = router.get("track_job_status").unwrap();
+        assert_eq!(tjs.input_schema["required"], json!(["job_id"]));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs_dir = tmp.path().join("jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        let client = BridgeClient::with_root(tmp.path().to_path_buf());
+        let server = ReaperUnifiedServer::with_bridge_and_surface_config(
+            client,
+            crate::surface::SurfaceConfig::default(),
+        );
+
+        let bad_id = server
+            .track_job_status(Parameters(TrackJobStatusParams {
+                job_id: "../escape".into(), wait: false, timeout_seconds: None, close_modal_on_error: false,
+            }))
+            .await;
+        let v_bad: Value = serde_json::from_str(&bad_id).unwrap();
+        assert_eq!(v_bad["error"]["code"], "INVALID_PARAMETER");
+
+        let missing = server
+            .track_job_status(Parameters(TrackJobStatusParams {
+                job_id: "nope-job".into(), wait: false, timeout_seconds: None, close_modal_on_error: false,
+            }))
+            .await;
+        let v_miss: Value = serde_json::from_str(&missing).unwrap();
+        assert_eq!(v_miss["error"]["code"], "JOB_NOT_FOUND");
+
+        let file_path = tmp.path().join("frozen.wav");
+        std::fs::write(&file_path, b"fake wav bytes stable size").unwrap();
+        let job_doc = json!({
+            "job_id": "good-job-1", "state": "finished", "action": "freeze",
+            "freeze_count_before": 0, "freeze_count_after": 1, "verified": true,
+            "selection_restored": true, "source_files_after": [file_path.to_string_lossy()],
+        });
+        std::fs::write(
+            jobs_dir.join("good-job-1.json"),
+            serde_json::to_vec(&job_doc).unwrap(),
+        )
+        .unwrap();
+        let ok = server
+            .track_job_status(Parameters(TrackJobStatusParams {
+                job_id: "good-job-1".into(), wait: false, timeout_seconds: None, close_modal_on_error: false,
+            }))
+            .await;
+        let v_ok: Value = serde_json::from_str(&ok).unwrap();
+        assert_eq!(v_ok["success"], true);
+        assert_eq!(v_ok["data"]["job_state"], "finished");
+
+        let waited = server
+            .track_job_status(Parameters(TrackJobStatusParams {
+                job_id: "good-job-1".into(), wait: true, timeout_seconds: Some(5.0), close_modal_on_error: false,
+            }))
+            .await;
+        let v_wait: Value = serde_json::from_str(&waited).unwrap();
+        assert_eq!(v_wait["success"], true, "{v_wait}");
+        assert_eq!(v_wait["data"]["file_size_stable"], true);
+        assert_eq!(v_wait["data"]["verified_freeze_count"], true);
+    }
+
     #[test]
     fn batch_expansion_tools_registered_with_expected_schemas() {
         let router = ReaperUnifiedServer::tool_router();
@@ -9513,8 +9902,8 @@ mod tests {
         );
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 251);
-        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 248);
+        assert_eq!(router.list_all().len(), 254);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 251);
         assert_eq!(ReaperUnifiedServer::meta_catalog().len(), 3);
         assert!(router.get("midi_replace_range").is_some());
         assert!(router.get("instrument_drum_map").is_some());
@@ -10059,7 +10448,7 @@ mod block11_tests {
             );
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 251);
+        assert_eq!(listed.len(), 254);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
@@ -10216,7 +10605,7 @@ mod surface_handler_tests {
             surface: ToolSurfaceMode::Typed,
         })
         .await;
-        assert_eq!(typed.list_tools().await.len(), 248);
+        assert_eq!(typed.list_tools().await.len(), 251);
     }
 
     #[tokio::test]

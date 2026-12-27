@@ -1098,6 +1098,192 @@ reaper.defer(tick)
 
         self.check("structure_batch_sidechain_and_freeze_lifecycle_live", t_structure_and_batch_tools_live)
 
+        def t_issue4_feature_roadmap_live() -> dict[str, Any]:
+            import math
+            import struct
+            import wave
+
+            def write_tone(path: Path, gain: float, seconds: float = 1.5) -> None:
+                sr = 44100
+                n = int(sr * seconds)
+                with wave.open(str(path), "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    frames = bytearray()
+                    for i in range(n):
+                        t = i / sr
+                        v = gain * (
+                            0.22 * math.sin(2.0 * math.pi * 90.0 * t)
+                            + 0.20 * math.sin(2.0 * math.pi * 300.0 * t)
+                            + 0.16 * math.sin(2.0 * math.pi * 1200.0 * t)
+                            + 0.10 * math.sin(2.0 * math.pi * 4500.0 * t)
+                        )
+                        s16 = max(-32767, min(32767, int(v * 32767)))
+                        frames += struct.pack("<hh", s16, int(s16 * 0.92))
+                    wf.writeframes(bytes(frames))
+
+            pa = self.work / "issue4_ref_a.wav"
+            pb = self.work / "issue4_ref_b_plus3db.wav"
+            write_tone(pa, 0.5, seconds=4.0)
+            write_tone(pb, 0.5 * (10.0 ** (3.0 / 20.0)), seconds=4.0)
+
+            cmp_body, cmp_err = self.call_meta(c, "compare_audio_files", {
+                "path_a": pa.as_posix(), "path_b": pb.as_posix(), "normalize": "lufs",
+            })
+            require(not cmp_err and cmp_body.get("success") is True, f"compare_audio_files failed: {str(cmp_body)[:600]}")
+            cd = cmp_body.get("data") or {}
+            lufs_d = (cd.get("loudness_and_dynamics") or {}).get("lufs_i", {}).get("delta")
+            require(isinstance(lufs_d, (int, float)) and abs(lufs_d - 3.0) < 0.3, f"expected +3 LU delta: {lufs_d}")
+            lm_norm = (cd.get("perceptual_zones") or {}).get("low_mid", {}).get("delta_db")
+            require(isinstance(lm_norm, (int, float)) and abs(lm_norm) < 0.5, f"normalized low_mid delta not ~0: {lm_norm}")
+            require(isinstance(cd.get("octave_bands"), list) and cd["octave_bands"] and "center_hz" in cd["octave_bands"][0],
+                    "compare_audio_files missing center_hz octave bands")
+
+            md_body, _ = self.call_meta(c, "measure_dynamics", {
+                "path": pa.as_posix(), "start_time": 0.2, "end_time": 3.4,
+            })
+            require(md_body.get("success") is True, f"measure_dynamics failed: {str(md_body)[:500]}")
+            md = md_body.get("data") or {}
+            sw = md.get("source_window") or {}
+            require("start_seconds_in_file" in sw and abs(sw["start_seconds_in_file"] - 0.2) < 1e-6,
+                    f"measure_dynamics missing file source_window: {sw}")
+            l3 = md.get("loudest_3s_window") or {}
+            require("offset_in_file_seconds" in l3 and l3["offset_in_file_seconds"] >= 0.19,
+                    f"measure_dynamics missing offset_in_file_seconds on loudest window: {l3}")
+
+            # Track with an audio item for verify_audio / fx_tune_multi / async freeze job.
+            tone_wav = (self.work / "issue4_track_tone.wav").as_posix()
+            import shutil as _shutil
+            _shutil.copyfile(pa.as_posix(), tone_wav)
+            base_n = int(self.run_lua(c, "return reaper.CountTracks(0)"))
+            ti = int(self.run_lua(c, f"""
+            local base = {base_n}
+            reaper.InsertTrackAtIndex(base, true)
+            local tr = reaper.GetTrack(0, base)
+            reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E Issue4 Tune", true)
+            reaper.SetOnlyTrackSelected(tr)
+            reaper.InsertMedia([[{tone_wav}]], 0)
+            local it0 = reaper.GetTrackMediaItem(tr, 0)
+            if it0 then reaper.SetMediaItemInfo_Value(it0, "D_POSITION", 0.0) end
+            return base
+            """))
+            c.call("reaper_tool_describe", {"names": [
+                "fx_add", "fx_eq_set_band", "fx_get_params", "fx_set_param", "fx_tune_multi",
+                "measure_loudness", "track_freeze", "track_unfreeze", "track_job_status", "track_delete_batch",
+            ]})
+            try:
+                fx_added, _ = self.call_meta(c, "fx_add", {"track_index": ti, "fx_name": "ReaEQ"})
+                require(fx_added.get("success") is True, f"fx_add ReaEQ failed: {str(fx_added)[:500]}")
+                eq, _ = self.call_meta(c, "fx_eq_set_band", {
+                    "track_index": ti, "fx_index": 0, "band": 0, "gain_db": 0.0,
+                })
+                require(eq.get("success") is True, f"fx_eq_set_band failed: {str(eq)[:500]}")
+                gp, _ = self.call_meta(c, "fx_get_params", {
+                    "track_index": ti, "fx_index": 0, "name_contains": "Gain", "max_results": 50,
+                })
+                plist = ((gp.get("data") or {}).get("params")) or []
+                gain_params = [p for p in plist if "gain" in str(p.get("name", "")).lower()]
+                require(gain_params, f"no Gain parameter found on ReaEQ: {str(gp)[:500]}")
+                g0 = gain_params[0]
+                pidx = int(g0["index"])
+                cur_val = float(g0["value"])
+                norm_before = float(g0["normalized_value"])
+
+                va_body, va_err = self.call_meta(c, "fx_set_param", {
+                    "track_index": ti, "fx_index": 0, "param": pidx,
+                    "value": round(cur_val + 6.0, 3), "verify_audio": True,
+                }, timeout=180)
+                require(not va_err and va_body.get("success") is True, f"verify_audio set failed: {str(va_body)[:700]}")
+                vad = va_body.get("data") or {}
+                require(vad.get("verified") is True and vad.get("audible_effect") is True and vad.get("metric_delta"),
+                        f"verify_audio did not confirm audible effect: {str(vad)[:700]}")
+
+                tsec = 1.2
+                win_s, win_e = 0.05, 0.05 + tsec
+                ml, _ = self.call_meta(c, "measure_loudness", {
+                    "track_index": ti, "start_time": win_s, "end_time": win_e,
+                }, timeout=120)
+                require(ml.get("success") is True, f"measure_loudness failed: {str(ml)[:500]}")
+                base_lufs = float((ml.get("data") or {}).get("integrated_lufs"))
+
+                gp_before, _ = self.call_meta(c, "fx_get_params", {
+                    "track_index": ti, "fx_index": 0, "param": pidx,
+                })
+                norm_before_tune = float(((gp_before.get("data") or {}).get("params") or [{}])[0]["normalized_value"])
+                tune_dry, _ = self.call_meta(c, "fx_tune_multi", {
+                    "track_index": ti, "params": [{"fx_index": 0, "param": pidx}],
+                    "targets": [{"metric": "lufs_i", "value": round(base_lufs - 2.0, 2)}],
+                    "start_time": win_s, "end_time": win_e, "max_renders": 6, "dry_run": True,
+                })
+                require(tune_dry.get("success") is True and (tune_dry.get("data") or {}).get("dry_run") is True,
+                        f"fx_tune_multi dry_run failed: {str(tune_dry)[:600]}")
+                gp_after, _ = self.call_meta(c, "fx_get_params", {
+                    "track_index": ti, "fx_index": 0, "param": pidx,
+                })
+                norm_after_dry = float(((gp_after.get("data") or {}).get("params") or [{}])[0]["normalized_value"])
+                require(abs(norm_after_dry - norm_before_tune) < 1e-9,
+                        f"fx_tune_multi dry_run changed parameter value: {norm_before_tune} -> {norm_after_dry}")
+
+                target_lufs = round(base_lufs - 2.0, 2)
+                tune, tune_err = self.call_meta(c, "fx_tune_multi", {
+                    "track_index": ti, "params": [{"fx_index": 0, "param": pidx}],
+                    "targets": [{"metric": "lufs_i", "value": target_lufs}],
+                    "start_time": win_s, "end_time": win_e, "max_renders": 6,
+                }, timeout=240)
+                require(not tune_err and tune.get("success") is True, f"fx_tune_multi failed: {str(tune)[:700]}")
+                td = tune.get("data") or {}
+                require(td.get("renders_done", 999) <= 6 and td.get("params") and td["params"][0].get("host_verified") is True,
+                        f"fx_tune_multi budget or readback invalid: {str(td)[:700]}")
+                tr0 = (td.get("targets_result") or [{}])[0]
+                require(float(tr0.get("abs_error", 999)) < abs(base_lufs - target_lufs),
+                        f"fx_tune_multi did not reduce error toward target: {tr0} base={base_lufs}")
+
+                sel_before = self.run_lua(c, "local s = {} for i = 0, reaper.CountSelectedTracks(0) - 1 do s[#s+1] = reaper.GetTrack(0, reaper.GetMediaTrackInfo_Value(reaper.GetSelectedTrack(0, i), 'IP_TRACKNUMBER') - 1) end return s")
+                fz_async, _ = self.call_meta(c, "track_freeze", {
+                    "track_index": ti, "allow_disk_write": True, "async": True,
+                }, timeout=30)
+                require(fz_async.get("success") is True and (fz_async.get("data") or {}).get("job_id"),
+                        f"async track_freeze start failed: {str(fz_async)[:600]}")
+                job_id = fz_async["data"]["job_id"]
+
+                # Disk-only status read from a SECOND MCP client while job runs (no bridge roundtrip).
+                snap, snap_err = c_typed.call("track_job_status", {"job_id": job_id}, timeout=20)
+                require(snap.get("success") is True and (snap.get("data") or {}).get("job_id") == job_id,
+                        f"track_job_status immediate disk read failed: err={snap_err} {str(snap)[:500]} expected_job_file={fz_async.get('data', {}).get('job_file')} engine={fz_async.get('engine')} start_data={str(fz_async.get('data'))[:300]}")
+
+                done, done_err = self.call_meta(c, "track_job_status", {
+                    "job_id": job_id, "wait": True, "timeout_seconds": 120,
+                }, timeout=150)
+                require(not done_err and done.get("success") is True, f"track_job_status wait failed: {str(done)[:700]}")
+                dd = done.get("data") or {}
+                require(dd.get("verified_freeze_count") is True and dd.get("selection_restored") is True,
+                        f"async freeze verification flags false: {str(dd)[:700]}")
+                fc_live = int(self.run_lua(c, f"return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, {ti}), 'I_FREEZECOUNT')"))
+                sel_after = self.run_lua(c, "local s = {} for i = 0, reaper.CountSelectedTracks(0) - 1 do s[#s+1] = reaper.GetTrack(0, reaper.GetMediaTrackInfo_Value(reaper.GetSelectedTrack(0, i), 'IP_TRACKNUMBER') - 1) end return s")
+                require(fc_live >= 1 and sorted(sel_before or []) == sorted(sel_after or []),
+                        f"selection or I_FREEZECOUNT mismatch after async freeze: fc={fc_live} sel {sel_before} -> {sel_after}")
+
+                unf, _ = self.call_meta(c, "track_unfreeze", {"track_index": ti}, timeout=120)
+                require(unf.get("success") is True, f"unfreeze cleanup failed: {str(unf)[:400]}")
+
+                return {
+                    "compare_lufs_delta": lufs_d,
+                    "verify_audio_delta": vad.get("metric_delta"),
+                    "fx_tune_multi_renders": td.get("renders_done"),
+                    "fx_tune_multi_abs_error": tr0.get("abs_error"),
+                    "async_job_id": job_id,
+                    "async_freeze_count": fc_live,
+                }
+            finally:
+                self.run_lua(c, f"""
+                local tr = reaper.GetTrack(0, {base_n})
+                if tr then reaper.DeleteTrack(tr) end
+                return true
+                """, timeout=30)
+
+        self.check("issue4_feature_roadmap_live", t_issue4_feature_roadmap_live)
+
         # ---------------- Non-gating known-issue probes ----------------
         def p_item_set_fade_frac() -> dict[str, Any]:
             c.call("reaper_tool_describe", {"name": "item_set_fade"})

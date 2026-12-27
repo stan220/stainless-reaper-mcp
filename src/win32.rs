@@ -55,6 +55,7 @@ mod imp {
         fn GetWindowTextW(h_wnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetClassNameW(h_wnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowLongW(h_wnd: Hwnd, n_index: i32) -> i32;
+        fn PostMessageW(h_wnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
 
     fn wide_to_string(buf: &[u16]) -> String {
@@ -227,6 +228,62 @@ mod imp {
     pub fn serialize_dialogs(dialogs: &[ModalDialogInfo]) -> serde_json::Value {
         serde_json::to_value(dialogs).unwrap_or_else(|_| serde_json::json!([]))
     }
+
+    struct CloseCtx {
+        pids: Vec<u32>,
+        needles: Vec<String>,
+        closed: usize,
+    }
+
+    extern "system" fn close_cb(hwnd: Hwnd, lparam: isize) -> i32 {
+        if hwnd.is_null() || lparam == 0 {
+            return 1;
+        }
+        let ctx = unsafe { &mut *(lparam as *mut CloseCtx) };
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if !ctx.pids.contains(&pid) {
+            return 1;
+        }
+        let mut cls = [0u16; 32];
+        let ncls = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
+        if ncls <= 0 || !wide_to_string(&cls[..ncls as usize]).eq_ignore_ascii_case("#32770") {
+            return 1;
+        }
+        let mut txt = [0u16; 512];
+        let ntxt = unsafe { GetWindowTextW(hwnd, txt.as_mut_ptr(), txt.len() as i32) };
+        let title = wide_to_string(&txt[..ntxt.max(0) as usize]).to_ascii_lowercase();
+        if ctx.needles.iter().any(|n| title.contains(n.as_str())) {
+            unsafe {
+                PostMessageW(hwnd, 0x0010, 0, 0);
+            }
+            ctx.closed += 1;
+        }
+        1
+    }
+
+    pub fn close_dialogs_matching(exe_name: &str, needles: &[&str]) -> usize {
+        let pids = process_ids_by_name(exe_name);
+        if pids.is_empty() || needles.is_empty() {
+            return 0;
+        }
+        let mut ctx = CloseCtx {
+            pids,
+            needles: needles.iter().map(|s| s.to_ascii_lowercase()).collect(),
+            closed: 0,
+        };
+        unsafe {
+            EnumWindows(Some(close_cb), (&mut ctx as *mut CloseCtx) as isize);
+        }
+        ctx.closed
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -244,6 +301,10 @@ mod imp {
     pub fn serialize_dialogs(dialogs: &[ModalDialogInfo]) -> serde_json::Value {
         serde_json::to_value(dialogs).unwrap_or_else(|_| serde_json::json!([]))
     }
+
+    pub fn close_dialogs_matching(_exe_name: &str, _needles: &[&str]) -> usize {
+        0
+    }
 }
 
 pub fn process_ids_for_reaper() -> Vec<u32> {
@@ -258,8 +319,19 @@ pub fn modal_dialogs_json(dialogs: &[ModalDialogInfo]) -> serde_json::Value {
     imp::serialize_dialogs(dialogs)
 }
 
+/// Send WM_CLOSE to visible modal REAPER dialogs whose title contains any of the substrings (case-insensitive).
+pub fn close_modal_dialogs_matching(needles: &[&str]) -> usize {
+    imp::close_dialogs_matching("reaper.exe", needles)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn close_modal_matching_is_noop_for_unmatched_titles() {
+        let closed = super::close_modal_dialogs_matching(&["definitely-no-such-modal-title-xyz-123"]);
+        assert_eq!(closed, 0);
+    }
+
     #[test]
     fn process_and_modal_enumeration_are_safe_and_serializable() {
         let _pids = super::process_ids_for_reaper();
