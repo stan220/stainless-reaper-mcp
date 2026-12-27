@@ -310,6 +310,12 @@ mod imp {
 mod imp {
     use super::ModalDialogInfo;
 
+    #[cfg(target_os = "linux")]
+    pub fn process_is_running(pid: u32) -> bool {
+        pid != 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn process_is_running(_pid: u32) -> bool {
         true
     }
