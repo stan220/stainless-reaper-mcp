@@ -428,8 +428,9 @@ end
 
 local existing_lock = read_json(paths.lock)
 if existing_lock and type(existing_lock.alive_at_unix_ms) == "number"
-  and unix_ms() - existing_lock.alive_at_unix_ms < LOCK_STALE_MS then
-  error("BRIDGE_ALREADY_RUNNING: another unified bridge owns " .. root)
+  and unix_ms() - existing_lock.alive_at_unix_ms < LOCK_STALE_MS
+  and unix_ms() - existing_lock.alive_at_unix_ms >= -2000 then
+  return
 end
 write_lock()
 
@@ -16132,6 +16133,50 @@ end)()
 
   -- Safe one-shot Lua script execution with sandboxed reaper proxy (no defer/atexit loops inside script),
   -- captured print and ShowConsoleMsg, debug hook timeout, and result serialization.
+  handlers["script.run_top_level"] = function(request)
+    local args = type(request.args) == "table" and request.args or {}
+    local script_path = args.script_path or args.path
+    if type(script_path) ~= "string" or script_path == "" then
+      return nil, { code = "INVALID_PARAMETER", message = "script_path must be a non-empty string" }
+    end
+    if script_path:find("[\r\n%z]") then
+      return nil, { code = "INVALID_PARAMETER", message = "script_path contains control characters" }
+    end
+    local lower_path = script_path:lower()
+    if lower_path:sub(-4) ~= ".lua" and lower_path:sub(-4) ~= ".eel" then
+      return nil, { code = "INVALID_PARAMETER", message = "script_path must end with .lua or .eel: " .. script_path }
+    end
+    local is_abs = script_path:match("^%a:[/\\]") or script_path:match("^[/\\]")
+    if not is_abs then
+      if script_path:find("%.%.", 1, true) then
+        return nil, { code = "INVALID_PARAMETER", message = "Relative script_path must not contain '..'" }
+      end
+      script_path = reaper.GetResourcePath() .. "/" .. script_path
+      lower_path = script_path:lower()
+    end
+    if not args.allow_bridge_script and lower_path:find("stainless_reaper_mcp_bridge", 1, true) then
+      return nil, { code = "BRIDGE_SCRIPT_GUARD", message = "Refusing to launch bridge script via script.run_top_level without allow_bridge_script=true; use reaper_setup(reload_stale_bridges=true) or pass allow_bridge_script=true deliberately to recover a stopped bridge" }
+    end
+    local persist = args.persist == true
+    local fh = io.open(script_path, "rb")
+    if not fh then
+      return nil, { code = "SCRIPT_NOT_FOUND", message = "Script file not found or unreadable: " .. script_path }
+    end
+    fh:close()
+    if request.dry_run or args.dry_run == true then
+      return dry_run_result(request, { would_run = true, script_path = script_path, persist = persist, runner = "lua" })
+    end
+    if type(reaper.AddRemoveReaScript) ~= "function" then
+      return nil, { code = "API_UNAVAILABLE", message = "AddRemoveReaScript is unavailable in this runtime" }
+    end
+    local cmd_id = reaper.AddRemoveReaScript(true, 0, script_path, persist)
+    if type(cmd_id) ~= "number" or cmd_id <= 0 then
+      return nil, { code = "SCRIPT_REGISTER_FAILED", message = "AddRemoveReaScript failed for: " .. script_path }
+    end
+    reaper.Main_OnCommand(cmd_id, 0)
+    return { ran = true, command_id = cmd_id, script_path = script_path, persist = persist, runner = "lua" }
+  end
+
   handlers["script.run"] = mutating("MCP: script_run", function(request)
     local args = request.args
     local script_path = args.path or args.script_path

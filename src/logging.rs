@@ -570,6 +570,7 @@ pub fn operation_kind(tool: &str) -> &'static str {
         | "render_set_metadata"
         | "render_stems"
         | "script_run"
+        | "bridge_run_script_file"
         | "selection_write"
         | "send_batch_create"
         | "send_create"

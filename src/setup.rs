@@ -45,6 +45,12 @@ fn setup_lock() -> &'static Mutex<()> {
     SETUP_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+static RELOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn reload_lock() -> &'static Mutex<()> {
+    RELOAD_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 #[derive(Debug, Clone)]
 pub struct SetupOptions {
     /// Allow launching REAPER executable when no REAPER process is running.
@@ -512,6 +518,17 @@ fn write_legacy_heartbeat_for_test(root: &Path) {
     .unwrap();
 }
 
+fn startup_grace_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(15)
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_secs(6)
+    }
+}
+
 fn build_bootstrap_lua(
     lua_path: &Path,
     eel_path: &Path,
@@ -521,15 +538,17 @@ fn build_bootstrap_lua(
     let mut list = Vec::new();
     if start_lua {
         let p = install::lua_quoted_path(lua_path)?;
-        list.push(p);
+        list.push(format!("{{ path = {p}, hb = data_root .. \"/heartbeat.json\" }}"));
     }
     if start_eel {
         let p = install::lua_quoted_path(eel_path)?;
-        list.push(p);
+        list.push(format!(
+            "{{ path = {p}, hb = data_root .. \"/adapters/eel2/heartbeat.json\" }}"
+        ));
     }
     let entries = list.join(", ");
     Ok(format!(
-        "-- Generated one-shot bridge bootstrap. Does not touch project contents.\nlocal bridge_files = {{ {entries} }}\nfor _, script_path in ipairs(bridge_files) do\n  local cmd_id = reaper.AddRemoveReaScript(true, 0, script_path, true)\n  if cmd_id and cmd_id > 0 then reaper.Main_OnCommand(cmd_id, 0) end\nend\n"
+        "-- Generated one-shot bridge bootstrap. Does not touch project contents.\nlocal resource_path = reaper.GetResourcePath and reaper.GetResourcePath() or \"\"\nlocal data_root = os.getenv(\"REAPER_UNIFIED_BRIDGE_DIR\") or (resource_path .. \"/Scripts/reaper_unified_bridge_data\")\nlocal function hb_fresh(p)\n  local f = io.open(p, \"rb\")\n  if not f then return false end\n  local s = f:read(\"*a\") or \"\"\n  f:close()\n  local ms = tonumber(string.match(s, '\"alive_at_unix_ms\":(%d+)'))\n  if not ms then return false end\n  local age = os.time() * 1000 - ms\n  return age >= -2000 and age < 5000\nend\nlocal bridge_files = {{ {entries} }}\nfor _, item in ipairs(bridge_files) do\n  if not hb_fresh(item.hb) then\n    local cmd_id = reaper.AddRemoveReaScript(true, 0, item.path, false)\n    if cmd_id and cmd_id > 0 then reaper.Main_OnCommand(cmd_id, 0) end\n  end\nend\n"
     ))
 }
 
@@ -645,6 +664,21 @@ fn run_inner(
                     messages.push(format!("Could not stop stale EEL2 bridge cleanly in place: {err}. Not starting a second bridge copy to avoid duplicate defer loops."));
                 }
             }
+        }
+    }
+
+    if effective_running && (start_lua || start_eel) {
+        let grace_deadline = Instant::now() + startup_grace_timeout();
+        while Instant::now() < grace_deadline {
+            start_lua = start_lua && !heartbeat_fresh(&bridge_root);
+            start_eel = start_eel && !heartbeat_fresh(&eel2_root);
+            if !start_lua && !start_eel {
+                break;
+            }
+            thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 200 }));
+        }
+        if !start_lua && !start_eel {
+            messages.push("Missing bridge heartbeats appeared during startup grace window (another launcher such as __startup.lua started them); skipped duplicate bootstrap delegation.".into());
         }
     }
 
@@ -855,11 +889,58 @@ fn lock_file_token(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn lock_file_pid(raw: &str) -> Option<u32> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()?
+        .get("pid")?
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+}
+
+fn cross_lock_is_stale(lock_path: &Path, stale_after: Duration) -> bool {
+    let age = fs::metadata(lock_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .unwrap_or(Duration::ZERO);
+    if age > stale_after {
+        return true;
+    }
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return false;
+    };
+    if lock_file_token(&raw).is_none() {
+        return age >= Duration::from_secs(2);
+    }
+    if let Some(pid) = lock_file_pid(&raw)
+        && pid != std::process::id()
+        && !crate::win32::process_is_running(pid)
+    {
+        return true;
+    }
+    false
+}
+
 fn acquire_cross_process_lock(bridge_root: &Path) -> io::Result<Option<CrossProcessLock>> {
+    acquire_named_cross_process_lock(
+        bridge_root,
+        "auto_setup.lock",
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+    )
+}
+
+fn acquire_named_cross_process_lock(
+    bridge_root: &Path,
+    lock_name: &str,
+    wait_timeout: Duration,
+    stale_after: Duration,
+) -> io::Result<Option<CrossProcessLock>> {
     use std::io::Write as _;
     fs::create_dir_all(bridge_root)?;
-    let lock_path = bridge_root.join("auto_setup.lock");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let lock_path = bridge_root.join(lock_name);
+    let stem = lock_name.trim_end_matches(".lock").to_string();
+    let deadline = Instant::now() + wait_timeout;
     loop {
         match fs::OpenOptions::new()
             .write(true)
@@ -885,34 +966,27 @@ fn acquire_cross_process_lock(bridge_root: &Path) -> io::Result<Option<CrossProc
                 }));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let stale = fs::metadata(&lock_path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .map(|age| age > Duration::from_secs(120))
-                    .unwrap_or(false);
-                if stale {
-                    // Atomically move stale lock aside, then verify token before deleting so a
+                if cross_lock_is_stale(&lock_path, stale_after) {
+                    // Atomically move stale lock aside, then verify contents before deleting so a
                     // freshly recreated lock owned by another process is never removed.
-                    let raw_seen = fs::read_to_string(&lock_path).unwrap_or_default();
-                    let token_seen = lock_file_token(&raw_seen);
-                    let trash = lock_path
-                        .with_file_name(format!(".auto_setup.stale-{}.lock", uuid::Uuid::new_v4()));
+                    let raw_seen = fs::read_to_string(&lock_path).ok();
+                    let trash = lock_path.with_file_name(format!(
+                        ".{stem}.stale-{}.lock",
+                        uuid::Uuid::new_v4()
+                    ));
                     if fs::rename(&lock_path, &trash).is_ok() {
-                        let trash_token = fs::read_to_string(&trash)
-                            .ok()
-                            .and_then(|r| lock_file_token(&r));
-                        if token_seen.is_some() && trash_token == token_seen {
-                            let _ = fs::remove_file(&trash);
-                        } else if fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&lock_path)
-                            .is_err()
-                        {
-                            // Another process already created a fresh lock; keep trashed file only if orphaned.
-                            let _ = fs::rename(&trash, &lock_path);
+                        let trash_raw = fs::read_to_string(&trash);
+                        let same_file = match (&raw_seen, &trash_raw) {
+                            (Some(a), Ok(b)) => a == b,
+                            (None, Err(_)) => true,
+                            _ => false,
+                        };
+                        let remove_trash = if same_file {
+                            true
                         } else {
+                            fs::rename(&trash, &lock_path).is_err()
+                        };
+                        if remove_trash {
                             let _ = fs::remove_file(&trash);
                         }
                     }
@@ -921,7 +995,7 @@ fn acquire_cross_process_lock(bridge_root: &Path) -> io::Result<Option<CrossProc
                 if Instant::now() >= deadline {
                     return Ok(None);
                 }
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return Err(e),
         }
@@ -978,7 +1052,86 @@ fn run_auto_setup_inner(opts: &SetupOptions, bridge_root: &Path) -> Result<Setup
     run_inner(opts, &real_spawn, &reaper_process_running)
 }
 
+fn busy_lock_report(bridge_root: &Path, lock_name: &str, opts: &SetupOptions) -> SetupReport {
+    let lock_path = bridge_root.join(lock_name);
+    let holder_raw = fs::read_to_string(&lock_path)
+        .unwrap_or_else(|_| "unreadable or already released".to_string());
+    let lua_alive = heartbeat_fresh(bridge_root);
+    let eel_alive = heartbeat_fresh(&bridge_root.join("adapters").join("eel2"));
+    let stale_here = stale_alive_flags(bridge_root);
+    let restart_required = stale_here.0 || stale_here.1;
+    let msg = if lock_name == "auto_setup.lock" {
+        format!(
+            "Another process holds the cross-process auto-setup lock ({lock_name}, path={}); skipped spawning REAPER or bootstrap to avoid duplicate instances. Lock contents: {}",
+            lock_path.display(),
+            holder_raw.trim()
+        )
+    } else {
+        format!(
+            "Another process holds the bridge reload lock ({lock_name}, path={}); skipped concurrent bridge reload. Lock contents: {}",
+            lock_path.display(),
+            holder_raw.trim()
+        )
+    };
+    SetupReport {
+        ok: if opts.reload_stale_bridges {
+            false
+        } else {
+            lua_alive && eel_alive
+        },
+        dry_run: false,
+        reaper_running_before: reaper_process_running(),
+        reaper_launched: false,
+        reaper_exe: find_reaper_executable(opts.reaper_exe.as_deref())
+            .map(|p| p.to_string_lossy().replace('\\', "/")),
+        scripts_dir: bridge_root.to_string_lossy().replace('\\', "/"),
+        lua_bridge_alive_before: lua_alive,
+        eel2_bridge_alive_before: eel_alive,
+        lua_bridge_alive: lua_alive,
+        eel2_bridge_alive: eel_alive,
+        lua_bridge_started: false,
+        eel2_bridge_started: false,
+        autostart_ensured: opts.ensure_autostart,
+        restart_required,
+        stale_lua_bridge: stale_here.0,
+        stale_eel2_bridge: stale_here.1,
+        bridges_reloaded: false,
+        lua_bridge_reloaded: false,
+        eel2_bridge_reloaded: false,
+        messages: vec![msg],
+    }
+}
+
 pub fn run_auto_setup(opts: &SetupOptions) -> Result<SetupReport> {
+    if opts.reload_stale_bridges && !opts.dry_run {
+        let _guard = reload_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut reload_opts = opts.clone();
+        reload_opts.launch_reaper = false;
+        let bridge_root = bridge_root_for_opts(&reload_opts);
+        let cross_lock = acquire_named_cross_process_lock(
+            &bridge_root,
+            "bridge_reload.lock",
+            Duration::from_secs(3),
+            Duration::from_secs(60),
+        )?;
+        if cross_lock.is_none() {
+            return Ok(busy_lock_report(
+                &bridge_root,
+                "bridge_reload.lock",
+                &reload_opts,
+            ));
+        }
+        let report = run_inner(&reload_opts, &real_spawn, &reaper_process_running)?;
+        drop(cross_lock);
+        let dir = bridge_root.join("logs");
+        if fs::create_dir_all(&dir).is_ok()
+            && let Ok(bytes) = serde_json::to_vec_pretty(&report)
+        {
+            let _ = fs::write(dir.join("last_setup_report.json"), bytes);
+        }
+        return Ok(report);
+    }
+
     let _guard = setup_lock().lock().unwrap_or_else(|e| e.into_inner());
     let bridge_root = bridge_root_for_opts(opts);
     let cross_lock = if opts.dry_run {
@@ -987,32 +1140,7 @@ pub fn run_auto_setup(opts: &SetupOptions) -> Result<SetupReport> {
         acquire_cross_process_lock(&bridge_root)?
     };
     if !opts.dry_run && cross_lock.is_none() {
-        let lua_alive = heartbeat_fresh(&bridge_root);
-        let eel_alive = heartbeat_fresh(&bridge_root.join("adapters").join("eel2"));
-        let stale_here = stale_alive_flags(&bridge_root);
-        return Ok(SetupReport {
-            ok: lua_alive && eel_alive,
-            dry_run: false,
-            reaper_running_before: reaper_process_running(),
-            reaper_launched: false,
-            reaper_exe: find_reaper_executable(opts.reaper_exe.as_deref())
-                .map(|p| p.to_string_lossy().replace('\\', "/")),
-            scripts_dir: bridge_root.to_string_lossy().replace('\\', "/"),
-            lua_bridge_alive_before: lua_alive,
-            eel2_bridge_alive_before: eel_alive,
-            lua_bridge_alive: lua_alive,
-            eel2_bridge_alive: eel_alive,
-            lua_bridge_started: false,
-            eel2_bridge_started: false,
-            autostart_ensured: opts.ensure_autostart,
-            restart_required: stale_here.0 || stale_here.1,
-            stale_lua_bridge: stale_here.0,
-            stale_eel2_bridge: stale_here.1,
-            bridges_reloaded: false,
-            lua_bridge_reloaded: false,
-            eel2_bridge_reloaded: false,
-            messages: vec!["Another process holds the cross-process auto-setup lock; skipped spawning REAPER or bootstrap to avoid duplicate instances.".into()],
-        });
+        return Ok(busy_lock_report(&bridge_root, "auto_setup.lock", opts));
     }
     let report = run_auto_setup_inner(opts, &bridge_root)?;
     drop(cross_lock);
@@ -1654,6 +1782,121 @@ mod tests {
             !root.join("bridge.lock").exists(),
             "leftover own lock cleaned"
         );
+    }
+
+    #[test]
+    fn dead_pid_and_zero_byte_locks_are_cleared_quickly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("bridge_data");
+        fs::create_dir_all(&root).unwrap();
+        let dead_pid: u32 = u32::MAX;
+        fs::write(
+            root.join("auto_setup.lock"),
+            format!("{{\"pid\":{dead_pid},\"unix_ms\":1,\"token\":\"dead-owner\"}}"),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let guard = acquire_cross_process_lock(&root).unwrap().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "dead-pid lock must be reclaimed immediately"
+        );
+        drop(guard);
+
+        fs::write(root.join("auto_setup.lock"), b"").unwrap();
+        let t1 = Instant::now();
+        let guard2 = acquire_cross_process_lock(&root).unwrap().unwrap();
+        assert!(
+            t1.elapsed() < Duration::from_secs(5),
+            "0-byte leftover lock must be reclaimed without 30s stall"
+        );
+        drop(guard2);
+        assert!(!root.join("auto_setup.lock").exists());
+    }
+
+    #[test]
+    fn reload_lock_is_independent_of_auto_setup_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("bridge_data");
+        let setup_guard = acquire_cross_process_lock(&root).unwrap().unwrap();
+        let t0 = Instant::now();
+        let reload_guard = acquire_named_cross_process_lock(
+            &root,
+            "bridge_reload.lock",
+            Duration::from_secs(3),
+            Duration::from_secs(60),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(root.join("bridge_reload.lock").exists());
+        drop(reload_guard);
+        assert!(root.join("auto_setup.lock").exists());
+        drop(setup_guard);
+        assert!(!root.join("auto_setup.lock").exists());
+    }
+
+    #[test]
+    fn concurrent_launcher_heartbeat_skips_duplicate_bootstrap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scripts = tmp.path().join("Scripts");
+        let bridge_root = scripts.join("reaper_unified_bridge_data");
+        write_fresh_heartbeat_for_test(&bridge_root.join("adapters/eel2"));
+        fs::write(tmp.path().join("reaper.exe"), b"dummy").unwrap();
+
+        let br_bg = bridge_root.clone();
+        let starter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(2));
+            write_fresh_heartbeat_for_test(&br_bg);
+        });
+        let calls: CallLog = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let calls_c = calls.clone();
+        let spawn = move |exe: &Path, _args: &[&OsStr]| -> io::Result<()> {
+            calls_c.borrow_mut().push((exe.to_path_buf(), Vec::new()));
+            Ok(())
+        };
+        let opts = SetupOptions {
+            scripts_dir: Some(scripts),
+            bridge_root: Some(bridge_root),
+            reaper_exe: Some(tmp.path().join("reaper.exe")),
+            ..Default::default()
+        };
+        let report = run_inner(&opts, &spawn, &|| true).unwrap();
+        starter.join().unwrap();
+        assert!(report.ok, "{:?}", report.messages);
+        assert!(calls.borrow().is_empty(), "no duplicate bootstrap spawn");
+    }
+
+    #[test]
+    fn bootstrap_lua_skips_bridge_with_fresh_heartbeat_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lua_p = tmp.path().join("stainless_reaper_mcp_bridge.lua");
+        let code = build_bootstrap_lua(&lua_p, &tmp.path().join("b.eel"), true, false).unwrap();
+        let res_dir = tmp.path().join("Resource");
+        let data_dir = res_dir.join("Scripts/reaper_unified_bridge_data");
+        write_fresh_heartbeat_for_test(&data_dir);
+        let lua = mlua::Lua::new();
+        let ran = std::rc::Rc::new(std::cell::Cell::new(0));
+        let ran_c = ran.clone();
+        let api = lua.create_table().unwrap();
+        api.set(
+            "GetResourcePath",
+            lua.create_function(move |_, ()| Ok(res_dir.to_string_lossy().replace('\\', "/")))
+                .unwrap(),
+        )
+        .unwrap();
+        api.set(
+            "AddRemoveReaScript",
+            lua.create_function(move |_, (_a, _s, _p, _c): (bool, i32, String, bool)| {
+                ran_c.set(ran_c.get() + 1);
+                Ok(123_i64)
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        lua.globals().set("reaper", api).unwrap();
+        lua.load(&code).exec().unwrap();
+        assert_eq!(ran.get(), 0, "already-fresh heartbeat must not be restarted");
     }
 
     #[test]

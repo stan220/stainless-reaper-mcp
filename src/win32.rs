@@ -37,6 +37,8 @@ mod imp {
         fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
     }
 
     #[link(name = "user32")]
@@ -61,6 +63,24 @@ mod imp {
     fn wide_to_string(buf: &[u16]) -> String {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end])
+    }
+
+    pub fn process_is_running(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
     }
 
     pub fn process_ids_by_name(exe_name: &str) -> Vec<u32> {
@@ -290,6 +310,16 @@ mod imp {
 mod imp {
     use super::ModalDialogInfo;
 
+    #[cfg(target_os = "linux")]
+    pub fn process_is_running(pid: u32) -> bool {
+        pid != 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn process_is_running(_pid: u32) -> bool {
+        true
+    }
+
     pub fn process_ids_by_name(_exe_name: &str) -> Vec<u32> {
         Vec::new()
     }
@@ -309,6 +339,10 @@ mod imp {
 
 pub fn process_ids_for_reaper() -> Vec<u32> {
     imp::process_ids_by_name("reaper.exe")
+}
+
+pub fn process_is_running(pid: u32) -> bool {
+    imp::process_is_running(pid)
 }
 
 pub fn find_reaper_modal_dialogs() -> Vec<ModalDialogInfo> {

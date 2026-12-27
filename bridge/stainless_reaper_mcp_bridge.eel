@@ -27126,7 +27126,7 @@ local(lno ls_e first_b)
 
 
 // === BEGIN GENERATED EEL2 EXT ===
-EEL2_EXT_COUNT = 117;
+EEL2_EXT_COUNT = 118;
 function emit_eel2_ext_capability_names() (
   emit_lit(","); emit_jstr("bridge.capabilities");
   emit_lit(","); emit_jstr("track.get_all");
@@ -27245,6 +27245,7 @@ function emit_eel2_ext_capability_names() (
   emit_lit(","); emit_jstr("config.set");
   emit_lit(","); emit_jstr("config.restore");
   emit_lit(","); emit_jstr("config.backups");
+  emit_lit(","); emit_jstr("script.run_top_level");
 );
 
 function emit_bridge_capabilities_eel()
@@ -31452,6 +31453,78 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
 emit_cfg_backups_result();
 );
 
+function ext1_1118(args)
+local(len, dry_flag)
+(
+  ok = 1;
+  st_persist_1118 = 0;
+  st_cmd_1118 = 0;
+  st_allow_1118 = 0;
+  dry_flag = 0;
+  strcpy(#st_path_1118, "");
+  strcpy(#st_ext_1118, "");
+  (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
+  ok == 1 ? (
+    arg_str(args, "script_path", 1, 1, #st_path_1118);
+    (g_arg_err != 0) ? ( set_err_code("INVALID_PARAMETER", "script_path must be a non-empty string"); ok = 0 );
+    arg_bool(args, "persist", 0, 0);
+    (g_arg_err != 0) ? ( set_err_code("INVALID_PARAMETER", "persist must be a boolean"); ok = 0 );
+    st_persist_1118 = g_val_bool;
+    arg_bool(args, "allow_bridge_script", 0, 0);
+    (g_arg_err != 0) ? ( set_err_code("INVALID_PARAMETER", "allow_bridge_script must be a boolean"); ok = 0 );
+    st_allow_1118 = g_val_bool;
+    arg_bool(args, "dry_run", 0, 0);
+    (g_arg_err != 0) ? ( set_err_code("INVALID_PARAMETER", "dry_run must be a boolean"); ok = 0 );
+    dry_flag = (g_dry == 1 || g_val_bool == 1) ? 1 : 0;
+    len = strlen(#st_path_1118);
+    (len >= 4) ? (
+      strcpy_substr(#st_ext_1118, #st_path_1118, len - 4, 4);
+      (strcmp(#st_ext_1118, ".lua") != 0 && strcmp(#st_ext_1118, ".eel") != 0) ? (
+        set_err_code("INVALID_PARAMETER", "script_path must end with .lua or .eel");
+        ok = 0;
+      );
+    ) : (
+      set_err_code("INVALID_PARAMETER", "script_path must end with .lua or .eel");
+      ok = 0;
+    );
+    (ok == 1 && st_allow_1118 == 0 && contains_substr(#st_path_1118, "stainless_reaper_mcp_bridge") == 1) ? (
+      set_err_code("BRIDGE_SCRIPT_GUARD", "Refusing to launch bridge script via script.run_top_level without allow_bridge_script=true; use reaper_setup(reload_stale_bridges=true) or pass allow_bridge_script=true deliberately to recover a stopped bridge");
+      ok = 0;
+    );
+    (ok == 1 && file_exists(#st_path_1118) == 0) ? (
+      set_err_code("SCRIPT_NOT_FOUND", "Script file not found or unreadable (pass an absolute path)");
+      ok = 0;
+    );
+    (ok == 1 && dry_flag == 0) ? (
+      st_cmd_1118 = AddRemoveReaScript(1, 0, #st_path_1118, st_persist_1118);
+      (st_cmd_1118 <= 0) ? (
+        set_err_code("SCRIPT_REGISTER_FAILED", "AddRemoveReaScript failed for script_path");
+        ok = 0;
+      ) : (
+        Main_OnCommand(st_cmd_1118, 0);
+      );
+    );
+  );
+  ok;
+);
+
+function ext2_1118()
+(
+  obj_begin();
+  (g_dry == 1) ? (
+    kv_bool("dry_run", 1);
+    kv_bool("would_run", 1);
+    kv_bool("ran", 0);
+  ) : (
+    kv_bool("ran", 1);
+  );
+  kv_int("command_id", st_cmd_1118);
+  kv_bool("persist", st_persist_1118);
+  kv_str("script_path", #st_path_1118);
+  kv_str("runner", "eel2");
+  obj_end();
+);
+
 function ext_handler_id_for(cmd)
 local(cid)
 (
@@ -31573,6 +31646,7 @@ local(cid)
   strcmp(cmd, "config.set") == 0 ? ( cid = 1115 );
   strcmp(cmd, "config.restore") == 0 ? ( cid = 1116 );
   strcmp(cmd, "config.backups") == 0 ? ( cid = 1117 );
+  strcmp(cmd, "script.run_top_level") == 0 ? ( cid = 1118 );
   cid;
 );
 
@@ -31697,6 +31771,7 @@ local(okv)
   (hid == 1115) ? ( okv = ext1_1115(args) ) : (0);
   (hid == 1116) ? ( okv = ext1_1116(args) ) : (0);
   (hid == 1117) ? ( okv = ext1_1117(args) ) : (0);
+  (hid == 1118) ? ( okv = ext1_1118(args) ) : (0);
   okv;
 );
 
@@ -31819,6 +31894,7 @@ function ext_stage2(hid)
   (hid == 1115) ? ( ext2_1115() ) : (0);
   (hid == 1116) ? ( ext2_1116() ) : (0);
   (hid == 1117) ? ( ext2_1117() ) : (0);
+  (hid == 1118) ? ( ext2_1118() ) : (0);
 );
 
 function handler_id_for(cmd)
@@ -32096,6 +32172,26 @@ local(now keep_running n_lock idx n_files j t0 flen fp_s n_sf)
   );
 );
 
+function eel2_other_owner_fresh()
+local(n_lock root_n owner_n ts_n age)
+(
+  age = 999999999;
+  n_lock = read_text_to_slot(#lock_p, 31001);
+  (n_lock > 0) ? (
+    root_n = parse_json_root();
+    (root_n != 0 && node_type(root_n) == 7) ? (
+      owner_n = json_get(root_n, "owner");
+      ts_n = json_get(root_n, "alive_at_unix_ms");
+      (owner_n != 0 && node_type(owner_n) == 5 && ts_n != 0 && node_type(ts_n) == 4) ? (
+        (strcmp(node_str(owner_n), #owner_s) != 0) ? (
+          age = (time() * 1000) - node_num(ts_n);
+          (age >= -2000 && age < 5000) ? ( 1 ) : ( 0 );
+        ) : ( 0 );
+      ) : ( 0 );
+    ) : ( 0 );
+  ) : ( 0 );
+);
+
 // --- Startup ---
 GetResourcePath(#res_dir);
 strcpy(#main_root, #res_dir);
@@ -32125,8 +32221,10 @@ strcat(#owner_stop_tag, #owner_s);
 strcat(#owner_stop_tag, ":");
 last_hb = 0;
 last_stop_t = 0;
-g_initial_lock_write = 1;
-write_heartbeat_eel();
-g_initial_lock_write = 0;
-atexit("on_exit_cleanup_eel()");
-defer("eel2_main_loop()");
+eel2_other_owner_fresh() == 0 ? (
+  g_initial_lock_write = 1;
+  write_heartbeat_eel();
+  g_initial_lock_write = 0;
+  atexit("on_exit_cleanup_eel()");
+  defer("eel2_main_loop()");
+) : (0);

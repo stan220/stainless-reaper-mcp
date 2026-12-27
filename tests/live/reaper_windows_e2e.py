@@ -736,6 +736,102 @@ reaper.defer(tick)
 
         self.check("legacy_alias_and_reaper_setup_live_no_duplicates", t_meta_describe_alias_and_setup)
 
+        def t_bridge_run_script_file_top_level() -> dict[str, Any]:
+            work_dir = Path(tempfile.mkdtemp(prefix="srmcp_top_level_"))
+            try:
+                c.call("reaper_tool_describe", {"name": "bridge_run_script_file"})
+
+                lua_marker = work_dir / "via_lua.txt"
+                lua_script = work_dir / "probe_from_lua.lua"
+                lua_script.write_text(
+                    f'local f = io.open("{lua_marker.as_posix()}", "wb"); if f then f:write("lua_runner_ok"); f:close() end\n',
+                    encoding="utf-8",
+                )
+                b_lua, err_lua = self.call_meta(
+                    c,
+                    "bridge_run_script_file",
+                    {"script_path": lua_script.as_posix(), "engine": "lua"},
+                    timeout=30,
+                )
+                require(not err_lua and b_lua.get("success") is True, f"engine=lua script.run_top_level failed: {b_lua}")
+                deadline = time.time() + 8
+                while time.time() < deadline and not lua_marker.exists():
+                    time.sleep(0.2)
+                require(lua_marker.exists() and lua_marker.read_text(encoding="utf-8") == "lua_runner_ok",
+                        "lua_runner_ok marker not written by script")
+
+                eel_marker = work_dir / "via_eel2.txt"
+                eel_script = work_dir / "probe_from_eel2.lua"
+                eel_script.write_text(
+                    f'local f = io.open("{eel_marker.as_posix()}", "wb"); if f then f:write("eel2_runner_ok"); f:close() end\n',
+                    encoding="utf-8",
+                )
+                b_eel, err_eel = self.call_meta(
+                    c,
+                    "bridge_run_script_file",
+                    {"script_path": eel_script.as_posix(), "engine": "eel2"},
+                    timeout=30,
+                )
+                require(not err_eel and b_eel.get("success") is True, f"engine=eel2 script.run_top_level failed: {b_eel}")
+                require((b_eel.get("data") or {}).get("runner") == "eel2", f"expected eel2 runner: {b_eel}")
+                deadline = time.time() + 8
+                while time.time() < deadline and not eel_marker.exists():
+                    time.sleep(0.2)
+                require(eel_marker.exists() and eel_marker.read_text(encoding="utf-8") == "eel2_runner_ok",
+                        "eel2_runner_ok marker not written by script")
+
+                b_guard, _ = self.call_meta(
+                    c,
+                    "bridge_run_script_file",
+                    {"script_path": "C:/nonexistent/stainless_reaper_mcp_bridge.lua", "engine": "lua"},
+                    timeout=30,
+                )
+                require(b_guard.get("success") is False and "BRIDGE_SCRIPT_GUARD" in json.dumps(b_guard),
+                        f"bridge script guard must refuse without allow_bridge_script: {b_guard}")
+
+                dry_marker = work_dir / "dry_marker.txt"
+                dry_script = work_dir / "probe_dry.lua"
+                dry_script.write_text(
+                    f'local f = io.open("{dry_marker.as_posix()}", "wb"); if f then f:write("bad"); f:close() end\n',
+                    encoding="utf-8",
+                )
+                b_dry, _ = self.call_meta(
+                    c,
+                    "bridge_run_script_file",
+                    {"script_path": dry_script.as_posix(), "engine": "lua", "dry_run": True},
+                    timeout=30,
+                )
+                require(b_dry.get("success") is True and (b_dry.get("data") or {}).get("dry_run") is True,
+                        f"dry_run plan failed: {b_dry}")
+                time.sleep(1.0)
+                require(not dry_marker.exists(), "dry_run must not execute script")
+
+                t0 = time.time()
+                body_reload, _ = c.call(
+                    "reaper_setup",
+                    {"launch_reaper": False, "ensure_autostart": False, "dry_run": False, "reload_stale_bridges": True},
+                    timeout=30,
+                )
+                elapsed = time.time() - t0
+                require(elapsed < 15, f"reaper_setup reload_stale_bridges took too long ({elapsed:.1f}s)")
+                require(body_reload.get("ok") is True or (body_reload.get("data") or {}).get("ok") is True,
+                        f"reaper_setup reload on healthy bridges failed: {body_reload}")
+
+                st_after, _ = self.call_meta(c, "bridge_get_status", {})
+                sd_after = st_after.get("data", st_after)
+                require(sd_after.get("lua_adapter_alive") is True and sd_after.get("eel2_adapter_alive") is True,
+                        f"bridges not alive after bridge_run_script_file checks: {sd_after}")
+                return {
+                    "lua_engine_ran": True,
+                    "eel2_engine_ran": True,
+                    "bridge_guard_code": "BRIDGE_SCRIPT_GUARD",
+                    "reload_healthy_elapsed_s": round(elapsed, 2),
+                }
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        self.check("bridge_run_script_file_top_level_and_reload_lock", t_bridge_run_script_file_top_level)
+
         # Protocol-level EEL2 timeout cancel tombstone test with cooperative stop + restart.
         def t_eel2_timeout_cancel_and_coop_stop() -> dict[str, Any]:
             c.call("reaper_tool_describe", {"name": "marker_add"})
