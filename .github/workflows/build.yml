@@ -87,6 +87,18 @@ jobs:
           cp "$czb_bin" "$HOME/.cargo/bin/cargo-zigbuild"
           cargo-zigbuild --version
 
+      - name: Download macOS SDK 11.3 for cross-linking frameworks
+        if: ${{ matrix.target == 'aarch64-apple-darwin' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/macos_sdk
+          curl -fsSL https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz -o /tmp/macos_sdk.tar.xz
+          tar -xJf /tmp/macos_sdk.tar.xz -C /tmp/macos_sdk
+          sdk_dir=$(find /tmp/macos_sdk -maxdepth 3 -type d -name 'MacOSX*.sdk' | head -n1)
+          test -n "$sdk_dir" && test -d "$sdk_dir/System/Library/Frameworks/CoreFoundation.framework"
+          echo "SDKROOT=$sdk_dir" >> "$GITHUB_ENV"
+
       - name: Build macOS arm64 release binary (cross via cargo-zigbuild)
         if: ${{ matrix.target == 'aarch64-apple-darwin' }}
         run: |
