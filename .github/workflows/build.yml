@@ -23,6 +23,7 @@ jobs:
   build:
     name: Build (${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     permissions:
       contents: read
     strategy:

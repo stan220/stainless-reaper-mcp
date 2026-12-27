@@ -954,6 +954,150 @@ reaper.defer(tick)
 
         self.check("lua_adapter_project_and_take_names_live", t_lua_adapter_names)
 
+        # Gating checks for project_get_structure, send/item batches and I_FREEZECOUNT freeze lifecycle.
+        def t_structure_and_batch_tools_live() -> dict[str, Any]:
+            import math
+            import struct
+            import wave
+
+            base_n = int(self.run_lua(c, "return reaper.CountTracks(0)"))
+            wav_path = (self.work / "e2e_freeze_tone.wav").as_posix()
+            sr = 44100
+            n_samples = int(sr * 0.5)
+            with wave.open(wav_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                frames = b"".join(
+                    struct.pack("<h", int(12000 * math.sin(2.0 * math.pi * 220.0 * i / sr)))
+                    for i in range(n_samples)
+                )
+                wf.writeframes(frames)
+
+            setup_lua = f"""
+            local base = {base_n}
+            reaper.InsertTrackAtIndex(base, true)
+            local tr_src = reaper.GetTrack(0, base)
+            reaper.GetSetMediaTrackInfo_String(tr_src, "P_NAME", "E2E Batch Src", true)
+            reaper.SetOnlyTrackSelected(tr_src)
+            reaper.InsertMedia([[{wav_path}]], 0)
+            reaper.InsertTrackAtIndex(base + 1, true)
+            local tr_dst = reaper.GetTrack(0, base + 1)
+            reaper.GetSetMediaTrackInfo_String(tr_dst, "P_NAME", "E2E Batch SC Dest", true)
+            reaper.SetMediaTrackInfo_Value(tr_dst, "I_NCHAN", 4)
+            reaper.InsertTrackAtIndex(base + 2, true)
+            local tr_mv = reaper.GetTrack(0, base + 2)
+            reaper.GetSetMediaTrackInfo_String(tr_mv, "P_NAME", "E2E Batch Move Dest", true)
+            local target_item = reaper.GetTrackMediaItem(tr_src, 0)
+            local gi = -1
+            for i = 0, reaper.CountMediaItems(0) - 1 do
+              if reaper.GetMediaItem(0, i) == target_item then gi = i break end
+            end
+            return {{base, base + 1, base + 2, gi}}
+            """
+            idxs = self.run_lua(c, setup_lua)
+            require(isinstance(idxs, list) and len(idxs) == 4 and idxs[3] >= 0,
+                    f"script_run array setup failed: {idxs}")
+            src_i, sc_dst_i, mv_dst_i, item_gi = [int(x) for x in idxs]
+            c.call("reaper_tool_describe", {"names": [
+                "project_get_structure", "send_batch_create", "send_batch_edit", "send_batch_delete",
+                "item_batch_apply", "track_freeze", "track_freeze_batch", "track_unfreeze_batch",
+            ]})
+            try:
+                ps, _ = self.call_meta(c, "project_get_structure", {})
+                require(ps.get("success") is True, f"project_get_structure failed: {str(ps)[:600]}")
+                pd = ps.get("data") or {}
+                require(isinstance(pd.get("tracks"), list) and pd.get("track_count", 0) >= 3,
+                        f"project_get_structure missing tracks: {list(pd.keys())}")
+                require(isinstance(pd.get("groups"), list) and isinstance(pd.get("sidechains"), list)
+                        and isinstance((pd.get("effects") or {}).get("unique"), list),
+                        "project_get_structure missing groups/sidechains/effects.unique")
+
+                sc_created, _ = self.call_meta(c, "send_batch_create", {
+                    "sends": [{"source_track": src_i, "dest_track": sc_dst_i, "volume_db": -6.0}]
+                })
+                require(sc_created.get("success") is True, f"send_batch_create failed: {str(sc_created)[:500]}")
+                sc_edit, _ = self.call_meta(c, "send_batch_edit", {
+                    "sends": [{"track_index": src_i, "send_index": 0, "dest_chan": 2, "volume_db": -9.0}]
+                })
+                require(sc_edit.get("success") is True, f"send_batch_edit failed: {str(sc_edit)[:500]}")
+                ps2, _ = self.call_meta(c, "project_get_structure", {})
+                sidechains = (ps2.get("data") or {}).get("sidechains") or []
+                matched_sc = [s for s in sidechains if s.get("source_track_index") == src_i
+                              and s.get("dest_track_index") == sc_dst_i and s.get("dst_channels") == "3/4"]
+                require(len(matched_sc) == 1, f"sidechain ch3/4 not detected by project_get_structure: {sidechains}")
+
+                sc_del, _ = self.call_meta(c, "send_batch_delete", {
+                    "sends": [{"track_index": src_i, "send_index": 0}]
+                })
+                require(sc_del.get("success") is True and (sc_del.get("data") or {}).get("removed") == 1,
+                        f"send_batch_delete failed: {str(sc_del)[:500]}")
+
+                ib, _ = self.call_meta(c, "item_batch_apply", {
+                    "entries": [
+                        {"item_index": item_gi, "move_to_track": mv_dst_i},
+                        {"item_index": item_gi, "duplicate": True},
+                    ]
+                })
+                require(ib.get("success") is True, f"item_batch_apply native array failed: {str(ib)[:600]}")
+                id_data = ib.get("data") or {}
+                require(id_data.get("moved") == 1 and id_data.get("duplicated") == 1 and id_data.get("errors") == [],
+                        f"item_batch_apply move/duplicate mismatch: {id_data}")
+                items_on_mv = int(self.run_lua(
+                    c, f"return reaper.CountTrackMediaItems(reaper.GetTrack(0, {mv_dst_i}))"
+                ))
+
+                empty_frz, _ = self.call_meta(c, "track_freeze", {
+                    "track_index": sc_dst_i, "allow_disk_write": True,
+                }, timeout=120)
+                require(empty_frz.get("success") is False,
+                        f"empty-track freeze must be refused without modal: {str(empty_frz)[:400]}")
+
+                frz1, _ = self.call_meta(c, "track_freeze", {
+                    "track_index": src_i, "allow_disk_write": True,
+                }, timeout=180)
+                require(frz1.get("success") is True and (frz1.get("data") or {}).get("verified") is True,
+                        f"real track_freeze failed verification: {str(frz1)[:600]}")
+                fc1 = int(self.run_lua(c, f"return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, {src_i}), 'I_FREEZECOUNT')"))
+
+                frz2, _ = self.call_meta(c, "track_freeze", {
+                    "track_index": src_i, "allow_disk_write": True,
+                }, timeout=120)
+                require(frz2.get("success") is True and (frz2.get("data") or {}).get("already_frozen") is True,
+                        f"repeat track_freeze not idempotent: {str(frz2)[:500]}")
+
+                frz_stack, _ = self.call_meta(c, "track_freeze", {
+                    "track_index": src_i, "allow_disk_write": True, "stack": True,
+                }, timeout=180)
+                require(frz_stack.get("success") is True, f"stack=True freeze failed: {str(frz_stack)[:500]}")
+                fc_stacked = int(self.run_lua(c, f"return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, {src_i}), 'I_FREEZECOUNT')"))
+
+                unf, _ = self.call_meta(c, "track_unfreeze_batch", {
+                    "track_indices": [src_i],
+                }, timeout=180)
+                require(unf.get("success") is True, f"track_unfreeze_batch failed: {str(unf)[:600]}")
+                fc_after_unf = int(self.run_lua(c, f"return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, {src_i}), 'I_FREEZECOUNT')"))
+                require(fc1 >= 1 and fc_stacked >= fc1 and fc_after_unf == 0,
+                        f"I_FREEZECOUNT lifecycle mismatch: {fc1}, {fc_stacked}, {fc_after_unf}")
+
+                return {
+                    "sidechain_detected_channels": matched_sc[0].get("dst_channels"),
+                    "items_on_move_dest_after_dup": items_on_mv,
+                    "empty_freeze_refused": True,
+                    "freeze_counts": [fc1, fc_stacked, fc_after_unf],
+                    "unfreeze_steps": (unf.get("data") or {}).get("results", [{}])[0].get("unfreeze_steps"),
+                }
+            finally:
+                self.run_lua(c, f"""
+                for idx = {base_n + 2}, {base_n}, -1 do
+                  local tr = reaper.GetTrack(0, idx)
+                  if tr then reaper.DeleteTrack(tr) end
+                end
+                return true
+                """, timeout=30)
+
+        self.check("structure_batch_sidechain_and_freeze_lifecycle_live", t_structure_and_batch_tools_live)
+
         # ---------------- Non-gating known-issue probes ----------------
         def p_item_set_fade_frac() -> dict[str, Any]:
             c.call("reaper_tool_describe", {"name": "item_set_fade"})

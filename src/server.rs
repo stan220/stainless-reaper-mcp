@@ -661,11 +661,7 @@ struct ItemsApplyParams {
     allow_partial: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ItemTakeParams {
-    item_index: i64,
-    take_index: i64,
-}
+
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertNoteParams {
@@ -10220,7 +10216,7 @@ mod surface_handler_tests {
             surface: ToolSurfaceMode::Typed,
         })
         .await;
-        assert_eq!(typed.list_tools().await.len(), 239);
+        assert_eq!(typed.list_tools().await.len(), 248);
     }
 
     #[tokio::test]
