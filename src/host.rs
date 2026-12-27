@@ -222,11 +222,20 @@ pub fn track_template_path(name: &str) -> Result<(PathBuf, String), String> {
     Ok((directory.join(format!("{safe}.template")), safe))
 }
 
-pub fn normalize_items_apply_entries(encoded: &str) -> Result<String, String> {
-    let parsed: Value = serde_json::from_str(encoded).map_err(|_| "Invalid entries JSON")?;
-    let Value::Array(entries) = parsed else {
-        return Err("entries must be a non-empty JSON array".into());
+fn decode_array_param(input: &Value, label: &str) -> Result<Vec<Value>, String> {
+    let value = match input {
+        Value::String(s) => serde_json::from_str::<Value>(s)
+            .map_err(|_| format!("Invalid {label} JSON"))?,
+        other => other.clone(),
     };
+    let Value::Array(entries) = value else {
+        return Err(format!("{label} must be a non-empty JSON array"));
+    };
+    Ok(entries)
+}
+
+pub fn normalize_items_apply_entries(input: &Value) -> Result<Value, String> {
+    let entries = decode_array_param(input, "entries")?;
     if entries.is_empty() {
         return Err("entries must be a non-empty JSON array".into());
     }
@@ -267,7 +276,19 @@ pub fn normalize_items_apply_entries(encoded: &str) -> Result<String, String> {
                 return Err(format!("{context}: {key} must be {requirement}"));
             }
         }
-        for key in ["delete", "mute"] {
+        for key in ["move_to_track", "duplicate_track"] {
+            if let Some(value) = object.get(key).filter(|value| !value.is_null())
+                && value.as_i64().is_none_or(|number| number < 0)
+            {
+                return Err(format!("{context}: {key} must be an integer >= 0"));
+            }
+        }
+        if object.get("spacing_sec").is_some_and(|value| {
+            !value.is_null() && value.as_f64().is_none_or(|n| !n.is_finite() || n < 0.0)
+        }) {
+            return Err(format!("{context}: spacing_sec must be a finite number >= 0"));
+        }
+        for key in ["delete", "mute", "duplicate"] {
             if object
                 .get(key)
                 .is_some_and(|value| !value.is_null() && !value.is_boolean())
@@ -294,14 +315,11 @@ pub fn normalize_items_apply_entries(encoded: &str) -> Result<String, String> {
             (false, false) => std::cmp::Ordering::Equal,
         }
     });
-    serde_json::to_string(&ordered).map_err(|error| error.to_string())
+    Ok(Value::Array(ordered))
 }
 
-pub fn normalize_fx_remove_entries(encoded: &str) -> Result<String, String> {
-    let parsed: Value = serde_json::from_str(encoded).map_err(|_| "Invalid entries JSON")?;
-    let Value::Array(entries) = parsed else {
-        return Err("entries must be a non-empty JSON array".into());
-    };
+pub fn normalize_fx_remove_entries(input: &Value) -> Result<Value, String> {
+    let entries = decode_array_param(input, "entries")?;
     if entries.is_empty() || entries.len() > 200 {
         return Err(if entries.is_empty() {
             "entries must be a non-empty JSON array".into()
@@ -384,14 +402,11 @@ pub fn normalize_fx_remove_entries(encoded: &str) -> Result<String, String> {
             }
         }
     }
-    serde_json::to_string(&normalized).map_err(|error| error.to_string())
+    Ok(Value::Array(normalized))
 }
 
-pub fn normalize_midi_notes(encoded: &str) -> Result<String, String> {
-    let parsed: Value = serde_json::from_str(encoded).map_err(|_| "Invalid notes JSON")?;
-    let Value::Array(notes) = parsed else {
-        return Err("notes must be a non-empty JSON array".into());
-    };
+pub fn normalize_midi_notes(input: &Value) -> Result<Value, String> {
+    let notes = decode_array_param(input, "notes")?;
     if notes.is_empty() {
         return Err("notes must be a non-empty JSON array".into());
     }
@@ -440,7 +455,7 @@ pub fn normalize_midi_notes(encoded: &str) -> Result<String, String> {
             "end": end,
         }));
     }
-    serde_json::to_string(&normalized).map_err(|error| error.to_string())
+    Ok(Value::Array(normalized))
 }
 
 pub fn normalize_track_delete_entries(encoded: &str) -> Result<String, String> {
@@ -623,60 +638,54 @@ mod tests {
 
     #[test]
     fn fx_removal_entries_are_strictly_normalized_and_deduplicated() {
-        let normalized = normalize_fx_remove_entries(
-            r#"[{"track_index":2,"fx_index":3},{"track_index":-1,"all":true},{"track_index":2,"fx_indices":[4,0,4]}]"#,
-        )
-        .unwrap();
-        let entries: Value = serde_json::from_str(&normalized).unwrap();
-        assert_eq!(entries[0]["fx_indices"], json!([3]));
-        assert_eq!(entries[1], json!({"track_index": -1, "all": true}));
-        assert_eq!(entries[2]["fx_indices"], json!([4, 0]));
+        let raw = json!([{"track_index":2,"fx_index":3},{"track_index":-1,"all":true},{"track_index":2,"fx_indices":[4,0,4]}]);
+        let normalized = normalize_fx_remove_entries(&raw).unwrap();
+        assert_eq!(normalized[0]["fx_indices"], json!([3]));
+        assert_eq!(normalized[1], json!({"track_index": -1, "all": true}));
+        assert_eq!(normalized[2]["fx_indices"], json!([4, 0]));
+        let from_string = normalize_fx_remove_entries(&json!(raw.to_string())).unwrap();
+        assert_eq!(from_string, normalized);
         for invalid in [
-            "not-json",
-            "[]",
-            r#"[{"fx_index":0}]"#,
-            r#"[{"track_index":0,"all":true,"fx_index":0}]"#,
-            r#"[{"track_index":0,"all":false}]"#,
-            r#"[{"track_index":0,"fx_index":0.5}]"#,
-            r#"[{"track_index":0,"fx_indices":[]}]"#,
-            r#"[{"track_index":-2,"fx_index":0}]"#,
+            json!("not-json"),
+            json!([]),
+            json!([{"fx_index":0}]),
+            json!([{"track_index":0,"all":true,"fx_index":0}]),
+            json!([{"track_index":0,"all":false}]),
+            json!([{"track_index":0,"fx_index":0.5}]),
+            json!([{"track_index":0,"fx_indices":[]}]),
+            json!([{"track_index":-2,"fx_index":0}]),
         ] {
-            assert!(normalize_fx_remove_entries(invalid).is_err(), "{invalid}");
+            assert!(normalize_fx_remove_entries(&invalid).is_err(), "{invalid}");
         }
     }
 
     #[test]
     fn midi_note_batches_are_fully_validated_before_serialization() {
-        let normalized = normalize_midi_notes(
-            r#"[{"pitch":60,"velocity":100,"start":0,"end":0.5},{"pitch":64,"velocity":90,"start":0.5,"end":1,"channel":2}]"#,
-        )
-        .unwrap();
-        let notes: Value = serde_json::from_str(&normalized).unwrap();
+        let raw = json!([{"pitch":60,"velocity":100,"start":0,"end":0.5},{"pitch":64,"velocity":90,"start":0.5,"end":1,"channel":2}]);
+        let notes = normalize_midi_notes(&raw).unwrap();
         assert_eq!(notes[0]["channel"], 0);
         assert_eq!(notes[1]["pitch"], 64);
+        assert_eq!(normalize_midi_notes(&json!(raw.to_string())).unwrap(), notes);
         for invalid in [
-            "",
-            "[]",
-            "{}",
-            "[null]",
-            r#"[{"pitch":60,"velocity":100,"start":0,"end":0}]"#,
-            r#"[{"pitch":128,"velocity":100,"start":0,"end":1}]"#,
-            r#"[{"pitch":60,"velocity":0,"start":0,"end":1}]"#,
-            r#"[{"pitch":60,"velocity":100,"start":-1,"end":1}]"#,
-            r#"[{"pitch":60,"velocity":100,"start":0,"end":1,"channel":16}]"#,
-            r#"[{"pitch":60.5,"velocity":100,"start":0,"end":1}]"#,
+            json!(""),
+            json!([]),
+            json!({}),
+            json!([null]),
+            json!([{"pitch":60,"velocity":100,"start":0,"end":0}]),
+            json!([{"pitch":128,"velocity":100,"start":0,"end":1}]),
+            json!([{"pitch":60,"velocity":0,"start":0,"end":1}]),
+            json!([{"pitch":60,"velocity":100,"start":-1,"end":1}]),
+            json!([{"pitch":60,"velocity":100,"start":0,"end":1,"channel":16}]),
+            json!([{"pitch":60.5,"velocity":100,"start":0,"end":1}]),
         ] {
-            assert!(normalize_midi_notes(invalid).is_err(), "{invalid}");
+            assert!(normalize_midi_notes(&invalid).is_err(), "{invalid}");
         }
     }
 
     #[test]
     fn item_batch_entries_are_validated_and_deletes_are_ordered_last() {
-        let normalized = normalize_items_apply_entries(
-            r#"[{"item_index":1,"delete":true},{"item_index":0,"volume_db":-3},{"item_index":4,"delete":true},{"item_index":2,"position":1.5,"fade_in":0.1}]"#,
-        )
-        .unwrap();
-        let ordered: Value = serde_json::from_str(&normalized).unwrap();
+        let raw = json!([{"item_index":1,"delete":true},{"item_index":0,"volume_db":-3},{"item_index":4,"delete":true},{"item_index":2,"position":1.5,"fade_in":0.1}]);
+        let ordered = normalize_items_apply_entries(&raw).unwrap();
         let indices = ordered
             .as_array()
             .unwrap()
@@ -686,20 +695,29 @@ mod tests {
         assert_eq!(indices, [0, 2, 4, 1]);
         assert_eq!(ordered[0]["volume_db"], -3.0);
         assert_eq!(ordered[1]["fade_in"], 0.1);
+        assert_eq!(
+            normalize_items_apply_entries(&json!(raw.to_string())).unwrap(),
+            ordered
+        );
         for invalid in [
-            "",
-            "[]",
-            "{}",
-            "[null]",
-            r#"[{"volume_db":-3}]"#,
-            r#"[{"item_index":-1}]"#,
-            r#"[{"item_index":true}]"#,
-            r#"[{"item_index":0,"length":0}]"#,
-            r#"[{"item_index":0,"position":-1}]"#,
-            r#"[{"item_index":0,"fade_out":-1}]"#,
-            r#"[{"item_index":0,"mute":"yes"}]"#,
+            json!(""),
+            json!([]),
+            json!({}),
+            json!([null]),
+            json!([{"volume_db":-3}]),
+            json!([{"item_index":-1}]),
+            json!([{"item_index":true}]),
+            json!([{"item_index":0,"length":0}]),
+            json!([{"item_index":0,"position":-1}]),
+            json!([{"item_index":0,"fade_out":-1}]),
+            json!([{"item_index":0,"mute":"yes"}]),
+            json!([{"item_index":0,"move_to_track":-1}]),
+            json!([{"item_index":0,"move_to_track":0.5}]),
+            json!([{"item_index":0,"duplicate":"yes"}]),
+            json!([{"item_index":0,"duplicate_track":-2}]),
+            json!([{"item_index":0,"spacing_sec":-0.1}]),
         ] {
-            assert!(normalize_items_apply_entries(invalid).is_err(), "{invalid}");
+            assert!(normalize_items_apply_entries(&invalid).is_err(), "{invalid}");
         }
     }
 

@@ -176,6 +176,8 @@ fn mock_lua(root: &Path) -> mlua::Result<Lua> {
                 "I_RECINPUT" => 0.0,
                 "I_FXEN" => 1.0,
                 "B_PHASE" => 0.0,
+                "I_FREEZECOUNT" => 0.0,
+                "I_RECMON" => 0.0,
                 "B_MAINSEND" => 1.0,
                 "IP_TRACKNUMBER" => 1.0,
                 _ => {
@@ -2428,8 +2430,39 @@ fn lua_file_operations_export_and_freeze_avoid_extra_undo_steps() {
     assert_eq!(stems["data"]["selected_track_count"], 2);
     assert_eq!(stems["data"]["sent"]["render_settings"], 3);
 
-    for command in ["track.freeze", "track.unfreeze"] {
-        let response = call_lua(&lua, temp.path(), command, json!({"track_index": 0}));
+    lua.load(
+        r#"
+        local state = __test_state
+        local one_item = { id = 8101, track_id = 101, D_POSITION = 1.0, D_LENGTH = 2.0, B_MUTE = 0.0 }
+        reaper.CountTrackMediaItems = function(tr) return tr == 101 and 1 or 0 end
+        reaper.GetTrackMediaItem = function(tr, ii) return (tr == 101 and ii == 0) and 8101 or nil end
+        reaper.GetMediaItemInfo_Value = function(_, key) return one_item[key] or 0.0 end
+        reaper.GetActiveTake = function(id) return 9101 end
+        local prev_mc = reaper.Main_OnCommand
+        reaper.Main_OnCommand = function(command, ...)
+          if command == 41223 or command == 41644 then
+            for _, tr in ipairs(state.tracks) do
+              if tr.selected then
+                tr.I_FREEZECOUNT = math.max(0, (tr.I_FREEZECOUNT or 0) + (command == 41223 and 1 or -1))
+              end
+            end
+          end
+          prev_mc(command, ...)
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let refused = call_lua(&lua, temp.path(), "track.freeze", json!({"track_index": 0}));
+    assert_eq!(refused["ok"], false, "missing allow_disk_write must refuse freeze");
+    for (command, args) in [
+        (
+            "track.freeze",
+            json!({"track_index": 0, "allow_disk_write": true}),
+        ),
+        ("track.unfreeze", json!({"track_index": 0})),
+    ] {
+        let response = call_lua(&lua, temp.path(), command, args);
         assert_eq!(response["ok"], true, "{command}: {response}");
     }
     assert!(undo_log.borrow().is_empty());
@@ -12376,4 +12409,1234 @@ fn peer_item1_inner_pcall_swallow_then_bare_loop_times_out_not_hangs() {
     // Bridge remains responsive immediately after timeout.
     let p = call_lua(&lua, temp.path(), "bridge.ping", json!({}));
     assert_eq!(p["ok"], true, "{p}");
+}
+
+fn marker_tempo_test_lua(root: &Path) -> (Lua, SharedLog, SharedLog) {
+    let (lua, undo_log, command_log) = mutation_lua(root).unwrap();
+    lua.load(
+        r#"
+        local state = __test_state
+        reaper.GetMasterTrack = function(_) return 102 end
+        state.markers_list = {}
+        state.next_marker_number = 1
+        state.tempo_markers = {
+          { time = 0.0, measure = 0, beat = 0.0, bpm = 120.0, n = 4, d = 4, lin = false },
+        }
+
+        local function sorted_marker_refs()
+          local copy = {}
+          for i, m in ipairs(state.markers_list) do copy[i] = m end
+          table.sort(copy, function(a, b)
+            if a.pos ~= b.pos then return a.pos < b.pos end
+            return a.num < b.num
+          end)
+          return copy
+        end
+
+        reaper.CountProjectMarkers = function(_) return #state.markers_list end
+        reaper.EnumProjectMarkers3 = function(_, index)
+          local m = sorted_marker_refs()[index + 1]
+          if not m then return false, false, 0, 0, "", 0, 0 end
+          return true, m.is_region, m.pos, m.rgnend, m.name, m.num, m.color
+        end
+        reaper.AddProjectMarker2 = function(_, isrgn, pos, rgnend, name, _, color)
+          local num = state.next_marker_number
+          state.next_marker_number = num + 1
+          table.insert(state.markers_list, { is_region = isrgn, pos = pos, rgnend = rgnend, name = name, num = num, color = color })
+          __test_command("marker_add")
+          return num
+        end
+        reaper.SetProjectMarkerByIndex2 = function(_, index, isrgn, pos, rgnend, num, name, color)
+          local m = sorted_marker_refs()[index + 1]
+          if not m then return false end
+          m.is_region, m.pos, m.rgnend, m.num, m.name, m.color = isrgn, pos, rgnend, num, name, color
+          __test_command("marker_edit")
+          return true
+        end
+        reaper.DeleteProjectMarkerByIndex = function(_, index)
+          local m = sorted_marker_refs()[index + 1]
+          if not m then return false end
+          for i, item in ipairs(state.markers_list) do
+            if item == m then table.remove(state.markers_list, i) break end
+          end
+          __test_command("marker_delete")
+          return true
+        end
+
+        reaper.CountTempoTimeSigMarkers = function(_) return #state.tempo_markers end
+        reaper.GetTempoTimeSigMarker = function(_, index)
+          local m = state.tempo_markers[index + 1]
+          if not m then return false, 0, 0, 0, 0, 0, 0, false end
+          return true, m.time, m.measure or 0, m.beat or 0.0, m.bpm, m.n, m.d, m.lin
+        end
+        reaper.SetTempoTimeSigMarker = function(_, ptidx, timepos, measurepos, beatpos, bpm, n, d, lin)
+          if ptidx == -1 then
+            local t = timepos >= 0 and timepos or (measurepos * 8.0 + (beatpos or 0) * 2.0)
+            local measure = measurepos >= 0 and measurepos or math.floor(t / 8.0)
+            table.insert(state.tempo_markers, { time = t, measure = measure, beat = 0.0, bpm = bpm, n = n, d = d, lin = lin })
+            table.sort(state.tempo_markers, function(a, b) return a.time < b.time end)
+          else
+            local m = state.tempo_markers[ptidx + 1]
+            if not m then return false end
+            m.time = timepos >= 0 and timepos or m.time
+            m.bpm, m.n, m.d, m.lin = bpm, n, d, lin
+          end
+          if bpm and bpm > 0 then
+            state.bpm = bpm
+            for _, item in ipairs(state.test_audio_items) do
+              if item.pos >= timepos - 1e-6 then
+                item.pos = item.pos + 1.0
+                item.len = item.len * 1.25
+                item.rates[0] = item.rates[0] * 1.25
+              end
+            end
+            for _, item in ipairs(state.test_midi_items) do
+              if item.pos >= timepos - 1e-6 then item.pos = item.pos + 2.0 end
+            end
+          end
+          __test_command("tempo_set")
+          return true
+        end
+        reaper.DeleteTempoTimeSigMarker = function(_, index)
+          if not state.tempo_markers[index + 1] then return false end
+          if index == 0 and #state.tempo_markers > 1 then
+            __test_command("tempo_delete_noop0")
+            return true
+          end
+          table.remove(state.tempo_markers, index + 1)
+          __test_command("tempo_delete")
+          return true
+        end
+        reaper.TimeMap2_beatsToTime = function(_, beats, measure)
+          return (measure or 0) * 8.0 + beats * 2.0
+        end
+        reaper.TimeMap2_timeToBeats = function(_, t)
+          local total_beats = t / 2.0
+          local m = math.floor(total_beats / 4)
+          return total_beats - m * 4, m
+        end
+        reaper.TimeMap_GetTimeSigAtTime = function(_, t)
+          local bpm = 120.0
+          for _, m in ipairs(state.tempo_markers) do
+            if m.time <= t and m.bpm > 0 then bpm = m.bpm end
+          end
+          return 4, 4, bpm
+        end
+
+        state.item_handles = {}
+        local function add_mock_item(track_id, pos, len, midi)
+          local h = {}
+          local rec = { handle = h, track_id = track_id, pos = pos, len = len, rates = { [0] = 1.0 }, midi = midi }
+          state.item_handles[#state.item_handles + 1] = { handle = h, rec = rec }
+          if midi then
+            state.test_midi_items = state.test_midi_items or {}
+            table.insert(state.test_midi_items, rec)
+          else
+            state.test_audio_items = state.test_audio_items or {}
+            table.insert(state.test_audio_items, rec)
+          end
+        end
+        state.test_audio_items, state.test_midi_items = {}, {}
+        add_mock_item(101, 20.0, 4.0, false)
+        add_mock_item(101, 24.0, 4.0, true)
+
+        reaper.CountTrackMediaItems = function(id) return id == 101 and 2 or 0 end
+        reaper.GetTrackMediaItem = function(id, ii)
+          if id ~= 101 then return nil end
+          return state.item_handles[ii + 1].handle
+        end
+        local function rec_of(it)
+          for _, entry in ipairs(state.item_handles) do
+            if entry.handle == it then return entry.rec end
+          end
+        end
+        reaper.GetActiveTake = function(it) return it end
+        reaper.CountTakes = function(_) return 1 end
+        reaper.GetTake = function(it, k) return k == 0 and it or nil end
+        reaper.GetMediaItemInfo_Value = function(it, key)
+          local r = rec_of(it)
+          return key == "D_POSITION" and r.pos or r.len
+        end
+        reaper.SetMediaItemInfo_Value = function(it, key, value)
+          local r = rec_of(it)
+          if key == "D_POSITION" then r.pos = value else r.len = value end
+        end
+        reaper.GetMediaItemTakeInfo_Value = function(it, _) return rec_of(it).rates[0] end
+        reaper.SetMediaItemTakeInfo_Value = function(it, _, value) rec_of(it).rates[0] = value end
+        reaper.TakeIsMIDI = function(it) return rec_of(it).midi end
+        reaper.GetCursorPosition = function() return state.cursor end
+        reaper.SetEditCurPos = function(sec) state.cursor = sec end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    (lua, undo_log, command_log)
+}
+
+#[test]
+fn lua_project_get_structure_reports_folders_groups_fx_and_sidechains() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local T = {
+          [100] = { id = 100, idx = 0, name = "Drums", fd = 1, nchan = 4, vol = 0.8, pan = 0.0, color = 0,
+                    items = {} },
+          [101] = { id = 101, idx = 1, name = "Kick", fd = 0, nchan = 2, vol = 1.0, pan = -0.1, color = 0,
+                    items = { { id = 5001, take_id = 6001, name = "Kick 01", pos = 2.0, len = 1.0 } } },
+          [102] = { id = 102, idx = 2, name = "Perc", fd = 1, nchan = 2, vol = 0.9, pan = 0.0, color = 0,
+                    items = {} },
+          [103] = { id = 103, idx = 3, name = "Shaker", fd = -2, nchan = 2, vol = 0.7, pan = 0.2, color = 0,
+                    items = {} },
+          [104] = { id = 104, idx = 4, name = "Bass", fd = 0, nchan = 2, vol = 1.0, pan = 0.0, color = 0,
+                    items = {} },
+          [105] = { id = 105, idx = 5, name = "Bass Bus", fd = 0, nchan = 4, vol = 1.0, pan = 0.0, color = 0,
+                    items = {} },
+          [900] = { id = 900, idx = -1, name = "Master", fd = 0, nchan = 2, vol = 1.0, pan = 0.0, color = 0,
+                    items = {} },
+        }
+        local order = { 100, 101, 102, 103, 104, 105 }
+        local item_lookup = { [5001] = T[101].items[1] }
+        local take_lookup = { [6001] = T[101].items[1] }
+
+        local fx_defs = {
+          [105] = {
+            { name = "VST3: ReaComp (Cockos)", preset = "sc pump", params = 12,
+              pins = { [0] = 1, [1] = 2, [2] = 0, [3] = 0 }, det = 2 / 1084 },
+            { name = "VST3: External Comp", preset = "", params = 5,
+              pins = { [0] = 1, [1] = 2, [2] = 4, [3] = 8 }, det = 0.0 },
+          },
+          [900] = {
+            { name = "VST3: ReaLimit (Cockos)", preset = "master", params = 6,
+              pins = { [0] = 1, [1] = 2 }, det = 0.0 },
+          },
+        }
+
+        local sends = {
+          [101] = {
+            { dst = 105, src_chan = 0, dst_chan = 2, vol = 10 ^ (-6 / 20), mute = 0, mode = 0, midiflags = 2047 },
+            { dst = 104, src_chan = 0, dst_chan = 0, vol = 0.5, mute = 0, mode = 1, midiflags = 2047 },
+          },
+          [103] = {
+            { dst = 105, src_chan = 0, dst_chan = 1026, vol = 0.25, mute = 1, mode = 3, midiflags = -1 },
+          },
+        }
+        local receives = {
+          [105] = {
+            { src = 101, src_chan = 0, dst_chan = 2, vol = 10 ^ (-6 / 20), mute = 0, mode = 0, midiflags = 2047 },
+            { src = 103, src_chan = 0, dst_chan = 1026, vol = 0.25, mute = 1, mode = 3, midiflags = -1 },
+          },
+        }
+
+        reaper.CountTracks = function(_) return #order end
+        reaper.GetTrack = function(_, i) return order[i + 1] end
+        reaper.GetMasterTrack = function(_) return 900 end
+        reaper.GetTrackName = function(id) return true, assert(T[id]).name end
+        reaper.GetTrackGUID = function(id) return "{GUID-" .. tostring(id) .. "}" end
+        reaper.IsTrackSelected = function(id) return id == 101 end
+        reaper.GetProjectName = function(_, _, _) return true, "structure-test.rpp" end
+        reaper.GetProjectPath = function(_) return "C:\\music" end
+        reaper.EnumProjects = function(_, _, _) return 0, "C:\\music\\structure-test.rpp" end
+        reaper.GetProjectTimeSignature2 = function(_) return 128.0, 4 end
+        reaper.TimeMap_GetTimeSigAtTime = function(_, _) return 3, 4, 128.0 end
+        reaper.GetProjectLength = function(_) return 240.5 end
+        reaper.GetCursorPosition = function() return 12.0 end
+        reaper.CountMediaItems = function(_) return 1 end
+        reaper.CountProjectMarkers = function(_) return 2 end
+        reaper.EnumProjectMarkers3 = function(_, i)
+          if i == 0 then return true, true, 0.0, 30.0, "Verse", 1 end
+          return true, false, 15.0, 0.0, "Drop", 2
+        end
+        reaper.CountTrackMediaItems = function(id) return #T[id].items end
+        reaper.GetTrackMediaItem = function(id, ii)
+          local it = T[id].items[ii + 1]
+          return it and it.id or nil
+        end
+        reaper.GetActiveTake = function(item) return item_lookup[item].take_id end
+        reaper.GetMediaItemInfo_Value = function(item, key)
+          local it = item_lookup[item]
+          if key == "D_POSITION" then return it.pos end
+          if key == "D_LENGTH" then return it.len end
+          return 0.0
+        end
+        reaper.GetTakeName = function(take) return true, take_lookup[take].name end
+        reaper.TakeIsMIDI = function(_) return false end
+        reaper.GetMediaTrackInfo_Value = function(id, key)
+          local t = assert(T[id])
+          if key == "IP_TRACKNUMBER" then return t.idx + 1 end
+          if key == "D_VOL" then return t.vol end
+          if key == "D_PAN" then return t.pan end
+          if key == "I_NCHAN" then return t.nchan end
+          if key == "I_FOLDERDEPTH" then return t.fd end
+          if key == "I_CUSTOMCOLOR" then return t.color end
+          if key == "B_MAINSEND" then return 1 end
+          return 0.0
+        end
+        reaper.GetTrackNumSends = function(id, cat)
+          if cat == 0 then return #(sends[id] or {}) end
+          if cat == -1 then return #(receives[id] or {}) end
+          if cat == 1 then return 1 end
+          return 0
+        end
+        reaper.GetTrackSendInfo_Value = function(id, cat, idx, key)
+          local s
+          if cat == 0 then s = sends[id][idx + 1]
+          elseif cat == -1 then s = receives[id][idx + 1] end
+          if cat == 1 then
+            if key == "I_DSTCHAN" then return 0 end
+            if key == "I_SRCCHAN" then return 0 end
+            if key == "D_VOL" then return 1.0 end
+            return 0.0
+          end
+          if key == "P_DESTTRACK" then return s.dst and T[s.dst].id or nil end
+          if key == "P_SRCTRACK" then return s.src and T[s.src].id or nil end
+          if key == "D_VOL" then return s.vol end
+          if key == "D_PAN" then return 0.0 end
+          if key == "B_MUTE" then return s.mute end
+          if key == "I_SENDMODE" then return s.mode end
+          if key == "I_SRCCHAN" then return s.src_chan end
+          if key == "I_DSTCHAN" then return s.dst_chan end
+          if key == "I_MIDIFLAGS" then return s.midiflags end
+          return 0.0
+        end
+        reaper.TrackFX_GetCount = function(id) return #(fx_defs[id] or {}) end
+        reaper.TrackFX_GetInstrument = function(_) return -1 end
+        reaper.TrackFX_GetFXName = function(id, fi) return true, fx_defs[id][fi + 1].name end
+        reaper.TrackFX_GetPreset = function(id, fi) return true, fx_defs[id][fi + 1].preset end
+        reaper.TrackFX_GetEnabled = function(_, _) return true end
+        reaper.TrackFX_GetNumParams = function(id, fi) return fx_defs[id][fi + 1].params end
+        reaper.TrackFX_GetIOSize = function(id, fi)
+          local f = fx_defs[id][fi + 1]
+          local n = 0
+          for p in pairs(f.pins) do if p + 1 > n then n = p + 1 end end
+          return 2, n, 2
+        end
+        reaper.TrackFX_GetPinMappings = function(id, fi, isout, pin)
+          if isout == 1 then return pin == 0 and 1 or (pin == 1 and 2 or 0), 0 end
+          return fx_defs[id][fi + 1].pins[pin] or 0, 0
+        end
+        reaper.TrackFX_GetParam = function(id, fi, pi)
+          if pi == 8 then return fx_defs[id][fi + 1].det, 0, 1 end
+          return 0.25, 0, 1
+        end
+        reaper.TrackFX_GetParamName = function(_, _, pi, _) return true, "param_" .. pi end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let r = call_lua(&lua, temp.path(), "project.get_structure", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    let d = &r["data"];
+
+    assert_eq!(d["project"]["name"], "structure-test.rpp");
+    assert_eq!(d["project"]["file_path"], r"C:\music\structure-test.rpp");
+    assert_eq!(d["project"]["track_count"], 6);
+    assert_eq!(d["project"]["bpm"], 128.0);
+    assert_eq!(d["project"]["time_sig_num"], 4);
+    assert_eq!(d["project"]["time_sig_denom"], 4);
+    assert_eq!(d["project"]["region_count"], 1);
+    assert_eq!(d["project"]["point_marker_count"], 1);
+    assert_eq!(d["project"]["regions"][0]["name"], "Verse");
+
+    assert_eq!(d["root_track_indices"], json!([0, 4, 5]));
+    let tracks = d["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 6);
+    assert_eq!(tracks[0]["is_folder"], true);
+    assert_eq!(tracks[0]["parent_index"], -1);
+    assert_eq!(tracks[0]["children"], json!([1, 2]));
+    assert_eq!(tracks[1]["parent_index"], 0);
+    assert_eq!(tracks[1]["level"], 1);
+    assert_eq!(tracks[1]["guid"], "{GUID-101}");
+    assert_eq!(tracks[2]["parent_index"], 0);
+    assert_eq!(tracks[2]["is_folder"], true);
+    assert_eq!(tracks[2]["children"], json!([3]));
+    assert_eq!(tracks[3]["parent_index"], 2);
+    assert_eq!(tracks[3]["level"], 2);
+    assert_eq!(tracks[3]["folder_depth"], -2);
+    assert_eq!(tracks[4]["parent_index"], -1);
+    assert_eq!(tracks[5]["channel_count"], 4);
+    assert!(tracks[1].get("items").is_none());
+    assert!(tracks[5]["fx_chain"][0].get("params").is_none());
+
+    assert_eq!(d["group_count"], 2);
+    let g0 = &d["groups"][0];
+    assert_eq!(g0["track_index"], 0);
+    assert_eq!(g0["level"], 0);
+    assert_eq!(g0["parent_group"], -1);
+    assert_eq!(g0["child_groups"], json!([1]));
+    assert_eq!(g0["member_track_indices"], json!([1, 2, 3]));
+    assert_eq!(g0["track_indices"], json!([0, 1, 2, 3]));
+    let g1 = &d["groups"][1];
+    assert_eq!(g1["track_index"], 2);
+    assert_eq!(g1["level"], 1);
+    assert_eq!(g1["parent_group"], 0);
+    assert_eq!(g1["member_track_indices"], json!([3]));
+    assert_eq!(g1["track_indices"], json!([2, 3]));
+
+    assert_eq!(d["routing"]["send_count"], 3);
+    assert_eq!(d["sidechain_count"], 2);
+    let sc0 = &d["sidechains"][0];
+    assert_eq!(sc0["source_track_index"], 1);
+    assert_eq!(sc0["dest_track_index"], 5);
+    assert_eq!(sc0["src_channels"], "1/2");
+    assert_eq!(sc0["dst_channels"], "3/4");
+    assert_eq!(sc0["dst_channel_numbers"], json!([3, 4]));
+    assert_eq!(sc0["is_sidechain"], true);
+    assert_eq!(sc0["mute"], false);
+    assert_eq!(sc0["midi_enabled"], false);
+    let vdb0 = sc0["volume_db"].as_f64().unwrap();
+    assert!((vdb0 - -6.0).abs() < 1e-6, "{vdb0}");
+    let cons0 = sc0["consuming_fx"].as_array().unwrap();
+    assert_eq!(cons0.len(), 2);
+    assert_eq!(cons0[0]["fx_index"], 0);
+    assert_eq!(cons0[0]["reacomp_aux_detector"], true);
+    assert_eq!(cons0[0]["matched_pins"], json!([]));
+    assert_eq!(cons0[1]["fx_index"], 1);
+    assert_eq!(cons0[1]["matched_pins"], json!([2, 3]));
+
+    let sc1 = &d["sidechains"][1];
+    assert_eq!(sc1["source_track_index"], 3);
+    assert_eq!(sc1["dst_chan"], 1026);
+    assert_eq!(sc1["dst_mono"], true);
+    assert_eq!(sc1["dst_channels"], "3");
+    assert_eq!(sc1["mute"], true);
+    let cons1 = sc1["consuming_fx"].as_array().unwrap();
+    assert_eq!(cons1.len(), 2);
+    assert_eq!(cons1[1]["matched_pins"], json!([2]));
+
+    assert_eq!(tracks[1]["sends"][0]["is_sidechain"], true);
+    assert_eq!(tracks[1]["sends"][1]["is_sidechain"], false);
+    assert_eq!(tracks[5]["receives"][0]["source_track_index"], 1);
+    assert_eq!(tracks[5]["receives"][1]["source_track_index"], 3);
+    assert_eq!(tracks[5]["fx_chain"][1]["has_sidechain_input"], true);
+
+    assert_eq!(d["master"]["fx_count"], 1);
+    assert_eq!(d["master"]["fx_names"][0], "VST3: ReaLimit (Cockos)");
+    assert_eq!(d["effects"]["total_instances"], 3);
+    assert_eq!(d["effects"]["unique_count"], 3);
+
+    let sc_fx = d["sidechain_fx"].as_array().unwrap();
+    assert_eq!(sc_fx.len(), 2);
+
+    let r2 = call_lua(
+        &lua,
+        temp.path(),
+        "project.get_structure",
+        json!({"include_fx_params": true, "include_items": true}),
+    );
+    assert_eq!(r2["ok"], true, "{r2}");
+    let d2 = &r2["data"];
+    assert_eq!(d2["tracks"][1]["items"][0]["name"], "Kick 01");
+    assert_eq!(d2["tracks"][5]["fx_chain"][0]["params"][8]["index"], 8);
+    let p8 = d2["tracks"][5]["fx_chain"][0]["params"][8]["value"]
+        .as_f64()
+        .unwrap();
+    assert!((p8 - 2.0 / 1084.0).abs() < 1e-9, "{p8}");
+}
+
+#[test]
+fn lua_track_freeze_batch_and_hardened_freeze_behaviors() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _undo_log, _command_log) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local state = __test_state
+        reaper.InsertTrackAtIndex(2, true)
+        reaper.InsertTrackAtIndex(3, true)
+        local titems = {
+          { id = 8001, track_id = 101, D_POSITION = 1.0, D_LENGTH = 2.0, B_MUTE = 0.0 },
+          { id = 8002, track_id = 1002, D_POSITION = 1.0, D_LENGTH = 2.0, B_MUTE = 0.0 },
+          { id = 8003, track_id = 1003, D_POSITION = 1.0, D_LENGTH = 2.0, B_MUTE = 0.0 },
+        }
+        reaper.CountTrackMediaItems = function(tr)
+          local n = 0
+          for _, it in ipairs(titems) do if it.track_id == tr then n = n + 1 end end
+          return n
+        end
+        reaper.GetTrackMediaItem = function(tr, ii)
+          local n = 0
+          for _, it in ipairs(titems) do
+            if it.track_id == tr then
+              if n == ii then return it.id end
+              n = n + 1
+            end
+          end
+          return nil
+        end
+        reaper.GetMediaItemInfo_Value = function(id, key)
+          for _, it in ipairs(titems) do
+            if it.id == id then return it[key] or 0.0 end
+          end
+          return 0.0
+        end
+        reaper.GetActiveTake = function(id) return id + 10000 end
+        for _, tr in ipairs(state.tracks) do tr.selected = (tr.id == 1002) end
+
+        reaper.GetSelectedTrack = function(_, i)
+          local n = 0
+          for _, tr in ipairs(state.tracks) do
+            if tr.selected then
+              if n == i then return tr.id end
+              n = n + 1
+            end
+          end
+          return nil
+        end
+
+        local actions = { freeze = 0, unfreeze = 0 }
+        __test_freeze_actions = actions
+        local prev_fallback = reaper.Main_OnCommand
+        reaper.Main_OnCommand = function(cmd, ...)
+          if cmd == 41223 then
+            actions.freeze = actions.freeze + 1
+            for _, tr in ipairs(state.tracks) do
+              if tr.selected and tr.id ~= 1003 then
+                tr.I_FREEZECOUNT = (tr.I_FREEZECOUNT or 0) + 1
+              end
+            end
+          elseif cmd == 41644 then
+            actions.unfreeze = actions.unfreeze + 1
+            for _, tr in ipairs(state.tracks) do
+              if tr.selected then
+                tr.I_FREEZECOUNT = math.max(0, (tr.I_FREEZECOUNT or 0) - 1)
+              end
+            end
+          else
+            prev_fallback(cmd, ...)
+          end
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let selected_indices = |lua: &Lua| -> Vec<i64> {
+        lua.load(
+            "local out = {} for i, tr in ipairs(__test_state.tracks) do if tr.selected then out[#out+1] = i - 1 end end return out",
+        )
+        .eval::<Vec<i64>>()
+        .unwrap()
+    };
+
+    let dry = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze_batch",
+        json!({"track_indices": [0, 1, 2, 3], "dry_run": true}),
+    );
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["data"]["would_freeze"], 3);
+    assert_eq!(dry["data"]["skip_count"], 1);
+    assert_eq!(selected_indices(&lua), vec![2]);
+
+    let no_flag = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze_batch",
+        json!({"track_indices": [0, 1, 2]}),
+    );
+    assert_eq!(no_flag["ok"], false, "{no_flag}");
+
+    let good = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze_batch",
+        json!({"track_indices": [2, 0, 1], "allow_disk_write": true}),
+    );
+    assert_eq!(good["ok"], true, "{good}");
+    assert_eq!(good["data"]["succeeded"], 2);
+    assert_eq!(good["data"]["skipped"], 1);
+    assert_eq!(good["data"]["failed"], 0);
+    assert_eq!(good["data"]["success"], true);
+    let fcount_before_idem: i64 = lua
+        .load("return __test_freeze_actions.freeze")
+        .eval()
+        .unwrap();
+    let idem = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze",
+        json!({"track_index": 0, "allow_disk_write": true}),
+    );
+    assert_eq!(idem["ok"], true, "{idem}");
+    assert_eq!(idem["data"]["already_frozen"], true);
+    assert_eq!(idem["data"]["freeze_count_after"], 1);
+    assert_eq!(idem["data"]["freeze_count_before"], 1);
+    let fcount_after_idem: i64 = lua
+        .load("return __test_freeze_actions.freeze")
+        .eval()
+        .unwrap();
+    assert_eq!(fcount_after_idem, fcount_before_idem, "repeat freeze must not stack");
+    let rows = good["data"]["results"].as_array().unwrap();
+    assert_eq!(rows[0]["track_index"], 0);
+    assert_eq!(rows[1]["track_index"], 1);
+    assert_eq!(rows[1]["skipped"], true);
+    assert_eq!(rows[2]["track_index"], 2);
+    assert_eq!(selected_indices(&lua), vec![2]);
+
+    let empty_single = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze",
+        json!({"track_index": 1, "allow_disk_write": true}),
+    );
+    assert_eq!(empty_single["ok"], false);
+    assert!(empty_single["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no renderable items"));
+
+    let noop_single = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze",
+        json!({"track_index": 3, "allow_disk_write": true}),
+    );
+    assert_eq!(noop_single["ok"], false);
+    assert!(noop_single["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not confirmed"));
+    assert_eq!(selected_indices(&lua), vec![2]);
+
+    let cont = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze_batch",
+        json!({"track_indices": [3, 2], "allow_disk_write": true, "continue_on_error": true}),
+    );
+    assert_eq!(cont["data"]["succeeded"], 1);
+    assert_eq!(cont["data"]["failed"], 1);
+    assert_eq!(cont["data"]["aborted"], false);
+    assert_eq!(selected_indices(&lua), vec![2]);
+
+    lua.load("local tr = __test_state.tracks[3] tr.I_FREEZECOUNT = 0")
+        .exec()
+        .unwrap();
+    let fcount_before: i64 = lua
+        .load("return __test_freeze_actions.freeze")
+        .eval()
+        .unwrap();
+    let stop = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze_batch",
+        json!({"track_indices": [3, 2], "allow_disk_write": true, "continue_on_error": false}),
+    );
+    assert_eq!(stop["data"]["aborted"], true);
+    assert_eq!(stop["data"]["succeeded"], 0);
+    assert_eq!(stop["data"]["failed"], 1);
+    assert_eq!(stop["data"]["attempted"], 1);
+    let fcount_after: i64 = lua
+        .load("return __test_freeze_actions.freeze")
+        .eval()
+        .unwrap();
+    assert_eq!(fcount_after, fcount_before + 1, "stop_on_error must not run next track");
+
+    for bad in [
+        json!({"track_indices": [0, 99], "allow_disk_write": true}),
+        json!({"track_indices": [0, 0], "allow_disk_write": true}),
+        json!({"track_indices": [-1], "allow_disk_write": true}),
+    ] {
+        let r = call_lua(&lua, temp.path(), "track.freeze_batch", bad);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+
+    let unf = call_lua(
+        &lua,
+        temp.path(),
+        "track.unfreeze_batch",
+        json!({"track_indices": [2, 0]}),
+    );
+    assert_eq!(unf["ok"], true, "{unf}");
+    assert_eq!(unf["data"]["succeeded"], 2);
+    assert_eq!(selected_indices(&lua), vec![2]);
+    let unf_dry = call_lua(
+        &lua,
+        temp.path(),
+        "track.unfreeze_batch",
+        json!({"track_indices": [0, 1], "dry_run": true}),
+    );
+    assert_eq!(unf_dry["data"]["dry_run"], true);
+
+    lua.load("local t = __test_state.tracks[3] t.I_FREEZECOUNT = 3")
+        .exec()
+        .unwrap();
+    let stack_unf = call_lua(
+        &lua,
+        temp.path(),
+        "track.unfreeze",
+        json!({"track_index": 2}),
+    );
+    assert_eq!(stack_unf["ok"], true, "{stack_unf}");
+    assert_eq!(stack_unf["data"]["freeze_count_before"], 3);
+    assert_eq!(stack_unf["data"]["freeze_count_after"], 0);
+    assert_eq!(stack_unf["data"]["unfreeze_steps"], 3);
+    let again_unf = call_lua(
+        &lua,
+        temp.path(),
+        "track.unfreeze",
+        json!({"track_index": 2}),
+    );
+    assert_eq!(again_unf["data"]["already_unfrozen"], true);
+    assert_eq!(again_unf["data"]["unfreeze_steps"], 0);
+}
+
+#[test]
+fn lua_fx_and_send_batch_handlers_validate_first_and_read_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, undo_log, _command_log) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local fx_state = {
+          [101] = {
+            { name = "VST3: ReaEQ (Cockos)", enabled = true, preset = "Init" },
+            { name = "VST3: ReaComp (Cockos)", enabled = true, preset = "Init" },
+          },
+          [102] = {
+            { name = "VST3: ReaEQ (Cockos)", enabled = true, preset = "Init" },
+          },
+        }
+        __test_fx_state = fx_state
+        local function fxat(tr, fi) return assert(fx_state[tr])[fi + 1] end
+        reaper.TrackFX_GetCount = function(tr) return #(fx_state[tr] or {}) end
+        reaper.TrackFX_GetInstrument = function(_) return -1 end
+        reaper.TrackFX_GetFXName = function(tr, fi) local f = fxat(tr, fi) return true, f.name end
+        reaper.TrackFX_GetEnabled = function(tr, fi) return fxat(tr, fi).enabled end
+        reaper.TrackFX_SetEnabled = function(tr, fi, en) fxat(tr, fi).enabled = en end
+        reaper.TrackFX_AddByName = function(tr, name, _, _)
+          local list = fx_state[tr]
+          if not list then return -1 end
+          list[#list + 1] = { name = name, enabled = true, preset = "Init" }
+          return #list - 1
+        end
+        reaper.TrackFX_Delete = function(tr, fi)
+          local list = assert(fx_state[tr])
+          if not list[fi + 1] then return false end
+          table.remove(list, fi + 1)
+          return true
+        end
+        reaper.TrackFX_SetPreset = function(tr, fi, preset)
+          if preset == "BAD" then return false end
+          fxat(tr, fi).preset = preset
+          return true
+        end
+        reaper.TrackFX_GetPreset = function(tr, fi) return true, fxat(tr, fi).preset or "Init" end
+        reaper.TrackFX_GetPresetIndex = function() return 0, 5 end
+        reaper.TrackFX_GetNumParams = function() return 0 end
+
+        local function mk_send(dest, vol, dch)
+          return {
+            dest_id = dest, ["D_VOL"] = vol, ["D_PAN"] = 0.0, ["B_MUTE"] = 0, ["I_SENDMODE"] = 0,
+            ["I_SRCCHAN"] = 0, ["I_DSTCHAN"] = dch or 0, ["I_MIDIFLAGS"] = 2047, ["B_PHASE"] = 0, ["B_MONO"] = 0,
+          }
+        end
+        local sends_list = {
+          [101] = { mk_send(102, 0.5, 0), mk_send(102, 0.25, 0), mk_send(102, 0.125, 0) },
+          [102] = { mk_send(101, 0.8, 0) },
+        }
+        __test_sends_list = sends_list
+        local old_num_sends = reaper.GetTrackNumSends
+        reaper.GetTrackNumSends = function(tr, cat)
+          if cat == 0 then return #(sends_list[tr] or {}) end
+          return old_num_sends(tr, cat)
+        end
+        local old_send_val = reaper.GetTrackSendInfo_Value
+        reaper.GetTrackSendInfo_Value = function(tr, cat, si, key)
+          if cat == 0 then
+            local s = sends_list[tr][si + 1]
+            if key == "P_DESTTRACK" then return s.dest_id end
+            return s[key] or 0.0
+          end
+          return old_send_val(tr, cat, si, key)
+        end
+        reaper.SetTrackSendInfo_Value = function(tr, cat, si, key, val)
+          assert(cat == 0)
+          sends_list[tr][si + 1][key] = val
+        end
+        reaper.RemoveTrackSend = function(tr, cat, si)
+          assert(cat == 0)
+          table.remove(sends_list[tr], si + 1)
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let undo_before = undo_log.borrow().len();
+    let added = call_lua(
+        &lua,
+        temp.path(),
+        "fx.batch_add",
+        json!({
+            "track_indices": [0, 1],
+            "fx_names": ["VST3: ReaVerbate (Cockos)", "VST3: ReaDelay (Cockos)"],
+            "preset_name": "Wide",
+        }),
+    );
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(added["data"]["added_total"], 4);
+    assert_eq!(added["data"]["results"][0]["added"][0]["fx_index"], 2);
+    assert_eq!(added["data"]["results"][1]["added"][0]["fx_index"], 1);
+    assert_eq!(
+        undo_log.borrow().len(),
+        undo_before + 1,
+        "fx.batch_add must be one undo point"
+    );
+
+    let bad_add = call_lua(
+        &lua,
+        temp.path(),
+        "fx.batch_add",
+        json!({"track_indices": [0, 99], "fx_name": "ReaComp"}),
+    );
+    assert_eq!(bad_add["ok"], false);
+    let cnt0: i64 = lua
+        .load("return #__test_fx_state[101]")
+        .eval()
+        .unwrap();
+    assert_eq!(cnt0, 4, "invalid track in fx.batch_add must not add FX to track 0");
+
+    let by_name = call_lua(
+        &lua,
+        temp.path(),
+        "fx.batch_set_enabled",
+        json!({"track_indices": [0, 1], "fx_name": "ReaEQ", "enabled": false}),
+    );
+    assert_eq!(by_name["ok"], true, "{by_name}");
+    assert_eq!(by_name["data"]["count"], 2);
+    assert_eq!(by_name["data"]["results"][0]["verified"], true);
+    assert_eq!(by_name["data"]["results"][0]["fx_index"], 0);
+
+    lua.load("__test_fx_state[101][2].enabled = false").exec().unwrap();
+    let bad_targets = call_lua(
+        &lua,
+        temp.path(),
+        "fx.batch_set_enabled",
+        json!({"targets": [{"track_index": 0, "fx_index": 1}, {"track_index": 1, "fx_index": 99}], "enabled": true}),
+    );
+    assert_eq!(bad_targets["ok"], false);
+    let still_disabled: bool = lua
+        .load("return __test_fx_state[101][2].enabled == false")
+        .eval()
+        .unwrap();
+    assert!(still_disabled, "fx.batch_set_enabled must validate all targets before writing");
+
+    let presets = call_lua(
+        &lua,
+        temp.path(),
+        "fx.batch_set_preset",
+        json!({"track_indices": [0, 1], "fx_index": 0, "preset_name": "Vocal"}),
+    );
+    assert_eq!(presets["ok"], true, "{presets}");
+    assert_eq!(presets["data"]["succeeded"], 2);
+
+    let bad_preset = call_lua(
+        &lua,
+        temp.path(),
+        "fx.batch_set_preset",
+        json!({"track_indices": [0, 1], "fx_index": 0, "preset_name": "BAD"}),
+    );
+    assert_eq!(bad_preset["ok"], true, "{bad_preset}");
+    assert_eq!(bad_preset["data"]["success"], false);
+    assert_eq!(bad_preset["data"]["failed"], 2);
+
+    let rm_native = call_lua(
+        &lua,
+        temp.path(),
+        "fx.remove_batch",
+        json!({"entries": [{"track_index": 0, "fx_index": 3}]}),
+    );
+    assert_eq!(rm_native["ok"], true, "{rm_native}");
+    assert_eq!(rm_native["data"]["removed"], 1);
+
+    let edited = call_lua(
+        &lua,
+        temp.path(),
+        "send.batch_edit",
+        json!({
+            "sends": [
+                {"track_index": 0, "send_index": 0, "volume_db": -12.0, "dest_chan": 2},
+                {"track_index": 0, "send_index": 2, "mute": true, "pan": 0.5}
+            ]
+        }),
+    );
+    assert_eq!(edited["ok"], true, "{edited}");
+    assert_eq!(edited["data"]["count"], 2);
+    assert_eq!(edited["data"]["sends"][0]["dest_channels"], 2);
+    assert_eq!(edited["data"]["sends"][0]["verified"], true);
+    assert_eq!(edited["data"]["sends"][1]["mute"], true);
+    let v0 = edited["data"]["sends"][0]["volume_db"].as_f64().unwrap();
+    assert!((v0 - -12.0).abs() < 1e-6, "{v0}");
+
+    let vol_before: f64 = lua
+        .load("return __test_sends_list[101][1]['D_VOL']")
+        .eval()
+        .unwrap();
+    let bad_edit = call_lua(
+        &lua,
+        temp.path(),
+        "send.batch_edit",
+        json!({"sends": [{"track_index": 0, "send_index": 0, "volume_db": -3.0}, {"track_index": 0, "send_index": 99, "mute": true}]}),
+    );
+    assert_eq!(bad_edit["ok"], false);
+    let vol_after: f64 = lua
+        .load("return __test_sends_list[101][1]['D_VOL']")
+        .eval()
+        .unwrap();
+    assert!((vol_before - vol_after).abs() < 1e-12, "send.batch_edit must not write on invalid batch");
+
+    let deleted = call_lua(
+        &lua,
+        temp.path(),
+        "send.batch_delete",
+        json!({"sends": [{"track_index": 0, "send_index": 0}, {"track_index": 0, "send_index": 2}]}),
+    );
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_eq!(deleted["data"]["removed"], 2);
+    assert_eq!(deleted["data"]["confirmed"], true);
+    let remaining_vol: f64 = lua
+        .load("return __test_sends_list[101][1]['D_VOL']")
+        .eval()
+        .unwrap();
+    assert!((remaining_vol - 0.25).abs() < 1e-12, "middle send must survive descending deletes");
+
+    let dup_del = call_lua(
+        &lua,
+        temp.path(),
+        "send.batch_delete",
+        json!({"sends": [{"track_index": 0, "send_index": 0}, {"track_index": 0, "send_index": 0}]}),
+    );
+    assert_eq!(dup_del["ok"], false);
+}
+
+#[test]
+fn lua_item_apply_batch_native_move_duplicate_delete_and_string_compat() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, undo_log, _command_log) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local titems = {
+          { id = 7001, track_id = 101, D_POSITION = 1.0, D_LENGTH = 2.0, B_MUTE = 0.0, D_VOL = 1.0 },
+          { id = 7002, track_id = 101, D_POSITION = 4.0, D_LENGTH = 2.0, B_MUTE = 0.0, D_VOL = 1.0 },
+          { id = 7003, track_id = 101, D_POSITION = 8.0, D_LENGTH = 2.0, B_MUTE = 0.0, D_VOL = 1.0 },
+        }
+        __test_titems = titems
+        local function find_it(id)
+          for _, it in ipairs(titems) do if it.id == id then return it end end
+          return nil
+        end
+        reaper.CountTrackMediaItems = function(tr)
+          local n = 0
+          for _, it in ipairs(titems) do if it.track_id == tr then n = n + 1 end end
+          return n
+        end
+        reaper.GetTrackMediaItem = function(tr, ii)
+          local n = 0
+          for _, it in ipairs(titems) do
+            if it.track_id == tr then
+              if n == ii then return it.id end
+              n = n + 1
+            end
+          end
+          return nil
+        end
+        reaper.CountMediaItems = function() return #titems end
+        reaper.GetMediaItem = function(_, idx) return titems[idx + 1] and titems[idx + 1].id or nil end
+        reaper.GetMediaItemTrack = function(id) return find_it(id).track_id end
+        reaper.GetMediaItemInfo_Value = function(id, key) return find_it(id)[key] end
+        reaper.SetMediaItemInfo_Value = function(id, key, val) find_it(id)[key] = val end
+        reaper.DeleteTrackMediaItem = function(_, id)
+          for i, it in ipairs(titems) do
+            if it.id == id then table.remove(titems, i) return end
+          end
+        end
+        reaper.MoveMediaItemToTrack = function(item_id, dest_tr)
+          find_it(item_id).track_id = dest_tr
+          return true
+        end
+        reaper.GetItemStateChunk = function(_) return true, "<ITEM\n>" end
+        __test_next_clone = 900
+        reaper.AddMediaItemToTrack = function(track_id)
+          __test_next_clone = __test_next_clone + 1
+          local id = __test_next_clone
+          titems[#titems + 1] = { id = id, track_id = track_id, D_POSITION = 0.0, D_LENGTH = 1.0, B_MUTE = 0.0, D_VOL = 1.0 }
+          return id
+        end
+        reaper.SetItemStateChunk = function() return true end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let undo_before = undo_log.borrow().len();
+    let r = call_lua(
+        &lua,
+        temp.path(),
+        "item.apply_batch",
+        json!({
+            "entries": [
+                {"item_index": 0, "move_to_track": 1, "position": 5.0},
+                {"item_index": 1, "duplicate": true, "duplicate_track": 1, "spacing_sec": 2.0},
+                {"item_index": 2, "delete": true}
+            ]
+        }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["errors"], json!([]));
+    assert_eq!(r["data"]["moved"], 1);
+    assert_eq!(r["data"]["duplicated"], 1);
+    assert_eq!(r["data"]["clones"][0]["track_index"], 1);
+    assert_eq!(r["data"]["clones"][0]["position"], 6.0);
+    assert_eq!(undo_log.borrow().len(), undo_before + 1);
+
+    let c0: i64 = lua
+        .load("return reaper.CountTrackMediaItems(101)")
+        .eval()
+        .unwrap();
+    let c1: i64 = lua
+        .load("return reaper.CountTrackMediaItems(102)")
+        .eval()
+        .unwrap();
+    assert_eq!(c0, 1);
+    assert_eq!(c1, 2);
+
+    let legacy = call_lua(
+        &lua,
+        temp.path(),
+        "item.apply_batch",
+        json!({"entries": r#"[{"item_index":0,"volume_db":-6}]"#}),
+    );
+    assert_eq!(legacy["ok"], true, "{legacy}");
+    assert_eq!(legacy["data"]["applied"], 1);
+}
+
+#[test]
+fn lua_tempo_batch_apply_validates_and_applies_in_block() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, undo_log, _command_log) = marker_tempo_test_lua(temp.path());
+
+    let dry = call_lua(
+        &lua,
+        temp.path(),
+        "tempo.apply_batch",
+        json!({"markers": [{"position": 4.0, "bpm": 90}, {"position": 8.0, "bpm": 110, "time_sig_num": 3, "time_sig_denom": 4}], "dry_run": true}),
+    );
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["data"]["count"], 2);
+    assert_eq!(
+        lua.load("return #__test_state.tempo_markers").eval::<i64>().unwrap(),
+        1
+    );
+
+    let dup_time = call_lua(
+        &lua,
+        temp.path(),
+        "tempo.apply_batch",
+        json!({"markers": [{"position": 4.0, "bpm": 90}, {"position": 4.0, "bpm": 100}]}),
+    );
+    assert_eq!(dup_time["ok"], false);
+
+    let bad_second = call_lua(
+        &lua,
+        temp.path(),
+        "tempo.apply_batch",
+        json!({"markers": [{"position": 4.0, "bpm": 90}, {"position": -5, "bpm": 100}]}),
+    );
+    assert_eq!(bad_second["ok"], false);
+    assert_eq!(
+        lua.load("return #__test_state.tempo_markers").eval::<i64>().unwrap(),
+        1,
+        "tempo.apply_batch must not write anything when pre-validation fails"
+    );
+
+    let applied = call_lua(
+        &lua,
+        temp.path(),
+        "tempo.apply_batch",
+        json!({"markers": [{"position": 4.0, "bpm": 90}, {"position": 8.0, "bpm": 110, "time_sig_num": 3, "time_sig_denom": 4}]}),
+    );
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(applied["data"]["succeeded"], 2);
+    assert_eq!(applied["data"]["failed"], 0);
+    assert_eq!(
+        lua.load("return #__test_state.tempo_markers").eval::<i64>().unwrap(),
+        3
+    );
+    assert!(undo_log
+        .borrow()
+        .iter()
+        .any(|l| l == "MCP: tempo_batch_apply"));
+}
+
+#[test]
+fn lua_fx_value_roundtrip_mismatch_and_param_filters_and_script_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _undo_log, _command_log) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local store = {
+          [0] = {
+            p = { [0] = 0.29, [1] = 0.2, [2] = 0.5, [3] = 0.1, [4] = 0.7 },
+            names = { [0] = "Gain", [1] = "MIDI CC: Volume", [2] = "Mix", [3] = "Output", [4] = "Threshold" },
+          },
+          [1] = {
+            p = { [0] = 0.5 },
+            names = { [0] = "Gain" },
+          },
+        }
+        __test_pstore = store
+        reaper.TrackFX_GetCount = function(_) return 2 end
+        reaper.TrackFX_GetNumParams = function(_, fx) return fx == 0 and 5 or 1 end
+        reaper.TrackFX_GetFXName = function(_, fx) return true, fx == 0 and "VST: Limiter" or "VST: Stubborn" end
+        reaper.TrackFX_GetPreset = function() return true, "" end
+        reaper.TrackFX_GetEnabled = function() return true end
+        reaper.TrackFX_GetParamName = function(_, fx, pi) return true, store[fx].names[pi] end
+        reaper.TrackFX_GetParam = function(_, fx, pi) return store[fx].p[pi] or 0.0, 0.0, 1.0 end
+        reaper.TrackFX_GetParamNormalized = function(_, fx, pi) return store[fx].p[pi] or 0.0 end
+        reaper.TrackFX_SetParam = function(_, fx, pi, v)
+          if fx == 1 then return true end
+          store[fx].p[pi] = v
+          return true
+        end
+        reaper.TrackFX_SetParamNormalized = function(_, fx, pi, v)
+          if fx == 1 then return true end
+          store[fx].p[pi] = v
+          return true
+        end
+        reaper.TrackFX_FormatParamValue = function(_, _, _, v) return true, string.format("%+.2f dB", v * 30.0) end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, _, v) return true, string.format("%+.2f dB", v * 30.0) end
+        reaper.TrackFX_GetParameterStepSizes = function() return false, 0, 0, 0, false end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let got = call_lua(&lua, temp.path(), "fx.get_params", json!({"track_index": 0, "fx_index": 0}));
+    assert_eq!(got["ok"], true, "{got}");
+    let p0 = &got["data"]["params"][0];
+    assert_eq!(p0["name"], "Gain");
+    let v_round = p0["value"].as_f64().unwrap();
+    assert!((v_round - 8.7).abs() < 1e-6, "value must be display units, got {v_round}");
+    let norm0 = p0["normalized_value"].as_f64().unwrap();
+    assert!((norm0 - 0.29).abs() < 1e-9);
+    let raw0 = p0["raw_param_value"].as_f64().unwrap();
+    assert!((raw0 - 0.29).abs() < 1e-9);
+    assert_eq!(p0["param_min"], 0.0);
+    assert_eq!(p0["param_max"], 1.0);
+
+    // 1. Round-trip display-unit value back into fx_set_param.value: display unchanged.
+    let rt1 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param": 0, "value": p0["value"]}),
+    );
+    assert_eq!(rt1["ok"], true, "{rt1}");
+    assert_eq!(rt1["data"]["verified"], true, "{rt1}");
+    assert_eq!(rt1["data"]["success"], true);
+    assert_eq!(rt1["data"]["display_after"], "+8.70 dB");
+    let rv_after = rt1["data"]["value"].as_f64().unwrap();
+    assert!((rv_after - 8.7).abs() < 1e-6);
+    assert!(rt1["data"].get("warning").is_none());
+
+    // 2. Round-trip normalized_value and raw_param_value (raw=true).
+    let rt2 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param": 0, "normalized_value": norm0}),
+    );
+    assert_eq!(rt2["data"]["display_after"], "+8.70 dB");
+    let rt3 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param": 0, "value": raw0, "raw": true}),
+    );
+    assert_eq!(rt3["data"]["display_after"], "+8.70 dB");
+
+    // 3. Bare value 0.29 on a +8.7 dB gain param warns about display units vs normalized.
+    let bare = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param": 0, "value": 0.29}),
+    );
+    assert_eq!(bare["data"]["verified"], true);
+    assert!(bare["data"]["warning"].as_str().unwrap().contains("display units"));
+
+    // Restore for filter checks unaffected.
+    // 4. P1-3: plugin ignores writes -> verified=false AND data.success=false, bounded attempts.
+    let stubborn = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 1, "param": 0, "value": 8.7}),
+    );
+    assert_eq!(stubborn["ok"], true, "{stubborn}");
+    assert_eq!(stubborn["data"]["verified"], false);
+    assert_eq!(stubborn["data"]["success"], false);
+    assert_eq!(stubborn["data"]["exact"], false);
+    assert_eq!(stubborn["data"]["error_code"], "PARAM_READBACK_MISMATCH");
+    let attempts = stubborn["data"]["attempts"].as_i64().unwrap();
+    assert!((1..=4).contains(&attempts), "{attempts}");
+
+    // 5. P2-1 filters on fx.get_params.
+    let by_idx = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "param_indices": [3, 0]}),
+    );
+    assert_eq!(by_idx["ok"], true, "{by_idx}");
+    assert_eq!(by_idx["data"]["params"].as_array().unwrap().len(), 2);
+    assert_eq!(by_idx["data"]["params"][0]["index"], 0);
+    assert_eq!(by_idx["data"]["params"][1]["index"], 3);
+
+    let by_name = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "name_contains": "output"}),
+    );
+    assert_eq!(by_name["data"]["params_shown"], 1);
+    assert_eq!(by_name["data"]["params"][0]["index"], 3);
+
+    let window = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "min_index": 2, "max_index": 4, "offset": 1}),
+    );
+    assert_eq!(window["data"]["params_shown"], 2);
+    assert_eq!(window["data"]["params"][0]["index"], 3);
+    assert_eq!(window["data"]["params"][1]["index"], 4);
+
+    let bad_idx = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "param_indices": [99]}),
+    );
+    assert_eq!(bad_idx["ok"], false);
+
+    // 6. script.run JSON module, real array serialization and return_count.
+    let s = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({"code": "local arr = {1, 2, 3}; return { arr = arr, dict = { k = 1 }, dec = json.decode('[10,20]'), raw_type = type(json), enc = json.encode({ a = 2 }) }"}),
+    );
+    assert_eq!(s["ok"], true, "{s}");
+    let rv = &s["data"]["return_value"];
+    assert_eq!(rv["arr"], json!([1, 2, 3]));
+    assert_eq!(rv["dict"], json!({"k": 1}));
+    assert_eq!(rv["dec"], json!([10, 20]));
+    assert_eq!(rv["raw_type"], "table");
+
+    let multi = call_lua(&lua, temp.path(), "script.run", json!({"code": "return 11, 22"}));
+    assert_eq!(multi["data"]["return_value"], 11);
+    assert_eq!(multi["data"]["return_count"], 2);
 }

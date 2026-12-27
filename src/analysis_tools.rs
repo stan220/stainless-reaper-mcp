@@ -130,9 +130,9 @@ pub struct TranscribeDrumsParams {
 pub struct AnalyzeFileParams {
     /// Path to an audio file (WAV, FLAC, MP3, OGG) on disk. Decoded natively without adding tracks to the REAPER project.
     pub path: String,
-    /// Optional analysis start offset in seconds (default 0).
+    /// Optional analysis start offset in seconds from the beginning of the audio file (file-local, not project timeline; default 0).
     pub start_time: Option<f64>,
-    /// Optional analysis end offset in seconds (default end of file).
+    /// Optional analysis end offset in seconds from the beginning of the audio file (file-local, not project timeline; default end of file).
     pub end_time: Option<f64>,
     /// Octave resolution: "1/1" (10 bands, default), "1/3" (31 IEC bands) or "1/6" (~61 bands).
     pub resolution: Option<String>,
@@ -144,13 +144,21 @@ pub struct CompareReferenceParams {
     pub mix_track_index: Option<i64>,
     /// Path to the external reference audio file (decoded natively, never inserted into the project).
     pub reference_path: String,
+    /// Reference window start in seconds from the beginning of the reference file. When omitted together with reference_end_time and mix window is explicit, a reference window of the mix window's duration closest in LUFS to the mix is auto-matched (returned as reference_matched_window).
+    #[serde(default)]
     pub reference_start_time: Option<f64>,
+    /// Reference window end in seconds from the beginning of the reference file (> reference_start_time). Takes precedence by defining an explicit window instead of auto-matching.
+    #[serde(default)]
     pub reference_end_time: Option<f64>,
+    /// Mix capture window start in project timeline seconds (>= 0). Give together with mix_end_time; explicit mix window takes precedence over seconds and is never truncated by seconds.
+    #[serde(default)]
     pub mix_start_time: Option<f64>,
+    /// Mix capture window end in project timeline seconds (> mix_start_time). When mix_end_time and seconds are both passed, mix_end_time wins and seconds is reported in ignored_arguments.
+    #[serde(default)]
     pub mix_end_time: Option<f64>,
     /// Tracks temporarily excluded from the master render (e.g. reference tracks still present in the session). Only used when mix_track_index is -1/omitted.
     pub exclude_track_indices: Option<Vec<i64>>,
-    /// Mix capture length in seconds when mix_start_time/mix_end_time are omitted (default 60, clamped 5..300).
+    /// Mix capture length in seconds ONLY when mix_start_time/mix_end_time are omitted (default 60, clamped 5..300). Ignored (reported in ignored_arguments) when explicit mix window is given.
     pub seconds: Option<f64>,
     /// Spectrum resolution for comparison bands: "1/1" (default) or "1/3".
     pub resolution: Option<String>,
@@ -1126,12 +1134,24 @@ pub async fn analyze_file(p: AnalyzeFileParams) -> Result<Value, String> {
             obj.insert("sample_rate".into(), json!(wav.sample_rate));
             obj.insert("channels".into(), json!(wav.channels.len()));
             obj.insert("audio_bpm".into(), bpm);
+            let dur_s = wav.channels.first().map(|c| c.len()).unwrap_or(0) as f64
+                / wav.sample_rate.max(1) as f64;
+            let win_start = p.start_time.unwrap_or(0.0);
             obj.insert(
                 "window".into(),
                 json!({
-                    "start": p.start_time.unwrap_or(0.0),
-                    "end": p.start_time.unwrap_or(0.0) + wav.channels.first().map(|c| c.len()).unwrap_or(0) as f64 / wav.sample_rate.max(1) as f64,
-                    "seconds": wav.channels.first().map(|c| c.len()).unwrap_or(0) as f64 / wav.sample_rate.max(1) as f64,
+                    "start": win_start,
+                    "end": win_start + dur_s,
+                    "seconds": dur_s,
+                }),
+            );
+            obj.insert(
+                "source_window".into(),
+                json!({
+                    "start_seconds_in_file": win_start,
+                    "end_seconds_in_file": win_start + dur_s,
+                    "duration_seconds": dur_s,
+                    "time_basis": "seconds from beginning of audio file",
                 }),
             );
             obj.insert("note".into(), json!("Analyzed directly from disk in native Rust (symphonia decode + Rust DSP). No REAPER track was created or touched."));
@@ -1173,15 +1193,32 @@ pub async fn compare_to_reference(
         _ => "1/1".to_string(),
     };
 
-    let ref_clone = ref_path.clone();
-    let ref_an = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let raw = audio_dsp::read_audio_file(&ref_clone)?;
-        let wav = audio_dsp::trim_wav(&raw, p.reference_start_time, p.reference_end_time)?;
-        Ok(analyze_wav_all(&wav, "1/3"))
-    })
-    .await
-    .map_err(|e| format!("Reference analysis task failed: {e}"))??;
+    if let Some(sec) = p.seconds
+        && (!sec.is_finite() || sec <= 0.0)
+    {
+        return Err("seconds must be a finite number > 0".into());
+    }
+    for (label, v) in [
+        ("reference_start_time", p.reference_start_time),
+        ("reference_end_time", p.reference_end_time),
+    ] {
+        if let Some(x) = v
+            && (!x.is_finite() || x < 0.0)
+        {
+            return Err(format!("{label} must be a finite number >= 0"));
+        }
+    }
+    if let (Some(rs), Some(re)) = (p.reference_start_time, p.reference_end_time)
+        && re <= rs
+    {
+        return Err("reference_end_time must be later than reference_start_time".into());
+    }
 
+    let mix_max_len = if p.mix_start_time.is_some() {
+        None
+    } else {
+        Some(p.seconds.unwrap_or(60.0).clamp(5.0, 300.0))
+    };
     let dir = TempDirGuard::new("compare_ref")?;
     let (mix_wav, mix_win, mix_target_label) = if mix_ti == -1 {
         let win = compute_window(
@@ -1190,7 +1227,7 @@ pub async fn compare_to_reference(
             None,
             p.mix_start_time,
             p.mix_end_time,
-            Some(p.seconds.unwrap_or(60.0).clamp(5.0, 300.0)),
+            mix_max_len,
         )
         .await?;
         let out_path = dir.join("mix_master.wav");
@@ -1211,7 +1248,7 @@ pub async fn compare_to_reference(
             None,
             p.mix_start_time,
             p.mix_end_time,
-            Some(p.seconds.unwrap_or(60.0).clamp(5.0, 300.0)),
+            mix_max_len,
         )
         .await?;
         let res = render_stems(bridge, &[mix_ti], win.start, win.end, &dir, false).await?;
@@ -1228,6 +1265,8 @@ pub async fn compare_to_reference(
         (wav, win, format!("track {mix_ti}"))
     };
 
+    let mix_dur_actual = mix_wav.channels.iter().map(|c| c.len()).max().unwrap_or(0) as f64
+        / mix_wav.sample_rate.max(1) as f64;
     let mix_ti_for_eq = mix_ti;
     let mix_an_owned = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let w = audio_dsp::WavData {
@@ -1239,24 +1278,83 @@ pub async fn compare_to_reference(
     .await
     .map_err(|e| format!("Mix analysis task failed: {e}"))??;
 
-    let ref_lufs = ref_an["loudness"]["integrated_lufs"]
-        .as_f64()
-        .unwrap_or(-70.0);
-    let mix_lufs = mix_an_owned["loudness"]["integrated_lufs"]
-        .as_f64()
-        .unwrap_or(-70.0);
-    let ref_lra = ref_an["loudness"]["loudness_range_lu"]
-        .as_f64()
-        .unwrap_or(0.0);
-    let mix_lra = mix_an_owned["loudness"]["loudness_range_lu"]
-        .as_f64()
-        .unwrap_or(0.0);
-    let ref_crest = ref_an["dynamics"]["crest_factor_db"]
-        .as_f64()
-        .unwrap_or(0.0);
-    let mix_crest = mix_an_owned["dynamics"]["crest_factor_db"]
-        .as_f64()
-        .unwrap_or(0.0);
+    let mix_lufs = mix_an_owned["loudness"]["integrated_lufs"].as_f64().unwrap_or(-70.0);
+    let mix_window_explicit = p.mix_start_time.is_some();
+    let ref_start_arg = p.reference_start_time;
+    let ref_end_arg = p.reference_end_time;
+    let ref_clone = ref_path.clone();
+    let (ref_an, ref_win_start, ref_win_end, ref_dur_actual, ref_total_duration, ref_matched) =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let raw = audio_dsp::read_audio_file(&ref_clone)?;
+            let sr = raw.sample_rate.max(1) as f64;
+            let raw_total = raw.channels.iter().map(|c| c.len()).max().unwrap_or(0) as f64 / sr;
+            if ref_start_arg.is_none() && ref_end_arg.is_none() && mix_window_explicit {
+                let w_dur = mix_dur_actual.min(raw_total);
+                if w_dur >= 0.1 && w_dur < raw_total - 0.05 {
+                    let span = raw_total - w_dur;
+                    let coarse_n = 32usize;
+                    let coarse_step = span / coarse_n as f64;
+                    let lufs_at = |s: f64| -> f64 {
+                        audio_dsp::trim_wav(&raw, Some(s), Some(s + w_dur))
+                            .ok()
+                            .map(|w| {
+                                audio_dsp::loudness(&w.channels, w.sample_rate)["integrated_lufs"]
+                                    .as_f64()
+                                    .unwrap_or(-70.0)
+                            })
+                            .unwrap_or(-70.0)
+                    };
+                    let mut best_s = 0.0;
+                    let mut best_lufs = f64::INFINITY;
+                    for k in 0..=coarse_n {
+                        let s = (k as f64 * coarse_step).min(span);
+                        let l = lufs_at(s);
+                        if (l - mix_lufs).abs() < (best_lufs - mix_lufs).abs() {
+                            best_lufs = l;
+                            best_s = s;
+                        }
+                    }
+                    for j in 0..=8 {
+                        let s = (best_s - coarse_step / 2.0 + coarse_step * (j as f64 / 8.0))
+                            .clamp(0.0, span);
+                        let l = lufs_at(s);
+                        if (l - mix_lufs).abs() < (best_lufs - mix_lufs).abs() {
+                            best_lufs = l;
+                            best_s = s;
+                        }
+                    }
+                    let w = audio_dsp::trim_wav(&raw, Some(best_s), Some(best_s + w_dur))?;
+                    let d = w.channels.iter().map(|c| c.len()).max().unwrap_or(0) as f64 / sr;
+                    return Ok((
+                        analyze_wav_all(&w, "1/3"),
+                        best_s,
+                        best_s + d,
+                        d,
+                        raw_total,
+                        true,
+                    ));
+                }
+            }
+            let w = audio_dsp::trim_wav(&raw, ref_start_arg, ref_end_arg)?;
+            let d = w.channels.iter().map(|c| c.len()).max().unwrap_or(0) as f64 / sr;
+            let ws = ref_start_arg.unwrap_or(0.0).min(raw_total);
+            Ok((
+                analyze_wav_all(&w, "1/3"),
+                ws,
+                (ws + d).min(raw_total),
+                d,
+                raw_total,
+                false,
+            ))
+        })
+        .await
+        .map_err(|e| format!("Reference analysis task failed: {e}"))??;
+
+    let ref_lufs = ref_an["loudness"]["integrated_lufs"].as_f64().unwrap_or(-70.0);
+    let ref_lra = ref_an["loudness"]["loudness_range_lu"].as_f64().unwrap_or(0.0);
+    let mix_lra = mix_an_owned["loudness"]["loudness_range_lu"].as_f64().unwrap_or(0.0);
+    let ref_crest = ref_an["dynamics"]["crest_factor_db"].as_f64().unwrap_or(0.0);
+    let mix_crest = mix_an_owned["dynamics"]["crest_factor_db"].as_f64().unwrap_or(0.0);
     let lufs_delta = mix_lufs - ref_lufs;
     let suggested_offset = ref_lufs - mix_lufs;
 
@@ -1371,13 +1469,42 @@ pub async fn compare_to_reference(
         }
     }
 
-    let dynamics_note = if mix_crest < ref_crest - 2.0 {
+    let window_duration_mismatch =
+        (mix_dur_actual - ref_dur_actual).abs() > (0.05 * mix_dur_actual.max(ref_dur_actual)).max(0.5);
+    let lra_comparison_meaningful =
+        !window_duration_mismatch && mix_dur_actual >= 30.0 && ref_dur_actual >= 30.0;
+    let dynamics_note = if !lra_comparison_meaningful {
+        if window_duration_mismatch {
+            "LRA comparison is not used for compression advice: mix and reference windows have different durations. Compare crest factor / tonal deltas on matched windows instead (explicit reference_start_time/reference_end_time or auto-matched window when reference window is omitted)."
+        } else {
+            "LRA comparison is not used for compression advice: window is shorter than 30s (LRA depends on macro-dynamics over long spans). Use crest_delta_db / micro-crest density and perceptual_zones tonal deltas for short-window diagnostics instead."
+        }
+    } else if mix_crest < ref_crest - 2.0 {
         "Mix crest factor is >2 dB lower than the reference: mix appears more compressed / peak-limited than reference."
     } else if mix_lra < ref_lra - 3.0 {
-        "Mix loudness range (LRA) is narrower than the reference: check bus compression amount."
+        "Mix loudness range (LRA) is narrower than the reference over comparable long windows: check bus compression amount if sustained sections sound flattened."
     } else {
-        "Dynamics (crest factor and LRA) are broadly comparable to reference."
+        "Dynamics (crest factor and LRA) are broadly comparable to reference over comparable long windows."
     };
+
+    let effective_window = json!({
+        "mix": {"start_seconds": r2(mix_win.start), "end_seconds": r2(mix_win.end), "duration_seconds": r2(mix_dur_actual)},
+        "reference": {"start_seconds": r2(ref_win_start), "end_seconds": r2(ref_win_end), "duration_seconds": r2(ref_dur_actual)},
+        "reference_file_duration_seconds": r2(ref_total_duration),
+        "window_duration_mismatch": window_duration_mismatch,
+    });
+    let mut ignored_arguments: Vec<&str> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    if p.seconds.is_some() && mix_window_explicit {
+        ignored_arguments.push("seconds");
+        warnings.push("seconds was ignored because explicit mix_start_time/mix_end_time were given (mix_end_time takes precedence).".into());
+    }
+    if window_duration_mismatch {
+        warnings.push(format!(
+            "Comparing windows of different durations (mix {:.2}s vs reference {:.2}s): LUFS and especially LRA comparisons can be misleading.",
+            mix_dur_actual, ref_dur_actual
+        ));
+    }
 
     Ok(json!({
         "ok": true, "engine": "rust_native_dsp",
@@ -1385,6 +1512,12 @@ pub async fn compare_to_reference(
         "mix_target": mix_target_label,
         "mix_track_index": mix_ti,
         "mix_window": {"start": mix_win.start, "end": mix_win.end},
+        "effective_window": effective_window,
+        "source_window": effective_window,
+        "reference_matched_window": if ref_matched { json!({"start_seconds": r2(ref_win_start), "end_seconds": r2(ref_win_end)}) } else { Value::Null },
+        "window_duration_mismatch": window_duration_mismatch,
+        "ignored_arguments": ignored_arguments,
+        "warnings": warnings,
         "loudness": {
             "mix_lufs": mix_lufs, "reference_lufs": ref_lufs,
             "delta_lufs_mix_minus_ref": r2(lufs_delta),
@@ -1394,6 +1527,7 @@ pub async fn compare_to_reference(
             "mix_lra": mix_lra, "reference_lra": ref_lra, "lra_delta": r1(mix_lra - ref_lra),
             "mix_crest_factor_db": mix_crest, "reference_crest_factor_db": ref_crest,
             "crest_delta_db": r1(mix_crest - ref_crest),
+            "lra_comparison_meaningful": lra_comparison_meaningful,
             "note": dynamics_note,
         },
         "perceptual_zones_comparison": Value::Object(zones_cmp),
@@ -1657,6 +1791,7 @@ pub async fn compare_tracks(
 fn mcp_to_bridge_command(command_type: &str) -> String {
     match command_type {
         "item_batch_apply" => return "item.apply_batch".to_string(),
+        "tempo_batch_apply" => return "tempo.apply_batch".to_string(),
         "marker_batch_apply" => return "markers.apply".to_string(),
         "track_batch_configure" => return "tracks.configure".to_string(),
         "envelope_batch_apply" => return "automation.apply".to_string(),

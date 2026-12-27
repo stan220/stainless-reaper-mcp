@@ -632,6 +632,8 @@ local function build_track_info(track, index)
     master_send = reaper.GetMediaTrackInfo_Value(track, "B_MAINSEND") == 1,
     freemode = freemode,
     fixed_lanes = fixed_lanes,
+    freeze_count = math.floor(reaper.GetMediaTrackInfo_Value(track, "I_FREEZECOUNT") or 0),
+    recmon = math.floor(reaper.GetMediaTrackInfo_Value(track, "I_RECMON") or 0),
   }
 end
 
@@ -708,14 +710,31 @@ local function build_fx_chain(track)
   }
 end
 
-local function build_fx_params(track, fx_index, max_results)
+local function display_roundtrip_value(display, raw_value)
+  if type(display) == "string" then
+    local s_norm = display:gsub("\226\136\146", "-"):gsub("\226\128\147", "-")
+    local lower = s_norm:lower()
+    if lower:find("inf") then return display end
+    local s, e = lower:find("[-+]?%d*%.?%d+")
+    if s then
+      local n = tonumber(lower:sub(s, e))
+      if n then return n end
+    end
+    if display ~= "" then return display end
+  end
+  return raw_value
+end
+
+local function build_fx_params(track, fx_index, max_results, opts)
+  opts = opts or {}
   local _, fx_name = reaper.TrackFX_GetFXName(track, fx_index, "")
   local _, preset = reaper.TrackFX_GetPreset(track, fx_index, "")
   local count = reaper.TrackFX_GetNumParams(track, fx_index)
   local params, skipped, capped = {}, 0, false
   local is_proq = fx_name:find("Pro%-Q") ~= nil
   local used_bands = {}
-  if is_proq then
+  local explicit_mode = opts.param_indices ~= nil or opts.name_contains ~= nil
+  if is_proq and not explicit_mode then
     for i = 0, count - 1 do
       local _, name = reaper.TrackFX_GetParamName(track, fx_index, i, "")
       local value = reaper.TrackFX_GetParam(track, fx_index, i)
@@ -723,27 +742,58 @@ local function build_fx_params(track, fx_index, max_results)
       if band and value > 0 then used_bands[tonumber(band)] = true end
     end
   end
+  local wanted_idx = nil
+  if opts.param_indices then
+    wanted_idx = {}
+    for _, idx in ipairs(opts.param_indices) do wanted_idx[idx] = true end
+  end
+  local needle = opts.name_contains and opts.name_contains:lower() or nil
+  local min_index = opts.min_index
+  local max_index = opts.max_index
+  local offset = opts.offset or 0
+  local offset_left = offset
+  local matched_total = 0
   for i = 0, count - 1 do
-    if #params >= max_results then
-      capped = true
-      break
-    end
-    local _, name = reaper.TrackFX_GetParamName(track, fx_index, i, "")
-    local value = reaper.TrackFX_GetParam(track, fx_index, i)
-    local skip = name:find("MIDI CC") ~= nil
-      or name == "Internal" or name == "Pitch Bend" or name == "Channel Pressure"
-      or (name == "-" and value == 0) or name == "Host Bypass"
-    if not skip and is_proq then
-      local band = name:match("^Band (%d+) ")
-      if band and not used_bands[tonumber(band)] then skip = true end
-    end
-    if skip then
-      skipped = skipped + 1
-    else
-      local _, display = reaper.TrackFX_FormatParamValue(track, fx_index, i, value, "")
-      local norm_v = value
-      if reaper.TrackFX_GetParamNormalized then norm_v = reaper.TrackFX_GetParamNormalized(track, fx_index, i) or value end
-      params[#params + 1] = { index = i, name = name, value = value, normalized_value = norm_v, display = display }
+    if #params >= max_results then capped = true break end
+    local in_window = (min_index == nil or i >= min_index) and (max_index == nil or i <= max_index)
+    local idx_ok = (wanted_idx == nil) or wanted_idx[i]
+    if in_window and idx_ok then
+      local _, name = reaper.TrackFX_GetParamName(track, fx_index, i, "")
+      name = name or ""
+      local value, pmin, pmax = reaper.TrackFX_GetParam(track, fx_index, i)
+      local skip = false
+      if explicit_mode then
+        skip = needle ~= nil and not name:lower():find(needle, 1, true)
+      else
+        skip = name:find("MIDI CC") ~= nil
+          or name == "Internal" or name == "Pitch Bend" or name == "Channel Pressure"
+          or (name == "-" and value == 0) or name == "Host Bypass"
+        if not skip and is_proq then
+          local band = name:match("^Band (%d+) ")
+          if band and not used_bands[tonumber(band)] then skip = true end
+        end
+      end
+      if skip then
+        skipped = skipped + 1
+      else
+        if offset_left > 0 then
+          offset_left = offset_left - 1
+          skipped = skipped + 1
+        else
+          matched_total = matched_total + 1
+          local _, display = reaper.TrackFX_FormatParamValue(track, fx_index, i, value, "")
+          local norm_v = value
+          if reaper.TrackFX_GetParamNormalized then norm_v = reaper.TrackFX_GetParamNormalized(track, fx_index, i) or value end
+          params[#params + 1] = {
+            index = i, name = name,
+            value = display_roundtrip_value(display, value),
+            display = display,
+            normalized_value = norm_v,
+            raw_param_value = value,
+            param_min = pmin, param_max = pmax,
+          }
+        end
+      end
     end
   end
   return {
@@ -753,7 +803,10 @@ local function build_fx_params(track, fx_index, max_results)
     param_count = count,
     params_shown = #params,
     params_skipped = skipped,
+    matched_params = matched_total,
+    offset = offset,
     truncated = capped,
+    value_units = "display (matches fx_set_param numeric value; use normalized_value for 0..1 position or raw_param_value with raw=true)",
     params = params,
   }
 end
@@ -1370,6 +1423,493 @@ handlers["project.get_overview"] = function(_request)
       selected_item_count = selected_item_count,
       selected_item_indices = selected_item_indices,
       time_selection = { start = time_start, ["end"] = time_end, length = time_end - time_start },
+    },
+  }
+end
+
+handlers["project.get_structure"] = function(request)
+  local args = request.args or {}
+  local include_fx_params = args.include_fx_params == true
+  local include_items = args.include_items == true
+  local mode_names = SEND_MODE_NAMES
+
+  local function channel_info(raw_chan)
+    local raw = math.floor(raw_chan or 0)
+    local mono = (raw & 1024) ~= 0
+    local base = raw & 1023
+    local numbers, label
+    if mono then
+      numbers = { base + 1 }
+      label = tostring(base + 1)
+    else
+      numbers = { base + 1, base + 2 }
+      label = (base + 1) .. "/" .. (base + 2)
+    end
+    return raw, base, mono, numbers, label
+  end
+
+  local function track_ref(track)
+    if not track or track == 0 then return -1, "" end
+    local idx = math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER") - 1)
+    local _, name = reaper.GetTrackName(track)
+    return idx, name or ""
+  end
+
+  local function read_send(track, category, index)
+    local prefix_is_send = category == 0
+    local other_track = reaper.GetTrackSendInfo_Value(track, category, index,
+      prefix_is_send and "P_DESTTRACK" or "P_SRCTRACK")
+    local other_index, other_name = track_ref(other_track)
+    local volume = reaper.GetTrackSendInfo_Value(track, category, index, "D_VOL")
+    local send_mode = math.floor(reaper.GetTrackSendInfo_Value(track, category, index, "I_SENDMODE") or 0)
+    local src_raw, src_base, src_mono, src_numbers, src_label = channel_info(
+      reaper.GetTrackSendInfo_Value(track, category, index, "I_SRCCHAN"))
+    local dst_raw, dst_base, dst_mono, dst_numbers, dst_label = channel_info(
+      reaper.GetTrackSendInfo_Value(track, category, index, "I_DSTCHAN"))
+    local midi_flags = math.floor(reaper.GetTrackSendInfo_Value(track, category, index, "I_MIDIFLAGS") or -1)
+    local midi_source = midi_flags >= 0 and (midi_flags & 31) or -1
+    return {
+      index = index,
+      volume_db = db_from_vol(volume),
+      pan = reaper.GetTrackSendInfo_Value(track, category, index, "D_PAN"),
+      mute = reaper.GetTrackSendInfo_Value(track, category, index, "B_MUTE") == 1,
+      send_mode = { raw = send_mode, name = mode_names[send_mode] or "unknown" },
+      src_chan = src_raw,
+      dst_chan = dst_raw,
+      src_channels = src_label,
+      dst_channels = dst_label,
+      src_channel_numbers = src_numbers,
+      dst_channel_numbers = dst_numbers,
+      src_mono = src_mono,
+      dst_mono = dst_mono,
+      is_sidechain = category ~= 1 and dst_base >= 2,
+      midi_enabled = midi_source ~= 31 and midi_flags >= 0,
+      midi_source_channel = midi_source,
+      midi_dest_channel = midi_flags >= 0 and ((midi_flags >> 5) & 31) or -1,
+      other_track_index = other_index,
+      other_track_name = other_name,
+    }
+  end
+
+  local function build_fx_chain(track)
+    local fx_count = reaper.TrackFX_GetCount(track)
+    local chain = {}
+    for fi = 0, fx_count - 1 do
+      local _, fx_name = reaper.TrackFX_GetFXName(track, fi, "")
+      fx_name = fx_name or ""
+      local _, preset = reaper.TrackFX_GetPreset(track, fi, "")
+      local entry = {
+        index = fi,
+        name = fx_name,
+        enabled = reaper.TrackFX_GetEnabled(track, fi),
+        preset = preset or "",
+        param_count = reaper.TrackFX_GetNumParams(track, fi),
+      }
+      if reaper.TrackFX_GetInstrument then
+        entry.is_instrument = (reaper.TrackFX_GetInstrument(track) == fi)
+      end
+      local aux_pins = {}
+      local has_aux_input = false
+      if reaper.TrackFX_GetPinMappings then
+        local max_pin = 16
+        if reaper.TrackFX_GetIOSize then
+          local ok_io, _io_ret, in_pins = pcall(reaper.TrackFX_GetIOSize, track, fi)
+          if ok_io and type(in_pins) == "number" and in_pins > 0 and in_pins <= 64 then
+            max_pin = in_pins
+          end
+        end
+        for pin = 0, math.min(max_pin, 32) - 1 do
+          local ok_p, low = pcall(reaper.TrackFX_GetPinMappings, track, fi, 0, pin)
+          if not ok_p or low == nil then break end
+          local mapped_channels = {}
+          local has_aux_bit = false
+          for bit = 0, 31 do
+            if low & (1 << bit) ~= 0 then
+              mapped_channels[#mapped_channels + 1] = bit + 1
+              if bit + 1 >= 3 then has_aux_bit = true end
+            end
+          end
+          if has_aux_bit then
+            aux_pins[#aux_pins + 1] = { pin = pin, track_channels = mapped_channels }
+            has_aux_input = true
+          end
+        end
+      end
+      entry.aux_input_pins = aux_pins
+      entry.has_sidechain_input = has_aux_input
+
+      if fx_name:lower():find("reacomp", 1, true) and reaper.TrackFX_GetParam then
+        local ok_p, det_val = pcall(reaper.TrackFX_GetParam, track, fi, 8)
+        if ok_p and type(det_val) == "number" then
+          local is_aux = det_val > 0.0005
+          entry.reacomp_aux_detector = is_aux
+          entry.reacomp_detector_input = is_aux and "auxiliary" or "main"
+        end
+      end
+
+      if include_fx_params then
+        local params = {}
+        local pcount = math.min(entry.param_count, 256)
+        for pi = 0, pcount - 1 do
+          local _, pname = reaper.TrackFX_GetParamName(track, fi, pi, "")
+          local pval = reaper.TrackFX_GetParam(track, fi, pi)
+          params[#params + 1] = { index = pi, name = pname or "", value = pval }
+        end
+        entry.params = params
+      end
+      chain[#chain + 1] = entry
+    end
+    return chain
+  end
+
+  local function build_track_fx_names(chain)
+    local names = {}
+    for _, fx in ipairs(chain) do names[#names + 1] = fx.name end
+    return names
+  end
+
+  local _, proj_name = reaper.GetProjectName(0, "")
+  local proj_path = reaper.GetProjectPath("")
+  local _, proj_file = reaper.EnumProjects(-1, "")
+  local sample_rate = reaper.GetSetProjectInfo(0, "PROJECT_SRATE", 0, false)
+  local bpm, bpi = reaper.GetProjectTimeSignature2(0)
+  local denom = 4
+  if reaper.TimeMap_GetTimeSigAtTime then
+    local ok_ts, _, ts_den = pcall(reaper.TimeMap_GetTimeSigAtTime, 0, 0)
+    if ok_ts and type(ts_den) == "number" and ts_den > 0 then denom = ts_den end
+  end
+
+  local regions, markers = {}, {}
+  local marker_total = reaper.CountProjectMarkers(0)
+  for i = 0, marker_total - 1 do
+    local _, is_region, pos, region_end, mname, mnum = reaper.EnumProjectMarkers3(0, i)
+    if is_region then
+      regions[#regions + 1] = {
+        index = i, number = mnum, name = mname or "", start = pos, ["end"] = region_end,
+      }
+    else
+      markers[#markers + 1] = { index = i, number = mnum, name = mname or "", position = pos }
+    end
+  end
+
+  local track_count = reaper.CountTracks(0)
+  local tracks = {}
+  local all_sends = {}
+  local sidechains = {}
+  local sidechain_fx = {}
+  local group_stack = {}
+  local folder_stack = {}
+  local groups = {}
+  local root_track_indices = {}
+  local unique_fx_map = {}
+  local total_fx = 0
+
+  for i = 0, track_count - 1 do
+    local tr = reaper.GetTrack(0, i)
+    local _, tname = reaper.GetTrackName(tr)
+    tname = tname or ""
+    local vol = reaper.GetMediaTrackInfo_Value(tr, "D_VOL")
+    local color = reaper.GetMediaTrackInfo_Value(tr, "I_CUSTOMCOLOR") or 0
+    local r, g, b = 0, 0, 0
+    if color ~= 0 and reaper.ColorFromNative then r, g, b = reaper.ColorFromNative(color) end
+    local nchan = math.floor(reaper.GetMediaTrackInfo_Value(tr, "I_NCHAN") or 2)
+    local folder_depth = math.floor(reaper.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH") or 0)
+    local chain = build_fx_chain(tr)
+    local instrument_index = reaper.TrackFX_GetInstrument and reaper.TrackFX_GetInstrument(tr) or -1
+
+    local sends, receives, hardware_outputs = {}, {}, {}
+    local send_count = reaper.GetTrackNumSends(tr, 0)
+    local receive_count = reaper.GetTrackNumSends(tr, -1)
+    for si = 0, send_count - 1 do
+      local s = read_send(tr, 0, si)
+      s.dest_track_index = s.other_track_index
+      s.dest_track_name = s.other_track_name
+      s.source_track_index = i
+      s.source_track_name = tname
+      sends[#sends + 1] = s
+      all_sends[#all_sends + 1] = s
+      if s.is_sidechain and s.dest_track_index >= 0 then
+        sidechains[#sidechains + 1] = s
+      end
+    end
+    for ri = 0, receive_count - 1 do
+      local rcv = read_send(tr, -1, ri)
+      rcv.source_track_index = rcv.other_track_index
+      rcv.source_track_name = rcv.other_track_name
+      rcv.dest_track_index = i
+      rcv.dest_track_name = tname
+      receives[#receives + 1] = rcv
+    end
+    local hw_count = reaper.GetTrackNumSends(tr, 1)
+    for hi = 0, hw_count - 1 do
+      local hw = read_send(tr, 1, hi)
+      hardware_outputs[#hardware_outputs + 1] = {
+        index = hi, volume_db = hw.volume_db, pan = hw.pan, mute = hw.mute,
+        src_channels = hw.src_channels, dst_channels = hw.dst_channels, dst_chan = hw.dst_chan,
+      }
+    end
+
+    for _, fx in ipairs(chain) do
+      total_fx = total_fx + 1
+      if fx.has_sidechain_input or fx.reacomp_aux_detector then
+        sidechain_fx[#sidechain_fx + 1] = {
+          track_index = i, track_name = tname, fx_index = fx.index, fx_name = fx.name,
+          has_sidechain_input = fx.has_sidechain_input,
+          aux_input_pins = fx.aux_input_pins,
+          reacomp_aux_detector = fx.reacomp_aux_detector == true,
+        }
+      end
+      local u = unique_fx_map[fx.name]
+      if not u then
+        u = { name = fx.name, count = 0, track_indices = {}, instances = {} }
+        unique_fx_map[fx.name] = u
+      end
+      u.count = u.count + 1
+      u.instances[#u.instances + 1] = { track_index = i, fx_index = fx.index }
+      if #u.track_indices == 0 or u.track_indices[#u.track_indices] ~= i then
+        u.track_indices[#u.track_indices + 1] = i
+      end
+    end
+
+    local items = {}
+    local item_count = reaper.CountTrackMediaItems(tr)
+    if include_items then
+      for ii = 0, item_count - 1 do
+        local item = reaper.GetTrackMediaItem(tr, ii)
+        if item then
+          local ipos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
+          local ilen = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+          local take = reaper.GetActiveTake(item)
+          local tname_take, is_midi, src_file = "", false, ""
+          if take then
+            local _, tn = reaper.GetTakeName(take)
+            tname_take = tn or ""
+            is_midi = reaper.TakeIsMIDI(take)
+            if not is_midi and reaper.GetMediaItemTake_Source then
+              local source = reaper.GetMediaItemTake_Source(take)
+              if source and reaper.GetMediaSource_FileName then
+                local _, fn = reaper.GetMediaSource_FileName(source, "")
+                src_file = fn or ""
+              end
+            end
+          end
+          items[#items + 1] = {
+            item_index = ii, name = tname_take, position = ipos, length = ilen,
+            is_midi = is_midi, source_file = src_file,
+          }
+        end
+      end
+    end
+
+    local parent_index = #folder_stack > 0 and folder_stack[#folder_stack] or -1
+    local level = #folder_stack
+    local children = {}
+
+    for gi = 1, #group_stack do
+      local grp = groups[group_stack[gi] + 1]
+      grp.member_track_indices[#grp.member_track_indices + 1] = i
+      grp.track_indices[#grp.track_indices + 1] = i
+    end
+
+    local entry = {
+      index = i,
+      name = tname,
+      guid = reaper.GetTrackGUID and reaper.GetTrackGUID(tr) or "",
+      volume_db = db_from_vol(vol),
+      pan = reaper.GetMediaTrackInfo_Value(tr, "D_PAN"),
+      mute = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") == 1,
+      solo = reaper.GetMediaTrackInfo_Value(tr, "I_SOLO") ~= 0,
+      armed = reaper.GetMediaTrackInfo_Value(tr, "I_RECARM") == 1,
+      selected = reaper.IsTrackSelected(tr),
+      color_r = r, color_g = g, color_b = b,
+      master_send = reaper.GetMediaTrackInfo_Value(tr, "B_MAINSEND") == 1,
+      channel_count = nchan,
+      folder_depth = folder_depth,
+      is_folder = folder_depth > 0,
+      level = level,
+      parent_index = parent_index,
+      children = children,
+      fx_count = #chain,
+      fx_names = build_track_fx_names(chain),
+      fx_chain = chain,
+      instrument_fx_index = instrument_index,
+      item_count = item_count,
+      send_count = send_count,
+      receive_count = receive_count,
+      sends = sends,
+      receives = receives,
+      hardware_outputs = hardware_outputs,
+    }
+    if include_items then entry.items = items end
+    tracks[#tracks + 1] = entry
+
+    if parent_index >= 0 then
+      local parent_entry = tracks[parent_index + 1]
+      parent_entry.children[#parent_entry.children + 1] = i
+    else
+      root_track_indices[#root_track_indices + 1] = i
+    end
+
+    if folder_depth > 0 then
+      local g_ord = #groups
+      local grp = {
+        group_index = g_ord,
+        track_index = i,
+        name = tname,
+        level = #group_stack,
+        parent_group = #group_stack > 0 and group_stack[#group_stack] or -1,
+        child_groups = {},
+        member_track_indices = {},
+        track_indices = { i },
+        fx_count = #chain,
+        fx_names = build_track_fx_names(chain),
+      }
+      groups[#groups + 1] = grp
+      if grp.parent_group >= 0 then
+        local pg = groups[grp.parent_group + 1]
+        pg.child_groups[#pg.child_groups + 1] = g_ord
+      end
+      folder_stack[#folder_stack + 1] = i
+      group_stack[#group_stack + 1] = g_ord
+    elseif folder_depth < 0 then
+      local close_n = math.min(-folder_depth, #folder_stack)
+      for _ = 1, close_n do
+        table.remove(folder_stack)
+        table.remove(group_stack)
+      end
+    end
+  end
+
+  local function find_consuming_fx(sidechain)
+    local dst_tracks_idx = sidechain.dest_track_index
+    local target_entry = tracks[dst_tracks_idx + 1]
+    if not target_entry then return {} end
+    local chan_set = {}
+    for _, ch in ipairs(sidechain.dst_channel_numbers) do chan_set[ch] = true end
+    local delivers_ch3 = sidechain.dst_channel_numbers[1] == 3
+    local consumers = {}
+    for _, fx in ipairs(target_entry.fx_chain) do
+      local matched_pins = {}
+      for _, ap in ipairs(fx.aux_input_pins) do
+        local hit = false
+        for _, ch in ipairs(ap.track_channels) do
+          if chan_set[ch] then hit = true break end
+        end
+        if hit then matched_pins[#matched_pins + 1] = ap.pin end
+      end
+      local via_detector = delivers_ch3 and fx.reacomp_aux_detector == true
+      if #matched_pins > 0 or via_detector then
+        consumers[#consumers + 1] = {
+          fx_index = fx.index,
+          fx_name = fx.name,
+          matched_pins = matched_pins,
+          reacomp_aux_detector = via_detector,
+        }
+      end
+    end
+    return consumers
+  end
+
+  for _, sc in ipairs(sidechains) do
+    local consumers = find_consuming_fx(sc)
+    sc.consuming_fx = consumers
+    sc.consuming_fx_count = #consumers
+  end
+
+  local master_info = nil
+  if reaper.GetMasterTrack then
+    local master_tr = reaper.GetMasterTrack(0)
+    if master_tr then
+      local master_chain = build_fx_chain(master_tr)
+      local master_sends, master_hw = {}, {}
+      for si = 0, reaper.GetTrackNumSends(master_tr, 0) - 1 do
+        master_sends[#master_sends + 1] = read_send(master_tr, 0, si)
+      end
+      for hi = 0, reaper.GetTrackNumSends(master_tr, 1) - 1 do
+        local hw = read_send(master_tr, 1, hi)
+        master_hw[#master_hw + 1] = {
+          index = hi, volume_db = hw.volume_db, pan = hw.pan, mute = hw.mute,
+          src_channels = hw.src_channels, dst_channels = hw.dst_channels,
+        }
+      end
+      for _, fx in ipairs(master_chain) do
+        total_fx = total_fx + 1
+        if fx.has_sidechain_input or fx.reacomp_aux_detector then
+          sidechain_fx[#sidechain_fx + 1] = {
+            track_index = -1, track_name = "Master", fx_index = fx.index, fx_name = fx.name,
+            has_sidechain_input = fx.has_sidechain_input,
+            aux_input_pins = fx.aux_input_pins,
+            reacomp_aux_detector = fx.reacomp_aux_detector == true,
+          }
+        end
+        local u = unique_fx_map[fx.name]
+        if not u then
+          u = { name = fx.name, count = 0, track_indices = {}, instances = {} }
+          unique_fx_map[fx.name] = u
+        end
+        u.count = u.count + 1
+        u.instances[#u.instances + 1] = { track_index = -1, fx_index = fx.index }
+        u.track_indices[#u.track_indices + 1] = -1
+      end
+      master_info = {
+        volume_db = db_from_vol(reaper.GetMediaTrackInfo_Value(master_tr, "D_VOL")),
+        pan = reaper.GetMediaTrackInfo_Value(master_tr, "D_PAN"),
+        mute = reaper.GetMediaTrackInfo_Value(master_tr, "B_MUTE") == 1,
+        fx_count = #master_chain,
+        fx_names = build_track_fx_names(master_chain),
+        fx_chain = master_chain,
+        sends = master_sends,
+        hardware_outputs = master_hw,
+      }
+    end
+  end
+
+  local unique_fx = {}
+  for _, u in pairs(unique_fx_map) do unique_fx[#unique_fx + 1] = u end
+  table.sort(unique_fx, function(a, b)
+    if a.count ~= b.count then return a.count > b.count end
+    return a.name < b.name
+  end)
+
+  local cursor_pos = reaper.GetCursorPosition and reaper.GetCursorPosition() or 0
+  return {
+    project = {
+      name = proj_name or "",
+      path = proj_path or "",
+      file_path = proj_file or "",
+      sample_rate = math.floor(sample_rate or 0),
+      bpm = bpm,
+      time_sig_num = bpi,
+      time_sig_denom = denom,
+      length = reaper.GetProjectLength(0),
+      position = cursor_pos,
+      change_count = math.floor(reaper.GetProjectStateChangeCount(0)),
+      track_count = track_count,
+      item_count = reaper.CountMediaItems(0),
+      marker_count = marker_total,
+      region_count = #regions,
+      point_marker_count = #markers,
+      regions = regions,
+      markers = markers,
+    },
+    master = master_info or json.null,
+    track_count = track_count,
+    tracks = tracks,
+    root_track_indices = root_track_indices,
+    groups = groups,
+    group_count = #groups,
+    sidechains = sidechains,
+    sidechain_count = #sidechains,
+    sidechain_fx = sidechain_fx,
+    routing = {
+      sends = all_sends,
+      send_count = #all_sends,
+      sidechain_count = #sidechains,
+    },
+    effects = {
+      total_instances = total_fx,
+      unique_count = #unique_fx,
+      unique = unique_fx,
     },
   }
 end
@@ -3074,23 +3614,353 @@ handlers["track.delete_batch"] = function(request)
   }
 end
 
-handlers["track.freeze"] = mutating("MCP: track_freeze", function(request)
-  local track, index, err = resolve_mutable_track(request.args)
-  if not track then return nil, err end
-  if request.dry_run then return dry_run_result(request, { track_index = index }) end
-  reaper.SetOnlyTrackSelected(track)
-  reaper.Main_OnCommand(41223, 0)
-  return { success = true, track_index = index, action = "freeze_stereo" }
-end, false, false)
+;(function()
+  local function snapshot_selected_tracks()
+    local saved = {}
+    for i = 0, reaper.CountSelectedTracks(0) - 1 do
+      local tr = reaper.GetSelectedTrack(0, i)
+      if tr then saved[#saved + 1] = tr end
+    end
+    return saved
+  end
 
-handlers["track.unfreeze"] = mutating("MCP: track_unfreeze", function(request)
-  local track, index, err = resolve_mutable_track(request.args)
-  if not track then return nil, err end
-  if request.dry_run then return dry_run_result(request, { track_index = index }) end
-  reaper.SetOnlyTrackSelected(track)
-  reaper.Main_OnCommand(41644, 0)
-  return { success = true, track_index = index, action = "unfreeze" }
-end, false, false)
+  local function restore_selected_tracks(saved)
+    for i = 0, reaper.CountTracks(0) - 1 do
+      local tr = reaper.GetTrack(0, i)
+      if tr then reaper.SetTrackSelected(tr, false) end
+    end
+    for _, tr in ipairs(saved) do
+      reaper.SetTrackSelected(tr, true)
+    end
+  end
+
+  local function track_renderable_items(track)
+    local item_count = reaper.CountTrackMediaItems(track)
+    local renderable = 0
+    for ii = 0, item_count - 1 do
+      local item = reaper.GetTrackMediaItem and reaper.GetTrackMediaItem(track, ii) or nil
+      if item then
+        local muted = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1
+        local length = reaper.GetMediaItemInfo_Value(item, "D_LENGTH") or 0
+        local take = reaper.GetActiveTake and reaper.GetActiveTake(item) or true
+        if not muted and length > 0 and take then renderable = renderable + 1 end
+      end
+    end
+    return item_count, renderable
+  end
+
+  local function freeze_precheck(track)
+    local item_count, renderable = track_renderable_items(track)
+    if renderable == 0 then
+      return false, "track has no renderable items (need at least one non-muted item with an active take and positive length)", item_count
+    end
+    return true, nil, item_count
+  end
+
+  local function freeze_count_of(track)
+    local v = reaper.GetMediaTrackInfo_Value(track, "I_FREEZECOUNT")
+    if type(v) ~= "number" or v < 0 then return 0 end
+    return math.floor(v)
+  end
+
+  local function run_freeze(track, index, opts, dry_run, is_freeze)
+    opts = opts or {}
+    local _, tname = reaper.GetTrackName(track)
+    local fc_before = freeze_count_of(track)
+    if not is_freeze then
+      local target = math.max(0, math.floor(opts.target_freeze_count or 0))
+      if dry_run then
+        return true, {
+          track_index = index, name = tname or "", action = "unfreeze", dry_run = true,
+          freeze_count_before = fc_before, target_freeze_count = target,
+          would_unfreeze = fc_before > target, already_unfrozen = fc_before <= target,
+        }
+      end
+      local current, steps = fc_before, 0
+      while current > target and steps < 8 do
+        local prev_fc = current
+        reaper.SetOnlyTrackSelected(track)
+        reaper.Main_OnCommand(41644, 0)
+        steps = steps + 1
+        current = freeze_count_of(track)
+        if current >= prev_fc then break end
+      end
+      if current > target then
+        return false, string.format(
+          "unfreeze did not reach target I_FREEZECOUNT=%d (still %d after %d steps); track may have stuck freeze",
+          target, current, steps)
+      end
+      return true, {
+        success = true, track_index = index, name = tname or "", action = "unfreeze",
+        already_unfrozen = steps == 0, freeze_count_before = fc_before,
+        freeze_count_after = current, unfreeze_steps = steps, verified = true,
+      }
+    end
+
+    local stack = opts.stack == true
+    local already_frozen = (fc_before > 0 and not stack)
+    local can_render, why, item_count = freeze_precheck(track)
+    if dry_run then
+      local skip_reason = not can_render and why or nil
+      if can_render and already_frozen then
+        skip_reason = "already frozen (I_FREEZECOUNT=" .. fc_before .. "); pass stack=true to stack another freeze"
+      end
+      return true, {
+        track_index = index, name = tname or "", action = "freeze_stereo",
+        renderable = can_render, item_count = item_count,
+        would_freeze = can_render and not already_frozen,
+        already_frozen = already_frozen,
+        freeze_count_before = fc_before, freeze_count_after = fc_before,
+        allow_disk_write = opts.allow_disk_write == true, skip_reason = skip_reason,
+      }
+    end
+    if already_frozen then
+      return true, {
+        success = true, track_index = index, name = tname or "", action = "freeze_stereo",
+        already_frozen = true, verified = true,
+        freeze_count_before = fc_before, freeze_count_after = fc_before,
+        item_count_before = item_count, item_count_after = item_count,
+      }
+    end
+    if opts.allow_disk_write ~= true then
+      return false, "freeze writes audio files to disk; pass allow_disk_write=true to confirm"
+    end
+    if not can_render then return false, why end
+    reaper.SetOnlyTrackSelected(track)
+    reaper.Main_OnCommand(41223, 0)
+    -- Main_OnCommand(41223) runs synchronously on REAPER's main thread: after it returns,
+    -- any render progress modal has closed and I_FREEZECOUNT reflects the finished freeze.
+    local fc_after = freeze_count_of(track)
+    local item_count_after = reaper.CountTrackMediaItems(track)
+    local verified = fc_after > fc_before
+    if not verified then
+      return false, string.format(
+        "freeze action 41223 did not increase I_FREEZECOUNT (before=%d, after=%d); freeze not confirmed (render failed or was cancelled)",
+        fc_before, fc_after)
+    end
+    return true, {
+      success = true, track_index = index, name = tname or "", action = "freeze_stereo",
+      verified = true, already_frozen = false,
+      freeze_count_before = fc_before, freeze_count_after = fc_after,
+      item_count_before = item_count, item_count_after = item_count_after,
+    }
+  end
+
+  local function run_with_saved_selection(fn)
+    local saved = snapshot_selected_tracks()
+    local ok, a, b = pcall(fn)
+    local rok, rerr = pcall(restore_selected_tracks, saved)
+    if not ok then error(a, 0) end
+    if not rok then return false, "track operation finished but restoring selection failed: " .. tostring(rerr) end
+    return true, a, b
+  end
+
+  handlers["track.freeze"] = mutating("MCP: track_freeze", function(request)
+    local args = request.args or {}
+    local is_dry = request.dry_run or args.dry_run == true
+    local track, index, err = resolve_mutable_track(args)
+    if not track then return nil, err end
+    local opts = { allow_disk_write = args.allow_disk_write == true, stack = args.stack == true }
+    if is_dry then
+      local _, res = run_freeze(track, index, opts, true, true)
+      return dry_run_result(request, res)
+    end
+    local ok, a, b = run_with_saved_selection(function()
+      local fok, res = run_freeze(track, index, opts, false, true)
+      if not fok then return nil, res end
+      return res
+    end)
+    if not ok then return nil, a end
+    if a == nil then return nil, b end
+    return a
+  end, false, false)
+
+  handlers["track.unfreeze"] = mutating("MCP: track_unfreeze", function(request)
+    local args = request.args or {}
+    local track, index, err = resolve_mutable_track(args)
+    if not track then return nil, err end
+    local target_fc = 0
+    if args.target_freeze_count ~= nil and args.target_freeze_count ~= json.null then
+      target_fc = math.max(0, math.floor(checked_integer(args.target_freeze_count, "target_freeze_count", 0) or 0))
+    end
+    local opts = { target_freeze_count = target_fc }
+    if request.dry_run or args.dry_run == true then
+      local _, res = run_freeze(track, index, opts, true, false)
+      return dry_run_result(request, res)
+    end
+    local ok, a, b = run_with_saved_selection(function()
+      local uok, res = run_freeze(track, index, opts, false, false)
+      if not uok then return nil, res end
+      return res
+    end)
+    if not ok then return nil, a end
+    if a == nil then return nil, b end
+    return a
+  end, false, false)
+
+  local function parse_track_index_list(raw, max_n)
+    local list, err = decode_array(raw, "track_indices")
+    if not list then return nil, err end
+    if #list == 0 or #list > (max_n or 200) then
+      return nil, "track_indices must contain 1-" .. tostring(max_n or 200) .. " indices"
+    end
+    local resolved, seen, indices = {}, {}, {}
+    for i, value in ipairs(list) do
+      local idx, ierr = checked_integer(value, "track_indices[" .. (i - 1) .. "]", 0)
+      if not idx then return nil, ierr end
+      if seen[idx] then return nil, "Duplicate track_index " .. idx end
+      seen[idx] = true
+      local track = reaper.GetTrack(0, idx)
+      if not track then return nil, "Track not found (index " .. idx .. ")" end
+      local _, name = reaper.GetTrackName(track)
+      indices[#indices + 1] = idx
+      resolved[#resolved + 1] = { track = track, index = idx, name = name or "" }
+    end
+    return resolved, nil, indices
+  end
+
+  handlers["track.freeze_batch"] = mutating("MCP: track_freeze_batch", function(request)
+    local args = request.args or {}
+    local plan, err = parse_track_index_list(args.track_indices, 200)
+    if not plan then return nil, err end
+    local continue_on_error = args.continue_on_error ~= false
+    local allow_disk_write = args.allow_disk_write == true
+    local stack = args.stack == true
+
+    local to_run, skipped_plan, already_list = {}, {}, {}
+    for _, item in ipairs(plan) do
+      local fc = freeze_count_of(item.track)
+      local can_render, why, item_count = freeze_precheck(item.track)
+      if fc > 0 and not stack then
+        already_list[#already_list + 1] = { track_index = item.index, name = item.name, freeze_count = fc }
+      elseif not can_render then
+        skipped_plan[#skipped_plan + 1] = { track_index = item.index, name = item.name, skip_reason = why, item_count = item_count }
+      else
+        to_run[#to_run + 1] = item
+      end
+    end
+
+    local is_dry = request.dry_run or args.dry_run == true
+    if is_dry then
+      local rows = {}
+      for _, p in ipairs(to_run) do
+        rows[#rows + 1] = { track_index = p.index, name = p.name, ok = true, would_freeze = true, skipped = false }
+      end
+      for _, a in ipairs(already_list) do
+        rows[#rows + 1] = { track_index = a.track_index, name = a.name, ok = true, would_freeze = false, already_frozen = true, freeze_count_before = a.freeze_count }
+      end
+      for _, s in ipairs(skipped_plan) do
+        rows[#rows + 1] = { track_index = s.track_index, name = s.name, ok = false, would_freeze = false, skipped = true, reason = s.skip_reason }
+      end
+      table.sort(rows, function(a, b) return a.track_index < b.track_index end)
+      return dry_run_result(request, {
+        track_count = #plan, would_freeze = #to_run, skip_count = #skipped_plan,
+        already_frozen_count = #already_list, allow_disk_write = allow_disk_write, results = rows,
+      })
+    end
+
+    if #to_run > 0 and not allow_disk_write then
+      return nil, "track.freeze_batch writes audio files to disk; pass allow_disk_write=true to confirm"
+    end
+
+    local results, exec_ok, exec_fail, already_ok = {}, 0, 0, 0
+    for _, a in ipairs(already_list) do
+      results[#results + 1] = {
+        track_index = a.track_index, name = a.name, ok = true, skipped = false,
+        already_frozen = true, freeze_count_before = a.freeze_count, freeze_count_after = a.freeze_count,
+      }
+      already_ok = already_ok + 1
+    end
+    for _, s in ipairs(skipped_plan) do
+      results[#results + 1] = { track_index = s.track_index, name = s.name, ok = false, skipped = true, reason = s.skip_reason }
+    end
+    local aborted = false
+    if #to_run > 0 then
+      local loop_ok, loop_err = pcall(run_with_saved_selection, function()
+        for i, item in ipairs(to_run) do
+          local fok, res = run_freeze(item.track, item.index,
+            { allow_disk_write = allow_disk_write, stack = stack }, false, true)
+          if fok then
+            exec_ok = exec_ok + 1
+            res.ok = true
+            res.skipped = false
+            results[#results + 1] = res
+          else
+            exec_fail = exec_fail + 1
+            results[#results + 1] = { track_index = item.index, name = item.name, ok = false, skipped = false, error = tostring(res) }
+            if not continue_on_error then
+              aborted = (i < #to_run)
+              break
+            end
+          end
+        end
+      end)
+      if not loop_ok then return nil, "track.freeze_batch failed: " .. tostring(loop_err) end
+    end
+
+    table.sort(results, function(a, b) return a.track_index < b.track_index end)
+    return {
+      success = exec_fail == 0 and not aborted,
+      track_count = #plan, attempted = exec_ok + exec_fail + already_ok,
+      succeeded = exec_ok + already_ok, failed = exec_fail, newly_frozen = exec_ok,
+      already_frozen_count = already_ok,
+      skipped = #skipped_plan, skipped_count = #skipped_plan,
+      continue_on_error = continue_on_error, aborted = aborted, results = results,
+    }
+  end, false, false)
+
+  handlers["track.unfreeze_batch"] = mutating("MCP: track_unfreeze_batch", function(request)
+    local args = request.args or {}
+    local plan, err = parse_track_index_list(args.track_indices, 200)
+    if not plan then return nil, err end
+    local continue_on_error = args.continue_on_error ~= false
+    local target_fc = 0
+    if args.target_freeze_count ~= nil and args.target_freeze_count ~= json.null then
+      target_fc = math.max(0, math.floor(checked_integer(args.target_freeze_count, "target_freeze_count", 0) or 0))
+    end
+    local opts = { target_freeze_count = target_fc }
+    if request.dry_run or args.dry_run == true then
+      local rows = {}
+      local would = 0
+      for _, item in ipairs(plan) do
+        local fc = freeze_count_of(item.track)
+        local need = fc > target_fc
+        if need then would = would + 1 end
+        rows[#rows + 1] = {
+          track_index = item.index, name = item.name, ok = true,
+          would_unfreeze = need, already_unfrozen = not need, freeze_count_before = fc,
+        }
+      end
+      return dry_run_result(request, { track_count = #plan, would_unfreeze = would, results = rows })
+    end
+    local results, ok_n, fail_n = {}, 0, 0
+    local aborted = false
+    local loop_ok, loop_err = pcall(run_with_saved_selection, function()
+      for i, item in ipairs(plan) do
+        local uok, res = run_freeze(item.track, item.index, opts, false, false)
+        if uok then
+          ok_n = ok_n + 1
+          res.ok = true
+          res.skipped = false
+          results[#results + 1] = res
+        else
+          fail_n = fail_n + 1
+          results[#results + 1] = { track_index = item.index, name = item.name, ok = false, skipped = false, error = tostring(res) }
+          if not continue_on_error then
+            aborted = (i < #plan)
+            break
+          end
+        end
+      end
+    end)
+    if not loop_ok then return nil, "track.unfreeze_batch failed: " .. tostring(loop_err) end
+    return {
+      success = fail_n == 0 and not aborted,
+      track_count = #plan, attempted = ok_n + fail_n, succeeded = ok_n, failed = fail_n,
+      skipped = 0, skipped_count = 0, continue_on_error = continue_on_error, aborted = aborted, results = results,
+    }
+  end, false, false)
+end)()
 
 handlers["track.get_state_chunk"] = function(request)
   local track, index, err = resolve_mutable_track(request.args)
@@ -3981,7 +4851,7 @@ handlers["item.apply_batch"] = function(request)
   if not entries then return nil, decode_err end
   if #entries == 0 or #entries > 200 then return nil, "entries must contain 1-200 entries" end
   local allow_partial = args.allow_partial == true
-  local non_deletes, deletes, errors = {}, {}, {}
+  local non_deletes, deletes, duplicates, errors = {}, {}, {}, {}
   local delete_indices = {}
   local function finite_field(v, field, min_val, strict_min)
     if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
@@ -4000,7 +4870,7 @@ handlers["item.apply_batch"] = function(request)
       local field_err = nil
       for _, spec in ipairs({
         { "position", 0, false }, { "length", 0, true }, { "volume_db", nil, false },
-        { "fade_in", 0, false }, { "fade_out", 0, false },
+        { "fade_in", 0, false }, { "fade_out", 0, false }, { "spacing_sec", 0, false },
       }) do
         local val = entry[spec[1]]
         if val ~= nil and val ~= json.null and not field_err then
@@ -4027,16 +4897,61 @@ handlers["item.apply_batch"] = function(request)
           deletes[#deletes + 1] = { entry = entry, item = item, item_index = item_index, error_index = error_index }
         end
       else
-        non_deletes[#non_deletes + 1] = { entry = entry, item = item, item_index = item_index }
+        local entry_valid = true
+        local target_track = nil
+        if entry.move_to_track ~= nil and entry.move_to_track ~= json.null then
+          local mt = checked_integer(entry.move_to_track, "move_to_track", 0)
+          if mt then target_track = reaper.GetTrack(0, mt) end
+          if not target_track then
+            entry_valid = false
+            errors[#errors + 1] = { index = error_index, item_index = item_index, error = "Invalid or missing move_to_track track: " .. tostring(entry.move_to_track) }
+          end
+        end
+        if entry.duplicate ~= nil and entry.duplicate ~= json.null and type(entry.duplicate) ~= "boolean" then
+          entry_valid = false
+          errors[#errors + 1] = { index = error_index, item_index = item_index, error = "duplicate must be a boolean" }
+        end
+        local dup_info = nil
+        if entry_valid and entry.duplicate == true then
+          local dup_track = target_track or reaper.GetMediaItemTrack(item)
+          if entry.duplicate_track ~= nil and entry.duplicate_track ~= json.null then
+            local dt = checked_integer(entry.duplicate_track, "duplicate_track", 0)
+            if dt then dup_track = reaper.GetTrack(0, dt) else dup_track = nil end
+            if not dup_track then
+              entry_valid = false
+              errors[#errors + 1] = { index = error_index, item_index = item_index, error = "Invalid or missing duplicate_track: " .. tostring(entry.duplicate_track) }
+            end
+          end
+          local spacing = entry.spacing_sec
+          if spacing == nil or spacing == json.null then
+            spacing = reaper.GetMediaItemInfo_Value(item, "D_LENGTH") or 0
+          elseif type(spacing) ~= "number" or spacing < 0 then
+            entry_valid = false
+            errors[#errors + 1] = { index = error_index, item_index = item_index, error = "spacing_sec must be >= 0" }
+          end
+          if entry_valid and dup_track then
+            dup_info = { item = item, track = dup_track, spacing = spacing }
+          end
+        end
+        if entry_valid then
+          non_deletes[#non_deletes + 1] = { entry = entry, item = item, item_index = item_index }
+          if dup_info then duplicates[#duplicates + 1] = dup_info end
+        end
       end
     end
   end
   table.sort(deletes, function(left, right) return left.item_index > right.item_index end)
-  if request.dry_run then
+  if request.dry_run or request.args.dry_run == true then
     return dry_run_result(request, {
       success = #errors == 0,
       would_apply = #non_deletes + #deletes,
       edit_count = #non_deletes,
+      move_count = (function()
+        local n = 0
+        for _, op in ipairs(non_deletes) do if op.entry.move_to_track ~= nil and op.entry.move_to_track ~= json.null then n = n + 1 end end
+        return n
+      end)(),
+      duplicate_count = #duplicates,
       delete_count = #deletes,
       errors = errors,
     })
@@ -4049,7 +4964,8 @@ handlers["item.apply_batch"] = function(request)
       details = { applied = 0, errors = errors, success = false },
     }
   end
-  local applied = 0
+  local applied, moved, duplicated = 0, 0, 0
+  local created_items = {}
   local function apply_edit(operation)
     local entry, item = operation.entry, operation.item
     if entry.position ~= nil and entry.position ~= json.null then reaper.SetMediaItemInfo_Value(item, "D_POSITION", entry.position) end
@@ -4060,15 +4976,44 @@ handlers["item.apply_batch"] = function(request)
     if entry.fade_out ~= nil and entry.fade_out ~= json.null then reaper.SetMediaItemInfo_Value(item, "D_FADEOUTLEN", entry.fade_out) end
     applied = applied + 1
   end
-  local total_ops = #non_deletes + #deletes
+  local total_ops = #non_deletes + #deletes + #duplicates
   if total_ops > 0 then reaper.Undo_BeginBlock() end
+  if reaper.PreventUIRefresh then reaper.PreventUIRefresh(1) end
   local loop_ok, loop_err = pcall(function()
-    for _, operation in ipairs(non_deletes) do apply_edit(operation) end
+    for _, operation in ipairs(non_deletes) do
+      apply_edit(operation)
+      if operation.entry.move_to_track ~= nil and operation.entry.move_to_track ~= json.null and reaper.MoveMediaItemToTrack then
+        local dest = reaper.GetTrack(0, operation.entry.move_to_track)
+        if dest then
+          reaper.MoveMediaItemToTrack(operation.item, dest)
+          moved = moved + 1
+        end
+      end
+    end
+    for _, dup in ipairs(duplicates) do
+      if reaper.GetItemStateChunk and reaper.AddMediaItemToTrack and reaper.SetItemStateChunk then
+        local chunk_ok, chunk = reaper.GetItemStateChunk(dup.item, "", false)
+        if chunk_ok and type(chunk) == "string" then
+          local clone = reaper.AddMediaItemToTrack(dup.track)
+          if clone then
+            if reaper.SetItemStateChunk(clone, reguid_item_chunk(chunk), false) then
+              local pos = reaper.GetMediaItemInfo_Value(dup.item, "D_POSITION") + dup.spacing
+              reaper.SetMediaItemInfo_Value(clone, "D_POSITION", pos)
+              duplicated = duplicated + 1
+              created_items[#created_items + 1] = clone
+            else
+              reaper.DeleteTrackMediaItem(dup.track, clone)
+            end
+          end
+        end
+      end
+    end
     for _, operation in ipairs(deletes) do
       reaper.DeleteTrackMediaItem(reaper.GetMediaItemTrack(operation.item), operation.item)
       applied = applied + 1
     end
   end)
+  if reaper.PreventUIRefresh then reaper.PreventUIRefresh(-1) end
   if total_ops > 0 then
     reaper.UpdateArrange()
     reaper.Undo_EndBlock(request.undo_label or "MCP: items_apply", -1)
@@ -4081,7 +5026,21 @@ handlers["item.apply_batch"] = function(request)
       details = { applied = applied, errors = errors, success = false },
     }
   end
-  return { success = true, partial = (#errors > 0), applied = applied, errors = errors }
+  local clones = {}
+  if #created_items > 0 then
+    local indices = item_index_map()
+    for _, clone in ipairs(created_items) do
+      clones[#clones + 1] = {
+        item_index = indices[clone] or -1,
+        track_index = math.floor(reaper.GetMediaTrackInfo_Value(reaper.GetMediaItemTrack(clone), "IP_TRACKNUMBER") - 1),
+        position = reaper.GetMediaItemInfo_Value(clone, "D_POSITION"),
+      }
+    end
+  end
+  return {
+    success = true, partial = (#errors > 0), applied = applied,
+    moved = moved, duplicated = duplicated, clones = clones, errors = errors,
+  }
 end
 
 handlers["item.take_set_active"] = mutating("MCP: item_take_set_active", function(request)
@@ -5328,6 +6287,72 @@ handlers["tempo.add_marker"] = mutating("MCP: tempo_add_marker", function(reques
   return out
 end, true, false)
 
+;(function()
+  local single_tempo_add = handlers["tempo.add_marker"]
+  handlers["tempo.apply_batch"] = mutating("MCP: tempo_batch_apply", function(request)
+    local args = request.args or {}
+    local markers, merr = decode_array(args.markers ~= nil and args.markers or args.entries, "markers")
+    if not markers then return nil, merr end
+    if #markers == 0 or #markers > 200 then return nil, "markers must contain 1-200 entries" end
+
+    local summaries, seen_times = {}, {}
+    for i, entry in ipairs(markers) do
+      if type(entry) ~= "table" or is_array(entry) then
+        return nil, "markers[" .. (i - 1) .. "] must be an object"
+      end
+      local ok, d, herr = pcall(single_tempo_add, {
+        command = "tempo.add_marker", args = entry, dry_run = true,
+        undo_label = request.undo_label or "MCP: tempo_batch_apply",
+      })
+      if not ok or d == nil or herr ~= nil then
+        return nil, "markers[" .. (i - 1) .. "] invalid: " .. tostring(herr or d)
+      end
+      local tkey = string.format("%.6f", d.time or 0)
+      if seen_times[tkey] then
+        return nil, "Duplicate marker time at resolved position " .. string.format("%.3f", d.time or 0) .. "s (entry " .. (i - 1) .. ")"
+      end
+      seen_times[tkey] = true
+      summaries[#summaries + 1] = {
+        index = i - 1, time = d.time, bar = d.bar, bpm = d.bpm,
+        time_sig_num = d.time_sig_num, time_sig_denom = d.time_sig_denom,
+        linear = d.linear, ramp_to_bpm = d.ramp_to_bpm, ramp_to_bar = d.ramp_to_bar,
+      }
+    end
+
+    if request.dry_run or args.dry_run == true then
+      return dry_run_result(request, { count = #summaries, markers = summaries })
+    end
+
+    local label = request.undo_label or "MCP: tempo_batch_apply"
+    local results, succeeded, failed = {}, 0, 0
+    local have_block = reaper.Undo_BeginBlock ~= nil and reaper.Undo_EndBlock ~= nil
+    if have_block then reaper.Undo_BeginBlock() end
+    local loop_ok, loop_err = pcall(function()
+      for i, entry in ipairs(markers) do
+        local ok, data, herr = pcall(single_tempo_add, {
+          command = "tempo.add_marker", args = entry, dry_run = false,
+          undo_label = label,
+        })
+        if ok and data ~= nil and herr == nil then
+          succeeded = succeeded + 1
+          results[#results + 1] = {
+            index = i - 1, ok = true, marker_index = data.marker_index,
+            replaced_existing = data.replaced_existing == true,
+          }
+        else
+          failed = failed + 1
+          results[#results + 1] = {
+            index = i - 1, ok = false, error = tostring(herr or data or loop_err),
+          }
+        end
+      end
+    end)
+    if have_block then reaper.Undo_EndBlock(label, -1) end
+    if not loop_ok then return nil, "tempo_batch_apply failed: " .. tostring(loop_err) end
+    return { success = failed == 0, count = #markers, succeeded = succeeded, failed = failed, results = results }
+  end, false, true)
+end)()
+
 handlers["tempo.edit_marker"] = mutating("MCP: tempo_edit_marker", function(request)
   local args = request.args
   local count = reaper.CountTempoTimeSigMarkers(0)
@@ -5787,6 +6812,247 @@ handlers["fx.set_preset"] = mutating("MCP: fx_set_preset", function(request)
   return result
 end, true, false)
 
+;(function()
+  local function decode_track_indices(raw, allow_master, max_n)
+    local list, derr = decode_array(raw, "track_indices")
+    if not list then return nil, derr end
+    if #list == 0 or #list > (max_n or 100) then
+      return nil, "track_indices must contain 1-" .. tostring(max_n or 100) .. " indices"
+    end
+    local out, seen = {}, {}
+    for i, v in ipairs(list) do
+      local min_v = allow_master and -1 or 0
+      local idx, ierr = checked_integer(v, "track_indices[" .. (i - 1) .. "]", min_v)
+      if not idx then return nil, ierr end
+      if seen[idx] then return nil, "Duplicate track_index " .. idx end
+      seen[idx] = true
+      local tr, _, terr = resolve_track({ track_index = idx })
+      if not tr then return nil, terr end
+      out[#out + 1] = { track = tr, index = idx }
+    end
+    return out
+  end
+
+  local function find_fx_by_name(track, fx_name)
+    local want = fx_name:lower()
+    for fi = 0, reaper.TrackFX_GetCount(track) - 1 do
+      local _, fn = reaper.TrackFX_GetFXName(track, fi, "")
+      if fn and fn:lower():find(want, 1, true) then return fi, fn end
+    end
+    return nil, nil
+  end
+
+  local function resolve_fx_targets(args)
+    local plan, seen = {}, {}
+    local function add_target(tr, ti, fi)
+      local count = reaper.TrackFX_GetCount(tr)
+      if type(fi) ~= "number" or fi % 1 ~= 0 or fi < 0 or fi >= count then
+        return nil, "fx_index " .. tostring(fi) .. " out of range on track " .. ti .. " (" .. count .. " FX)"
+      end
+      local key = tostring(ti) .. ":" .. tostring(fi)
+      if seen[key] then return nil, "Duplicate FX target track_index=" .. ti .. " fx_index=" .. fi end
+      seen[key] = true
+      local _, fx_name = reaper.TrackFX_GetFXName(tr, fi, "")
+      plan[#plan + 1] = { track = tr, track_index = ti, fx_index = fi, fx_name = fx_name or "" }
+      return true
+    end
+
+    if args.targets ~= nil and args.targets ~= json.null then
+      local list, derr = decode_array(args.targets, "targets")
+      if not list or #list == 0 then return nil, "targets must be a non-empty array (or JSON array string)" end
+      if #list > 500 then return nil, "targets must have at most 500 entries" end
+      for i, entry in ipairs(list) do
+        if type(entry) ~= "table" or is_array(entry) then return nil, "targets[" .. (i - 1) .. "] must be an object" end
+        local ti = entry.track_index
+        local tr, _, terr = resolve_track({ track_index = ti })
+        if not tr then return nil, "targets[" .. (i - 1) .. "]: " .. tostring(terr) end
+        local idx, ierr = checked_integer(ti, "track_index", -1)
+        if not idx then return nil, "targets[" .. (i - 1) .. "]: " .. ierr end
+        local ok, aerr = add_target(tr, idx, entry.fx_index)
+        if not ok then return nil, "targets[" .. (i - 1) .. "]: " .. tostring(aerr) end
+      end
+      return plan
+    end
+
+    local tracks, terr = decode_track_indices(args.track_indices, true, 200)
+    if not tracks then return nil, terr end
+    local has_idx = args.fx_index ~= nil and args.fx_index ~= json.null
+    local has_name = args.fx_name ~= nil and args.fx_name ~= json.null
+    if has_idx == has_name then return nil, "Give exactly one of fx_index or fx_name (or use targets)" end
+    for _, t in ipairs(tracks) do
+      if has_idx then
+        local fi = checked_integer(args.fx_index, "fx_index", 0)
+        if not fi then return nil, "fx_index must be an integer >= 0" end
+        local ok, aerr = add_target(t.track, t.index, fi)
+        if not ok then return nil, tostring(aerr) end
+      else
+        if type(args.fx_name) ~= "string" or args.fx_name == "" then return nil, "fx_name must be a non-empty string" end
+        local fi = find_fx_by_name(t.track, args.fx_name)
+        if not fi then
+          return nil, "No FX matching '" .. args.fx_name .. "' on track " .. t.index .. " (" .. (function()
+            local _, n = reaper.GetTrackName(t.track); return n or "" end)() .. ")"
+        end
+        local ok, aerr = add_target(t.track, t.index, fi)
+        if not ok then return nil, tostring(aerr) end
+      end
+    end
+    return plan
+  end
+
+  handlers["fx.batch_add"] = mutating("MCP: fx_batch_add", function(request)
+    local args = request.args or {}
+    local tracks, terr = decode_track_indices(args.track_indices, true, 100)
+    if not tracks then return nil, terr end
+    local names = {}
+    if args.fx_names ~= nil and args.fx_names ~= json.null then
+      if args.fx_name ~= nil and args.fx_name ~= json.null then
+        return nil, "Give fx_name or fx_names, not both"
+      end
+      local list, derr = decode_array(args.fx_names, "fx_names")
+      if not list or #list == 0 or #list > 50 then return nil, "fx_names must be a non-empty array of up to 50 names" end
+      for i, n in ipairs(list) do
+        if type(n) ~= "string" or n == "" or #n > 1024 then return nil, "fx_names[" .. (i - 1) .. "] must be a non-empty string <= 1024 bytes" end
+        names[#names + 1] = n
+      end
+    else
+      if type(args.fx_name) ~= "string" or args.fx_name == "" or #args.fx_name > 1024 then
+        return nil, "Give fx_name (non-empty string) or fx_names array"
+      end
+      names[1] = args.fx_name
+    end
+    local preset_name = args.preset_name
+    if preset_name ~= nil and preset_name ~= json.null and (type(preset_name) ~= "string" or preset_name == "") then
+      return nil, "preset_name must be a non-empty string when given"
+    end
+    local enabled = true
+    if args.enabled ~= nil and args.enabled ~= json.null then
+      if type(args.enabled) ~= "boolean" then return nil, "enabled must be a boolean" end
+      enabled = args.enabled
+    end
+    local continue_on_error = args.continue_on_error ~= false
+
+    if request.dry_run or args.dry_run == true then
+      local plan_rows = {}
+      for _, t in ipairs(tracks) do
+        plan_rows[#plan_rows + 1] = { track_index = t.index, fx_names = names, count = #names }
+      end
+      return dry_run_result(request, {
+        track_count = #tracks, fx_per_track = #names, total_adds = #tracks * #names,
+        fx_names = names, preset_name = preset_name, enabled = enabled, tracks = plan_rows,
+      })
+    end
+
+    local results, added_total, failed_items = {}, 0, 0
+    local stop_all = false
+    for _, t in ipairs(tracks) do
+      local added, errs = {}, {}
+      for _, name in ipairs(names) do
+        local fi = reaper.TrackFX_AddByName(t.track, name, false, -1)
+        if not fi or fi < 0 then
+          failed_items = failed_items + 1
+          errs[#errs + 1] = { fx_name = name, error = "FX not found or could not be added: " .. name }
+          if not continue_on_error then stop_all = true break end
+        else
+          reaper.TrackFX_SetEnabled(t.track, fi, enabled)
+          local entry = {
+            fx_index = fi, fx_name = (reaper.TrackFX_GetFXName(t.track, fi, "")) or name,
+            enabled = reaper.TrackFX_GetEnabled(t.track, fi),
+          }
+          if preset_name ~= nil and preset_name ~= json.null then
+            local applied = reaper.TrackFX_SetPreset(t.track, fi, preset_name)
+            local _, active = reaper.TrackFX_GetPreset(t.track, fi, "")
+            active = active or ""
+            local pok = (applied and trim_preset_name(active) == trim_preset_name(preset_name)) and true or false
+            entry.preset = active
+            entry.preset_ok = pok
+            if not pok then
+              failed_items = failed_items + 1
+              errs[#errs + 1] = { fx_name = name, fx_index = fi, error = "FX added but preset not applied: " .. preset_name }
+            end
+          end
+          added[#added + 1] = entry
+          added_total = added_total + 1
+        end
+      end
+      results[#results + 1] = { track_index = t.index, ok = #errs == 0, added = added, errors = errs }
+      if stop_all then break end
+    end
+    return {
+      success = failed_items == 0 and #results == #tracks,
+      track_count = #tracks, processed_tracks = #results, added_total = added_total,
+      failed_count = failed_items, results = results,
+    }
+  end, true, true)
+
+  handlers["fx.batch_set_enabled"] = mutating("MCP: fx_batch_set_enabled", function(request)
+    local args = request.args or {}
+    if type(args.enabled) ~= "boolean" then return nil, "enabled must be a boolean (true or false)" end
+    local plan, perr = resolve_fx_targets(args)
+    if not plan then return nil, perr end
+    if request.dry_run or args.dry_run == true then
+      local rows = {}
+      for _, p in ipairs(plan) do
+        rows[#rows + 1] = { track_index = p.track_index, fx_index = p.fx_index, fx_name = p.fx_name, enabled = args.enabled }
+      end
+      return dry_run_result(request, { count = #rows, enabled = args.enabled, results = rows })
+    end
+    local results, verified_n = {}, 0
+    for _, p in ipairs(plan) do
+      reaper.TrackFX_SetEnabled(p.track, p.fx_index, args.enabled)
+      local actual = reaper.TrackFX_GetEnabled(p.track, p.fx_index) == true
+      local verified = actual == args.enabled
+      if verified then verified_n = verified_n + 1 end
+      results[#results + 1] = {
+        track_index = p.track_index, fx_index = p.fx_index, fx_name = p.fx_name,
+        enabled = actual, verified = verified,
+      }
+    end
+    return { success = verified_n == #plan, count = #plan, enabled = args.enabled, results = results }
+  end, true, false)
+
+  handlers["fx.batch_set_preset"] = mutating("MCP: fx_batch_set_preset", function(request)
+    local args = request.args or {}
+    local requested = args.preset_name
+    if type(requested) ~= "string" or requested == "" then return nil, "preset_name must be a non-empty string" end
+    local plan, perr = resolve_fx_targets(args)
+    if not plan then return nil, perr end
+    local continue_on_error = args.continue_on_error ~= false
+    local include_params = args.include_params == true
+    if request.dry_run or args.dry_run == true then
+      local rows = {}
+      for _, p in ipairs(plan) do
+        rows[#rows + 1] = { track_index = p.track_index, fx_index = p.fx_index, fx_name = p.fx_name, preset_name = requested }
+      end
+      return dry_run_result(request, { count = #rows, preset_name = requested, results = rows })
+    end
+    local results, succeeded, failed = {}, 0, 0
+    for _, p in ipairs(plan) do
+      local applied = reaper.TrackFX_SetPreset(p.track, p.fx_index, requested)
+      local _, active = reaper.TrackFX_GetPreset(p.track, p.fx_index, "")
+      active = active or ""
+      local pok = (applied and trim_preset_name(active) == trim_preset_name(requested)) and true or false
+      if pok then
+        succeeded = succeeded + 1
+        local row = {
+          track_index = p.track_index, fx_index = p.fx_index, fx_name = p.fx_name,
+          ok = true, preset = active,
+        }
+        if include_params then row.params = build_fx_params(p.track, p.fx_index, 300) end
+        results[#results + 1] = row
+      else
+        failed = failed + 1
+        results[#results + 1] = {
+          track_index = p.track_index, fx_index = p.fx_index, fx_name = p.fx_name,
+          ok = false, preset = active,
+          error = "preset not applied (requested " .. requested .. ", active " .. active .. ")",
+        }
+        if not continue_on_error then break end
+      end
+    end
+    return { success = failed == 0, count = #plan, processed = #results, succeeded = succeeded, failed = failed, results = results }
+  end, true, false)
+end)()
+
 handlers["fx.navigate_preset"] = mutating("MCP: fx_navigate_preset", function(request)
   local track, _, fx_index, err = resolve_track_fx(request.args)
   if not track then return nil, err end
@@ -5837,13 +7103,49 @@ handlers["fx.rename"] = mutating("MCP: fx_rename", function(request)
 end, true, false)
 
 handlers["fx.get_params"] = function(request)
-  local track, _, track_err = resolve_track(request.args)
+  local args = request.args or {}
+  local track, _, track_err = resolve_track(args)
   if not track then return nil, track_err end
-  local fx_index, fx_err = resolve_fx(track, request.args)
+  local fx_index, fx_err = resolve_fx(track, args)
   if not fx_index then return nil, fx_err end
-  local max_results, limit_err = checked_limit(request.args.max_results, 300, 2000)
+  local max_results, limit_err = checked_limit(args.max_results, 300, 2000)
   if not max_results then return nil, limit_err end
-  return build_fx_params(track, fx_index, max_results)
+  local opts = {}
+  if is_present(args.param_indices) then
+    local list, derr = decode_array(args.param_indices, "param_indices")
+    if not list then return nil, derr end
+    if #list == 0 or #list > 2000 then return nil, "param_indices must contain 1-2000 indices" end
+    local count = reaper.TrackFX_GetNumParams(track, fx_index)
+    local seen, ordered = {}, {}
+    for _, v in ipairs(list) do
+      local idx, ierr = checked_integer(v, "param_index", 0)
+      if not idx then return nil, ierr end
+      if idx >= count then return nil, "param_index " .. idx .. " out of range (" .. count .. " params)" end
+      if not seen[idx] then seen[idx] = true; ordered[#ordered + 1] = idx end
+    end
+    opts.param_indices = ordered
+  elseif is_present(args.param) then
+    local idx, ierr = checked_integer(args.param, "param", 0)
+    if not idx then return nil, ierr end
+    local count = reaper.TrackFX_GetNumParams(track, fx_index)
+    if idx >= count then return nil, "param " .. idx .. " out of range (" .. count .. " params)" end
+    opts.param_indices = { idx }
+  end
+  if is_present(args.name_contains) then
+    if type(args.name_contains) ~= "string" or args.name_contains == "" then return nil, "name_contains must be a non-empty string" end
+    opts.name_contains = args.name_contains
+  end
+  for _, key in ipairs({ "offset", "min_index", "max_index" }) do
+    if is_present(args[key]) then
+      local v, verr = checked_integer(args[key], key, 0)
+      if not v then return nil, verr end
+      opts[key] = v
+    end
+  end
+  if opts.min_index and opts.max_index and opts.max_index < opts.min_index then
+    return nil, "max_index must be >= min_index"
+  end
+  return build_fx_params(track, fx_index, max_results, opts)
 end
 
 handlers["fx.get_preset"] = function(request)
@@ -5875,10 +7177,15 @@ handlers["fx.get_instrument"] = function(request)
   local params = {}
   for i = 0, count - 1 do
     local _, name = reaper.TrackFX_GetParamName(track, fx_index, i, "")
-    local value = reaper.TrackFX_GetParam(track, fx_index, i)
+    local value, pmin, pmax = reaper.TrackFX_GetParam(track, fx_index, i)
     if not ((name == "-" and value == 0) or name:find("^MIDI CC")) then
       local _, display = reaper.TrackFX_FormatParamValue(track, fx_index, i, value, "")
-      params[#params + 1] = { index = i, name = name, value = value, display = display }
+      local norm_v = reaper.TrackFX_GetParamNormalized and reaper.TrackFX_GetParamNormalized(track, fx_index, i) or value
+      params[#params + 1] = {
+        index = i, name = name,
+        value = display_roundtrip_value(display, value), display = display,
+        normalized_value = norm_v, raw_param_value = value, param_min = pmin, param_max = pmax,
+      }
     end
   end
   return {
@@ -7655,42 +8962,92 @@ function fxkit.plan_fx_param(iface, args)
     normalized_before = round_to(before_norm, 6),
     target_normalized = target_norm and round_to(target_norm, 6) or nil,
   }
+  local toggle_param, _steps_param = fxkit.param_steps(iface, p)
+  local warn_parts = {}
+  if is_present(args.value) and type(args.value) == "number"
+      and args.raw ~= true and args.normalized ~= true and args.is_normalized ~= true
+      and args.value >= 0 and args.value <= 1 then
+    local shown_before = fxkit.parse_number(before_display)
+    if shown_before and math.abs(shown_before) > 2 and math.abs(shown_before) ~= math.huge then
+      warn_parts[#warn_parts + 1] = string.format(
+        "Numeric value is interpreted in display units (e.g. dB/Hz), not 0..1. To write position %s pass normalized_value=%s instead of value.",
+        tostring(args.value), tostring(args.value))
+    end
+  end
+
   local function apply()
+    local function compute_exact(landed_val, display_text, raw_landed)
+      local target_num = type(target_norm) == "number" and target_norm or target_raw
+      local want_num = fxkit.parse_number(is_present(args.formatted_value) and args.formatted_value or args.value)
+      if type(target_raw) == "number" then
+        return math.abs(raw_landed - target_raw) <= math.max(1e-6, math.abs(target_raw) * 1e-4)
+      elseif want_num and type(target_norm) == "number" then
+        if math.abs(want_num) == math.huge then
+          local shown_inf = fxkit.parse_number(display_text)
+          return shown_inf ~= nil and math.abs(shown_inf) == math.huge and ((shown_inf < 0) == (want_num < 0))
+        end
+        local shown = fxkit.parse_number(display_text)
+        local decimals = fxkit.decimals(display_text)
+        return shown ~= nil and (shown == want_num or math.abs(shown - want_num) <= 0.5 * 10 ^ (-decimals) + 1e-9)
+      elseif type(args.normalized_value) == "number" or args.normalized == true or args.is_normalized == true then
+        return math.abs(landed_val - target_num) <= 1e-4
+      elseif type(target_norm) == "number" then
+        return math.abs(landed_val - target_norm) <= 1e-4 or fxkit.squash(display_text) == fxkit.squash(args.formatted_value or args.value)
+      end
+      return false
+    end
+
     local okw
     if use_norm then okw = iface.set_norm(p, target_norm)
     else okw = iface.set_param(p, target_raw) end
     if okw == false then return nil, "REAPER rejected the parameter value for " .. pname end
+    local attempts = 1
     local landed = iface.get_norm(p)
     local after = fxkit.current_display(iface, p)
-    plan.normalized = round_to(landed, 6)
-    plan.value = iface.param(p)
-    plan.display = after
-    local target_num = type(target_norm) == "number" and target_norm or target_raw
-    local want_num = fxkit.parse_number(is_present(args.formatted_value) and args.formatted_value or args.value)
-    if type(target_raw) == "number" then
-      local raw_landed = iface.param(p)
-      plan.exact = math.abs(raw_landed - target_raw) <= math.max(1e-6, math.abs(target_raw) * 1e-4)
-      plan.raw_value_after = raw_landed
-    elseif want_num and type(target_norm) == "number" then
-      if math.abs(want_num) == math.huge then
-        local shown_inf = fxkit.parse_number(after)
-        plan.exact = shown_inf ~= nil and math.abs(shown_inf) == math.huge and ((shown_inf < 0) == (want_num < 0))
-      else
-        local shown = fxkit.parse_number(after)
-        local decimals = fxkit.decimals(after)
-        plan.exact = shown ~= nil and (shown == want_num or math.abs(shown - want_num) <= 0.5 * 10 ^ (-decimals) + 1e-9)
+    local raw_landed = select(1, iface.param(p))
+    local exact = compute_exact(landed, after, raw_landed)
+
+    -- Bounded post-write refinement: some VST plugins lag or quantize a single write.
+    if not exact and not toggle_param then
+      for _ = 1, 3 do
+        if use_norm and type(target_norm) == "number" then
+          local next_norm = target_norm + (target_norm - landed)
+          next_norm = math.max(0, math.min(1, next_norm))
+          okw = iface.set_norm(p, next_norm)
+        else
+          okw = iface.set_param(p, target_raw)
+        end
+        if okw == false then break end
+        attempts = attempts + 1
+        landed = iface.get_norm(p)
+        after = fxkit.current_display(iface, p)
+        raw_landed = select(1, iface.param(p))
+        exact = compute_exact(landed, after, raw_landed)
+        if exact then break end
       end
-    elseif type(args.normalized_value) == "number" or args.normalized == true or args.is_normalized == true then
-      plan.exact = math.abs(landed - target_num) <= 1e-4
-    elseif type(target_norm) == "number" then
-      plan.exact = math.abs(landed - target_norm) <= 1e-4 or fxkit.squash(after) == fxkit.squash(args.formatted_value or args.value)
-    else
-      plan.exact = false
     end
-    plan.success = true
+
+    plan.normalized = round_to(landed, 6)
+    plan.normalized_value = plan.normalized
+    plan.raw_param_value = raw_landed
+    plan.value = display_roundtrip_value(after, raw_landed)
+    plan.input_value = is_present(args.value) and args.value or (is_present(args.formatted_value) and args.formatted_value or nil)
+    plan.display = after
+    plan.raw_value_after = raw_landed
+    plan.exact = exact
+    plan.success = exact == true
+    plan.attempts = attempts
     plan.display_after = after
     plan.normalized_after = round_to(landed, 6)
-    plan.verified = plan.exact == true
+    plan.verified = exact == true
+    plan.verification_scope = "host_parameter_readback (not an audible check: unloaded plugin modules or disabled bands can still return verified=true)"
+    if not exact then
+      plan.error_code = "PARAM_READBACK_MISMATCH"
+      warn_parts[#warn_parts + 1] = string.format(
+        "Parameter readback mismatch: display %s -> %s (target_normalized=%s, actual_normalized=%.6f); host did not reach the requested value",
+        tostring(before_display), tostring(after), tostring(plan.target_normalized), landed)
+    end
+    if #warn_parts > 0 then plan.warning = table.concat(warn_parts, "; ") end
     return plan
   end
   return plan, apply
@@ -12029,6 +13386,164 @@ handlers["send.edit"] = mutating("MCP: send_edit", function(request)
   return info
 end, true, false)
 
+;(function()
+  local function decode_send_pairs(raw)
+    local list, derr = decode_array(raw, "sends")
+    if not list or #list == 0 or #list > 200 then
+      return nil, "sends must be a non-empty array of 1-200 entries"
+    end
+    local out, seen = {}, {}
+    for i, entry in ipairs(list) do
+      if type(entry) ~= "table" or is_array(entry) then return nil, "sends[" .. (i - 1) .. "] must be an object" end
+      local ti, ti_err = checked_integer(entry.track_index, "track_index", 0)
+      if not ti then return nil, "sends[" .. (i - 1) .. "]: " .. tostring(ti_err) end
+      local track = reaper.GetTrack(0, ti)
+      if not track then return nil, "sends[" .. (i - 1) .. "]: Track not found (index " .. ti .. ")" end
+      local si, si_err = checked_integer(entry.send_index, "send_index", 0)
+      if not si then return nil, "sends[" .. (i - 1) .. "]: " .. tostring(si_err) end
+      local count = reaper.GetTrackNumSends(track, 0)
+      if si >= count then
+        return nil, "sends[" .. (i - 1) .. "]: send_index " .. si .. " out of range on track " .. ti .. " (" .. count .. " sends)"
+      end
+      local key = ti .. ":" .. si
+      if seen[key] then return nil, "Duplicate send target track_index=" .. ti .. " send_index=" .. si end
+      seen[key] = true
+      out[#out + 1] = { track = track, track_index = ti, send_index = si, entry = entry }
+    end
+    return out
+  end
+
+  handlers["send.batch_edit"] = mutating("MCP: send_batch_edit", function(request)
+    local args = request.args or {}
+    local plan, perr = decode_send_pairs(args.sends)
+    if not plan then return nil, perr end
+
+    for i, p in ipairs(plan) do
+      local e = p.entry
+      local values = {}
+      if is_present(e.volume_db) then
+        local v, verr = checked_finite_number(e.volume_db, "volume_db")
+        if not v then return nil, "sends[" .. (i - 1) .. "]: " .. tostring(verr) end
+        values.D_VOL = v <= -150 and 0 or (10 ^ (v / 20))
+      end
+      if is_present(e.pan) then
+        local v, verr = checked_finite_number(e.pan, "pan")
+        if not v or v < -1 or v > 1 then return nil, "sends[" .. (i - 1) .. "]: pan must be between -1 and 1" end
+        values.D_PAN = v
+      end
+      if is_present(e.mode) then
+        if type(e.mode) ~= "string" or not SEND_EDIT_MODES[e.mode] then
+          return nil, "sends[" .. (i - 1) .. "]: mode must be post-fader, pre-fx, post-fx or pre-receive"
+        end
+        values.I_SENDMODE = SEND_EDIT_MODES[e.mode]
+      end
+      for key, field in pairs({ mute = "B_MUTE", phase_inverted = "B_PHASE", mono = "B_MONO" }) do
+        if is_present(e[key]) then
+          if type(e[key]) ~= "boolean" then return nil, "sends[" .. (i - 1) .. "]: " .. key .. " must be a boolean" end
+          values[field] = e[key] and 1 or 0
+        end
+      end
+      if is_present(e.src_chan) then
+        local v = checked_integer(e.src_chan, "src_chan", -1)
+        if not v or v > 1087 then return nil, "sends[" .. (i - 1) .. "]: src_chan must be -1..1087" end
+        values.I_SRCCHAN = v
+      end
+      if is_present(e.dest_chan) then
+        local v = checked_integer(e.dest_chan, "dest_chan", 0)
+        if not v or v > 126 then return nil, "sends[" .. (i - 1) .. "]: dest_chan must be a channel pair start (0=1/2, 2=3/4) <= 126" end
+        values.I_DSTCHAN = v
+      end
+      if next(values) == nil then
+        return nil, "sends[" .. (i - 1) .. "]: give at least one field to edit (volume_db, pan, mute, mode, phase_inverted, mono, src_chan, dest_chan)"
+      end
+      p.values = values
+      p.req_mode = is_present(e.mode) and e.mode or nil
+      p.req_dst = is_present(e.dest_chan) and values.I_DSTCHAN or nil
+      p.req_src = is_present(e.src_chan) and values.I_SRCCHAN or nil
+    end
+
+    if request.dry_run or args.dry_run == true then
+      local rows = {}
+      for _, p in ipairs(plan) do
+        rows[#rows + 1] = { track_index = p.track_index, send_index = p.send_index, fields = p.values }
+      end
+      return dry_run_result(request, { count = #rows, sends = rows })
+    end
+
+    local results, verified_n = {}, 0
+    for _, p in ipairs(plan) do
+      for field, val in pairs(p.values) do reaper.SetTrackSendInfo_Value(p.track, 0, p.send_index, field, val) end
+      local info = send_edit_readback(p.track, p.send_index)
+      local verified = true
+      if p.req_mode and info.mode ~= p.req_mode then verified = false end
+      if p.req_dst and info.dest_channels ~= p.req_dst then verified = false end
+      if p.req_src and info.src_channels ~= p.req_src then verified = false end
+      info.track_index = p.track_index
+      info.send_index = p.send_index
+      info.verified = verified
+      results[#results + 1] = info
+      if verified then verified_n = verified_n + 1 end
+    end
+    return { success = verified_n == #plan, count = #plan, sends = results }
+  end, true, false)
+
+  handlers["send.batch_delete"] = mutating("MCP: send_batch_delete", function(request)
+    local args = request.args or {}
+    local plan, perr = decode_send_pairs(args.sends)
+    if not plan then return nil, perr end
+
+    if request.dry_run or args.dry_run == true then
+      local rows = {}
+      for _, p in ipairs(plan) do
+        rows[#rows + 1] = { track_index = p.track_index, send_index = p.send_index, would_remove = true }
+      end
+      return dry_run_result(request, { would_remove = #rows, count = #rows, sends = rows })
+    end
+
+    local before_counts = {}
+    for _, p in ipairs(plan) do
+      if not before_counts[p.track_index] then
+        before_counts[p.track_index] = reaper.GetTrackNumSends(p.track, 0)
+      end
+      p.before_info = send_edit_readback(p.track, p.send_index)
+    end
+
+    local ordered = {}
+    for i, p in ipairs(plan) do ordered[i] = p end
+    table.sort(ordered, function(a, b)
+      if a.track_index ~= b.track_index then return a.track_index < b.track_index end
+      return a.send_index > b.send_index
+    end)
+
+    local results = {}
+    for _, p in ipairs(ordered) do
+      reaper.RemoveTrackSend(p.track, 0, p.send_index)
+      local row = p.before_info
+      row.track_index = p.track_index
+      row.send_index = p.send_index
+      row.removed = true
+      results[#results + 1] = row
+    end
+    table.sort(results, function(a, b)
+      if a.track_index ~= b.track_index then return a.track_index < b.track_index end
+      return a.send_index < b.send_index
+    end)
+
+    local expected_after = {}
+    for ti, cnt in pairs(before_counts) do expected_after[ti] = cnt end
+    for _, p in ipairs(plan) do expected_after[p.track_index] = expected_after[p.track_index] - 1 end
+    local confirmed = true
+    for ti, exp in pairs(expected_after) do
+      local tr = reaper.GetTrack(0, ti)
+      if not tr or reaper.GetTrackNumSends(tr, 0) ~= exp then confirmed = false end
+    end
+    return {
+      success = confirmed, removed = #plan, confirmed = confirmed,
+      count = #results, sends = results, results = results,
+    }
+  end, true, true)
+end)()
+
 local function validate_send_spec_list(raw_sends, allow_extra_fields)
   local list, derr = fxkit.decode_value(raw_sends, "sends")
   if type(list) ~= "table" or not is_array(list) or #list == 0 then
@@ -14597,6 +16112,7 @@ end)()
     end
     env.print = env_print
     env.args = args.args
+    env.json = { encode = json.encode, decode = json.decode }
     env._G = env
     env.load = function(chunk, chunkname, mode)
       return real_load(chunk, chunkname, mode, env)
@@ -14647,6 +16163,21 @@ end)()
         return value
       end
       if kind == "table" and depth < 8 then
+        local n = #value
+        local seq = n > 0
+        if seq then
+          local cnt = 0
+          for k in pairs(value) do
+            if type(k) ~= "number" or k % 1 ~= 0 or k < 1 or k > n then seq = false break end
+            cnt = cnt + 1
+          end
+          if cnt ~= n then seq = false end
+        end
+        if seq then
+          local arr = {}
+          for i = 1, n do arr[i] = safe_value(value[i], depth + 1) end
+          return arr
+        end
         local out = {}
         for k, v in pairs(value) do out[tostring(k)] = safe_value(v, depth + 1) end
         return json.object(out)

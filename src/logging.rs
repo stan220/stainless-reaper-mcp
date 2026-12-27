@@ -412,6 +412,7 @@ pub fn operation_kind(tool: &str) -> &'static str {
         | "midi_list_programs"
         | "midi_summarize_by_bar"
         | "project_get_info"
+        | "project_get_structure"
         | "project_read"
         | "reaper_api_list"
         | "reaper_guide"
@@ -704,6 +705,19 @@ mod tests {
         }
         assert_eq!(operation_kind("send_get_all"), "read_only");
         assert_eq!(operation_kind("send_get_routing_diagram"), "read_only");
+        assert_eq!(operation_kind("project_get_structure"), "read_only");
+        for tool in [
+            "track_freeze_batch",
+            "track_unfreeze_batch",
+            "fx_batch_add",
+            "fx_batch_set_enabled",
+            "fx_batch_set_preset",
+            "send_batch_edit",
+            "send_batch_delete",
+            "tempo_batch_apply",
+        ] {
+            assert_eq!(operation_kind(tool), "mutation", "{tool}");
+        }
     }
 
     #[test]
