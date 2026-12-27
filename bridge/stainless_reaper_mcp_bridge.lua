@@ -3960,6 +3960,170 @@ end
       skipped = 0, skipped_count = 0, continue_on_error = continue_on_error, aborted = aborted, results = results,
     }
   end, false, false)
+
+  local function selected_track_indices_now()
+    local out = {}
+    for i = 0, reaper.CountSelectedTracks(0) - 1 do
+      local tr = reaper.GetSelectedTrack(0, i)
+      if tr then
+        out[#out + 1] = math.floor(reaper.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER") - 1)
+      end
+    end
+    return out
+  end
+
+  local function same_index_set(a, b)
+    if #a ~= #b then return false end
+    local seen = {}
+    for _, v in ipairs(a) do seen[v] = true end
+    for _, v in ipairs(b) do if not seen[v] then return false end end
+    return true
+  end
+
+  handlers["track.freeze_start"] = function(request)
+    local args = request.args or {}
+    local job_id = args.job_id
+    if type(job_id) ~= "string" or #job_id < 1 or #job_id > 64 or not job_id:match("^[A-Za-z0-9_-]+$") then
+      return nil, "job_id must be 1-64 characters of [A-Za-z0-9_-]"
+    end
+    local action = args.action or "freeze"
+    if action ~= "freeze" and action ~= "unfreeze" then return nil, "action must be freeze or unfreeze" end
+    local idx, ierr = checked_integer(args.track_index, "track_index", 0)
+    if not idx then return nil, ierr end
+    local track = reaper.GetTrack(0, idx)
+    if not track then return nil, "Track not found (index " .. idx .. ")" end
+    local _, tname = reaper.GetTrackName(track)
+    local stack = args.stack == true
+    local allow_disk_write = args.allow_disk_write == true
+    local target_fc = 0
+    if args.target_freeze_count ~= nil and args.target_freeze_count ~= json.null then
+      target_fc = math.max(0, math.floor(checked_integer(args.target_freeze_count, "target_freeze_count", 0) or 0))
+    end
+
+    local jobs_dir = join(root, "jobs")
+    reaper.RecursiveCreateDirectory(jobs_dir, 0)
+    local job_path = join(jobs_dir, job_id .. ".json")
+
+    local fc_before = freeze_count_of(track)
+    local saved_tracks = snapshot_selected_tracks()
+    local saved_indices = selected_track_indices_now()
+
+    local job = {
+      job_id = job_id,
+      state = "queued",
+      action = action,
+      track_index = idx,
+      track_name = tname or "",
+      stack = stack,
+      target_freeze_count = target_fc,
+      freeze_count_before = fc_before,
+      freeze_count_after = fc_before,
+      selected_track_indices_before = saved_indices,
+      created_at = reaper.time_precise(),
+    }
+
+    local instant_done = false
+    if action == "freeze" and fc_before > 0 and not stack then
+      instant_done = true
+      job.already_frozen = true
+      job.verified = true
+      job.state = "finished"
+    elseif action == "unfreeze" and fc_before <= target_fc then
+      instant_done = true
+      job.already_unfrozen = true
+      job.verified = true
+      job.state = "finished"
+    end
+
+    if instant_done then
+      job.selection_restored = true
+      job.selected_track_indices_after = selected_track_indices_now()
+      job.finished_at = reaper.time_precise()
+      atomic_write_json(job_path, job)
+      return {
+        started = true, job_id = job_id, state = "finished", job_file = job_path,
+        already_done = true, freeze_count_before = fc_before, freeze_count_after = fc_before,
+      }
+    end
+
+    if action == "freeze" then
+      if not allow_disk_write then
+        return nil, "async freeze writes audio files to disk; pass allow_disk_write=true to confirm"
+      end
+      local can_render, why = freeze_precheck(track)
+      if not can_render then
+        return nil, why
+      end
+    end
+
+    atomic_write_json(job_path, job)
+
+    reaper.defer(function()
+      local run_ok, run_err = pcall(function()
+        job.state = "rendering"
+        job.started_at = reaper.time_precise()
+        atomic_write_json(job_path, job)
+
+        if action == "unfreeze" then
+          local current = fc_before
+          local steps = 0
+          while current > target_fc and steps < 8 do
+            local prev = current
+            reaper.SetOnlyTrackSelected(track)
+            reaper.Main_OnCommand(41644, 0)
+            steps = steps + 1
+            current = freeze_count_of(track)
+            job.unfreeze_steps = steps
+            job.current_freeze_count = current
+            atomic_write_json(job_path, job)
+            if current >= prev then break end
+          end
+          job.freeze_count_after = current
+          job.verified = (current <= target_fc)
+          job.state = job.verified and "finished" or "failed"
+          if not job.verified then
+            job.error = "unfreeze stopped at I_FREEZECOUNT=" .. tostring(current) .. " (target " .. target_fc .. ")"
+          end
+        else
+          reaper.SetOnlyTrackSelected(track)
+          reaper.Main_OnCommand(41223, 0)
+          local fc_after = freeze_count_of(track)
+          job.freeze_count_after = fc_after
+          job.verified = (fc_after > fc_before)
+          job.state = job.verified and "finished" or "failed"
+          if not job.verified then
+            job.error = string.format("freeze did not increase I_FREEZECOUNT (%d -> %d)", fc_before, fc_after)
+          end
+          if reaper.CountTrackMediaItems then
+            job.item_count_after = reaper.CountTrackMediaItems(track)
+          end
+        end
+
+        if track_sample_filenames then
+          local fok, flist = pcall(track_sample_filenames, track)
+          if fok and type(flist) == "table" then job.source_files_after = flist end
+        end
+        local rok = pcall(restore_selected_tracks, saved_tracks)
+        local after_sel = selected_track_indices_now()
+        job.selected_track_indices_after = after_sel
+        job.selection_restored = rok and same_index_set(after_sel, saved_indices)
+        job.finished_at = reaper.time_precise()
+        atomic_write_json(job_path, job)
+      end)
+      if not run_ok then
+        job.state = "failed"
+        job.error = tostring(run_err)
+        pcall(restore_selected_tracks, saved_tracks)
+        job.finished_at = reaper.time_precise()
+        pcall(atomic_write_json, job_path, job)
+      end
+    end)
+
+    return {
+      started = true, job_id = job_id, state = "queued", job_file = job_path,
+      track_index = idx, freeze_count_before = fc_before, action = action,
+    }
+  end
 end)()
 
 handlers["track.get_state_chunk"] = function(request)

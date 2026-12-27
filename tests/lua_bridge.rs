@@ -13640,3 +13640,129 @@ fn lua_fx_value_roundtrip_mismatch_and_param_filters_and_script_json() {
     assert_eq!(multi["data"]["return_value"], 11);
     assert_eq!(multi["data"]["return_count"], 2);
 }
+
+#[test]
+fn lua_track_freeze_start_queues_deferred_job_and_writes_status_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _undo_log, _command_log) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local state = __test_state
+        local tr = state.tracks[1]
+        local tr_id = tr.id
+        tr.I_FREEZECOUNT = 0
+        tr.selected = false
+        local item = { id = 91001, track_id = tr_id, D_POSITION = 0.0, D_LENGTH = 2.0, B_MUTE = 0.0 }
+        reaper.CountTrackMediaItems = function(t) return t == tr_id and 1 or 0 end
+        reaper.GetTrackMediaItem = function(t, ii) return (t == tr_id and ii == 0) and item.id or nil end
+        reaper.GetMediaItemInfo_Value = function(_, k) return item[k] or 0.0 end
+        reaper.GetActiveTake = function(_) return 7701 end
+        reaper.TakeIsMIDI = function(_) return false end
+        local old_defer = reaper.defer
+        reaper.defer = function(f)
+          if __capture_job_defer then
+            __capture_job_defer = false
+            __captured_job_fn = f
+            return 1
+          end
+          return old_defer(f)
+        end
+        reaper.Main_OnCommand = function(cmd, _)
+          if cmd == 41223 then
+            for _, t in ipairs(state.tracks) do
+              if t.selected then t.I_FREEZECOUNT = (t.I_FREEZECOUNT or 0) + 1 end
+            end
+          end
+        end
+        reaper.SetTrackSelected = function(id, sel)
+          for _, t in ipairs(state.tracks) do if t.id == id then t.selected = sel end end
+        end
+        reaper.SetOnlyTrackSelected = function(id)
+          for _, t in ipairs(state.tracks) do t.selected = (t.id == id) end
+        end
+        reaper.GetSelectedTrack = function(_, i)
+          local n = 0
+          for _, t in ipairs(state.tracks) do
+            if t.selected then
+              if n == i then return t.id end
+              n = n + 1
+            end
+          end
+          return nil
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // Track 102 (index 1) selected initially to verify selection snapshot/restore.
+    lua.load("__test_state.tracks[2].selected = true; __test_state.tracks[1].selected = false")
+        .exec()
+        .unwrap();
+
+    let bad_id = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze_start",
+        json!({"job_id": "../bad", "track_index": 0, "allow_disk_write": true}),
+    );
+    assert_eq!(bad_id["ok"], false);
+
+    let no_disk = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze_start",
+        json!({"job_id": "job-nodisk", "track_index": 0}),
+    );
+    assert_eq!(no_disk["ok"], false);
+    assert!(!temp.path().join("jobs/job-nodisk.json").exists());
+
+    lua.load("__capture_job_defer = true; __captured_job_fn = nil")
+        .exec()
+        .unwrap();
+    let start = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze_start",
+        json!({"job_id": "job-async-1", "track_index": 0, "allow_disk_write": true}),
+    );
+    assert_eq!(start["ok"], true, "{start}");
+    assert_eq!(start["data"]["started"], true);
+    assert_eq!(start["data"]["state"], "queued");
+    let fc_mid: i64 = lua
+        .load("return __test_state.tracks[1].I_FREEZECOUNT")
+        .eval()
+        .unwrap();
+    assert_eq!(fc_mid, 0, "job action must not run synchronously inside freeze_start");
+
+    // Bridge loop still responds while job is queued.
+    let ping = call_lua(&lua, temp.path(), "bridge.ping", json!({}));
+    assert_eq!(ping["ok"], true);
+
+    let job_path = temp.path().join("jobs/job-async-1.json");
+    assert!(job_path.exists());
+    lua.load("assert(type(__captured_job_fn) == 'function'); __captured_job_fn()")
+        .exec()
+        .unwrap();
+    let job_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&job_path).unwrap()).unwrap();
+    assert_eq!(job_val["state"], "finished", "{job_val}");
+    assert_eq!(job_val["verified"], true);
+    assert_eq!(job_val["freeze_count_after"], 1);
+    assert_eq!(job_val["selection_restored"], true);
+    assert_eq!(job_val["selected_track_indices_after"], json!([1]));
+
+    // Repeat freeze on already frozen track is instant-finished without deferring.
+    lua.load("__capture_job_defer = false; __captured_job_fn = nil")
+        .exec()
+        .unwrap();
+    let again = call_lua(
+        &lua,
+        temp.path(),
+        "track.freeze_start",
+        json!({"job_id": "job-async-2", "track_index": 0, "allow_disk_write": true}),
+    );
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(again["data"]["state"], "finished");
+    assert_eq!(again["data"]["already_done"], true);
+}

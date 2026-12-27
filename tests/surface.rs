@@ -152,8 +152,8 @@ fn visible_tools_compact_and_typed_shapes_and_read_only_filtering() {
     let meta = ReaperUnifiedServer::meta_catalog();
     assert_eq!(
         domain.len(),
-        248,
-        "expected 248 domain tools (239 consolidated + 9 structure/batch additions), got {}",
+        251,
+        "expected 251 domain tools (239 consolidated + 12 new structure/batch/feature additions), got {}",
         domain.len()
     );
     assert_eq!(meta.len(), 3);
@@ -164,7 +164,7 @@ fn visible_tools_compact_and_typed_shapes_and_read_only_filtering() {
         surface: ToolSurfaceMode::Typed,
     };
     let typed_list = visible_tools(&typed_all, &domain, &meta);
-    assert_eq!(typed_list.len(), 248);
+    assert_eq!(typed_list.len(), 251);
 
     let compact_all = SurfaceConfig::default();
     let compact_list = visible_tools(&compact_all, &domain, &meta);

@@ -360,6 +360,7 @@ pub fn operation_kind(tool: &str) -> &'static str {
     match tool {
         "bridge_ping" | "bridge_get_status" => "diagnostic",
         "action_list"
+        | "compare_audio_files"
         | "analyze_chop_set"
         | "analyze_file"
         | "analyze_profile_track"
@@ -413,6 +414,7 @@ pub fn operation_kind(tool: &str) -> &'static str {
         | "midi_summarize_by_bar"
         | "project_get_info"
         | "project_get_structure"
+        | "track_job_status"
         | "project_read"
         | "reaper_api_list"
         | "reaper_guide"
@@ -478,6 +480,7 @@ pub fn operation_kind(tool: &str) -> &'static str {
         | "fx_show_ui"
         | "fx_sidechain_setup"
         | "fx_tune_param"
+        | "fx_tune_multi"
         | "instrument_insert_audition"
         | "instrument_inventory"
         | "item_add_reverse_reverb"

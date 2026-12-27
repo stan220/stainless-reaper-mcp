@@ -1114,6 +1114,1422 @@ fn validate_resolution(res: Option<&str>) -> Result<String, String> {
     Ok(r.to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CompareAudioFilesParams {
+    /// Path to audio file A (WAV/FLAC/MP3/OGG) on disk. Read directly in Rust without touching REAPER.
+    pub path_a: String,
+    /// Path to audio file B (WAV/FLAC/MP3/OGG) on disk.
+    pub path_b: String,
+    /// Optional window start offset in seconds from the beginning of file A (file-local, default 0).
+    #[serde(default)]
+    pub start_time_a: Option<f64>,
+    /// Optional window end offset in seconds from the beginning of file A (> start_time_a, default EOF).
+    #[serde(default)]
+    pub end_time_a: Option<f64>,
+    /// Optional window start offset in seconds from the beginning of file B (file-local, default 0).
+    #[serde(default)]
+    pub start_time_b: Option<f64>,
+    /// Optional window end offset in seconds from the beginning of file B (> start_time_b, default EOF).
+    #[serde(default)]
+    pub end_time_b: Option<f64>,
+    /// Level normalization applied to tonal deltas (5 zones and octave bands): "lufs" (integrated LUFS matched, default), "power" (broadband RMS dB matched) or "none" (raw dB levels). Loudness/dynamics table always reports un-normalized levels and deltas.
+    #[serde(default)]
+    pub normalize: Option<String>,
+    /// Octave band array resolution: "1/3" (31 bands, default) or "1/1" (10 octave bands). Every entry carries center_hz.
+    #[serde(default)]
+    pub resolution: Option<String>,
+}
+
+fn wav_duration_secs(wav: &audio_dsp::WavData) -> f64 {
+    wav.channels.iter().map(|c| c.len()).max().unwrap_or(0) as f64 / wav.sample_rate.max(1) as f64
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn build_source_window_for_mastering(meta: &Value, wav: &audio_dsp::WavData) -> Value {
+    let dur = wav_duration_secs(wav);
+    let start = meta.get("start_time").and_then(Value::as_f64).unwrap_or(0.0);
+    if meta.get("source").and_then(Value::as_str) == Some("file") {
+        json!({
+            "start_seconds_in_file": round2(start),
+            "end_seconds_in_file": round2(start + dur),
+            "duration_seconds": round2(dur),
+            "time_basis": "seconds from beginning of audio file",
+        })
+    } else {
+        let end = meta
+            .get("end_time")
+            .and_then(Value::as_f64)
+            .unwrap_or(start + dur);
+        json!({
+            "start_seconds_in_project": round2(start),
+            "end_seconds_in_project": round2(end),
+            "duration_seconds": round2(dur),
+            "time_basis": "seconds on REAPER project timeline (isolated render)",
+        })
+    }
+}
+
+fn attach_source_window_and_loudest_offsets(out: &mut Value, meta: &Value, wav: &audio_dsp::WavData) {
+    let sw = build_source_window_for_mastering(meta, wav);
+    let slice_start = sw
+        .get("start_seconds_in_file")
+        .or_else(|| sw.get("start_seconds_in_project"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let is_file = meta.get("source").and_then(Value::as_str) == Some("file");
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("source_window".into(), sw);
+        for key in ["loudest_3s_window", "loudest_10s_window", "loudest_30s_window"] {
+            if let Some(w) = obj.get_mut(key).and_then(Value::as_object_mut) {
+                let rel = w.get("start_seconds").and_then(Value::as_f64).unwrap_or(0.0);
+                let abs_s = slice_start + rel;
+                w.insert("window_start_in_source_seconds".into(), json!(round2(abs_s)));
+                if is_file {
+                    w.insert("offset_in_file_seconds".into(), json!(round2(abs_s)));
+                } else {
+                    w.insert("offset_in_project_seconds".into(), json!(round2(abs_s)));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum TuneMultiParamSelector {
+    Index(i64),
+    Name(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FxTuneMultiParamSpec {
+    /// FX chain index on target track (0-based).
+    pub fx_index: i64,
+    /// Parameter index (integer) or parameter name / substring (string).
+    pub param: TuneMultiParamSelector,
+    /// Lower bound of normalized parameter search range 0..1 (default 0.0).
+    #[serde(default)]
+    pub min_norm: Option<f64>,
+    /// Upper bound of normalized parameter search range 0..1 (default 1.0).
+    #[serde(default)]
+    pub max_norm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FxTuneMultiTargetSpec {
+    /// Metric: lufs_i, lufs_s_max, lra, true_peak, peak_db, rms_db, band_db (with freq_hz), band_side_mid or band_correlation (with band_name from mastering_8: sub, bass, low_mid, mid, upper_mid, presence, brilliance, air).
+    pub metric: String,
+    /// Center frequency hint in Hz for metric="band_db".
+    #[serde(default)]
+    pub freq_hz: Option<f64>,
+    /// Band name for band_side_mid / band_correlation.
+    #[serde(default)]
+    pub band_name: Option<String>,
+    /// Target metric value.
+    pub value: f64,
+    /// Relative importance weight >= 0 (default 1.0; scales squared error).
+    #[serde(default)]
+    pub weight: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FxTuneMultiConstraintSpec {
+    /// Metric name (same set as targets; band_correlation / min_band_correlation supported with band_name).
+    pub metric: String,
+    #[serde(default)]
+    pub freq_hz: Option<f64>,
+    #[serde(default)]
+    pub band_name: Option<String>,
+    /// Minimum allowed metric value (give min and/or max).
+    #[serde(default)]
+    pub min: Option<f64>,
+    /// Maximum allowed metric value (e.g. true_peak max -1.0).
+    #[serde(default)]
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FxTuneMultiParams {
+    /// Target track index (0-based) or -1 for master (default -1).
+    #[serde(default = "default_master_track_index")]
+    pub track_index: i64,
+    /// Parameters to tune (1..8 distinct FX+param pairs).
+    pub params: Vec<FxTuneMultiParamSpec>,
+    /// Metric targets to fit (1..20).
+    pub targets: Vec<FxTuneMultiTargetSpec>,
+    /// Optional hard constraints (penalized during search and reported per constraint at best point).
+    #[serde(default)]
+    pub constraints: Option<Vec<FxTuneMultiConstraintSpec>>,
+    /// Window start in project seconds (give with end_time, else auto window with `seconds`).
+    #[serde(default)]
+    pub start_time: Option<f64>,
+    /// Window end in project seconds.
+    #[serde(default)]
+    pub end_time: Option<f64>,
+    /// Window length in seconds when start/end omitted (default 10, clamped 1..60).
+    #[serde(default)]
+    pub seconds: Option<f64>,
+    /// Strict maximum number of isolated audio renders including baseline and Jacobian probes (default 16, min 1+params count, max 120). Parameter writes and host readbacks do not consume audio render budget.
+    #[serde(default)]
+    pub max_renders: Option<i64>,
+    /// Normalized probe step size for Jacobian estimation and max per-step bound (default 0.1, range 0.01..0.4).
+    #[serde(default)]
+    pub step_norm: Option<f64>,
+    /// When true (default) writes and host-readback verifies the best found parameter vector at the end; when false restores the original parameter values.
+    #[serde(default)]
+    pub restore_best: Option<bool>,
+    /// Resolve parameters and window and return planned render budget without rendering or writing any parameter.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+fn default_master_track_index() -> i64 {
+    -1
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedMultiParam {
+    fx_index: i64,
+    param_index: i64,
+    name: String,
+    initial_norm: f64,
+    min_norm: f64,
+    max_norm: f64,
+}
+
+#[derive(Debug, Clone)]
+struct MultiMetricRef {
+    metric: String,
+    freq_hz: Option<f64>,
+    band_name: Option<String>,
+}
+
+fn tune_multi_metrics_from_wav(wav: &audio_dsp::WavData) -> Value {
+    let l = audio_dsp::loudness(&wav.channels, wav.sample_rate);
+    let sp = audio_dsp::spectrum(&wav.channels, wav.sample_rate);
+    let bands8 = mastering_dsp::resolve_bands(Some("mastering_8"), None, None, wav.sample_rate)
+        .unwrap_or_default();
+    let st = mastering_dsp::stereo_analysis(&wav.channels, wav.sample_rate, &bands8, Some(60.0));
+    let stereo_bands: Vec<Value> = st["bands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|b| {
+            json!({
+                "name": b["name"], "side_to_mid_db": b["side_to_mid_db"], "correlation": b["correlation"],
+            })
+        })
+        .collect();
+    json!({
+        "lufs_i": l["integrated_lufs"],
+        "lufs_s_max": l["short_term_max_lufs"],
+        "lra": l["loudness_range_lu"],
+        "true_peak": l["true_peak_dbtp"],
+        "peak_db": l["sample_peak_dbfs"],
+        "rms_db": sp["rms_dbfs"],
+        "bands": sp["bands"],
+        "stereo_bands": stereo_bands,
+    })
+}
+
+fn tune_multi_metric_value(
+    metrics: &Value,
+    metric: &str,
+    freq_hz: Option<f64>,
+    band_name: Option<&str>,
+) -> Result<f64, String> {
+    match metric {
+        "lufs_i" | "lufs_s_max" | "lra" | "true_peak" | "peak_db" | "rms_db" => metrics
+            .get(metric)
+            .and_then(Value::as_f64)
+            .ok_or_else(|| format!("Metric {metric} missing from measurement")),
+        "band_db" => {
+            let target_hz = freq_hz.ok_or("band_db metric requires freq_hz")?;
+            metrics
+                .get("bands")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .min_by(|a, b| {
+                    let fa = a["center_hz"].as_f64().unwrap_or(0.0);
+                    let fb = b["center_hz"].as_f64().unwrap_or(0.0);
+                    (fa - target_hz)
+                        .abs()
+                        .partial_cmp(&(fb - target_hz).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .and_then(|b| b["dbfs"].as_f64())
+                .ok_or_else(|| format!("No octave band found near {target_hz} Hz"))
+        }
+        "band_side_mid" | "band_correlation" | "min_band_correlation" => {
+            let name = band_name.ok_or_else(|| {
+                format!("{metric} metric requires band_name (mastering_8 band name)")
+            })?;
+            let found = metrics
+                .get("stereo_bands")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|b| b["name"].as_str() == Some(name));
+            match found {
+                Some(b) => {
+                    let key = if metric == "band_side_mid" {
+                        "side_to_mid_db"
+                    } else {
+                        "correlation"
+                    };
+                    b.get(key).and_then(Value::as_f64).ok_or_else(|| {
+                        format!("Band '{name}' missing {key} in stereo measurement")
+                    })
+                }
+                None => Err(format!(
+                    "Unknown band_name '{name}': use one of sub, bass, low_mid, mid, upper_mid, presence, brilliance, air"
+                )),
+            }
+        }
+        other => Err(format!(
+            "Unsupported metric '{other}' (use lufs_i, lufs_s_max, lra, true_peak, peak_db, rms_db, band_db, band_side_mid, band_correlation)"
+        )),
+    }
+}
+
+fn multi_measure_vector(
+    metrics: &Value,
+    target_refs: &[MultiMetricRef],
+    constraint_refs: &[MultiMetricRef],
+) -> Result<Vec<f64>, String> {
+    let mut out = Vec::with_capacity(target_refs.len() + constraint_refs.len());
+    for r in target_refs.iter().chain(constraint_refs.iter()) {
+        out.push(tune_multi_metric_value(
+            metrics,
+            &r.metric,
+            r.freq_hz,
+            r.band_name.as_deref(),
+        )?);
+    }
+    Ok(out)
+}
+
+fn multi_residuals(
+    y: &[f64],
+    target_values: &[f64],
+    target_weights: &[f64],
+    constraints: &[FxTuneMultiConstraintSpec],
+    penalty_w: f64,
+) -> Vec<f64> {
+    let mut res = Vec::with_capacity(y.len());
+    for i in 0..target_values.len() {
+        res.push(target_weights[i] * (y[i] - target_values[i]));
+    }
+    for (k, c) in constraints.iter().enumerate() {
+        let val = y[target_values.len() + k];
+        let mut violation = 0.0_f64;
+        if let Some(lo) = c.min
+            && val < lo
+        {
+            violation = val - lo;
+        }
+        if let Some(hi) = c.max
+            && val > hi
+        {
+            violation = val - hi;
+        }
+        res.push(penalty_w * violation);
+    }
+    res
+}
+
+fn multi_score(res: &[f64]) -> f64 {
+    res.iter().map(|r| r * r).sum()
+}
+
+#[allow(clippy::needless_range_loop)]
+fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    if a.len() != n || a.iter().any(|row| row.len() != n) {
+        return None;
+    }
+    for col in 0..n {
+        let mut pivot = col;
+        for row in (col + 1)..n {
+            if a[row][col].abs() > a[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if a[pivot][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        let diag = a[col][col];
+        for j in col..n {
+            a[col][j] /= diag;
+        }
+        b[col] /= diag;
+        for row in 0..n {
+            if row == col {
+                continue;
+            }
+            let factor = a[row][col];
+            if factor == 0.0 {
+                continue;
+            }
+            for j in col..n {
+                a[row][j] -= factor * a[col][j];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    Some(b)
+}
+
+fn tune_multi_lm_step(
+    jac: &[Vec<f64>],
+    residuals: &[f64],
+    damping: f64,
+    max_dx: f64,
+) -> Vec<f64> {
+    let m = residuals.len();
+    let n = jac.first().map(|r| r.len()).unwrap_or(0);
+    if n == 0 || jac.len() != m {
+        return vec![0.0; n];
+    }
+    let mut ata = vec![vec![0.0; n]; n];
+    let mut atb = vec![0.0; n];
+    for row in 0..m {
+        for i in 0..n {
+            let ji = jac[row][i];
+            atb[i] += ji * residuals[row];
+            for k in 0..n {
+                ata[i][k] += ji * jac[row][k];
+            }
+        }
+    }
+    for i in 0..n {
+        ata[i][i] += damping * (1.0 + ata[i][i]);
+        atb[i] = -atb[i];
+    }
+    match solve_linear_system(ata, atb) {
+        Some(dx) => dx.into_iter().map(|v| v.clamp(-max_dx, max_dx)).collect(),
+        None => vec![0.0; n],
+    }
+}
+
+async fn write_multi_params(
+    bridge: &BridgeClient,
+    ti: i64,
+    resolved: &[ResolvedMultiParam],
+    xs: &[f64],
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::with_capacity(resolved.len());
+    for (r, &x) in resolved.iter().zip(xs.iter()) {
+        let resp = bridge_call(
+            bridge,
+            "fx.set_param",
+            json!({
+                "track_index": ti, "fx_index": r.fx_index,
+                "param": r.param_index, "normalized_value": x.clamp(0.0, 1.0),
+            }),
+            Some("MCP: fx_tune_multi"),
+            false,
+            30,
+        )
+        .await?;
+        out.push(resp);
+    }
+    Ok(out)
+}
+
+async fn eval_multi_render(
+    bridge: &BridgeClient,
+    ti: i64,
+    is_master: bool,
+    s: f64,
+    e: f64,
+    target_refs: &[MultiMetricRef],
+    constraint_refs: &[MultiMetricRef],
+) -> Result<Vec<f64>, String> {
+    let wav = render_target_seconds(bridge, ti, is_master, s, e, None).await?;
+    let metrics = tune_multi_metrics_from_wav(&wav);
+    multi_measure_vector(&metrics, target_refs, constraint_refs)
+}
+
+fn validate_multi_metric_ref(
+    metric: &str,
+    freq_hz: Option<f64>,
+    band_name: Option<&str>,
+) -> Result<(), String> {
+    match metric {
+        "lufs_i" | "lufs_s_max" | "lra" | "true_peak" | "peak_db" | "rms_db" => Ok(()),
+        "band_db" => {
+            let hz = freq_hz.ok_or("band_db metric requires freq_hz")?;
+            if !hz.is_finite() || hz <= 0.0 {
+                return Err("band_db freq_hz must be finite and > 0".into());
+            }
+            Ok(())
+        }
+        "band_side_mid" | "band_correlation" => {
+            let name = band_name.ok_or_else(|| format!("{metric} metric requires band_name"))?;
+            let known = ["sub", "bass", "low_mid", "mid", "upper_mid", "presence", "brilliance", "air"];
+            if !known.contains(&name) {
+                return Err(format!("Unknown band_name '{name}' (expected mastering_8 band name)"));
+            }
+            Ok(())
+        }
+        other => Err(format!("Unsupported metric '{other}'")),
+    }
+}
+
+pub async fn fx_tune_multi(bridge: &BridgeClient, p: FxTuneMultiParams) -> Result<Value, String> {
+    let (ti, tname) = resolve_track(bridge, None, Some(p.track_index)).await?;
+    if p.params.is_empty() || p.params.len() > 8 {
+        return Err("params must contain 1..8 parameter specs".into());
+    }
+    if p.targets.is_empty() || p.targets.len() > 20 {
+        return Err("targets must contain 1..20 target specs".into());
+    }
+    let constraints = p.constraints.clone().unwrap_or_default();
+    if constraints.len() > 16 {
+        return Err("constraints must have at most 16 entries".into());
+    }
+    let max_renders = p.max_renders.unwrap_or(16);
+    if !(2..=120).contains(&max_renders) {
+        return Err("max_renders must be between 2 and 120".into());
+    }
+    if (max_renders as usize) < 1 + p.params.len() {
+        return Err(format!(
+            "max_renders ({max_renders}) must be at least 1 + number of params ({})",
+            p.params.len()
+        ));
+    }
+    let step_norm = p.step_norm.unwrap_or(0.1);
+    if !step_norm.is_finite() || !(0.01..=0.4).contains(&step_norm) {
+        return Err("step_norm must be a finite number in 0.01..0.4".into());
+    }
+    for (i, t) in p.targets.iter().enumerate() {
+        if !t.value.is_finite() {
+            return Err(format!("targets[{i}].value must be finite"));
+        }
+        if let Some(w) = t.weight
+            && (!w.is_finite() || w <= 0.0)
+        {
+            return Err(format!("targets[{i}].weight must be finite and > 0"));
+        }
+        validate_multi_metric_ref(&t.metric, t.freq_hz, t.band_name.as_deref())
+            .map_err(|e| format!("targets[{i}]: {e}"))?;
+    }
+    for (k, c) in constraints.iter().enumerate() {
+        validate_multi_metric_ref(&c.metric, c.freq_hz, c.band_name.as_deref())
+            .map_err(|e| format!("constraints[{k}]: {e}"))?;
+        if c.min.is_none() && c.max.is_none() {
+            return Err(format!("constraints[{k}] needs at least one of min or max"));
+        }
+        if let (Some(lo), Some(hi)) = (c.min, c.max)
+            && lo > hi
+        {
+            return Err(format!("constraints[{k}] min must be <= max"));
+        }
+        if let Some(v) = c.min.or(c.max)
+            && !v.is_finite()
+        {
+            return Err(format!("constraints[{k}] bounds must be finite"));
+        }
+    }
+
+    let fx_chain = bridge_call(
+        bridge,
+        "fx.get_chain",
+        json!({"track_index": ti}),
+        None,
+        false,
+        30,
+    )
+    .await?;
+    let chain_len = fx_chain
+        .get("fx_count")
+        .and_then(Value::as_i64)
+        .or_else(|| fx_chain.get("fx_chain").and_then(Value::as_array).map(|a| a.len() as i64))
+        .unwrap_or(0);
+
+    let mut resolved = Vec::with_capacity(p.params.len());
+    let mut seen_pairs = std::collections::HashSet::new();
+    for (i, spec) in p.params.iter().enumerate() {
+        if spec.fx_index < 0 || spec.fx_index >= chain_len {
+            return Err(format!("params[{i}]: fx_index {} out of range (track has {chain_len} FX)", spec.fx_index));
+        }
+        if !seen_pairs.insert((spec.fx_index, format!("{:?}", spec.param))) {
+            return Err(format!("params[{i}]: duplicate FX+param target"));
+        }
+        let lo = spec.min_norm.unwrap_or(0.0);
+        let hi = spec.max_norm.unwrap_or(1.0);
+        if !(0.0..=1.0).contains(&lo) || !(0.0..=1.0).contains(&hi) || lo > hi {
+            return Err(format!("params[{i}]: min_norm/max_norm must satisfy 0 <= min_norm <= max_norm <= 1"));
+        }
+        let pdata = match &spec.param {
+            TuneMultiParamSelector::Index(pi) => {
+                if *pi < 0 {
+                    return Err(format!("params[{i}]: param index must be >= 0"));
+                }
+                bridge_call(
+                    bridge,
+                    "fx.get_params",
+                    json!({"track_index": ti, "fx_index": spec.fx_index, "max_results": 10, "param_indices": [*pi]}),
+                    None, false, 30,
+                )
+                .await?
+            }
+            TuneMultiParamSelector::Name(s) => {
+                bridge_call(
+                    bridge,
+                    "fx.get_params",
+                    json!({"track_index": ti, "fx_index": spec.fx_index, "max_results": 2000, "name_contains": s}),
+                    None, false, 30,
+                )
+                .await?
+            }
+        };
+        let plist = pdata.get("params").and_then(Value::as_array).cloned().unwrap_or_default();
+        let entry = match &spec.param {
+            TuneMultiParamSelector::Index(_) => plist.first(),
+            TuneMultiParamSelector::Name(needle) => {
+                let needle_l = needle.to_lowercase();
+                let matches: Vec<&Value> = plist
+                    .iter()
+                    .filter(|e| e["name"].as_str().unwrap_or("").to_lowercase().contains(&needle_l))
+                    .collect();
+                if matches.len() != 1 {
+                    return Err(format!(
+                        "params[{i}]: param selector '{needle}' matched {} params on fx {} (need exactly 1)",
+                        matches.len(), spec.fx_index
+                    ));
+                }
+                matches.into_iter().next()
+            }
+        }
+        .ok_or_else(|| format!("params[{i}]: parameter not found"))?;
+        resolved.push(ResolvedMultiParam {
+            fx_index: spec.fx_index,
+            param_index: entry["index"].as_i64().unwrap_or(0),
+            name: entry["name"].as_str().unwrap_or("").to_string(),
+            initial_norm: entry["normalized_value"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0),
+            min_norm: lo,
+            max_norm: hi,
+        });
+    }
+
+    let seconds = p.seconds.unwrap_or(10.0);
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err("seconds must be a finite number > 0".into());
+    }
+    let win = compute_window(
+        bridge,
+        ti,
+        None,
+        p.start_time,
+        p.end_time,
+        Some(seconds.clamp(1.0, 60.0)),
+    )
+    .await?;
+
+    let target_refs: Vec<MultiMetricRef> = p
+        .targets
+        .iter()
+        .map(|t| MultiMetricRef {
+            metric: t.metric.clone(),
+            freq_hz: t.freq_hz,
+            band_name: t.band_name.clone(),
+        })
+        .collect();
+    let constraint_refs: Vec<MultiMetricRef> = constraints
+        .iter()
+        .map(|c| MultiMetricRef {
+            metric: c.metric.clone(),
+            freq_hz: c.freq_hz,
+            band_name: c.band_name.clone(),
+        })
+        .collect();
+    let target_values: Vec<f64> = p.targets.iter().map(|t| t.value).collect();
+    let target_weights: Vec<f64> = p
+        .targets
+        .iter()
+        .map(|t| t.weight.unwrap_or(1.0).sqrt().clamp(0.01, 100.0))
+        .collect();
+
+    if p.dry_run.unwrap_or(false) {
+        let n = resolved.len();
+        return Ok(json!({
+            "dry_run": true, "status": "DRY_RUN", "track_index": ti, "track_name": tname,
+            "window": {"start_seconds": win.start, "end_seconds": win.end},
+            "resolved_params": resolved.iter().map(|r| json!({
+                "fx_index": r.fx_index, "param_index": r.param_index, "name": r.name,
+                "initial_normalized": r.initial_norm, "min_norm": r.min_norm, "max_norm": r.max_norm,
+            })).collect::<Vec<_>>(),
+            "target_count": p.targets.len(), "constraint_count": constraints.len(),
+            "step_norm": step_norm, "max_renders": max_renders,
+            "budget_plan": {
+                "baseline_renders": 1, "probe_renders_per_jacobian": n,
+                "approx_full_lm_rounds_in_budget": if n > 0 { ((max_renders - 1) as usize) / (n + 1) } else { 0 },
+            },
+            "restore_best": p.restore_best.unwrap_or(true),
+            "note": "Dry run: parameters and window resolved; no parameter writes and no audio renders performed.",
+        }));
+    }
+
+    let tr_all = bridge_call(bridge, "track.get_all", json!({}), None, false, 30)
+        .await
+        .unwrap_or(Value::Null);
+    let selected_before: Vec<i64> = tr_all["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["selected"].as_bool() == Some(true))
+        .filter_map(|t| t["index"].as_i64())
+        .collect();
+
+    let is_master = ti == -1;
+    let n = resolved.len();
+    let restore_best = p.restore_best.unwrap_or(true);
+    let initial_x: Vec<f64> = resolved.iter().map(|r| r.initial_norm).collect();
+
+    let run_result: Result<Value, String> = async {
+        let mut renders_done = 0usize;
+        let mut current_x = initial_x.clone();
+        let base_y = eval_multi_render(
+            bridge, ti, is_master, win.start, win.end, &target_refs, &constraint_refs,
+        )
+        .await?;
+        renders_done += 1;
+        let base_res = multi_residuals(
+            &base_y, &target_values, &target_weights, &constraints, 50.0,
+        );
+        let baseline_score = multi_score(&base_res);
+        let mut best_x = current_x.clone();
+        let mut best_score = baseline_score;
+        let mut best_y = base_y.clone();
+
+        let mut damping = 1.0;
+        let mut history: Vec<Value> = vec![json!({
+            "stage": "baseline", "renders_done": renders_done, "score": round2(baseline_score),
+        })];
+
+        let mut current_y = base_y.clone();
+        for outer in 0..3 {
+            if renders_done + n > max_renders as usize {
+                break;
+            }
+            let round_num = outer + 1;
+            write_multi_params(bridge, ti, &resolved, &current_x).await?;
+            let mut jac = vec![vec![0.0; n]; target_values.len() + constraint_refs.len()];
+            for i in 0..n {
+                if renders_done >= max_renders as usize {
+                    break;
+                }
+                let mut probe_x = current_x.clone();
+                let dx = if probe_x[i] + step_norm <= resolved[i].max_norm {
+                    step_norm
+                } else {
+                    -(probe_x[i] - resolved[i].min_norm).min(step_norm)
+                };
+                if dx.abs() < 1e-6 {
+                    continue;
+                }
+                probe_x[i] = (probe_x[i] + dx).clamp(resolved[i].min_norm, resolved[i].max_norm);
+                let actual_dx = probe_x[i] - current_x[i];
+                if actual_dx.abs() < 1e-6 {
+                    continue;
+                }
+                write_multi_params(bridge, ti, &resolved, &probe_x).await?;
+                let probe_y = eval_multi_render(
+                    bridge, ti, is_master, win.start, win.end, &target_refs, &constraint_refs,
+                )
+                .await?;
+                renders_done += 1;
+                for row in 0..jac.len() {
+                    jac[row][i] = (probe_y[row] - current_y[row]) / actual_dx;
+                }
+            }
+
+            let mut accepted_any = false;
+            for _attempt in 0..3 {
+                if renders_done >= max_renders as usize {
+                    break;
+                }
+                let cur_res = multi_residuals(
+                    &current_y, &target_values, &target_weights, &constraints, 50.0,
+                );
+                let cur_score = multi_score(&cur_res);
+                let dx = tune_multi_lm_step(&jac, &cur_res, damping, (step_norm * 2.0).min(0.5));
+                if dx.iter().all(|v| v.abs() < 1e-4) {
+                    damping *= 4.0;
+                    continue;
+                }
+                let cand_x: Vec<f64> = current_x
+                    .iter()
+                    .zip(dx.iter())
+                    .enumerate()
+                    .map(|(i, (x, d))| (x + d).clamp(resolved[i].min_norm, resolved[i].max_norm))
+                    .collect();
+                if cand_x == current_x {
+                    damping *= 4.0;
+                    continue;
+                }
+                write_multi_params(bridge, ti, &resolved, &cand_x).await?;
+                let cand_y = eval_multi_render(
+                    bridge, ti, is_master, win.start, win.end, &target_refs, &constraint_refs,
+                )
+                .await?;
+                renders_done += 1;
+                let cand_res = multi_residuals(
+                    &cand_y, &target_values, &target_weights, &constraints, 50.0,
+                );
+                let cand_score = multi_score(&cand_res);
+                history.push(json!({
+                    "round": round_num, "stage": "candidate", "renders_done": renders_done,
+                    "score": round2(cand_score), "values": cand_x.iter().map(|v| round2(*v * 1e4) / 1e4).collect::<Vec<_>>(),
+                }));
+                if cand_score < best_score {
+                    best_score = cand_score;
+                    best_x = cand_x.clone();
+                    best_y = cand_y.clone();
+                }
+                if cand_score < cur_score {
+                    current_x = cand_x;
+                    current_y = cand_y;
+                    damping = (damping * 0.4).max(1e-3);
+                    accepted_any = true;
+                    break;
+                } else {
+                    damping *= 4.0;
+                }
+            }
+            if !accepted_any {
+                current_x = best_x.clone();
+                current_y = best_y.clone();
+            }
+        }
+
+        let target_final_x = if restore_best { best_x.clone() } else { initial_x.clone() };
+        let write_res = write_multi_params(bridge, ti, &resolved, &target_final_x).await?;
+        let final_written = resolved
+            .iter()
+            .zip(write_res.iter())
+            .map(|(r, resp)| {
+                json!({
+                    "fx_index": r.fx_index, "param_index": r.param_index, "name": r.name,
+                    "initial_normalized": r.initial_norm,
+                    "final_normalized": resp["normalized_after"],
+                    "host_verified": resp["verified"],
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let final_y = if restore_best {
+            best_y.clone()
+        } else {
+            base_y.clone()
+        };
+
+        let target_report: Vec<Value> = p
+            .targets
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let achieved = final_y.get(i).copied().unwrap_or(0.0);
+                let base_v = base_y.get(i).copied().unwrap_or(0.0);
+                json!({
+                    "metric": t.metric, "freq_hz": t.freq_hz, "band_name": t.band_name,
+                    "target_value": t.value, "baseline_value": round2(base_v), "achieved_value": round2(achieved),
+                    "residual": round2(achieved - t.value), "abs_error": round2((achieved - t.value).abs()),
+                    "weight": t.weight.unwrap_or(1.0),
+                })
+            })
+            .collect();
+
+        let mut constraints_ok = true;
+        let constraint_report: Vec<Value> = constraints
+            .iter()
+            .enumerate()
+            .map(|(k, c)| {
+                let val = final_y
+                    .get(target_values.len() + k)
+                    .copied()
+                    .unwrap_or(0.0);
+                let ok = c.min.map(|lo| val >= lo - 1e-6).unwrap_or(true)
+                    && c.max.map(|hi| val <= hi + 1e-6).unwrap_or(true);
+                if !ok {
+                    constraints_ok = false;
+                }
+                json!({
+                    "metric": c.metric, "freq_hz": c.freq_hz, "band_name": c.band_name,
+                    "min": c.min, "max": c.max, "achieved_value": round2(val), "satisfied": ok,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "success": true, "track_index": ti, "track_name": tname,
+            "window": {"start_seconds": win.start, "end_seconds": win.end},
+            "params": final_written, "restore_best": restore_best,
+            "baseline_score": round2(baseline_score), "best_score": round2(best_score),
+            "final_score": round2(multi_score(&multi_residuals(&final_y, &target_values, &target_weights, &constraints, 50.0))),
+            "targets_result": target_report,
+            "constraints_result": constraint_report, "constraints_satisfied": constraints_ok,
+            "renders_done": renders_done, "max_renders": max_renders,
+            "history": history,
+        }))
+    }
+    .await;
+
+    let sel_now = bridge_call(bridge, "track.get_all", json!({}), None, false, 20)
+        .await
+        .unwrap_or(Value::Null);
+    let selected_now: Vec<i64> = sel_now["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["selected"].as_bool() == Some(true))
+        .filter_map(|t| t["index"].as_i64())
+        .collect();
+    if selected_now != selected_before {
+        let all_tracks: Vec<i64> = sel_now["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["index"].as_i64())
+            .collect();
+        for idx in all_tracks {
+            let want = selected_before.contains(&idx);
+            let _ = bridge_call(
+                bridge,
+                "track.select",
+                json!({"track_index": idx, "selected": want, "exclusive": false}),
+                None,
+                false,
+                20,
+            )
+            .await;
+        }
+    }
+
+    match run_result {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let _ = write_multi_params(bridge, ti, &resolved, &initial_x).await;
+            Err(format!("fx_tune_multi failed (initial parameter values restore attempted): {e}"))
+        }
+    }
+}
+
+pub struct FxAudioVerifyRequest {
+    pub track_index: i64,
+    pub fx_index: i64,
+    pub args: Value,
+    pub item_index: Option<i64>,
+    pub verify_start_time: Option<f64>,
+    pub verify_end_time: Option<f64>,
+    pub verify_seconds: Option<f64>,
+    pub revert_if_silent: bool,
+}
+
+fn audio_verify_metrics_from_wav(wav: &audio_dsp::WavData) -> Value {
+    let l = audio_dsp::loudness(&wav.channels, wav.sample_rate);
+    let sp = audio_dsp::spectrum(&wav.channels, wav.sample_rate);
+    let bands8 = mastering_dsp::resolve_bands(Some("mastering_8"), None, None, wav.sample_rate)
+        .unwrap_or_default();
+    let st = mastering_dsp::stereo_analysis(&wav.channels, wav.sample_rate, &bands8, Some(60.0));
+    let mut zones = serde_json::Map::new();
+    for z in ["sub", "low_mid", "mid", "presence", "air"] {
+        let v = sp["perceptual_zones"][z]["dbfs"].as_f64().unwrap_or(-120.0);
+        zones.insert(z.to_string(), json!(round2(v)));
+    }
+    json!({
+        "lufs_i": l["integrated_lufs"],
+        "lufs_s_max": l["short_term_max_lufs"],
+        "rms_db": sp["rms_dbfs"],
+        "side_to_mid_db": st["side_to_mid_db"],
+        "correlation": st["correlation"],
+        "zones_dbfs": Value::Object(zones),
+    })
+}
+
+fn compute_audio_verify_delta(before: &Value, after: &Value) -> Value {
+    let f = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let mut zones = serde_json::Map::new();
+    let mut max_zone_abs = 0.0_f64;
+    for z in ["sub", "low_mid", "mid", "presence", "air"] {
+        let d = f(&after["zones_dbfs"][z]) - f(&before["zones_dbfs"][z]);
+        max_zone_abs = max_zone_abs.max(d.abs());
+        zones.insert(z.to_string(), json!(round2(d)));
+    }
+    let lufs_delta = f(&after["lufs_i"]) - f(&before["lufs_i"]);
+    let rms_delta = f(&after["rms_db"]) - f(&before["rms_db"]);
+    let sm_delta = f(&after["side_to_mid_db"]) - f(&before["side_to_mid_db"]);
+    json!({
+        "lufs_delta": round2(lufs_delta),
+        "lufs_s_max_delta": round2(f(&after["lufs_s_max"]) - f(&before["lufs_s_max"])),
+        "rms_delta_db": round2(rms_delta),
+        "side_to_mid_delta_db": round2(sm_delta),
+        "correlation_delta": round2(f(&after["correlation"]) - f(&before["correlation"])),
+        "spectral_delta_db": Value::Object(zones),
+        "_audible": (lufs_delta.abs() >= 0.05 || rms_delta.abs() >= 0.1 || sm_delta.abs() >= 0.1 || max_zone_abs >= 0.1),
+    })
+}
+
+fn audio_verify_audible_from_delta(delta: &Value) -> bool {
+    delta.get("_audible").and_then(Value::as_bool).unwrap_or(false)
+}
+
+async fn render_verify_metrics(
+    bridge: &BridgeClient,
+    ti_render: i64,
+    is_master: bool,
+    start: f64,
+    end: f64,
+) -> Result<Value, String> {
+    let wav = render_target_seconds(bridge, ti_render, is_master, start, end, None).await?;
+    Ok(audio_verify_metrics_from_wav(&wav))
+}
+
+fn fx_audio_revert_args(req_args: &Value, param_idx: i64, norm_before: f64) -> Value {
+    let mut a = req_args.clone();
+    if let Some(obj) = a.as_object_mut() {
+        for k in ["value", "formatted_value", "relative", "normalized_value"] {
+            obj.remove(k);
+        }
+        obj.insert("param".into(), json!(param_idx));
+        obj.insert("normalized_value".into(), json!(norm_before));
+        obj.insert("raw".into(), json!(false));
+        obj.insert("normalized".into(), json!(false));
+        obj.remove("dry_run");
+    }
+    a
+}
+
+pub async fn verify_audio_fx_set_param(
+    bridge: &BridgeClient,
+    req: FxAudioVerifyRequest,
+) -> Result<Value, String> {
+    if req.verify_start_time.is_some() != req.verify_end_time.is_some() {
+        return Err("Give verify_start_time and verify_end_time together (or neither)".into());
+    }
+    for (label, v) in [
+        ("verify_start_time", req.verify_start_time),
+        ("verify_end_time", req.verify_end_time),
+    ] {
+        if let Some(x) = v
+            && (!x.is_finite() || x < 0.0)
+        {
+            return Err(format!("{label} must be a finite number >= 0"));
+        }
+    }
+    if let (Some(s), Some(e)) = (req.verify_start_time, req.verify_end_time)
+        && e <= s
+    {
+        return Err("verify_end_time must be greater than verify_start_time".into());
+    }
+    let verify_seconds = req.verify_seconds.unwrap_or(8.0);
+    if !verify_seconds.is_finite() || verify_seconds <= 0.0 {
+        return Err("verify_seconds must be a positive finite number".into());
+    }
+    let seconds = verify_seconds.clamp(1.0, 60.0);
+
+    let is_dry = req
+        .args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if is_dry {
+        let mut dargs = req.args.clone();
+        dargs["dry_run"] = json!(true);
+        let plan = bridge_call(bridge, "fx.set_param", dargs, None, true, 30).await?;
+        let win_preview = compute_window(
+            bridge,
+            req.track_index,
+            req.item_index,
+            req.verify_start_time,
+            req.verify_end_time,
+            Some(seconds),
+        )
+        .await
+        .map(|w| json!({"start_seconds": w.start, "end_seconds": w.end}))
+        .unwrap_or(Value::Null);
+        return Ok(json!({
+            "dry_run": true, "verify_audio": true, "plan": plan,
+            "verify_window_preview": win_preview,
+            "verify_thresholds": {"lufs_lu": 0.05, "band_db": 0.1, "side_to_mid_db": 0.1, "rms_db": 0.1},
+            "revert_if_silent": req.revert_if_silent,
+        }));
+    }
+
+    let (ti_render, is_master) = if let Some(gi) = req.item_index {
+        let it = bridge_call(
+            bridge,
+            "item.get_info",
+            json!({"item_index": gi}),
+            None,
+            false,
+            20,
+        )
+        .await?;
+        let t = it.get("track_index").and_then(Value::as_i64).unwrap_or(0);
+        (t, t == -1)
+    } else {
+        (req.track_index, req.track_index == -1)
+    };
+
+    let win = compute_window(
+        bridge,
+        ti_render,
+        None,
+        req.verify_start_time,
+        req.verify_end_time,
+        Some(seconds),
+    )
+    .await?;
+
+    let plan = bridge_call(bridge, "fx.set_param", req.args.clone(), None, true, 30).await?;
+    let norm_before = plan["normalized_before"].as_f64().unwrap_or(0.0);
+    let param_idx = plan["param_index"].as_i64().unwrap_or(0);
+
+    let baseline = render_verify_metrics(bridge, ti_render, is_master, win.start, win.end).await?;
+
+    let write_args = req.args.clone();
+    let mut write_out = bridge_call(
+        bridge,
+        "fx.set_param",
+        write_args,
+        Some("MCP: fx_set_param"),
+        false,
+        60,
+    )
+    .await?;
+
+    if write_out.get("verified").and_then(Value::as_bool) == Some(false) {
+        if let Some(obj) = write_out.as_object_mut() {
+            obj.insert("verify_audio_status".into(), json!("skipped_host_readback_mismatch"));
+            obj.insert(
+                "verify_window".into(),
+                json!({"start_seconds": win.start, "end_seconds": win.end}),
+            );
+        }
+        return Ok(write_out);
+    }
+
+    let after_res = render_verify_metrics(bridge, ti_render, is_master, win.start, win.end).await;
+    let after = match after_res {
+        Ok(a) => a,
+        Err(e) => {
+            let rargs = fx_audio_revert_args(&req.args, param_idx, norm_before);
+            let restored = bridge_call(
+                bridge,
+                "fx.set_param",
+                rargs,
+                Some("MCP: fx_set_param"),
+                false,
+                30,
+            )
+            .await
+            .is_ok();
+            return Err(format!(
+                "Post-write audio verification render failed: {e}. Parameter restore attempted (success={restored})."
+            ));
+        }
+    };
+
+    let delta = compute_audio_verify_delta(&baseline, &after);
+    let audible = audio_verify_audible_from_delta(&delta);
+    let mut delta_clean = delta.clone();
+    if let Some(obj) = delta_clean.as_object_mut() {
+        obj.remove("_audible");
+    }
+
+    let mut out = write_out.clone();
+    let norm_after = write_out
+        .get("normalized_after")
+        .and_then(Value::as_f64)
+        .unwrap_or(norm_before);
+    let mut warn_parts: Vec<String> = Vec::new();
+    if let Some(w) = out.get("warning").and_then(Value::as_str) {
+        warn_parts.push(w.to_string());
+    }
+    let mut reverted = false;
+    let mut revert_display = Value::Null;
+    if !audible {
+        warn_parts.push(
+            "Parameter value changed, but audio output did not change — module/band may not be active in plugin chain"
+                .to_string(),
+        );
+        if req.revert_if_silent {
+            let rargs = fx_audio_revert_args(&req.args, param_idx, norm_before);
+            match bridge_call(
+                bridge,
+                "fx.set_param",
+                rargs,
+                Some("MCP: fx_set_param"),
+                false,
+                30,
+            )
+            .await
+            {
+                Ok(rr) => {
+                    reverted = rr.get("verified").and_then(Value::as_bool) == Some(true);
+                    revert_display = rr.get("display_after").cloned().unwrap_or(Value::Null);
+                    if !reverted {
+                        warn_parts.push("revert_if_silent revert readback did not verify".into());
+                    }
+                }
+                Err(e) => {
+                    warn_parts.push(format!("revert_if_silent failed to revert parameter: {e}"));
+                }
+            }
+        }
+    }
+
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("audible_effect".into(), json!(audible));
+        obj.insert("metric_delta".into(), delta_clean);
+        obj.insert("baseline_metrics".into(), baseline);
+        obj.insert("after_metrics".into(), after);
+        obj.insert("parameter_delta_norm".into(), json!(round2((norm_after - norm_before) * 1e6) / 1e6));
+        obj.insert(
+            "verify_window".into(),
+            json!({
+                "start_seconds": win.start, "end_seconds": win.end,
+                "duration_seconds": round2(win.end - win.start),
+            }),
+        );
+        obj.insert(
+            "verify_thresholds".into(),
+            json!({"lufs_lu": 0.05, "band_db": 0.1, "side_to_mid_db": 0.1, "rms_db": 0.1}),
+        );
+        if !audible || req.revert_if_silent {
+            obj.insert("reverted".into(), json!(reverted));
+            if !revert_display.is_null() {
+                obj.insert("revert_display".into(), revert_display);
+            }
+        }
+        if !warn_parts.is_empty() {
+            obj.insert("warning".into(), json!(warn_parts.join("; ")));
+        }
+    }
+    Ok(out)
+}
+
+pub async fn compare_audio_files(p: CompareAudioFilesParams) -> Result<Value, String> {
+    let path_a = p.path_a.trim().to_string();
+    let path_b = p.path_b.trim().to_string();
+    if path_a.is_empty() || !std::path::Path::new(&path_a).is_file() {
+        return Err(format!("Audio file A not found: {}", p.path_a));
+    }
+    if path_b.is_empty() || !std::path::Path::new(&path_b).is_file() {
+        return Err(format!("Audio file B not found: {}", p.path_b));
+    }
+    for (label, s, e) in [
+        ("A", p.start_time_a, p.end_time_a),
+        ("B", p.start_time_b, p.end_time_b),
+    ] {
+        for v in [s, e].into_iter().flatten() {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("Window bounds for {label} must be finite numbers >= 0"));
+            }
+        }
+        if let (Some(a), Some(b)) = (s, e)
+            && b <= a
+        {
+            return Err(format!("Window end must be greater than start for {label}"));
+        }
+    }
+    let normalize = p.normalize.as_deref().unwrap_or("lufs").to_string();
+    if !matches!(normalize.as_str(), "lufs" | "power" | "none") {
+        return Err("normalize must be one of: lufs, power, none".into());
+    }
+    let resolution = match p.resolution.as_deref() {
+        None | Some("1/3") => "1/3".to_string(),
+        Some("1/1") => "1/1".to_string(),
+        Some(other) => return Err(format!("resolution must be '1/1' or '1/3', got '{other}'")),
+    };
+
+    tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let raw_a = audio_dsp::read_audio_file(&path_a)?;
+        let raw_b = audio_dsp::read_audio_file(&path_b)?;
+        let raw_dur_a = wav_duration_secs(&raw_a);
+        let raw_dur_b = wav_duration_secs(&raw_b);
+        let start_a = p.start_time_a.unwrap_or(0.0).min(raw_dur_a);
+        let start_b = p.start_time_b.unwrap_or(0.0).min(raw_dur_b);
+        let wa = audio_dsp::trim_wav(&raw_a, p.start_time_a, p.end_time_a)?;
+        let wb = audio_dsp::trim_wav(&raw_b, p.start_time_b, p.end_time_b)?;
+        let dur_a = wav_duration_secs(&wa);
+        let dur_b = wav_duration_secs(&wb);
+
+        let dyn_a = mastering_dsp::dynamics_analysis(&wa.channels, wa.sample_rate, None);
+        let dyn_b = mastering_dsp::dynamics_analysis(&wb.channels, wb.sample_rate, None);
+        let sp_a = audio_dsp::spectrum_with_resolution(&wa.channels, wa.sample_rate, &resolution);
+        let sp_b = audio_dsp::spectrum_with_resolution(&wb.channels, wb.sample_rate, &resolution);
+
+        let lufs_a = dyn_a["integrated_lufs"].as_f64().unwrap_or(-70.0);
+        let lufs_b = dyn_b["integrated_lufs"].as_f64().unwrap_or(-70.0);
+        let rms_a = sp_a["rms_dbfs"].as_f64().unwrap_or(-120.0);
+        let rms_b = sp_b["rms_dbfs"].as_f64().unwrap_or(-120.0);
+        let offset_to_b = match normalize.as_str() {
+            "lufs" => lufs_b - lufs_a,
+            "power" => rms_b - rms_a,
+            _ => 0.0,
+        };
+        let norm_delta = |a_db: f64, b_db: f64| -> f64 { round2((b_db - offset_to_b) - a_db) };
+        let pair = |a: f64, b: f64| -> Value {
+            json!({"a": a, "b": b, "delta": round2(b - a)})
+        };
+
+        let metrics_pairs = json!({
+            "lufs_i": pair(lufs_a, lufs_b),
+            "lra": pair(
+                dyn_a["loudness_range_lu"].as_f64().unwrap_or(0.0),
+                dyn_b["loudness_range_lu"].as_f64().unwrap_or(0.0),
+            ),
+            "micro_crest_db": pair(
+                dyn_a["micro_crest_20ms_median_db"].as_f64().unwrap_or(0.0),
+                dyn_b["micro_crest_20ms_median_db"].as_f64().unwrap_or(0.0),
+            ),
+            "crest_factor_db": pair(
+                dyn_a["crest_factor_db"].as_f64().unwrap_or(0.0),
+                dyn_b["crest_factor_db"].as_f64().unwrap_or(0.0),
+            ),
+            "plr_db": pair(
+                dyn_a["plr_db"].as_f64().unwrap_or(0.0),
+                dyn_b["plr_db"].as_f64().unwrap_or(0.0),
+            ),
+            "true_peak_db": pair(
+                dyn_a["true_peak_dbtp"].as_f64().unwrap_or(-120.0),
+                dyn_b["true_peak_dbtp"].as_f64().unwrap_or(-120.0),
+            ),
+            "sample_peak_db": pair(
+                dyn_a["sample_peak_dbfs"].as_f64().unwrap_or(-120.0),
+                dyn_b["sample_peak_dbfs"].as_f64().unwrap_or(-120.0),
+            ),
+            "rms_db": pair(rms_a, rms_b),
+        });
+
+        let mut zones_out = serde_json::Map::new();
+        for zname in ["sub", "low_mid", "mid", "presence", "air"] {
+            let za = &sp_a["perceptual_zones"][zname];
+            let zb = &sp_b["perceptual_zones"][zname];
+            let adb = za["dbfs"].as_f64().unwrap_or(-120.0);
+            let bdb = zb["dbfs"].as_f64().unwrap_or(-120.0);
+            zones_out.insert(
+                zname.to_string(),
+                json!({
+                    "range_hz": za.get("range_hz").cloned().unwrap_or(json!([20, 20000])),
+                    "a_dbfs": adb, "b_dbfs": bdb,
+                    "delta_db": norm_delta(adb, bdb),
+                    "raw_delta_db": round2(bdb - adb),
+                    "a_share_pct": za["share_pct"], "b_share_pct": zb["share_pct"],
+                    "share_delta_pp": round2(
+                        zb["share_pct"].as_f64().unwrap_or(0.0) - za["share_pct"].as_f64().unwrap_or(0.0),
+                    ),
+                }),
+            );
+        }
+
+        let bands_b = sp_b["bands"].as_array().cloned().unwrap_or_default();
+        let mut octave_out = Vec::new();
+        for b in sp_a["bands"].as_array().into_iter().flatten() {
+            let hz = b["center_hz"].as_f64().unwrap_or(0.0);
+            let adb = b["dbfs"].as_f64().unwrap_or(-120.0);
+            let b_entry = bands_b
+                .iter()
+                .find(|c| (c["center_hz"].as_f64().unwrap_or(-1.0) - hz).abs() < 1e-3);
+            if let Some(be) = b_entry {
+                let bdb = be["dbfs"].as_f64().unwrap_or(-120.0);
+                octave_out.push(json!({
+                    "center_hz": hz,
+                    "a_dbfs": adb, "b_dbfs": bdb,
+                    "delta_db": norm_delta(adb, bdb),
+                    "raw_delta_db": round2(bdb - adb),
+                }));
+            }
+        }
+
+        let bands8_a = mastering_dsp::resolve_bands(Some("mastering_8"), None, None, wa.sample_rate)?;
+        let bands8_b = mastering_dsp::resolve_bands(Some("mastering_8"), None, None, wb.sample_rate)?;
+        let st_a = mastering_dsp::stereo_analysis(&wa.channels, wa.sample_rate, &bands8_a, Some(60.0));
+        let st_b = mastering_dsp::stereo_analysis(&wb.channels, wb.sample_rate, &bands8_b, Some(60.0));
+        let mut stereo_bands_out = Vec::new();
+        let sb_a = st_a["bands"].as_array().cloned().unwrap_or_default();
+        let sb_b = st_b["bands"].as_array().cloned().unwrap_or_default();
+        for ba in &sb_a {
+            let name = ba["name"].as_str().unwrap_or("");
+            if let Some(bb) = sb_b.iter().find(|x| x["name"].as_str() == Some(name)) {
+                let asm = ba["side_to_mid_db"].as_f64().unwrap_or(0.0);
+                let bsm = bb["side_to_mid_db"].as_f64().unwrap_or(0.0);
+                let ac = ba["correlation"].as_f64().unwrap_or(0.0);
+                let bc = bb["correlation"].as_f64().unwrap_or(0.0);
+                stereo_bands_out.push(json!({
+                    "name": name,
+                    "range_hz": ba["range_hz"],
+                    "a_side_to_mid_db": asm, "b_side_to_mid_db": bsm,
+                    "side_to_mid_delta_db": round2(bsm - asm),
+                    "a_correlation": ac, "b_correlation": bc,
+                    "correlation_delta": round2((bc - ac) * 1000.0) / 1000.0,
+                }));
+            }
+        }
+        let sm_a = st_a["side_to_mid_db"].as_f64().unwrap_or(0.0);
+        let sm_b = st_b["side_to_mid_db"].as_f64().unwrap_or(0.0);
+        let corr_a = st_a["correlation"].as_f64().unwrap_or(0.0);
+        let corr_b = st_b["correlation"].as_f64().unwrap_or(0.0);
+
+        let window_mismatch = (dur_a - dur_b).abs() > 0.05 * dur_a.max(dur_b).max(1e-6);
+        let mut warnings = Vec::new();
+        if window_mismatch {
+            warnings.push(format!(
+                "Compared windows have different durations (A {dur_a:.2}s vs B {dur_b:.2}s); LRA and integrated loudness comparisons can be biased by macro-section differences."
+            ));
+        }
+
+        Ok(json!({
+            "ok": true, "engine": "rust_native_dsp",
+            "path_a": path_a, "path_b": path_b,
+            "normalize": normalize,
+            "level_offset_applied_to_b_db": round2(-offset_to_b),
+            "resolution": resolution,
+            "source_window": {
+                "a": {
+                    "start_seconds_in_file": round2(start_a),
+                    "end_seconds_in_file": round2(start_a + dur_a),
+                    "duration_seconds": round2(dur_a),
+                    "file_duration_seconds": round2(raw_dur_a),
+                    "time_basis": "seconds from beginning of file A",
+                },
+                "b": {
+                    "start_seconds_in_file": round2(start_b),
+                    "end_seconds_in_file": round2(start_b + dur_b),
+                    "duration_seconds": round2(dur_b),
+                    "file_duration_seconds": round2(raw_dur_b),
+                    "time_basis": "seconds from beginning of file B",
+                },
+            },
+            "window_mismatch_warning": window_mismatch,
+            "warnings": warnings,
+            "loudness_and_dynamics": metrics_pairs,
+            "perceptual_zones": Value::Object(zones_out),
+            "perceptual_zone_note": "5 perceptual zones (sub 20-120, low_mid 120-400, mid 400-2000, presence 2000-5000, air 5000-20000 Hz). For tonal deltas delta_db applies `normalize` level matching and raw_delta_db is un-normalized B-A.",
+            "octave_bands": octave_out,
+            "stereo_overall": {
+                "side_to_mid_db": pair(sm_a, sm_b),
+                "correlation": pair(corr_a, corr_b),
+            },
+            "stereo_bands": stereo_bands_out,
+            "stereo_band_profile": "stereo8 (mastering_8): sub 20-60, bass 60-120, low_mid 120-350, mid 350-1000, upper_mid 1000-2500, presence 2500-5000, brilliance 5000-10000, air 10000-20000 Hz. Different band edges from the 5 perceptual zones — do not merge low_mid/mid/air rows across the two tables.",
+        }))
+    })
+    .await
+    .map_err(|e| format!("compare_audio_files worker failed: {e}"))?
+}
+
 pub async fn analyze_file(p: AnalyzeFileParams) -> Result<Value, String> {
     let path = p.path.trim().to_string();
     if path.is_empty() {
@@ -3350,7 +4766,8 @@ pub async fn measure_dynamics(
     }
     let mut out =
         mastering_dsp::dynamics_analysis(&wav.channels, wav.sample_rate, p.timeline_seconds);
-    insert_into_value_obj(&mut out, meta);
+    insert_into_value_obj(&mut out, meta.clone());
+    attach_source_window_and_loudest_offsets(&mut out, &meta, &wav);
     Ok(out)
 }
 
@@ -3373,7 +4790,8 @@ pub async fn measure_stereo_width(
     }
     let mut out =
         mastering_dsp::stereo_analysis(&wav.channels, wav.sample_rate, &bands, p.timeline_seconds);
-    insert_into_value_obj(&mut out, meta);
+    insert_into_value_obj(&mut out, meta.clone());
+    attach_source_window_and_loudest_offsets(&mut out, &meta, &wav);
     Ok(out)
 }
 
@@ -3436,6 +4854,7 @@ pub async fn measure_spectrum_bands(
         m.insert("reference_path".into(), json!(rp));
     }
     insert_into_value_obj(&mut out, Value::Object(m));
+    attach_source_window_and_loudest_offsets(&mut out, &meta, &wav);
     Ok(out)
 }
 
@@ -4046,5 +5465,195 @@ mod wave6_window_tests {
             "explicit range with truncated list skips false overlap failure"
         );
         assert!(choose_window_from_items(&far_item, None, None, None, Some(120.0), true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod issue4_tests {
+    use super::*;
+
+    fn write_stereo_wav(path: &std::path::Path, sr: u32, l: &[f32], r: &[f32]) {
+        let n = l.len();
+        let mut data = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            for v in [l[i], r[i]] {
+                let s = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+                data.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00");
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav.extend_from_slice(b"\x04\x00\x10\x00data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[tokio::test]
+    async fn compare_audio_files_offline_deltas_and_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let pa = dir.path().join("a.wav");
+        let pb = dir.path().join("b_louder.wav");
+        let sr = 48_000u32;
+        let n = (sr as f64 * 2.0) as usize;
+        let gain = 10f64.powf(3.0 / 20.0) as f32;
+        let mut la = vec![0.0f32; n];
+        let mut ra = vec![0.0f32; n];
+        let mut lb = vec![0.0f32; n];
+        let mut rb = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let v = (0.2 * (2.0 * std::f64::consts::PI * 90.0 * t).sin()
+                + 0.2 * (2.0 * std::f64::consts::PI * 300.0 * t).sin()
+                + 0.15 * (2.0 * std::f64::consts::PI * 1200.0 * t).sin()) as f32;
+            la[i] = v;
+            ra[i] = v * 0.9;
+            lb[i] = v * gain;
+            rb[i] = v * gain * 0.9;
+        }
+        write_stereo_wav(&pa, sr, &la, &ra);
+        write_stereo_wav(&pb, sr, &lb, &rb);
+
+        let same = compare_audio_files(CompareAudioFilesParams {
+            path_a: pa.to_string_lossy().into_owned(),
+            path_b: pa.to_string_lossy().into_owned(),
+            start_time_a: None, end_time_a: None, start_time_b: None, end_time_b: None,
+            normalize: None, resolution: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(same["window_mismatch_warning"], false);
+        assert_eq!(same["loudness_and_dynamics"]["lufs_i"]["delta"], 0.0);
+        assert!(same["perceptual_zones"]["low_mid"]["delta_db"].as_f64().unwrap().abs() < 1e-9);
+        assert!(same["octave_bands"][0]["center_hz"].as_f64().is_some());
+
+        let louder = compare_audio_files(CompareAudioFilesParams {
+            path_a: pa.to_string_lossy().into_owned(),
+            path_b: pb.to_string_lossy().into_owned(),
+            start_time_a: None, end_time_a: None, start_time_b: None, end_time_b: None,
+            normalize: Some("lufs".into()), resolution: Some("1/3".into()),
+        })
+        .await
+        .unwrap();
+        let lufs_delta = louder["loudness_and_dynamics"]["lufs_i"]["delta"].as_f64().unwrap();
+        assert!((lufs_delta - 3.0).abs() < 0.2, "expected +3 dB lufs delta, got {lufs_delta}");
+        let lm = &louder["perceptual_zones"]["low_mid"];
+        assert!(lm["delta_db"].as_f64().unwrap().abs() < 0.4, "normalized tonal delta should be ~0: {lm}");
+        assert!((lm["raw_delta_db"].as_f64().unwrap() - 3.0).abs() < 0.3, "raw delta should be +3 dB: {lm}");
+        assert_eq!(louder["stereo_bands"].as_array().unwrap().len(), 8);
+        assert!(louder["stereo_bands"][0].get("range_hz").is_some());
+
+        let win = compare_audio_files(CompareAudioFilesParams {
+            path_a: pa.to_string_lossy().into_owned(),
+            path_b: pb.to_string_lossy().into_owned(),
+            start_time_a: Some(0.2), end_time_a: Some(1.0),
+            start_time_b: None, end_time_b: Some(1.5),
+            normalize: Some("none".into()), resolution: Some("1/1".into()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(win["window_mismatch_warning"], true);
+        assert!((win["source_window"]["a"]["duration_seconds"].as_f64().unwrap() - 0.8).abs() < 0.02);
+        assert_eq!(win["octave_bands"][0]["center_hz"].as_f64().unwrap(), 31.5);
+
+        let bad = compare_audio_files(CompareAudioFilesParams {
+            path_a: pa.to_string_lossy().into_owned(),
+            path_b: pb.to_string_lossy().into_owned(),
+            start_time_a: None, end_time_a: None, start_time_b: None, end_time_b: None,
+            normalize: Some("bad".into()), resolution: None,
+        })
+        .await;
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn audio_verify_thresholds_and_revert_args_pure() {
+        let before = json!({
+            "lufs_i": -14.0, "lufs_s_max": -13.0, "rms_db": -20.0,
+            "side_to_mid_db": -10.0, "correlation": 0.9,
+            "zones_dbfs": {"sub": -20.0, "low_mid": -18.0, "mid": -21.0, "presence": -25.0, "air": -30.0},
+        });
+        let d0 = compute_audio_verify_delta(&before, &before);
+        assert!(!audio_verify_audible_from_delta(&d0));
+
+        let mut tiny = before.clone();
+        tiny["lufs_i"] = json!(-14.01);
+        tiny["zones_dbfs"]["low_mid"] = json!(-17.95);
+        tiny["side_to_mid_db"] = json!(-10.03);
+        tiny["rms_db"] = json!(-19.95);
+        let dt = compute_audio_verify_delta(&before, &tiny);
+        assert!(!audio_verify_audible_from_delta(&dt), "sub-threshold jitter must be silent: {dt}");
+
+        let mut band_only = before.clone();
+        band_only["zones_dbfs"]["low_mid"] = json!(-17.7);
+        let db = compute_audio_verify_delta(&before, &band_only);
+        assert!(audio_verify_audible_from_delta(&db), "band change >=0.1 dB is audible even if lufs unchanged");
+
+        let mut lufs_only = before.clone();
+        lufs_only["lufs_i"] = json!(-13.94);
+        assert!(audio_verify_audible_from_delta(&compute_audio_verify_delta(&before, &lufs_only)));
+
+        let req = json!({
+            "track_index": 2, "fx_index": 1, "item_index": 9, "take_index": 2,
+            "param": 5, "value": 0.29, "raw": true,
+        });
+        let ra = fx_audio_revert_args(&req, 5, 0.42);
+        assert_eq!(ra["param"], 5);
+        assert_eq!(ra["normalized_value"], 0.42);
+        assert_eq!(ra["item_index"], 9);
+        assert_eq!(ra["take_index"], 2);
+        assert!(ra.get("value").is_none() && ra["raw"] == json!(false));
+    }
+
+    #[test]
+    fn tune_multi_linear_solver_and_lm_converge() {
+        let x = solve_linear_system(vec![vec![2.0, 1.0], vec![1.0, 3.0]], vec![5.0, 6.0]).unwrap();
+        assert!((x[0] - 1.8).abs() < 1e-9 && (x[1] - 1.4).abs() < 1e-9);
+
+        let eval = |xv: &[f64]| vec![2.0 * xv[0] + xv[1], xv[0] - xv[1]];
+        let target = vec![1.5, -0.2];
+        let weights = vec![1.0, 1.0];
+        let mut cur = vec![0.0f64, 0.0f64];
+        let mut y = eval(&cur);
+        for _ in 0..8 {
+            let r = multi_residuals(&y, &target, &weights, &[], 50.0);
+            let mut jac = vec![vec![0.0; 2]; 2];
+            let eps = 1e-4;
+            for j in 0..2 {
+                let mut xp = cur.clone();
+                xp[j] += eps;
+                let yp = eval(&xp);
+                for i in 0..2 {
+                    jac[i][j] = (yp[i] - y[i]) / eps;
+                }
+            }
+            let dx = tune_multi_lm_step(&jac, &r, 0.05, 0.3);
+            for j in 0..2 {
+                cur[j] = (cur[j] + dx[j]).clamp(0.0, 1.0);
+            }
+            y = eval(&cur);
+        }
+        assert!((y[0] - 1.5).abs() < 1e-3 && (y[1] + 0.2).abs() < 1e-3, "LM did not converge: y={y:?}");
+
+        let c = FxTuneMultiConstraintSpec {
+            metric: "true_peak".into(), freq_hz: None, band_name: None,
+            min: None, max: Some(-1.0),
+        };
+        let r_ok = multi_residuals(&[1.0, -2.0], &[1.0], &[1.0], std::slice::from_ref(&c), 50.0);
+        assert_eq!(r_ok[1], 0.0);
+        let r_bad = multi_residuals(&[1.0, -0.5], &[1.0], &[1.0], std::slice::from_ref(&c), 50.0);
+        assert!(r_bad[1] > 20.0, "constraint violation must be penalized: {r_bad:?}");
+
+        assert!(validate_multi_metric_ref("band_side_mid", None, Some("low_mid")).is_ok());
+        assert!(validate_multi_metric_ref("band_side_mid", None, Some("bogus_band")).is_err());
+        assert!(validate_multi_metric_ref("band_db", None, None).is_err());
+        let m = json!({"stereo_bands": [{"name": "low_mid", "side_to_mid_db": -12.5, "correlation": 0.8}]});
+        assert_eq!(
+            tune_multi_metric_value(&m, "band_side_mid", None, Some("low_mid")).unwrap(),
+            -12.5
+        );
     }
 }

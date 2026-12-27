@@ -368,6 +368,10 @@ impl BridgeClient {
         &self.eel2_root
     }
 
+    pub fn lua_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn active_root(&self) -> &Path {
         match self.adapter {
             BridgeAdapterMode::Eel2 => &self.eel2_root,
