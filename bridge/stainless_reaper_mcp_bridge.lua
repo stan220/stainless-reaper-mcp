@@ -4019,6 +4019,7 @@ end
       freeze_count_before = fc_before,
       freeze_count_after = fc_before,
       selected_track_indices_before = saved_indices,
+      project_dir = (reaper.GetProjectPath and reaper.GetProjectPath("")) or "",
       created_at = reaper.time_precise(),
     }
 

@@ -5817,19 +5817,34 @@ impl ReaperUnifiedServer {
                         && let Some(files) = j.get("source_files_after").and_then(Value::as_array)
                         && !files.is_empty()
                     {
-                        let snap_sizes = |paths: &[Value]| -> Vec<(String, u64)> {
+                        let proj_dir = j
+                            .get("project_dir")
+                            .and_then(Value::as_str)
+                            .map(std::string::ToString::to_string);
+                        let snap_sizes = |paths: &[Value]| -> Vec<(std::path::PathBuf, u64)> {
                             paths
                                 .iter()
                                 .filter_map(Value::as_str)
                                 .filter_map(|p| {
-                                    std::fs::metadata(p).ok().map(|m| (p.to_string(), m.len()))
+                                    let raw = std::path::Path::new(p);
+                                    let resolved = if raw.is_absolute() {
+                                        raw.to_path_buf()
+                                    } else if let Some(pd) = proj_dir.as_deref().filter(|s| !s.is_empty())
+                                    {
+                                        std::path::Path::new(pd).join(raw)
+                                    } else {
+                                        raw.to_path_buf()
+                                    };
+                                    std::fs::metadata(&resolved).ok().map(|m| (resolved, m.len()))
                                 })
                                 .collect()
                         };
                         let s1 = snap_sizes(files);
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         let s2 = snap_sizes(files);
-                        file_size_stable = Some(!s1.is_empty() && s1 == s2);
+                        if !s1.is_empty() {
+                            file_size_stable = Some(s1 == s2);
+                        }
                     }
                     let size_ok = file_size_stable.unwrap_or(true);
                     let selection_ok = j
