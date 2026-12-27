@@ -1163,8 +1163,9 @@ reaper.defer(tick)
             local tr = reaper.GetTrack(0, base)
             reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E Issue4 Tune", true)
             reaper.SetOnlyTrackSelected(tr)
-            reaper.SetEditCurPos(0.0)
             reaper.InsertMedia([[{tone_wav}]], 0)
+            local it0 = reaper.GetTrackMediaItem(tr, 0)
+            if it0 then reaper.SetMediaItemInfo_Value(it0, "D_POSITION", 0.0) end
             return base
             """))
             c.call("reaper_tool_describe", {"names": [
