@@ -980,7 +980,7 @@ function lane_kit.item_plays_on_lane(item)
   return lp == 1 or lp == 2
 end
 
-local function item_source_offset_of(item)
+function lane_kit.item_source_offset_of(item)
   local take = reaper.GetActiveTake(item)
   if not take then return 0 end
   return reaper.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS") or 0
@@ -3587,6 +3587,26 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
   end
   local s, e, r_err = checked_render_range(args)
   if r_err then return nil, r_err end
+  local rbounds = has_val(args.render_bounds) and args.render_bounds or "project"
+  if rbounds ~= "project" and rbounds ~= "time_selection" then
+    return nil, "render_bounds must be 'project' or 'time_selection'"
+  end
+  local rb_flag, echo_s, echo_e
+  if s == nil then
+    if rbounds == "project" then
+      s = 0.0
+      e = math.max(reaper.GetProjectLength(0), 0.001)
+      rb_flag = 0
+      echo_s, echo_e = s, e
+    else
+      rb_flag = 1
+      local ts_s, ts_e = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+      echo_s, echo_e = ts_s, ts_e
+    end
+  else
+    rb_flag = 0
+    echo_s, echo_e = s, e
+  end
   local through_master, tm_err = checked_render_bool(args, "through_master", false)
   if tm_err then return nil, tm_err end
   local overwrite, o_err = checked_render_bool(args, "overwrite", false)
@@ -3646,8 +3666,10 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
       pattern = pattern,
       through_master = through_master,
       format_code = format_code,
-      start_time = s,
-      ["end_time"] = e,
+      render_bounds = rbounds,
+      render_bounds_flag = rb_flag,
+      start_time = echo_s,
+      ["end_time"] = echo_e,
       overwrite = overwrite,
       pass_count = #passes,
     })
@@ -3715,12 +3737,102 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
     rendered = true,
     folder = args.output_folder,
     stems = stems,
+    files = stems,
+    start_time = echo_s,
+    ["end_time"] = echo_e,
+    render_bounds = rbounds,
+    render_bounds_flag = rb_flag,
     through_master = through_master,
     format_code = format_code,
     missing_files = render_missing_media(),
     render_speed = slow_render_speed_name(),
   }
 end, false, false)
+
+handlers["render.job_start"] = function(request)
+  local args = request.args or {}
+  local kind = args.kind
+  if kind ~= "render.project" and kind ~= "render.stems" then
+    return nil, "kind must be 'render.project' or 'render.stems'"
+  end
+  local job_id = args.job_id
+  if type(job_id) ~= "string" or #job_id < 1 or #job_id > 64 or not job_id:match("^[A-Za-z0-9_-]+$") then
+    return nil, "job_id must be 1-64 characters of [A-Za-z0-9_-]"
+  end
+  local rargs = args.render_args
+  if type(rargs) ~= "table" or is_array(rargs) then
+    return nil, "render_args must be an object of render parameters"
+  end
+
+  local function shallow_copy(t)
+    local c = {}
+    for k, v in pairs(t) do c[k] = v end
+    return c
+  end
+
+  local pre_args = shallow_copy(rargs)
+  pre_args.dry_run = nil
+  local ok_pre, dry_data, dry_err = pcall(handlers[kind], {
+    command = kind, args = pre_args, dry_run = true, undo_label = request.undo_label,
+  })
+  if not ok_pre then return nil, "Render job pre-validation failed: " .. tostring(dry_data) end
+  if dry_err ~= nil or dry_data == nil then return nil, dry_err or "Render job pre-validation failed" end
+
+  local jobs_dir = join(root, "jobs")
+  reaper.RecursiveCreateDirectory(jobs_dir, 0)
+  local job_path = join(jobs_dir, job_id .. ".json")
+  local undo_label = (type(request.undo_label) == "string" and request.undo_label ~= "") and request.undo_label
+    or (kind == "render.project" and "MCP: render_project" or "MCP: render_stems")
+
+  local job = {
+    job_id = job_id, state = "queued", action = kind, kind = kind,
+    total = 1, completed = 0, verified = false,
+    project_dir = (reaper.GetProjectPath and reaper.GetProjectPath("")) or "",
+    created_at = reaper.time_precise(), result = json.null,
+  }
+  atomic_write_json(job_path, job)
+
+  local function run_step()
+    local ok_run, err_run = pcall(function()
+      job.state = "rendering"
+      job.started_at = reaper.time_precise()
+      atomic_write_json(job_path, job)
+
+      local ok_h, res, herr = pcall(handlers[kind], {
+        command = kind, args = shallow_copy(rargs), dry_run = false, undo_label = undo_label,
+      })
+      local failed = (not ok_h) or herr ~= nil or res == nil
+      job.completed = 1
+      job.finished_at = reaper.time_precise()
+      if failed then
+        local msg = (not ok_h) and tostring(res) or tostring(herr or "Render job returned no result")
+        job.state = "failed"
+        job.verified = false
+        job.error = msg
+      else
+        job.state = "finished"
+        job.verified = true
+        job.result = res
+      end
+      atomic_write_json(job_path, job)
+    end)
+    if not ok_run then
+      job.state = "failed"
+      job.verified = false
+      job.completed = 1
+      job.error = tostring(err_run)
+      job.finished_at = reaper.time_precise()
+      pcall(atomic_write_json, job_path, job)
+    end
+  end
+
+  reaper.defer(run_step)
+  return {
+    started = true, job_id = job_id, state = job.state, action = kind, job_file = job_path,
+    undo_label = undo_label, plan = dry_data,
+    status_tool = "track_job_status",
+  }
+end
 
 handlers["render.regions"] = mutating("MCP: render_regions", function(request)
   local args = request.args
@@ -5917,7 +6029,7 @@ handlers["item.apply_batch"] = function(request)
       local is_dup = operation.is_dup
       if not is_dup then
         local before = {
-          position = cur_pos, length = cur_len, start_offset = item_source_offset_of(item),
+          position = cur_pos, length = cur_len, start_offset = lane_kit.item_source_offset_of(item),
           volume_db = db_from_vol(cur_vol), mute = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1,
           fade_in = reaper.GetMediaItemInfo_Value(item, "D_FADEINLEN"), fade_out = reaper.GetMediaItemInfo_Value(item, "D_FADEOUTLEN"),
           lane_index = li or json.null, track_index = cur_ti,
@@ -5960,7 +6072,7 @@ handlers["item.apply_batch"] = function(request)
         source_item_guid = lane_kit.item_guid_of(dup.item),
         track_index = dup.track_index, position = src_pos + dup.spacing, spacing_sec = dup.spacing,
         lane_index = dup.lane_index or src_li or json.null,
-        start_offset = dup.start_offset or item_source_offset_of(dup.item),
+        start_offset = dup.start_offset or lane_kit.item_source_offset_of(dup.item),
       }
     end
     for _, operation in ipairs(deletes) do
@@ -10043,6 +10155,28 @@ function fxkit.continuous_value(iface, p, value)
 end
 
 -- Pure validation: computes the target write without modifying any parameter.
+function fxkit.param_exact(target_norm, target_raw, landed_val, display_text, raw_landed, args)
+  local target_num = type(target_norm) == "number" and target_norm or target_raw
+  local want_num = fxkit.parse_number(is_present(args.formatted_value) and args.formatted_value or args.value)
+  if type(target_raw) == "number" then
+    return type(raw_landed) == "number" and math.abs(raw_landed - target_raw) <= math.max(1e-6, math.abs(target_raw) * 1e-4)
+  elseif want_num and type(target_norm) == "number" then
+    if math.abs(want_num) == math.huge then
+      local shown_inf = fxkit.parse_number(display_text)
+      return shown_inf ~= nil and math.abs(shown_inf) == math.huge and ((shown_inf < 0) == (want_num < 0))
+    end
+    local shown = fxkit.parse_number(display_text)
+    local decimals = fxkit.decimals(display_text)
+    return shown ~= nil and (shown == want_num or math.abs(shown - want_num) <= 0.5 * 10 ^ (-decimals) + 1e-9)
+  elseif type(args.normalized_value) == "number" or args.normalized == true or args.is_normalized == true then
+    return type(landed_val) == "number" and math.abs(landed_val - target_num) <= 1e-4
+  elseif type(target_norm) == "number" then
+    return (type(landed_val) == "number" and math.abs(landed_val - target_norm) <= 1e-4)
+      or fxkit.squash(display_text) == fxkit.squash(args.formatted_value or args.value)
+  end
+  return false
+end
+
 function fxkit.plan_fx_param(iface, args)
   if type(args.param) ~= "number" and type(args.param) ~= "string" then
     return nil, "param must be a parameter name (string) or index (integer)"
@@ -10140,27 +10274,8 @@ function fxkit.plan_fx_param(iface, args)
   end
 
   local function apply()
-    local function compute_exact(landed_val, display_text, raw_landed)
-      local target_num = type(target_norm) == "number" and target_norm or target_raw
-      local want_num = fxkit.parse_number(is_present(args.formatted_value) and args.formatted_value or args.value)
-      if type(target_raw) == "number" then
-        return math.abs(raw_landed - target_raw) <= math.max(1e-6, math.abs(target_raw) * 1e-4)
-      elseif want_num and type(target_norm) == "number" then
-        if math.abs(want_num) == math.huge then
-          local shown_inf = fxkit.parse_number(display_text)
-          return shown_inf ~= nil and math.abs(shown_inf) == math.huge and ((shown_inf < 0) == (want_num < 0))
-        end
-        local shown = fxkit.parse_number(display_text)
-        local decimals = fxkit.decimals(display_text)
-        return shown ~= nil and (shown == want_num or math.abs(shown - want_num) <= 0.5 * 10 ^ (-decimals) + 1e-9)
-      elseif type(args.normalized_value) == "number" or args.normalized == true or args.is_normalized == true then
-        return math.abs(landed_val - target_num) <= 1e-4
-      elseif type(target_norm) == "number" then
-        return math.abs(landed_val - target_norm) <= 1e-4 or fxkit.squash(display_text) == fxkit.squash(args.formatted_value or args.value)
-      end
-      return false
-    end
-
+    -- Never extrapolate writes (target + (target - landed)): async plugins (e.g. iZotope Ozone)
+    -- apply writes later, and overshoot guesses can land after an error response and corrupt state.
     local okw
     if use_norm then okw = iface.set_norm(p, target_norm)
     else okw = iface.set_param(p, target_raw) end
@@ -10169,27 +10284,7 @@ function fxkit.plan_fx_param(iface, args)
     local landed = iface.get_norm(p)
     local after = fxkit.current_display(iface, p)
     local raw_landed = select(1, iface.param(p))
-    local exact = compute_exact(landed, after, raw_landed)
-
-    -- Bounded post-write refinement: some VST plugins lag or quantize a single write.
-    if not exact and not toggle_param then
-      for _ = 1, 3 do
-        if use_norm and type(target_norm) == "number" then
-          local next_norm = target_norm + (target_norm - landed)
-          next_norm = math.max(0, math.min(1, next_norm))
-          okw = iface.set_norm(p, next_norm)
-        else
-          okw = iface.set_param(p, target_raw)
-        end
-        if okw == false then break end
-        attempts = attempts + 1
-        landed = iface.get_norm(p)
-        after = fxkit.current_display(iface, p)
-        raw_landed = select(1, iface.param(p))
-        exact = compute_exact(landed, after, raw_landed)
-        if exact then break end
-      end
-    end
+    local exact = fxkit.param_exact(target_norm, target_raw, landed, after, raw_landed, args)
 
     plan.normalized = round_to(landed, 6)
     plan.normalized_value = plan.normalized
@@ -10204,12 +10299,15 @@ function fxkit.plan_fx_param(iface, args)
     plan.display_after = after
     plan.normalized_after = round_to(landed, 6)
     plan.verified = exact == true
+    plan.pending_settle = (not exact)
+    plan.target_norm_value = target_norm
+    plan.target_raw_value = target_raw
     plan.verification_scope = "host_parameter_readback (not an audible check: unloaded plugin modules or disabled bands can still return verified=true)"
     if not exact then
       plan.error_code = "PARAM_READBACK_MISMATCH"
       warn_parts[#warn_parts + 1] = string.format(
-        "Parameter readback mismatch: display %s -> %s (target_normalized=%s, actual_normalized=%.6f); host did not reach the requested value",
-        tostring(before_display), tostring(after), tostring(plan.target_normalized), landed)
+        "Parameter readback mismatch on immediate readback: display %s -> %s (target_normalized=%s, actual_normalized=%.6f); async plugins may settle later (bridge does not extrapolate retries; fx_set_param polls/retries idempotently Rust-side)",
+        tostring(before_display), tostring(after), tostring(plan.target_normalized), tonumber(landed) or 0)
     end
     if #warn_parts > 0 then plan.warning = table.concat(warn_parts, "; ") end
     return plan
@@ -10767,6 +10865,53 @@ handlers["fx.set_param"] = mutating("MCP: fx_set_param", function(request)
   return out
 end, true, false)
 
+handlers["fx.param_settle_poll"] = function(request)
+  local args = request.args or {}
+  local kind = "track"
+  local owner, track_index, fx_index, resolved_item_index
+  if lane_kit.has_item_target(args) then
+    local take, _, _, tidx, tii, terr = fxkit.take_target(args, true)
+    if not take then return nil, terr end
+    kind = "take"; owner = take; track_index = tidx; resolved_item_index = tii
+  else
+    local track, tidx, terr = fxkit.track(args.track_index, true)
+    if not track then return nil, terr end
+    owner = track; track_index = tidx
+  end
+  local fx_i, fx_err = fxkit.check_fx_index(kind, owner, args.fx_index)
+  if not fx_i then return nil, fx_err end
+  fx_index = fx_i
+  local iface = fxkit.fx_iface(kind, owner, fx_index)
+  local p, perr = fxkit.find_param(iface, args.param)
+  if not p then return nil, perr end
+
+  local did_rewrite = false
+  if args.rewrite_target == true and not request.dry_run then
+    local okw
+    if type(args.target_norm_value) == "number" then
+      okw = iface.set_norm(p, args.target_norm_value)
+    elseif type(args.target_raw_value) == "number" then
+      okw = iface.set_param(p, args.target_raw_value)
+    end
+    if okw == false then return nil, "REAPER rejected idempotent target write on parameter settle poll" end
+    did_rewrite = true
+  end
+
+  local landed = iface.get_norm(p)
+  local after = fxkit.current_display(iface, p)
+  local raw_landed = select(1, iface.param(p))
+  local exact = fxkit.param_exact(args.target_norm_value, args.target_raw_value, landed, after, raw_landed, args)
+  return {
+    param_index = p,
+    track_index = track_index, fx_index = fx_index, scope = kind,
+    item_index = resolved_item_index,
+    normalized = landed, normalized_after = round_to(landed, 6),
+    display = after, display_after = after,
+    raw_param_value = raw_landed, value = display_roundtrip_value(after, raw_landed),
+    exact = exact, verified = exact == true, did_rewrite = did_rewrite,
+  }
+end
+
 handlers["fx.copy_to_track"] = mutating("MCP: fx_copy_to_track", function(request)
   local args = request.args
   local src_t, src_i, serr = fxkit.track(args.src_track_index, true)
@@ -11256,33 +11401,52 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
   end
 
   local physical_fields = { { key = "freq_hz", pt = 0 }, { key = "gain_db", pt = 1 }, { key = "bw_octaves", pt = 2 } }
-  local physical_count, physical_pt, physical_val = 0, nil, nil
+  local present_phys = {}
   for _, pf in ipairs(physical_fields) do
-    if is_present(args[pf.key]) then
-      physical_count = physical_count + 1
-      physical_pt, physical_val = pf.pt, args[pf.key]
-    end
+    if is_present(args[pf.key]) then present_phys[#present_phys + 1] = pf end
   end
-  if physical_count > 1 then return nil, "Provide at most one of freq_hz, gain_db, bw_octaves" end
-  if physical_count == 1 and is_present(args.value) then
+  if #present_phys > 0 and is_present(args.value) then
     return nil, "Give either freq_hz/gain_db/bw_octaves or paramtype + value, not both"
   end
-  if physical_count == 1 then
-    args.value = physical_val
-    if is_present(args.paramtype) and args.paramtype ~= physical_pt then
-      return nil, "paramtype conflicts with the physical field used (" .. physical_fields[physical_pt + 1].key .. " implies paramtype=" .. physical_pt .. ")"
+  if is_present(args.paramtype) and #present_phys > 0 then
+    local ptv = tonumber(args.paramtype)
+    if not (#present_phys == 1 and ptv == present_phys[1].pt) then
+      return nil, "paramtype conflicts with physical fields (omit paramtype with physical fields, or use paramtype + value alone)"
     end
-    args.paramtype = physical_pt
   end
 
-  local has_value = is_present(args.value)
   local has_enabled = is_present(args.enabled)
   local has_type = is_present(args.band_type) and args.band_type ~= ""
-  if not has_value and not has_enabled and not has_type then
+  local has_generic_value = (#present_phys == 0) and is_present(args.value)
+  if #present_phys == 0 and not has_generic_value and not has_enabled and not has_type then
     return nil, "Provide at least one of freq_hz/gain_db/bw_octaves, value, enabled or band_type to change"
   end
 
-  local band_pos, bandidx, bandtype, paramtype
+  local work_fields = {}
+  if #present_phys > 0 then
+    for _, pf in ipairs(present_phys) do work_fields[#work_fields + 1] = { key = pf.key, pt = pf.pt, val = args[pf.key] } end
+  elseif has_generic_value then
+    local gpt, gerr = checked_integer(args.paramtype, "paramtype", 0)
+    if not gpt then return nil, gerr end
+    if gpt < 0 or gpt > 2 then return nil, "paramtype must be 0 (freq Hz), 1 (gain dB) or 2 (bandwidth octaves)" end
+    work_fields[1] = { key = physical_fields[gpt + 1].key, pt = gpt, val = args.value }
+  end
+
+  for _, wf in ipairs(work_fields) do
+    local v, ve = checked_finite_number(wf.val, wf.key)
+    if not v then return nil, ve end
+    wf.val = v
+    if args.is_normalized ~= true then
+      if wf.pt == 0 and (v < 1 or v > 100000) then
+        return nil, "frequency must be between 1 and 100000 Hz (or set is_normalized=true)"
+      end
+      if wf.pt == 2 and (v < 0 or v > 10) then
+        return nil, "bandwidth must be between 0 and 10 octaves (or set is_normalized=true)"
+      end
+    end
+  end
+
+  local band_pos, bandidx, bandtype
   if is_present(args.band) then
     local bp, bpe = checked_integer(args.band, "band", 0)
     if not bp then return nil, bpe end
@@ -11309,24 +11473,6 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     bandidx = bi
   end
 
-  local value_val
-  if has_value then
-    paramtype, ferr = checked_integer(args.paramtype, "paramtype", 0)
-    if not paramtype then return nil, ferr end
-    if paramtype < 0 or paramtype > 2 then return nil, "paramtype must be 0 (freq Hz), 1 (gain dB) or 2 (bandwidth octaves)" end
-    local val, ve = checked_finite_number(args.value, "value")
-    if not val then return nil, ve end
-    value_val = val
-    if args.is_normalized ~= true then
-      if paramtype == 0 and (val < 1 or val > 100000) then
-        return nil, "frequency must be between 1 and 100000 Hz (or set is_normalized=true)"
-      end
-      if paramtype == 2 and (val < 0 or val > 10) then
-        return nil, "bandwidth must be between 0 and 10 octaves (or set is_normalized=true)"
-      end
-    end
-  end
-  local type_code
   local resolved_band_pos = band_pos
   if not resolved_band_pos then
     local count = reaper.TrackFX_GetNumParams(track, fx_index)
@@ -11335,6 +11481,8 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
       if st and st.bandtype == bandtype and st.bandidx == bandidx then resolved_band_pos = b break end
     end
   end
+
+  local type_code
   if has_type then
     if type(args.band_type) == "number" then
       type_code = fxkit.band_type_names[args.band_type] and math.floor(args.band_type) or nil
@@ -11344,7 +11492,6 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     if not type_code then
       return nil, "Unknown band_type '" .. tostring(args.band_type) .. "'. Use Low Shelf, High Shelf, Band, Low Pass, High Pass, Notch, Band Pass, etc."
     end
-    -- band_type named config uses positional band index
     if not band_pos then band_pos = resolved_band_pos end
     if not band_pos then return nil, "Could not resolve positional band index for band_type change" end
   end
@@ -11352,31 +11499,49 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     return nil, "enabled must be a boolean"
   end
 
-  local param_idx = resolved_band_pos and (resolved_band_pos * 3 + paramtype) or nil
-  local write_val, write_isnorm = nil, true
-  if has_value then
+  local band_index_for_param = resolved_band_pos and (resolved_band_pos * 3) or nil
+  local write_plans, dry_fields = {}, {}
+  for _, wf in ipairs(work_fields) do
+    local param_idx = resolved_band_pos and (resolved_band_pos * 3 + wf.pt) or nil
+    local write_val, write_isnorm
     if args.is_normalized == true then
-      write_val = value_val
+      write_val = wf.val
       write_isnorm = true
     elseif param_idx then
       local iface = fxkit.fx_iface("track", track, fx_index)
-      local conv, cerr = fxkit.continuous_value(iface, param_idx, value_val)
+      local conv, cerr = fxkit.continuous_value(iface, param_idx, wf.val)
       if not conv then return nil, cerr end
       write_val = conv
       write_isnorm = true
     else
-      write_val = value_val
+      write_val = wf.val
       write_isnorm = false
     end
+    local units = args.is_normalized and "normalized" or (wf.pt == 0 and "Hz" or (wf.pt == 1 and "dB" or "octaves"))
+    write_plans[#write_plans + 1] = {
+      key = wf.key, pt = wf.pt, value_val = wf.val, param_idx = param_idx,
+      write_val = write_val, write_isnorm = write_isnorm, units = units,
+    }
+    dry_fields[#dry_fields + 1] = {
+      field = wf.key, paramtype = wf.pt, param_index = param_idx, value_requested = wf.val,
+      normalized_value = write_val, is_normalized_target = write_isnorm, units = units,
+    }
   end
-  local band_index_for_param = resolved_band_pos and (resolved_band_pos * 3) or nil
+
+  local first_wp = write_plans[1]
   if request.dry_run then
-    return dry_run_result(request, {
+    local out_dry = {
       track_index = track_index, fx_index = fx_index, band = band_pos, band_index = resolved_band_pos,
-      bandtype = bandtype, bandidx = bandidx, paramtype = paramtype,
-      value = has_value and value_val or nil, normalized_value = write_val, is_normalized_target = write_isnorm,
+      bandtype = bandtype, bandidx = bandidx, fields = dry_fields, applied_fields = #write_plans,
       enabled = args.enabled, band_type = args.band_type, band_type_code = type_code,
-    })
+    }
+    if first_wp then
+      out_dry.paramtype = first_wp.pt
+      out_dry.value = first_wp.value_val
+      out_dry.normalized_value = first_wp.write_val
+      out_dry.is_normalized_target = first_wp.write_isnorm
+    end
+    return dry_run_result(request, out_dry)
   end
 
   if has_type then
@@ -11389,18 +11554,19 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     local _, cur_en = reaper.TrackFX_GetNamedConfigParm(track, fx_index, "BANDENABLED" .. band_pos)
     reaper.TrackFX_SetNamedConfigParm(track, fx_index, "BANDENABLED" .. band_pos, tonumber(cur_en) ~= 0 and "1" or "0")
   end
-  local set_norm_landed
-  if has_value then
-    local ok = reaper.TrackFX_SetEQParam(track, fx_index, bandtype, bandidx, paramtype, write_val, write_isnorm)
-    if not ok then return nil, "TrackFX_SetEQParam failed (check bandtype/bandidx/paramtype)" end
-    if param_idx and write_isnorm and reaper.TrackFX_SetParamNormalized then
-      reaper.TrackFX_SetParamNormalized(track, fx_index, param_idx, write_val)
-    end
-    if param_idx then
-      set_norm_landed = reaper.TrackFX_GetParamNormalized(track, fx_index, param_idx)
+
+  local iface_rw = fxkit.fx_iface("track", track, fx_index)
+  for _, wp in ipairs(write_plans) do
+    if wp.pt >= 0 and wp.pt <= 2 and (wp.param_idx or wp.key) then
+      local ok = reaper.TrackFX_SetEQParam(track, fx_index, bandtype, bandidx, wp.pt, wp.write_val, wp.write_isnorm)
+      if not ok then return nil, "TrackFX_SetEQParam failed for " .. wp.key .. " (check bandtype/bandidx/paramtype)" end
+      if wp.param_idx and wp.write_isnorm and reaper.TrackFX_SetParamNormalized then
+        reaper.TrackFX_SetParamNormalized(track, fx_index, wp.param_idx, wp.write_val)
+      end
+      if wp.param_idx then wp.landed_norm_at_set = reaper.TrackFX_GetParamNormalized(track, fx_index, wp.param_idx) end
     end
   end
-  -- Refresh state chunk parameter write pattern to commit BANDTYPE change
+
   if has_type and band_index_for_param then
     reaper.TrackFX_SetParam(track, fx_index, band_index_for_param, reaper.TrackFX_GetParam(track, fx_index, band_index_for_param))
   end
@@ -11413,35 +11579,224 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     end
   end
 
+  local fields_out = {}
+  local display_after_fields = {}
+  local verified_all = true
+  for _, wp in ipairs(write_plans) do
+    local landed_norm = wp.param_idx and iface_rw.get_norm(wp.param_idx) or nil
+    local display_after = wp.param_idx and fxkit.current_display(iface_rw, wp.param_idx) or nil
+    local parsed_after = display_after and fxkit.parse_number(display_after) or nil
+    local tol = wp.pt == 0 and math.max(0.5, math.abs(wp.value_val) * 0.01) or (wp.pt == 1 and 0.1 or 0.05)
+    local verified = false
+    if args.is_normalized == true then
+      verified = landed_norm ~= nil and math.abs(landed_norm - wp.value_val) <= 1e-3
+    elseif parsed_after ~= nil and math.abs(parsed_after) ~= math.huge then
+      verified = math.abs(parsed_after - wp.value_val) <= tol
+    elseif landed_norm ~= nil and wp.landed_norm_at_set ~= nil then
+      verified = math.abs(landed_norm - wp.write_val) <= 1e-3
+    end
+    if not verified then verified_all = false end
+    display_after_fields[wp.key] = display_after or json.null
+    fields_out[#fields_out + 1] = {
+      field = wp.key, paramtype = wp.pt, param_index = wp.param_idx, value_requested = wp.value_val,
+      normalized_value = wp.write_val, display_after = display_after,
+      normalized_after = landed_norm and round_to(landed_norm, 6) or nil, units = wp.units, verified = verified,
+    }
+  end
+
   local out = {
     track_index = track_index, fx_index = fx_index, band = band_pos, band_index = resolved_band_pos,
     bandtype = bandtype, bandidx = bandidx, updated = matched, bands = bands,
+    fields = fields_out, display_after_fields = display_after_fields,
+    applied_fields = #fields_out, success = true, verified = verified_all,
   }
-  if has_value then
-    local iface = fxkit.fx_iface("track", track, fx_index)
-    local landed_norm = param_idx and iface.get_norm(param_idx) or nil
-    local display_after = param_idx and fxkit.current_display(iface, param_idx) or nil
-    local parsed_after = display_after and fxkit.parse_number(display_after) or nil
-    local tol = paramtype == 0 and math.max(0.5, math.abs(value_val) * 0.01) or (paramtype == 1 and 0.1 or 0.05)
-    local verified = false
-    if args.is_normalized == true then
-      verified = landed_norm ~= nil and math.abs(landed_norm - value_val) <= 1e-3
-    elseif parsed_after ~= nil and math.abs(parsed_after) ~= math.huge then
-      verified = math.abs(parsed_after - value_val) <= tol
-    elseif landed_norm ~= nil and set_norm_landed ~= nil then
-      verified = math.abs(landed_norm - write_val) <= 1e-3
-    end
-    out.success = true
-    out.verified = verified
-    out.paramtype = paramtype
-    out.param_index = param_idx
-    out.value_requested = value_val
-    out.display_after = display_after
-    out.normalized_after = landed_norm and round_to(landed_norm, 6) or nil
-    out.units = args.is_normalized and "normalized" or (paramtype == 0 and "Hz" or (paramtype == 1 and "dB" or "octaves"))
+  local f0 = fields_out[1]
+  if f0 then
+    out.paramtype = f0.paramtype
+    out.param_index = f0.param_index
+    out.value_requested = f0.value_requested
+    out.display_after = f0.display_after
+    out.normalized_after = f0.normalized_after
+    out.units = f0.units
   end
   return out
 end, true, false)
+
+handlers["fx.envelope_set_points"] = mutating("MCP: fx_envelope_set_points", function(request)
+  local args = request.args or {}
+  local track, track_index, terr = fxkit.track(args.track_index, false)
+  if not track then return nil, terr end
+  local fx_index, ferr = fxkit.check_fx_index("track", track, args.fx_index)
+  if not fx_index then return nil, ferr end
+  local iface = fxkit.fx_iface("track", track, fx_index)
+  local p, perr = fxkit.find_param(iface, args.param)
+  if not p then return nil, perr end
+  local pname = iface.name(p)
+  local fxname = iface.fx_name()
+
+  local raw_pts, dec_err = decode_array(args.points, "points")
+  if not raw_pts then return nil, dec_err end
+  if #raw_pts == 0 or #raw_pts > 2000 then return nil, "points must contain 1..2000 entries" end
+
+  local _, pmin, pmax = iface.param(p)
+  local has_native_range = type(pmin) == "number" and type(pmax) == "number" and pmax > pmin
+  local function norm_to_pt(norm_v)
+    if has_native_range then return pmin + norm_v * (pmax - pmin) end
+    return norm_v
+  end
+  local function pt_to_norm(pt_v)
+    if has_native_range then return (pt_v - pmin) / (pmax - pmin) end
+    return pt_v
+  end
+
+  local planned = {}
+  local min_t, max_t = math.huge, -math.huge
+  for i, rp in ipairs(raw_pts) do
+    if type(rp) ~= "table" then return nil, "points[" .. (i - 1) .. "] must be an object" end
+    local tv, t_err = checked_finite_number(rp.time, "points[" .. (i - 1) .. "].time")
+    if not tv or tv < 0 then return nil, "points[" .. (i - 1) .. "].time must be a finite number >= 0 (project seconds)" end
+    local target_norm, pt_val, input_val
+    if is_present(rp.normalized_value) then
+      if is_present(rp.value) then return nil, "points[" .. (i - 1) .. "] gives both value and normalized_value (pass one)" end
+      local nv, nerr = checked_finite_number(rp.normalized_value, "normalized_value")
+      if not nv or nv < 0 or nv > 1 then return nil, "points[" .. (i - 1) .. "].normalized_value must be 0..1" end
+      target_norm = nv
+      input_val = rp.value
+    elseif is_present(rp.value) then
+      local cv, cerr = fxkit.continuous_value(iface, p, rp.value)
+      if not cv then return nil, "points[" .. (i - 1) .. "] value conversion failed: " .. tostring(cerr) end
+      target_norm = cv
+      input_val = rp.value
+    else
+      return nil, "points[" .. (i - 1) .. "] needs value (display units, e.g. dB/Hz/ms) or normalized_value"
+    end
+    pt_val = norm_to_pt(target_norm)
+    local shape = 0
+    if is_present(rp.shape) then
+      local sh, sh_err = checked_integer(rp.shape, "shape", 0)
+      if not sh then return nil, sh_err end
+      shape = sh
+    end
+    local tension = 0.0
+    if is_present(rp.tension) then
+      local tn, tn_err = checked_finite_number(rp.tension, "tension")
+      if not tn then return nil, tn_err end
+      tension = tn
+    end
+    planned[#planned + 1] = { time = tv, target_norm = target_norm, pt_value = pt_val, shape = shape, tension = tension, input_value = input_val }
+    if tv < min_t then min_t = tv end
+    if tv > max_t then max_t = tv end
+  end
+
+  local replace_flag = args.replace_in_range == true or args.replace == true
+  if is_present(args.replace_in_range) and type(args.replace_in_range) ~= "boolean" then
+    return nil, "replace_in_range must be a boolean"
+  end
+  local rs, re = min_t, max_t
+  if is_present(args.start_time) then
+    local sv, se = checked_finite_number(args.start_time, "start_time")
+    if not sv then return nil, se end
+    rs = sv
+  end
+  if is_present(args["end_time"]) then
+    local ev, ee = checked_finite_number(args["end_time"], "end_time")
+    if not ev then return nil, ee end
+    re = ev
+  end
+  if re < rs then return nil, "end_time must be >= start_time (range to replace)" end
+
+  local create_flag = args.create ~= false
+  if is_present(args.create) and type(args.create) ~= "boolean" then return nil, "create must be a boolean" end
+  local existing_env = reaper.GetFXEnvelope(track, fx_index, p, false)
+  local function planned_json_list()
+    local list = {}
+    for i, pl in ipairs(planned) do
+      list[i] = {
+        time = pl.time, pt_value = pl.pt_value, normalized_value = pl.target_norm,
+        formatted_value = iface.format_norm(p, pl.target_norm),
+        value = pl.input_value, shape = pl.shape, tension = pl.tension,
+      }
+    end
+    return list
+  end
+
+  if request.dry_run then
+    return dry_run_result(request, {
+      track_index = track_index, fx_index = fx_index, param_index = p, param_name = pname, fx_name = fxname,
+      envelope_exists = existing_env ~= nil, would_create_envelope = (existing_env == nil and create_flag),
+      point_count = #planned, replace_in_range = replace_flag, replace_start = replace_flag and rs or nil, replace_end = replace_flag and re or nil,
+      points = planned_json_list(),
+    })
+  end
+
+  local env = reaper.GetFXEnvelope(track, fx_index, p, create_flag)
+  if not env then return nil, "FX envelope not available for parameter " .. tostring(p) .. " (and create=false or envelope could not be created)" end
+
+  local replaced_n = 0
+  if replace_flag then
+    local count_now = reaper.CountEnvelopePoints(env)
+    for idx = count_now - 1, 0, -1 do
+      local ok_g, t = reaper.GetEnvelopePoint(env, idx)
+      if ok_g and t >= rs - 1e-7 and t <= re + 1e-7 then
+        if reaper.DeleteEnvelopePointEx(env, -1, idx) then replaced_n = replaced_n + 1 end
+      end
+    end
+  end
+
+  for _, pl in ipairs(planned) do
+    if not envkit.insert_raw_point(env, pl.time, pl.pt_value, pl.shape, pl.tension, false) then
+      return nil, "InsertEnvelopePoint failed at time " .. tostring(pl.time)
+    end
+  end
+  if reaper.Envelope_SortPoints then reaper.Envelope_SortPoints(env) end
+  if reaper.UpdateArrange then reaper.UpdateArrange() end
+
+  local total_now = reaper.CountEnvelopePoints(env)
+  local readback = {}
+  local readback_limit = math.min(total_now, 2000)
+  for i = 0, readback_limit - 1 do
+    local ok_g, t, v, sh, tn = reaper.GetEnvelopePoint(env, i)
+    if ok_g then
+      local norm_v = pt_to_norm(v)
+      readback[#readback + 1] = {
+        time = t, pt_value = v, value = v,
+        normalized_value = norm_v,
+        formatted_value = iface.format_norm(p, norm_v),
+        shape = sh, tension = tn,
+      }
+    end
+  end
+
+  local all_verified = true
+  local written = {}
+  for i, pl in ipairs(planned) do
+    local found_v, found_t = nil, nil
+    for j = 0, total_now - 1 do
+      local ok_g, t, v = reaper.GetEnvelopePoint(env, j)
+      if ok_g and math.abs(t - pl.time) < 1e-5 then found_t, found_v = t, v break end
+    end
+    local tol_pt = math.max(1e-4, math.abs(pl.pt_value) * 1e-3)
+    local ok_v = found_v ~= nil and math.abs(found_v - pl.pt_value) <= tol_pt
+    if not ok_v then all_verified = false end
+    local norm_landed = found_v and pt_to_norm(found_v) or nil
+    written[i] = {
+      time = pl.time, input_value = pl.input_value, target_norm = pl.target_norm,
+      pt_value = pl.pt_value, landed_pt_value = found_v, landed_time = found_t,
+      normalized_value = norm_landed, formatted_value = norm_landed and iface.format_norm(p, norm_landed) or nil,
+      verified = ok_v,
+    }
+  end
+
+  return {
+    success = all_verified, verified = all_verified,
+    track_index = track_index, fx_index = fx_index, param_index = p, param_name = pname, fx_name = fxname,
+    envelope_created = (existing_env == nil), inserted = #planned, replaced_points = replaced_n, total_points = total_now,
+    time_unit = "project_seconds",
+    pt_domain = has_native_range and "native param (min/max linear of normalized): JSFX raw slider values, VST 0..1 normalized" or "normalized 0..1 (fallback, param min/max unavailable)",
+    written = written, points = readback, returned = #readback,
+    points_truncated = total_now > readback_limit,
+  }
+end, true, true)
 
 local function build_effect_bus_plan(args, defaults)
   defaults = defaults or {}

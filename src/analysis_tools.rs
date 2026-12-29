@@ -2076,6 +2076,123 @@ pub async fn fx_tune_multi(bridge: &BridgeClient, p: FxTuneMultiParams) -> Resul
     }
 }
 
+pub(crate) async fn run_fx_param_settle(
+    bridge: &BridgeClient,
+    mut data: Value,
+    mut bridge_args: Value,
+    timeout_ms: u64,
+) -> Value {
+    if data.get("pending_settle").and_then(Value::as_bool) != Some(true)
+        || data.get("exact").and_then(Value::as_bool) == Some(true)
+    {
+        return data;
+    }
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
+    if let Some(obj) = data.as_object_mut() {
+        obj.remove("pending_settle");
+        obj.remove("error_code");
+    }
+    if let Some(param_idx) = data.get("param_index").cloned() {
+        bridge_args["param"] = param_idx;
+    }
+    if let Some(tn) = data.get("target_norm_value").cloned() {
+        bridge_args["target_norm_value"] = tn;
+    }
+    if let Some(tr) = data.get("target_raw_value").cloned() {
+        bridge_args["target_raw_value"] = tr;
+    }
+
+    let mut polls = 0u64;
+    let mut rewrites = 0u32;
+    let mut next_rewrite_ms = 650.0_f64;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let elapsed_ms = now.duration_since(started).as_secs_f64() * 1000.0;
+        let do_rewrite = rewrites < 3 && elapsed_ms >= next_rewrite_ms;
+        if do_rewrite {
+            rewrites += 1;
+            next_rewrite_ms += 650.0;
+        }
+        bridge_args["rewrite_target"] = json!(do_rewrite);
+
+        if let Ok(poll) = bridge_call(
+            bridge,
+            "fx.param_settle_poll",
+            bridge_args.clone(),
+            None,
+            false,
+            10,
+        )
+        .await
+        {
+            polls += 1;
+            let exact = poll.get("exact").and_then(Value::as_bool) == Some(true);
+            if exact {
+                if let Some(dobj) = data.as_object_mut() {
+                    dobj.insert("verified".into(), json!(true));
+                    dobj.insert("success".into(), json!(true));
+                    dobj.insert("exact".into(), json!(true));
+                    dobj.insert("pending_settle".into(), json!(false));
+                    dobj.insert("settled_after_ms".into(), json!((elapsed_ms * 10.0).round() / 10.0));
+                    dobj.insert("settle_polls".into(), json!(polls));
+                    dobj.insert("idempotent_rewrites".into(), json!(rewrites));
+                    for (dst, src) in [
+                        ("normalized_after", "normalized_after"),
+                        ("normalized", "normalized"),
+                        ("display_after", "display_after"),
+                        ("display", "display"),
+                        ("value", "value"),
+                        ("raw_param_value", "raw_param_value"),
+                    ] {
+                        if let Some(v) = poll.get(src).cloned() {
+                            dobj.insert(dst.to_string(), v);
+                        }
+                    }
+                    if let Some(w) = dobj.get("warning").and_then(Value::as_str) {
+                        let kept: Vec<&str> = w
+                            .split("; ")
+                            .filter(|part| !part.starts_with("Parameter readback mismatch on immediate readback"))
+                            .collect();
+                        if kept.is_empty() {
+                            dobj.remove("warning");
+                        } else {
+                            dobj.insert("warning".into(), json!(kept.join("; ")));
+                        }
+                    }
+                }
+                return data;
+            }
+            if let Some(n) = poll.get("normalized").and_then(Value::as_f64)
+                && let Some(dobj) = data.as_object_mut()
+            {
+                dobj.insert("last_landed_norm_unrounded".into(), json!(n));
+            }
+        } else {
+            polls += 1;
+        }
+
+        let after_poll = std::time::Instant::now();
+        if after_poll >= deadline {
+            break;
+        }
+        let rem_ms = deadline.saturating_duration_since(after_poll).as_millis() as u64;
+        tokio::time::sleep(Duration::from_millis(rem_ms.clamp(1, 100))).await;
+    }
+
+    if let Some(dobj) = data.as_object_mut() {
+        dobj.insert("pending_settle".into(), json!(true));
+        dobj.insert("settle_timeout".into(), json!(true));
+        dobj.insert("settle_timeout_ms".into(), json!(timeout_ms));
+        dobj.insert("settle_polls".into(), json!(polls));
+        dobj.insert("idempotent_rewrites".into(), json!(rewrites));
+    }
+    data
+}
+
 pub struct FxAudioVerifyRequest {
     pub track_index: i64,
     pub fx_index: i64,
@@ -2254,12 +2371,25 @@ pub async fn verify_audio_fx_set_param(
     let mut write_out = bridge_call(
         bridge,
         "fx.set_param",
-        write_args,
+        write_args.clone(),
         Some("MCP: fx_set_param"),
         false,
         60,
     )
     .await?;
+
+    if write_out.get("pending_settle").and_then(Value::as_bool) == Some(true) {
+        let settle_ms = req
+            .args
+            .get("settle_timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(2500);
+        if settle_ms > 0 {
+            write_out = run_fx_param_settle(bridge, write_out, write_args, settle_ms).await;
+        } else if let Some(obj) = write_out.as_object_mut() {
+            obj.insert("pending_settle".into(), json!(false));
+        }
+    }
 
     if write_out.get("verified").and_then(Value::as_bool) == Some(false) {
         if let Some(obj) = write_out.as_object_mut() {
@@ -2472,11 +2602,14 @@ pub async fn compare_audio_files(p: CompareAudioFilesParams) -> Result<Value, St
             let zb = &sp_b["perceptual_zones"][zname];
             let adb = za["dbfs"].as_f64().unwrap_or(-120.0);
             let bdb = zb["dbfs"].as_f64().unwrap_or(-120.0);
+            let a_exact = za.get("dbfs_exact").and_then(Value::as_f64).unwrap_or(adb);
+            let b_exact = zb.get("dbfs_exact").and_then(Value::as_f64).unwrap_or(bdb);
             zones_out.insert(
                 zname.to_string(),
                 json!({
                     "range_hz": za.get("range_hz").cloned().unwrap_or(json!([20, 20000])),
                     "a_dbfs": adb, "b_dbfs": bdb,
+                    "a_norm_db": round2(a_exact), "b_norm_db": round2(b_exact - offset_to_b),
                     "delta_db": norm_delta(adb, bdb),
                     "raw_delta_db": round2(bdb - adb),
                     "a_share_pct": za["share_pct"], "b_share_pct": zb["share_pct"],
@@ -2497,9 +2630,12 @@ pub async fn compare_audio_files(p: CompareAudioFilesParams) -> Result<Value, St
                 .find(|c| (c["center_hz"].as_f64().unwrap_or(-1.0) - hz).abs() < 1e-3);
             if let Some(be) = b_entry {
                 let bdb = be["dbfs"].as_f64().unwrap_or(-120.0);
+                let a_ex = b.get("dbfs_exact").and_then(Value::as_f64).unwrap_or(adb);
+                let b_ex = be.get("dbfs_exact").and_then(Value::as_f64).unwrap_or(bdb);
                 octave_out.push(json!({
                     "center_hz": hz,
                     "a_dbfs": adb, "b_dbfs": bdb,
+                    "a_norm_db": round2(a_ex), "b_norm_db": round2(b_ex - offset_to_b),
                     "delta_db": norm_delta(adb, bdb),
                     "raw_delta_db": round2(bdb - adb),
                 }));

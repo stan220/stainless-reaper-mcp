@@ -66,7 +66,7 @@ struct TrackFreezeParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TrackJobStatusParams {
-    /// Job id returned by track_freeze with async=true (1-64 chars of [A-Za-z0-9_-]).
+    /// Job id returned by track_freeze/track_freeze_batch with async=true or render_project/render_stems with async=true (1-64 chars of [A-Za-z0-9_-]).
     job_id: String,
     /// When true, block in Rust (polling job JSON on disk and Win32 modal windows, never sending bridge commands during modal render) until job finishes/fails, a Render Error modal appears, or timeout_seconds elapses. Default false returns immediately from disk.
     #[serde(default)]
@@ -1886,6 +1886,9 @@ struct FxSetParamParams {
     /// When verify_audio finds no audible effect, revert parameter back to normalized_before and verify revert readback (fields reverted and revert_display).
     #[serde(default)]
     revert_if_silent: bool,
+    /// Rust-side async plugin settle budget in milliseconds (default 2500, max 30000) when immediate readback does not match target. Sleeps happen in Rust between lightweight bridge polls (bridge loop/heartbeat not blocked); up to 3 idempotent re-writes of the exact target (never extrapolated overshoot guesses) are spaced 650 ms apart. Pass 0 to disable settle polling and return immediate PARAM_READBACK_MISMATCH.
+    #[serde(default)]
+    settle_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2032,19 +2035,19 @@ struct FxEqSetBandParams {
     /// Band index within bandtype (default 0). Prefer `band`/`band_index` to address by band position.
     #[serde(default)]
     bandidx: Option<i64>,
-    /// Parameter type when setting value: 0=frequency (Hz), 1=gain (dB), 2=bandwidth (octaves). Required with value (unless freq_hz/gain_db/bw_octaves is given).
+    /// Parameter type for generic value: 0=frequency (Hz), 1=gain (dB), 2=bandwidth (octaves). Required with value; omit when using freq_hz/gain_db/bw_octaves.
     #[serde(default)]
     paramtype: Option<i64>,
     /// Value in real units (Hz, dB, octaves) unless is_normalized=true.
     #[serde(default)]
     value: Option<f64>,
-    /// Frequency in Hz (alternative to paramtype=0 + value).
+    /// Frequency in Hz (1..100000 unless is_normalized). Can be combined with gain_db, bw_octaves, band_type and enabled in one atomic call.
     #[serde(default)]
     freq_hz: Option<f64>,
-    /// Gain in dB (alternative to paramtype=1 + value).
+    /// Gain in dB. Can be combined with freq_hz, bw_octaves, band_type and enabled in one atomic call.
     #[serde(default)]
     gain_db: Option<f64>,
-    /// Bandwidth in octaves (alternative to paramtype=2 + value).
+    /// Bandwidth in octaves (0..10 unless is_normalized). Can be combined with freq_hz, gain_db, band_type and enabled in one atomic call.
     #[serde(default)]
     bw_octaves: Option<f64>,
     /// Write value directly as normalized 0..1 (default false).
@@ -2056,6 +2059,35 @@ struct FxEqSetBandParams {
     /// Change band filter type: "Low Shelf", "High Shelf", "Band", "Low Pass", "High Pass", "Notch", "Band Pass", "All Pass", "Band (alt)", "Band (alt 2)", "Parallel Band Pass".
     #[serde(default)]
     band_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxEnvelopeSetPointsParams {
+    /// Zero-based track index (>= 0) whose track FX parameter envelope is written.
+    track_index: i64,
+    /// Zero-based FX index on the track's FX chain (0-based; discover via fx_get_chain).
+    fx_index: i64,
+    /// FX parameter selector: zero-based parameter index (integer) or parameter name/substring (string).
+    #[serde(alias = "param_index")]
+    param: FxParamSelector,
+    /// Points to insert: array (or JSON array string) of {time, value} or {time, normalized_value}, plus optional shape/tension. `value` is in DISPLAY units (dB, Hz, ms, etc. — calibrated via FormatParamValueNormalized without moving cursor); `time` is absolute project timeline seconds (>= 0). Converted to native envelope PT domain (JSFX raw slider values, VST 0..1 normalized) via parameter min/max.
+    #[schemars(schema_with = "crate::any_json_schema")]
+    points: Value,
+    /// When true, existing envelope points inside [start_time, end_time] (default min..max time of given points) are deleted before inserting the new points so ranges do not stack duplicates (default false).
+    #[serde(default)]
+    replace_in_range: bool,
+    /// Optional range start in project seconds for replace_in_range (default earliest point time).
+    #[serde(default)]
+    start_time: Option<f64>,
+    /// Optional range end in project seconds for replace_in_range (default latest point time).
+    #[serde(default)]
+    end_time: Option<f64>,
+    /// When true (default), create the FX envelope via GetFXEnvelope if it does not exist (no raw PARMENV chunk header editing). Set false to fail if envelope is absent.
+    #[serde(default = "default_true")]
+    create: bool,
+    /// Preview converted PT/normalized/display points and envelope existence without creating or mutating any envelope.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -4588,6 +4620,9 @@ struct RenderProjectParams {
     /// Render bounds mode: "project" (default) or "time_selection" (uses REAPER time selection when start_time/end_time are omitted).
     #[serde(default)]
     render_bounds: Option<String>,
+    /// Queue render as an asynchronous background job and return immediately with job_id (render executes on next bridge defer tick and writes jobs/<job_id>.json progress/result). Poll track_job_status(job_id) from disk (answers during modal renders) or track_job_status(job_id, wait=true, timeout_seconds=...).
+    #[serde(default, rename = "async")]
+    run_async: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -4618,6 +4653,12 @@ struct RenderStemsParams {
     /// Output/render format string or codec token (e.g. "wav", "flac" — check tool schema).
     #[serde(default = "default_wav_format")]
     format: String,
+    /// Render bounds mode when start_time/end_time omitted: "project" (default: full project length 0..GetProjectLength, avoiding stale time-selection truncation) or "time_selection" (uses current REAPER time selection).
+    #[serde(default)]
+    render_bounds: Option<String>,
+    /// Queue stem render as an asynchronous background job and return immediately with job_id (job runs on next bridge defer tick and writes jobs/<job_id>.json). Poll track_job_status(job_id) from disk during modal renders or track_job_status(job_id, wait=true, timeout_seconds=...).
+    #[serde(default, rename = "async")]
+    run_async: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -5052,21 +5093,35 @@ fn normalize_fx_set_param_response(raw: String) -> String {
             == Some(false);
         if mismatch {
             let data = payload.get("data").cloned().unwrap_or(json!({}));
-            let code = data
-                .get("error_code")
-                .and_then(Value::as_str)
-                .unwrap_or("PARAM_READBACK_MISMATCH")
-                .to_string();
+            let pending_settle = data.get("pending_settle").and_then(Value::as_bool) == Some(true);
+            let code = if pending_settle {
+                "ASYNC_SETTLE_TIMEOUT".to_string()
+            } else {
+                data.get("error_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("PARAM_READBACK_MISMATCH")
+                    .to_string()
+            };
             let msg = data
                 .get("warning")
                 .and_then(Value::as_str)
                 .unwrap_or("Parameter value changed but readback did not match target")
                 .to_string();
             payload["success"] = json!(false);
-            payload["error"] = json!({
-                "code": code, "message": msg, "retryable": true,
+            let mut err = json!({
+                "code": code, "message": msg, "retryable": pending_settle,
                 "verification_scope": "host_parameter_readback",
             });
+            if pending_settle {
+                err["pending_settle"] = json!(true);
+                if let Some(tn) = data.get("target_norm_value").or_else(|| data.get("target_normalized")) {
+                    err["target_norm"] = tn.clone();
+                }
+                if let Some(ln) = data.get("last_landed_norm_unrounded").or_else(|| data.get("normalized_after")) {
+                    err["last_landed_norm"] = ln.clone();
+                }
+            }
+            payload["error"] = err;
             return serde_json::to_string_pretty(&payload).unwrap_or(raw);
         }
     }
@@ -7282,7 +7337,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Open an absolute .rpp project path without modal hangs: supports on_unsaved_changes ('save'|'discard'|'cancel'); dirty project with no flag returns UNSAVED_CHANGES, and an already open modal dialog returns REAPER_MODAL_DIALOG_OPEN with its title and buttons."
+        description = "Open an absolute .rpp project path without modal hangs: supports on_unsaved_changes ('save'|'discard'|'cancel'); dirty project with no flag returns UNSAVED_CHANGES, and an already open modal dialog returns REAPER_MODAL_DIALOG_OPEN with its title and buttons. If project_open times out with outcome_unknown: true (heavy projects with Kontakt/Melodyne plugins and peak rebuilding can load ~30 s after timeout), NEVER re-invoke project_open blindly: poll read-only project_get_info (and bridge_get_status) until the target file_path/project name is active and tracks have loaded."
     )]
     async fn project_open(&self, Parameters(params): Parameters<ProjectOpenParams>) -> String {
         if let Err(e) = validate_unsaved_mode(params.on_unsaved_changes.as_deref()) {
@@ -7345,7 +7400,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Render the master mix to an audio file (wav, mp3, ogg, flac or aiff), over the project, a time range, or time_selection, with optional track_indices / exclude_track_indices (render chosen tracks through master without reference contamination). For track_indices: temporarily mutes non-selected tracks (never their folder ancestors) and clears solos during render, restoring all prior mute/solo flags afterwards; or pass solo_tracks (temporary solo isolation) / mute_tracks (explicit extra mutes). Fixed-lane lane_plays are left untouched."
+        description = "Render the master mix to an audio file (wav, mp3, ogg, flac or aiff), over the project (default bounds: full project length unless render_bounds='time_selection'), a time range, or time_selection, with optional track_indices / exclude_track_indices (render chosen tracks through master without reference contamination). For track_indices: temporarily mutes non-selected tracks (never their folder ancestors) and clears solos during render, restoring all prior mute/solo flags afterwards; or pass solo_tracks (temporary solo isolation) / mute_tracks (explicit extra mutes). Fixed-lane lane_plays are left untouched. Supports async: true to queue a background render job and return immediately with job_id — poll track_job_status(job_id, wait=true, timeout_seconds=...) from disk (keeps working while REAPER's render modal blocks normal bridge calls); finished job result includes files/stems and mute/solo change flags. Full-project renders with heavy plugins can take minutes; prefer async: true when >30 s render expected."
     )]
     async fn render_project(&self, Parameters(params): Parameters<RenderProjectParams>) -> String {
         let path = match host::safe_path(&params.output_path) {
@@ -7423,6 +7478,36 @@ impl ReaperUnifiedServer {
                 "render_bounds must be 'project' or 'time_selection'",
             );
         }
+        if params.run_async {
+            let render_args = json!({
+                "output_path": path,
+                "start_time": params.start_time,
+                "end_time": params.end_time,
+                "tail_seconds": tail,
+                "overwrite": params.overwrite,
+                "skip_postprocessing": params.skip_postprocessing,
+                "delay_seconds": 0.0,
+                "format_code": format_code,
+                "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
+                "track_indices": params.track_indices,
+                "exclude_track_indices": params.exclude_track_indices,
+                "solo_tracks": params.solo_tracks,
+                "mute_tracks": params.mute_tracks,
+                "render_bounds": params.render_bounds,
+            });
+            return self
+                .execute_bridge_with_timeout(
+                    "render.job_start",
+                    json!({
+                        "kind": "render.project",
+                        "job_id": uuid::Uuid::new_v4().simple().to_string(),
+                        "render_args": render_args,
+                    }),
+                    Some("MCP: render_project".into()),
+                    Duration::from_secs(30),
+                )
+                .await;
+        }
         self.execute_bridge_with_timeout(
             "render.project",
             json!({
@@ -7448,7 +7533,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Render one stem file per selected track (or all tracks with items by default) into an output folder. Includes track FX, volume and pan; optional through_master pass. Uses native array track_indices."
+        description = r#"Render one stem file per selected track (or all tracks with items by default) into an output folder (data.stems array of {track_index, track_name, file, peak_dbfs, silent, missing?} — also returned under alias key data.files for parity with render_project). Includes track FX, volume and pan; optional through_master pass. Uses native array track_indices. Bounds: when start_time/end_time are given renders exact [start_time, end_time] (RENDER_BOUNDSFLAG=0). When omitted, `render_bounds` defaults to "project" (0..project length — avoids silently rendering a stale time selection and truncating tail); pass render_bounds="time_selection" to use current REAPER time selection (RENDER_BOUNDSFLAG=1). Response echoes `start_time`, `end_time`, `render_bounds` and `render_bounds_flag` actually rendered. Supports async: true: returns job_id immediately and runs render on next bridge defer tick, writing jobs/<job_id>.json — poll track_job_status(job_id, wait=true, timeout_seconds=...) (reads disk JSON and Win32 modal state, so it works during modal stem renders; full-length stem renders with heavy VSTs can exceed 60 s)."#
     )]
     async fn render_stems(&self, Parameters(params): Parameters<RenderStemsParams>) -> String {
         let folder = match host::safe_path(&params.output_folder) {
@@ -7471,6 +7556,41 @@ impl ReaperUnifiedServer {
                 "track_indices must be non-empty when provided",
             );
         }
+        if let Some(rb) = &params.render_bounds
+            && rb != "project"
+            && rb != "time_selection"
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "render_bounds must be 'project' or 'time_selection'",
+            );
+        }
+        if params.run_async {
+            let render_args = json!({
+                "output_folder": folder,
+                "track_indices": params.track_indices,
+                "through_master": params.through_master,
+                "start_time": params.start_time,
+                "end_time": params.end_time,
+                "name_pattern": params.name_pattern,
+                "overwrite": params.overwrite,
+                "skip_postprocessing": params.skip_postprocessing,
+                "format_code": format_code,
+                "render_bounds": params.render_bounds,
+            });
+            return self
+                .execute_bridge_with_timeout(
+                    "render.job_start",
+                    json!({
+                        "kind": "render.stems",
+                        "job_id": uuid::Uuid::new_v4().simple().to_string(),
+                        "render_args": render_args,
+                    }),
+                    Some("MCP: render_stems".into()),
+                    Duration::from_secs(30),
+                )
+                .await;
+        }
         self.execute_bridge_with_timeout(
             "render.stems",
             json!({
@@ -7483,6 +7603,7 @@ impl ReaperUnifiedServer {
                 "overwrite": params.overwrite,
                 "skip_postprocessing": params.skip_postprocessing,
                 "format_code": format_code,
+                "render_bounds": params.render_bounds,
             }),
             Some("MCP: render_stems".into()),
             Duration::from_secs(900),
@@ -7720,7 +7841,7 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Read status of an asynchronous freeze job started by track_freeze(async=true). Reads the job status JSON directly from disk (jobs/<job_id>.json) so it keeps answering DURING modal render when normal bridge tools are busy, and attaches current Win32 modal dialog info. Default returns immediately. With wait=true blocks only in Rust until job state finished/failed, a 'Render Error' modal appears (reported with code RENDER_MODAL_ERROR, never blind-retried) or timeout_seconds (default 600) expires; on finished verifies I_FREEZECOUNT counter result, freeze file size stability across two reads and selection_restored from job data. close_modal_on_error=true (opt-in) sends WM_CLOSE to Render Error modal windows on detection.")]
+    #[tool(description = "Read status of an asynchronous freeze OR render job (track_freeze/track_freeze_batch with async=true, or render_project/render_stems with async=true). Reads jobs/<job_id>.json directly from disk so it keeps answering DURING modal render when normal bridge tools are busy, and attaches current Win32 modal dialog info. Default returns immediately ({job_state, job, modal_dialogs}). With wait=true blocks only in Rust until job state finished/failed, a 'Render Error' modal appears (RENDER_MODAL_ERROR, never blind-retried) or timeout_seconds (default 600) expires. On finished returns {job_state, job, result (for render jobs the normal render payload; files/stems also mirrored at data level), verified_freeze_count, ...}.")]
     async fn track_job_status(
         &self,
         Parameters(params): Parameters<TrackJobStatusParams>,
@@ -7867,16 +7988,28 @@ impl ReaperUnifiedServer {
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
                     let success = state == "finished" && verified_flag && size_ok && selection_ok;
+                    let mut data_body = json!({
+                        "job_id": job_id, "job_state": state, "job": j,
+                        "verified_freeze_count": verified_flag,
+                        "file_size_stable": file_size_stable,
+                        "selection_restored": selection_ok,
+                        "waited_seconds": round3_timeout_wait(timeout, deadline),
+                        "source": "job_json_on_disk",
+                    });
+                    if let Some(res) = j.get("result") {
+                        data_body["result"] = res.clone();
+                        if let Some(files) = res.get("files").cloned() {
+                            data_body["files"] = files;
+                        }
+                        if let Some(stems) = res.get("stems").cloned() {
+                            data_body["stems"] = stems;
+                        }
+                    }
+                    if let Some(jerr) = j.get("error") {
+                        data_body["job_error"] = jerr.clone();
+                    }
                     return serde_json::to_string_pretty(&json!({
-                        "success": success, "engine": "rust_disk",
-                        "data": {
-                            "job_id": job_id, "job_state": state, "job": j,
-                            "verified_freeze_count": verified_flag,
-                            "file_size_stable": file_size_stable,
-                            "selection_restored": selection_ok,
-                            "waited_seconds": round3_timeout_wait(timeout, deadline),
-                            "source": "job_json_on_disk",
-                        },
+                        "success": success, "engine": "rust_disk", "data": data_body,
                     }))
                     .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
                 }
@@ -7887,7 +8020,7 @@ impl ReaperUnifiedServer {
                     "success": false,
                     "error": {
                         "code": "JOB_WAIT_TIMEOUT", "retryable": false,
-                        "message": format!("Async freeze job {job_id} still not finished after {timeout}s (job state on disk is not lost; query track_job_status without wait)"),
+                        "message": format!("Async job {job_id} still not finished after {timeout}s (job state on disk is not lost; query track_job_status without wait)"),
                         "outcome_unknown": false,
                         "last_known_job": last_job,
                         "modal_dialogs": crate::win32::modal_dialogs_json(&crate::win32::find_reaper_modal_dialogs()),
@@ -8238,7 +8371,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_set_param",
-        description = r#"Set an FX parameter with host readback verification (and optional verify_audio audible-effect renders). UNITS: numeric `value` (and string numbers like '8.7' or '-16 dB') is in DISPLAY units (dB/Hz) unless normalized=true or raw=true; for a 0..1 position pass normalized_value (NOT value). Round-trip: fx_get_params `value` is now display units and round-trips directly into `value`; `normalized_value` goes to `normalized_value`; `raw_param_value` goes to `value` ONLY with raw=true. Bounded post-write refinement retries up to 3 extra writes. `success`/`verified` are true ONLY when host readback matches (`PARAM_READBACK_MISMATCH` otherwise). `verified` alone proves ONLY host readback — modular plugins (Ozone etc.) can report verified=true for unloaded modules/bands. Pass verify_audio=true to render an isolated window before and after the write and measure audible_effect + metric_delta (LUFS >=0.05 LU or >=0.1 dB in any of 5 zones/rms/side-to-mid counts as audible); revert_if_silent=true restores normalized_before when silent. Window via verify_start_time/end_time or verify_seconds (default 8s). Targets track insert FX (track_index + fx_index, -1 = master) or take FX with item_index."#
+        description = r#"Set an FX parameter with host readback verification (and optional verify_audio audible-effect renders). UNITS: numeric `value` (and string numbers like '8.7' or '-16 dB') is in DISPLAY units (dB/Hz) unless normalized=true or raw=true; for a 0..1 position pass normalized_value (NOT value). Round-trip: fx_get_params `value` is display units and round-trips into `value`; `normalized_value` goes to `normalized_value`; `raw_param_value` goes to `value` ONLY with raw=true. ASYNC PLUGINS (iZotope Ozone etc.): never extrapolates writes — if immediate readback does not match, it never guesses `target + (target - landed)` (which can land later on async plugins and corrupt state). Instead polls via lightweight bridge reads with Rust-side sleeps over `settle_timeout_ms` budget (default 2500 ms, 0 = disable polling and report PARAM_READBACK_MISMATCH immediately) and up to 3 idempotent re-writes of the exact target at 650 ms spacing; bridge loop/heartbeat is not blocked by sleeps. If settled returns verified=true with settled_after_ms and fresh readback; if still unsettled returns ASYNC_SETTLE_TIMEOUT with pending_settle=true, target_norm and last_landed_norm (queued writes may still land later — re-read fx_get_params rather than stacking new guesses). Toggle bypass params also benefit from settle polling. `verified` proves ONLY host readback — modular plugins (Ozone 9 exposes 649 params including modules NOT in active ElementChain) can store a value (verified=true) with ZERO audible effect for non-chain modules. Pass verify_audio=true to render an isolated window before and after the write (default window `verify_seconds` = 8 s, so this adds two ~8 s isolated renders of cost) and measure audible_effect + metric_delta (LUFS >=0.05 LU or >=0.1 dB in any of 5 zones/rms/side-to-mid counts as audible); revert_if_silent=true restores normalized_before when silent. Window via verify_start_time/end_time or verify_seconds (default 8s, clamped 1..60). Targets track insert FX (track_index + fx_index, -1 = master) or take FX with item_index."#
     )]
     async fn fx_set_param(&self, Parameters(params): Parameters<FxSetParamParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1) {
@@ -8285,8 +8418,12 @@ impl ReaperUnifiedServer {
         {
             return command_error("VALUE_OUT_OF_RANGE", "relative must be a finite number");
         }
+        if params.settle_timeout_ms.is_some_and(|ms| ms > 30_000) {
+            return command_error("VALUE_OUT_OF_RANGE", "settle_timeout_ms must be between 0 and 30000");
+        }
         let mut args = json!({
             "track_index": params.track_index, "fx_index": params.fx_index, "param": params.param,
+            "settle_timeout_ms": params.settle_timeout_ms,
             "normalized": params.normalized, "raw": params.raw,
             "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "take_index": params.take_index,
         });
@@ -8352,8 +8489,54 @@ impl ReaperUnifiedServer {
             };
         }
         let raw = self
-            .execute_mutation("fx.set_param", args, "fx_set_param")
+            .execute_mutation("fx.set_param", args.clone(), "fx_set_param")
             .await;
+        if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+            && payload.get("success").and_then(Value::as_bool) == Some(true)
+            && payload["data"].get("pending_settle").and_then(Value::as_bool) == Some(true)
+        {
+            let timeout_ms = params.settle_timeout_ms.unwrap_or(2500);
+            if timeout_ms == 0 {
+                payload["data"]["pending_settle"] = json!(false);
+                return normalize_fx_set_param_response(
+                    serde_json::to_string_pretty(&payload).unwrap_or(raw),
+                );
+            }
+            let data = payload["data"].clone();
+            let settled_data = crate::analysis_tools::run_fx_param_settle(
+                &self.bridge,
+                data.clone(),
+                args,
+                timeout_ms,
+            )
+            .await;
+            if settled_data.get("verified").and_then(Value::as_bool) == Some(true) {
+                payload["data"] = settled_data;
+                return normalize_fx_set_param_response(
+                    serde_json::to_string_pretty(&payload).unwrap_or(raw),
+                );
+            }
+            let last_norm = settled_data
+                .get("last_landed_norm_unrounded")
+                .and_then(Value::as_f64)
+                .or_else(|| settled_data.get("normalized_after").and_then(Value::as_f64));
+            let mut err_body = json!({
+                "code": "ASYNC_SETTLE_TIMEOUT",
+                "message": format!("FX parameter did not settle to target within {timeout_ms} ms (async plugin queue may still apply queued writes later — read fx_get_params before assuming final value and never stack blind new guesses)"),
+                "retryable": false,
+                "pending_settle": true,
+                "target_norm": data.get("target_norm_value").cloned().unwrap_or(Value::Null),
+                "last_landed_norm": last_norm,
+                "settle_timeout_ms": timeout_ms,
+            });
+            if let Some(tr) = data.get("target_raw_value").filter(|v| v.is_number()) {
+                err_body["target_raw"] = tr.clone();
+            }
+            return serde_json::to_string_pretty(&json!({
+                "success": false, "engine": "lua+rust_settle_poll", "data": settled_data, "error": err_body,
+            }))
+            .unwrap_or_else(|e| command_error("ASYNC_SETTLE_TIMEOUT", e.to_string()));
+        }
         normalize_fx_set_param_response(raw)
     }
 
@@ -8553,7 +8736,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Change ReaEQ band parameter by physical units: prefer band (or band_index) plus freq_hz, gain_db or bw_octaves. paramtype + value also works and converts Hz/dB/octaves to ReaEQ's scale via readback-calibrated search (is_normalized=true writes 0..1 directly). Returns verified, display_after and updated bands."
+        description = "Atomically update one ReaEQ band in ONE call and one undo step: give band (or band_index, 0-based position) plus ANY combination of freq_hz (Hz), gain_db (dB), bw_octaves (octaves), band_type (shape name) and enabled. All fields are converted and validated up front (physical fields convert via readback-calibrated search; is_normalized=true writes 0..1 directly) before any write. Generic paramtype + value also works but is mutually exclusive with freq_hz/gain_db/bw_octaves (single matching paramtype alongside one physical field allowed). Returns overall verified + success plus per-field readback in fields[{field, paramtype, value_requested, display_after, normalized_after, units, verified}] and display_after_fields{freq_hz, gain_db, bw_octaves}; single-field calls also keep legacy top-level display_after/verified/paramtype/units."
     )]
     async fn fx_eq_set_band(&self, Parameters(params): Parameters<FxEqSetBandParams>) -> String {
         if params.track_index < -1 || params.fx_index.is_some_and(|i| i < -1) {
@@ -8583,17 +8766,27 @@ impl ReaperUnifiedServer {
         }
         let physical = [params.freq_hz, params.gain_db, params.bw_octaves];
         let physical_count = physical.iter().filter(|v| v.is_some()).count();
-        if physical_count > 1 {
-            return command_error(
-                "INVALID_PARAMETER",
-                "Provide at most one of freq_hz, gain_db, bw_octaves",
-            );
-        }
-        if physical_count == 1 && params.value.is_some() {
+        if physical_count > 0 && params.value.is_some() {
             return command_error(
                 "INVALID_PARAMETER",
                 "Provide either freq_hz/gain_db/bw_octaves or paramtype + value, not both",
             );
+        }
+        if let Some(pt) = params.paramtype
+            && physical_count > 0
+        {
+            let single_pt = match (params.freq_hz, params.gain_db, params.bw_octaves) {
+                (Some(_), None, None) => Some(0),
+                (None, Some(_), None) => Some(1),
+                (None, None, Some(_)) => Some(2),
+                _ => None,
+            };
+            if single_pt != Some(pt) {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    "paramtype conflicts with physical fields (omit paramtype with freq_hz/gain_db/bw_octaves)",
+                );
+            }
         }
         if params.value.is_some() && params.paramtype.is_none() {
             return command_error(
@@ -8624,6 +8817,41 @@ impl ReaperUnifiedServer {
                 "band_type": params.band_type,
             }),
             "fx_eq_set_band",
+        )
+        .await
+    }
+
+    #[tool(
+        description = r#"Set FX parameter automation points in physical/display units (dB, Hz, ms, etc.) in one undo step: `track_index` + `fx_index` + `param` (parameter index or name) + `points: [{time, value}]` (time = project timeline seconds, value = display units; or pass `normalized_value` 0..1 per point). Display values are converted to normalized values via calibrated non-mutating FormatParamValueNormalized search, then to envelope PT domain (PT stores TrackFX_GetParam native values: JSFX raw slider values, VST 0..1 normalized) and written via GetFXEnvelope + InsertEnvelopePointEx — never edits raw `<PARMENV>` chunks, so it never inherits stale header min/max bounds. Use replace_in_range: true (optional start_time/end_time) to clear overlapping old points first. Returns per-point verification with both pt_value and formatted_value (TrackFX_FormatParamValueNormalized) and a full envelope `points` readback. Supports dry_run. Checking envelope values at arbitrary timestamps via script_run: remember TrackFX_GetParam/GetFormattedParamValue read at the play cursor (or last DSP block), not edit cursor — use SetEditCurPos(t, false, true) (seekplay=true) plus reaper.UpdateTimeline() or evaluate envelope points via GetEnvelopePoint."#
+    )]
+    async fn fx_envelope_set_points(
+        &self,
+        Parameters(params): Parameters<FxEnvelopeSetPointsParams>,
+    ) -> String {
+        if params.track_index < 0 || params.fx_index < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index and fx_index must be >= 0");
+        }
+        if params.start_time.is_some_and(|v| !v.is_finite() || v < 0.0)
+            || params.end_time.is_some_and(|v| !v.is_finite() || v < 0.0)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "start_time/end_time must be finite and >= 0");
+        }
+        if let Some(sv) = params.start_time
+            && let Some(ev) = params.end_time
+            && ev < sv
+        {
+            return command_error("INVALID_PARAMETER", "end_time must be >= start_time");
+        }
+        self.execute_mutation(
+            "fx.envelope_set_points",
+            json!({
+                "track_index": params.track_index, "fx_index": params.fx_index,
+                "param": params.param, "points": params.points,
+                "replace_in_range": params.replace_in_range,
+                "start_time": params.start_time, "end_time": params.end_time,
+                "create": params.create, "dry_run": params.dry_run,
+            }),
+            "fx_envelope_set_points",
         )
         .await
     }
@@ -10721,7 +10949,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "script_run",
-        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with ReaScript API. NEVER use script_run to start, restart or reload bridge scripts — its sandbox blocks reaper.defer, so a bridge launched or removed here dies and cannot restart (use reaper_setup(reload_stale_bridges=true) or bridge_run_script_file with engine="lua"/"eel2" on the surviving bridge instead). Exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute) plus pure json.encode/json.decode. Enforces timeout via instruction hooks on main and script-created coroutines, groups changes into one undo block (partial edits on timeout/error stay grouped in that one named undo block — revert with a single project_undo; they are NOT auto-reverted). dry_run checks file readability and Lua syntax without running. OUTPUT SHAPE: read data.return_value (FIRST Lua return value; return one value/table — data.return_count shows how many were returned) and data.output (captured print and ShowConsoleMsg), plus data.ran, data.return_count. TABLES IN return_value: contiguous Lua arrays (keys 1..n) become real JSON arrays; other tables become JSON objects with string keys. Lua multi-return trap: reaper.GetTrackName, TrackFX_GetFXName, GetSetMediaTrackInfo_String return (boolean_ok, string) — always write `local _, name = reaper.GetTrackName(tr)`, never `local name = ...` (which is boolean true). Global `args` and vararg carry `args` input. String literals: standard double-quoted Lua strings pass through verbatim; if an outer client mangles inner double quotes, use Lua long-bracket literals like [[I_FREEZECOUNT]] (no inner double quotes needed). Sandbox uses RAW REAPER Lua bindings (same calling convention as ReaScript Lua): (a) multi-return (boolean_ok, string) getters return boolean first — ALWAYS `local _, name = reaper.TrackFX_GetPreset(tr, fx)`, `local _, name = reaper.GetTrackName(tr)` (never single-var capture which gets boolean true); (b) `TrackFX_GetPinMappings(tr, fx, isoutput, pin)` returns `(low32, high32)` — arg 3 is isoutput, arg 4 is integer pin index (`high32` is a return value, NOT a boolean input); (c) `SetEditCurPos(time, moveview, seekplay)` takes 3 args and NO proj (passing 4 args like `(0, t, ...)` puts fractional `t` in boolean `moveview` and raises "number has no integer representation"; use `SetEditCurPos(t, false, false)` or `SetEditCurPos2(0, t, false, false)`); (d) `reaper.GetTrack(0, idx)` needs explicit proj=0 and `reaper.GetMasterTrack(0)` needs `0` (`GetMasterTrack()` with no args fails). Sandbox enumeration: `pairs(reaper)` is empty on the reaper proxy (functions are exposed via __index only) — probe availability with `reaper.APIExists("Name")`. `PCM_Source_BuildFromFile` is not an exported ReaScript method: for exact-trim items from a file without moving edit cursor clone a chunk with `<SOURCE WAVE` + `FILE` via SetItemStateChunk (strip GUID/IGUID/IID lines, SEL 0, pass chunk via `args` JSON not inline Windows paths, verify GetMediaSourceLength(src) >= D_STARTOFFS + D_LENGTH). Undo: undo_label sets block name; suppress_undo=true skips Undo_BeginBlock/EndBlock for self-restoring diagnostic scripts. For atomic typed multi-tool transactions prefer reaper_tool_call(calls=[...]) which auto-rolls-back on failure with atomic=true. Prefer dedicated tools or reaper_api_call for single calls."#
+        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with ReaScript API. NEVER use script_run to start, restart or reload bridge scripts — its sandbox blocks reaper.defer, so a bridge launched or removed here dies and cannot restart (use reaper_setup(reload_stale_bridges=true) or bridge_run_script_file with engine="lua"/"eel2" on the surviving bridge instead). Exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute) plus pure json.encode/json.decode. Enforces timeout via instruction hooks on main and script-created coroutines, groups changes into one undo block (partial edits on timeout/error stay grouped in that one named undo block — revert with a single project_undo; they are NOT auto-reverted). dry_run checks file readability and Lua syntax without running. OUTPUT SHAPE: read data.return_value (FIRST Lua return value; return one value/table — data.return_count shows how many were returned) and data.output (captured print and ShowConsoleMsg), plus data.ran, data.return_count. TABLES IN return_value: contiguous Lua arrays (keys 1..n, no other keys) become real JSON arrays; empty tables {} serialize as JSON objects {} (not []), and mixed tables (numeric + string keys, e.g. {1, 2, count=2}) become string-keyed JSON objects with "1"/"2" keys — return a dense 1-based list with no extra keys when you want a JSON array. Lua multi-return trap: reaper.GetTrackName, TrackFX_GetFXName, GetSetMediaTrackInfo_String return (boolean_ok, string) — always write `local _, name = reaper.GetTrackName(tr)`, never `local name = ...` (which is boolean true). Global `args` and vararg carry `args` input. String literals: standard double-quoted Lua strings pass through verbatim; if an outer client mangles inner double quotes, use Lua long-bracket literals like [[I_FREEZECOUNT]] (no inner double quotes needed). Sandbox uses RAW REAPER Lua bindings (same calling convention as ReaScript Lua): (a) multi-return (boolean_ok, string) getters return boolean first — ALWAYS `local _, name = reaper.TrackFX_GetPreset(tr, fx)`, `local _, name = reaper.GetTrackName(tr)` (never single-var capture which gets boolean true); (b) `TrackFX_GetPinMappings(tr, fx, isoutput, pin)` returns `(low32, high32)` — arg 3 is isoutput, arg 4 is integer pin index (`high32` is a return value, NOT a boolean input); (c) `SetEditCurPos(time, moveview, seekplay)` takes 3 args and NO proj (passing 4 args like `(0, t, ...)` puts fractional `t` in boolean `moveview` and raises "number has no integer representation"; use `SetEditCurPos(t, false, false)` or `SetEditCurPos2(0, t, false, false)`); (d) `reaper.GetTrack(0, idx)` needs explicit proj=0 and `reaper.GetMasterTrack(0)` needs `0` (`GetMasterTrack()` with no args fails). Sandbox enumeration: `pairs(reaper)` is empty on the reaper proxy (functions are exposed via __index only) — probe availability with `reaper.APIExists("Name")`. `PCM_Source_BuildFromFile` is not an exported ReaScript method: for exact-trim items from a file without moving edit cursor clone a chunk with `<SOURCE WAVE` + `FILE` via SetItemStateChunk (strip GUID/IGUID/IID lines, SEL 0, pass chunk via `args` JSON not inline Windows paths, verify GetMediaSourceLength(src) >= D_STARTOFFS + D_LENGTH). Undo: undo_label sets block name; suppress_undo=true skips Undo_BeginBlock/EndBlock for self-restoring diagnostic scripts. For atomic typed multi-tool transactions prefer reaper_tool_call(calls=[...]) which auto-rolls-back on failure with atomic=true. Prefer dedicated tools or reaper_api_call for single calls."#
     )]
     async fn script_run(&self, Parameters(params): Parameters<ScriptRunParams>) -> String {
         let path = params.path.or(params.script_path);
@@ -11146,7 +11374,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "compare_audio_files",
-        description = "Offline A/B comparison of TWO already-rendered audio files on disk (path_a, path_b) without re-rendering from REAPER (pure native Rust DSP, read-only, works even if REAPER bridge is offline). Optional per-file windows start_time_a/end_time_a, start_time_b/end_time_b in seconds from beginning of each file. Returns compact LUFS/LRA/micro-crest/crest/PLR/true peak table with A, B and B-A delta, normalized 5 perceptual-zone tonal deltas and octave array with center_hz (normalize='lufs' default, 'power' or 'none'), stereo side_to_mid/correlation on the 8 mastering stereo bands (explicit range_hz and profile names — 5 zones and 8 stereo bands have different band edges), source_window per file and window_mismatch_warning when durations differ by >5%."
+        description = "Offline A/B comparison of TWO already-rendered audio files on disk (path_a, path_b) without re-rendering from REAPER (pure native Rust DSP, read-only, works even if REAPER bridge is offline). Optional per-file windows start_time_a/end_time_a, start_time_b/end_time_b in seconds from beginning of each file. Returns compact LUFS/LRA/micro-crest/crest/PLR/true peak table with A, B and B-A delta, normalized 5 perceptual-zone tonal deltas and octave array with center_hz (normalize='lufs' default, 'power' or 'none'): `delta_db` respects `normalize` and `a_norm_db`/`b_norm_db` are the corresponding loudness/power-normalized band levels computed from unrounded power (b_norm_db - a_norm_db ≈ delta_db without the 0.1 dB rounding of a_dbfs/b_dbfs, which are rounded to 0.1 dB); note `a_share_pct`/`b_share_pct`/`share_delta_pp` are RAW unweighted linear power percentages (20 Hz-20 kHz sum) NOT affected by `normalize` and NOT loudness tilt — never read share_delta_pp as a normalized spectral tilt shift, stereo side_to_mid/correlation on the 8 mastering stereo bands (explicit range_hz and profile names — 5 zones and 8 stereo bands have different band edges), source_window per file and window_mismatch_warning when durations differ by >5%."
     )]
     async fn compare_audio_files(
         &self,
@@ -12289,8 +12517,8 @@ mod tests {
         );
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 259);
-        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 256);
+        assert_eq!(router.list_all().len(), 260);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 257);
         let brs = router.get("bridge_run_script_file").unwrap();
         for f in ["script_path", "engine", "persist", "allow_bridge_script", "dry_run"] {
             assert!(brs.input_schema["properties"].get(f).is_some(), "missing {f}");
@@ -12874,7 +13102,7 @@ mod block11_tests {
             );
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 259);
+        assert_eq!(listed.len(), 260);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
@@ -13105,7 +13333,7 @@ mod surface_handler_tests {
             surface: ToolSurfaceMode::Typed,
         })
         .await;
-        assert_eq!(typed.list_tools().await.len(), 256);
+        assert_eq!(typed.list_tools().await.len(), 257);
     }
 
     #[tokio::test]
@@ -14621,5 +14849,270 @@ mod issue16_18_rust_feature_tests {
         let seen = fx.seen.lock().unwrap();
         let r = seen.iter().find(|r| r.command == "script.run_top_level").expect("script.run_top_level sent");
         assert_eq!(r.args["expected_sha256"], expected);
+    }
+}
+
+
+#[cfg(test)]
+mod issue19_20_rust_tests {
+    use super::*;
+    use crate::surface::{SurfaceConfig, ToolSurfaceMode};
+    use rmcp::ServiceExt;
+
+    struct P {
+        reader: tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        next_id: i64,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl P {
+        async fn init(&mut self) {
+            self.req("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "i19-20", "version": "1"}})).await;
+            self.notify("notifications/initialized", json!({})).await;
+        }
+
+        async fn req(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+            line.push('\n');
+            tokio::io::AsyncWriteExt::write_all(&mut self.writer, line.as_bytes()).await.unwrap();
+            tokio::io::AsyncWriteExt::flush(&mut self.writer).await.unwrap();
+            loop {
+                let mut buf = String::new();
+                let n = tokio::time::timeout(Duration::from_secs(15), tokio::io::AsyncBufReadExt::read_line(&mut self.reader, &mut buf))
+                    .await.expect("rpc timeout").unwrap();
+                assert!(n > 0);
+                let v: Value = serde_json::from_str(buf.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "{v}");
+                    return v["result"].clone();
+                }
+            }
+        }
+
+        async fn notify(&mut self, method: &str, params: Value) {
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "method": method, "params": params})).unwrap();
+            line.push('\n');
+            tokio::io::AsyncWriteExt::write_all(&mut self.writer, line.as_bytes()).await.unwrap();
+            tokio::io::AsyncWriteExt::flush(&mut self.writer).await.unwrap();
+        }
+
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+            let res = self.req("tools/call", json!({"name": name, "arguments": args})).await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            (serde_json::from_str(text).unwrap_or(json!({"raw": text})), is_err)
+        }
+    }
+
+    impl Drop for P {
+        fn drop(&mut self) { self.handle.abort(); }
+    }
+
+    #[derive(Default)]
+    struct AsyncBridgeState {
+        writes: Vec<f64>,
+        poll_count: usize,
+        never_settle: bool,
+    }
+
+    async fn start_async_env(state: Arc<Mutex<AsyncBridgeState>>) -> (P, Arc<Mutex<Vec<crate::bridge::protocol::BridgeRequest>>>, tokio::task::JoinHandle<()>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let bc = crate::bridge::BridgeClient::with_root(root.clone())
+            .with_adapter(crate::bridge::BridgeAdapterMode::Lua);
+        let server = ReaperUnifiedServer::with_bridge_and_surface_config(
+            bc,
+            SurfaceConfig { profiles: vec![crate::surface::ProfileName::All], read_only: false, surface: ToolSurfaceMode::Compact },
+        );
+        let (cs, ss) = tokio::io::duplex(8 * 1024 * 1024);
+        let server_task = tokio::spawn(async move {
+            let service = server.serve(ss).await.unwrap();
+            let _ = service.waiting().await;
+        });
+        let seen: Arc<Mutex<Vec<crate::bridge::protocol::BridgeRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = seen.clone();
+        let root_t = root.clone();
+        let bt = tokio::spawn(async move {
+            // Simulated async plugin: lands on pending norm after 4 polls (or immediately on rewrite poll after >=2).
+            let mut plugin_landed_norm = 1.0_f64;
+            let mut queued_norm: Option<f64> = None;
+            loop {
+                if let Ok(rd) = std::fs::read_dir(root_t.join("inbox")) {
+                    for ent in rd.filter_map(|e| e.ok()) {
+                        let p = ent.path();
+                        if p.extension().and_then(|x| x.to_str()) != Some("json") { continue; }
+                        let raw = match std::fs::read_to_string(&p) { Ok(r) => r, Err(_) => continue };
+                        let req: crate::bridge::protocol::BridgeRequest = match serde_json::from_str(&raw) { Ok(r) => r, Err(_) => continue };
+                        if std::fs::remove_file(&p).is_err() { continue; }
+                        seen_t.lock().unwrap().push(req.clone());
+                        let ok = true;
+                        let err_body: Option<crate::bridge::protocol::BridgeErrorBody> = None;
+                        let data = match req.command.as_str() {
+                            "fx.set_param" => {
+                                let nv = req.args["normalized_value"].as_f64().unwrap_or(0.5);
+                                state.lock().unwrap().writes.push(nv);
+                                if req.args["track_index"] == json!(5) {
+                                    state.lock().unwrap().never_settle = true;
+                                    queued_norm = None;
+                                } else {
+                                    queued_norm = Some(nv);
+                                }
+                                let landed = plugin_landed_norm;
+                                json!({
+                                    "param_index": 111, "target_norm_value": nv,
+                                    "normalized": landed, "normalized_after": landed,
+                                    "display": format!("{landed}"), "display_after": format!("{landed}"),
+                                    "verified": false, "success": false, "exact": false,
+                                    "pending_settle": true, "attempts": 1, "error_code": "PARAM_READBACK_MISMATCH",
+                                })
+                            }
+                            "fx.param_settle_poll" => {
+                                let target = req.args["target_norm_value"].as_f64().unwrap_or(0.725);
+                                let never = state.lock().unwrap().never_settle;
+                                if !never {
+                                    state.lock().unwrap().poll_count += 1;
+                                    let pc = state.lock().unwrap().poll_count;
+                                    if req.args["rewrite_target"] == json!(true) {
+                                        let wv = req.args["target_norm_value"].as_f64().unwrap();
+                                        state.lock().unwrap().writes.push(wv);
+                                    }
+                                    if (pc >= 3 || (req.args["rewrite_target"] == json!(true) && pc >= 2))
+                                        && let Some(q) = queued_norm
+                                    {
+                                        plugin_landed_norm = q;
+                                    }
+                                }
+                                let landed = plugin_landed_norm;
+                                let exact = (landed - target).abs() <= 1e-4;
+                                json!({
+                                    "normalized": landed, "normalized_after": landed,
+                                    "display": format!("{landed}"), "display_after": format!("{landed}"),
+                                    "exact": exact, "verified": exact,
+                                })
+                            }
+                            "fx.eq_set_band" => json!({
+                                "success": true, "verified": true, "args_echo": req.args,
+                            }),
+                            "render.job_start" => json!({
+                                "started": true, "job_id": req.args["job_id"], "state": "queued", "kind_echo": req.args["kind"],
+                            }),
+                            _ => json!({}),
+                        };
+                        let outbox = root_t.join("outbox");
+                        std::fs::create_dir_all(&outbox).unwrap();
+                        let resp = crate::bridge::protocol::BridgeResponse {
+                            version: 4, id: req.id, ok, engine: Some("lua".into()),
+                            data: if ok { Some(data) } else { None }, error: err_body,
+                        };
+                        let outp = outbox.join(format!("{}.json", req.id));
+                        let tmp = outbox.join(format!(".{}.tmp", req.id));
+                        std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                        let _ = std::fs::rename(&tmp, &outp);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        });
+        let (r, w) = tokio::io::split(cs);
+        let mut pipe = P { reader: tokio::io::BufReader::new(r), writer: w, next_id: 0, handle: server_task };
+        pipe.init().await;
+        (pipe, seen, bt, dir)
+    }
+
+    #[tokio::test]
+    async fn fx_set_param_async_settles_idempotently_and_reports_timeout_codes() {
+        let st = Arc::new(Mutex::new(AsyncBridgeState::default()));
+        let (mut pipe, seen, bt, _dir) = start_async_env(st.clone()).await;
+
+        // 1. Async Ozone Threshold style target 0.725 settles during Rust-side polling.
+        let (p, is_err) = pipe.call("fx_set_param", json!({"track_index": 0, "fx_index": 1, "param": 111, "normalized_value": 0.725})).await;
+        assert!(!is_err && p["success"] == true, "{p}");
+        assert_eq!(p["data"]["verified"], true, "{p}");
+        assert!(p["data"]["settled_after_ms"].is_number(), "{p}");
+        {
+            let stg = st.lock().unwrap();
+            assert!(!stg.writes.is_empty());
+            for w in &stg.writes {
+                assert!((w - 0.725).abs() < 1e-9, "non-target (extrapolated) write sent to plugin: {w} (all writes: {:?})", stg.writes);
+            }
+        }
+
+        // 2. Never-settling plugin -> ASYNC_SETTLE_TIMEOUT with pending_settle, target_norm, last_landed_norm.
+        st.lock().unwrap().never_settle = true;
+        let (p2, err2) = pipe.call("fx_set_param", json!({
+            "track_index": 5, "fx_index": 1, "param": 111, "normalized_value": 0.875, "settle_timeout_ms": 350,
+        })).await;
+        assert!(err2 && p2["success"] == false, "{p2}");
+        assert_eq!(p2["error"]["code"], "ASYNC_SETTLE_TIMEOUT", "{p2}");
+        assert_eq!(p2["error"]["pending_settle"], true);
+        assert!((p2["error"]["target_norm"].as_f64().unwrap() - 0.875).abs() < 1e-9);
+        assert!(p2["error"]["last_landed_norm"].is_number());
+        assert!(p2["error"]["message"].as_str().unwrap().contains("never") || p2["error"]["message"].as_str().unwrap().contains("blind"), "{p2}");
+
+        // 3. settle_timeout_ms = 0 opt-out -> PARAM_READBACK_MISMATCH and zero poll bridge calls.
+        seen.lock().unwrap().clear();
+        st.lock().unwrap().never_settle = true;
+        let (p3, _) = pipe.call("fx_set_param", json!({
+            "track_index": 5, "fx_index": 1, "param": 111, "normalized_value": 0.5, "settle_timeout_ms": 0,
+        })).await;
+        assert_eq!(p3["error"]["code"], "PARAM_READBACK_MISMATCH", "{p3}");
+        assert!(!seen.lock().unwrap().iter().any(|r| r.command == "fx.param_settle_poll"));
+
+        // 4. Atomic multi-field fx_eq_set_band passes all fields to bridge (no Rust rejection).
+        let (eq, eq_err) = pipe.call("fx_eq_set_band", json!({
+            "track_index": 0, "band": 1, "freq_hz": 1000.0, "gain_db": -3.0, "bw_octaves": 2.0,
+        })).await;
+        assert!(!eq_err, "{eq}");
+        assert!(seen.lock().unwrap().iter().any(|r| r.command == "fx.eq_set_band" && r.args["gain_db"] == json!(-3.0) && r.args["bw_octaves"] == json!(2.0)));
+
+        // 5. render_project / render_stems with async: true queue via render.job_start with a job_id.
+        let out_mix = std::env::temp_dir().join("srm_async_mix_test.wav").to_string_lossy().into_owned();
+        let (rp2, rp2_err) = pipe.call("render_project", json!({"output_path": out_mix, "async": true})).await;
+        assert!(!rp2_err, "{rp2}");
+        let (rs2, rs2_err) = pipe.call("render_stems", json!({"output_folder": std::env::temp_dir().to_string_lossy(), "async": true})).await;
+        assert!(!rs2_err, "{rs2}");
+        {
+            let seen_v = seen.lock().unwrap();
+            let job_reqs: Vec<_> = seen_v.iter().filter(|r| r.command == "render.job_start").collect();
+            assert_eq!(job_reqs.len(), 2, "expected two queued render jobs");
+            assert!(job_reqs.iter().any(|r| r.args["kind"] == "render.project"));
+            assert!(job_reqs.iter().any(|r| r.args["kind"] == "render.stems"));
+        }
+
+        // 6. track_job_status reads render job JSON from disk and exposes result/files/stems.
+        let jobs_dir = _dir.path().join("jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        std::fs::write(
+            jobs_dir.join("render-done-1.json"),
+            serde_json::to_vec(&json!({
+                "job_id": "render-done-1", "state": "finished", "verified": true, "action": "render.stems",
+                "result": {"stems": [{"file": "/tmp/a.wav"}], "files": [{"file": "/tmp/a.wav"}]},
+            })).unwrap(),
+        )
+        .unwrap();
+        let (js, js_err) = pipe.call("track_job_status", json!({"job_id": "render-done-1", "wait": true})).await;
+        assert!(!js_err && js["success"] == true, "{js}");
+        assert_eq!(js["data"]["job_state"], "finished");
+        assert_eq!(js["data"]["stems"][0]["file"], "/tmp/a.wav");
+        assert_eq!(js["data"]["files"][0]["file"], "/tmp/a.wav");
+
+        bt.abort();
+    }
+
+    #[tokio::test]
+    async fn fx_envelope_set_points_tool_registered_and_schema_complete() {
+        let router = ReaperUnifiedServer::tool_router();
+        let t = router.get("fx_envelope_set_points").expect("tool registered");
+        for f in ["track_index", "fx_index", "param", "points", "replace_in_range", "create", "dry_run"] {
+            assert!(t.input_schema["properties"].get(f).is_some(), "missing {f}");
+            assert!(t.input_schema["properties"][f]["description"].as_str().is_some_and(|s| !s.is_empty()), "{f} desc");
+        }
+        assert_eq!(t.input_schema["required"], json!(["track_index", "fx_index", "param", "points"]));
+        assert!(!crate::surface::tool_is_read_only(
+            &ReaperUnifiedServer::domain_catalog().into_iter().find(|x| x.name == "fx_envelope_set_points").unwrap()
+        ));
     }
 }

@@ -652,7 +652,7 @@ pub fn spectrum_with_resolution(channels: &[Vec<f32>], sr: u32, resolution: &str
         let sum = band_power(&psd, bin_hz, lo, hi);
         let level = db10(sum);
         bands.push(
-            json!({ "hz": c, "center_hz": c, "dbfs": r1(level), "lo_hz": r1(lo), "hi_hz": r1(hi) }),
+            json!({ "hz": c, "center_hz": c, "dbfs": r1(level), "dbfs_exact": level, "lo_hz": r1(lo), "hi_hz": r1(hi) }),
         );
         if (63.0..=8000.0).contains(&c) && sum > 1e-20 {
             xs.push((c / 1000.0).log2());
@@ -696,6 +696,7 @@ pub fn spectrum_with_resolution(channels: &[Vec<f32>], sr: u32, resolution: &str
             json!({
                 "range_hz": [lo, hi],
                 "dbfs": r1(db10(p)),
+                "dbfs_exact": db10(p),
                 "share_pct": r1(100.0 * p / total_zone_power),
             }),
         );

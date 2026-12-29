@@ -16212,3 +16212,913 @@ mod mcp_real_lua_tx_e2e_tests {
         joined.expect("lua thread panicked").expect("lua thread ok");
     }
 }
+
+const RENDER_MOCK_FOR_20: &str = r##"
+        local state = __test_state
+        state.rcfg_num = {
+          RENDER_SETTINGS = 0, RENDER_BOUNDSFLAG = 1, RENDER_STARTPOS = 0.0, RENDER_ENDPOS = 10.0,
+          RENDER_ADDTOPROJ = 0, RENDER_NORMALIZE = 0, RENDER_DELAY = 0.0, PROJECT_SRATE = 48000,
+          RENDER_NORMALIZE_TARGET = 0.5,
+        }
+        state.rcfg_str = { RENDER_FILE = "orig_dir", RENDER_PATTERN = "orig_pat", RENDER_FORMAT = "evaw" }
+        state.meta_store = {}
+        state.peak_db = -9.0
+        state.last_bounds = nil
+        state.rendered_paths = {}
+
+        reaper.GetSetProjectInfo = function(_, key, value, set)
+          if set then
+            state.rcfg_num[key] = value
+            __test_command("rcfg_num:" .. key)
+          end
+          return state.rcfg_num[key] or 0
+        end
+        local function resolve_targets()
+          local dir = state.rcfg_str.RENDER_FILE or ""
+          local pat = state.rcfg_str.RENDER_PATTERN or ""
+          local fmt = state.rcfg_str.RENDER_FORMAT or "evaw"
+          local ext = fmt == "evaw" and "wav" or (fmt == "calf" and "flac" or "wav")
+          local settings = math.floor(state.rcfg_num.RENDER_SETTINGS or 0)
+          local src = settings % 4
+          local list = {}
+          local function add_path(p)
+            list[#list + 1] = p
+          end
+          if src == 3 or src == 0 and (settings & 128) ~= 0 then
+            -- handled by selected-track branch below via src==3 only
+          end
+          if src == 3 and not pat:find("%$track") and not pat:find("%$tracknumber") then
+            add_path(dir .. "/" .. pat .. "." .. ext)
+          elseif src == 3 or (settings & 128) ~= 0 then
+            for i = 0, #state.tracks - 1 do
+              local t = state.tracks[i + 1]
+              if t.selected then
+                local name = t.name:gsub("[^%w%-_]", "_")
+                local p_name = pat:gsub("%$tracknumber", tostring(i + 1)):gsub("%$track", function() return name end)
+                add_path(dir .. "/" .. p_name .. "." .. ext)
+              end
+            end
+            if #list == 0 then add_path(dir .. "/" .. pat .. "." .. ext) end
+          else
+            add_path(dir .. "/" .. pat .. "." .. ext)
+          end
+          return list
+        end
+        reaper.GetSetProjectInfo_String = function(_, key, value, set)
+          if key == "RENDER_TARGETS" then
+            return true, table.concat(resolve_targets(), ";")
+          end
+          if key == "RENDER_METADATA" then
+            if set then
+              local tag, val = tostring(value):match("^([^|]+)|(.*)$")
+              if tag then state.meta_store[tag] = val end
+              return true
+            end
+            return true, state.meta_store[value] or ""
+          end
+          if set then
+            state.rcfg_str[key] = value
+            __test_command("rcfg_str:" .. key)
+            return true
+          end
+          return true, state.rcfg_str[key] or ""
+        end
+        reaper.Main_OnCommand = function(cmd, _)
+          if cmd == 42230 then
+            __test_command("render_exec")
+            state.last_bounds = { state.rcfg_num.RENDER_STARTPOS, state.rcfg_num.RENDER_ENDPOS, state.rcfg_num.RENDER_BOUNDSFLAG }
+            for _, p in ipairs(resolve_targets()) do
+              local f = io.open(p, "wb")
+              if f then
+                f:write("RENDERED-AUDIO-BYTES")
+                f:close()
+                state.rendered_paths[#state.rendered_paths + 1] = p
+              end
+            end
+          elseif cmd == 41999 or cmd == 40209 then
+            __test_command("render_item_fx_cmd:" .. cmd)
+            for _, entry in ipairs(state.items_sel) do
+              entry.takes = (entry.takes or 1) + 1
+            end
+          end
+        end
+        reaper.PCM_Source_CreateFromFile = function(path)
+          local f = io.open(path, "rb")
+          if not f then return nil end
+          f:close()
+          return { path = path }
+        end
+        reaper.CalculateNormalization = function(_, _, target_db, _, _)
+          if target_db == 0 then return 10 ^ (-state.peak_db / 20) end
+          return 10 ^ (-state.peak_db / 20) / 10
+        end
+        reaper.PCM_Source_Destroy = function() end
+        reaper.GetMediaSourceFileName = function() return nil end
+        reaper.GetMediaSourceLength = function() return 2.0 end
+        reaper.UpdateArrange = function() end
+
+        state.marks = {
+          { isr = true, pos = 10.0, rend = 14.0, name = "IntroSec", num = 11 },
+          { isr = true, pos = 20.0, rend = 26.0, name = "MainSec", num = 12 },
+        }
+        reaper.CountProjectMarkers = function(_) return #state.marks end
+        reaper.EnumProjectMarkers3 = function(_, idx)
+          local m = state.marks[idx + 1]
+          if not m then return false, false, 0, 0, "", 0, 0 end
+          return true, m.isr, m.pos, m.rend, m.name, m.num, 0
+        end
+
+        state.it_list = {
+          { pos = 10.0, len = 4.0, takes = 1, track_id = 101 },
+          { pos = 20.0, len = 4.0, takes = 1, track_id = 101 },
+          { pos = 30.0, len = 4.0, takes = 1, track_id = 102 },
+        }
+        state.track_items_map = { [101] = { state.it_list[1], state.it_list[2] }, [102] = { state.it_list[3] } }
+        state.items_sel = {}
+        reaper.CountMediaItems = function(_) return #state.it_list end
+        reaper.GetMediaItem = function(_, idx) return state.it_list[idx + 1] end
+        reaper.CountTrackMediaItems = function(id) return #(state.track_items_map[id] or {}) end
+        reaper.GetTrackMediaItem = function(id, ii)
+          local t = state.track_items_map[id]
+          return t and t[ii + 1] or nil
+        end
+        reaper.GetMediaItemTrack = function(it) return it.track_id end
+        reaper.GetActiveTake = function(it) return it end
+        reaper.TakeIsMIDI = function() return false end
+        reaper.GetTake = function(it, k) return k == 0 and it or nil end
+        reaper.CountTakes = function(it) return it.takes or 1 end
+        reaper.GetMediaItemInfo_Value = function(it, k) return k == "D_POSITION" and it.pos or it.len end
+        reaper.GetMediaItemTakeInfo_Value = function(it, k) return k == "IP_TAKENUMBER" and 0 or 1 end
+        reaper.GetSetMediaItemTakeInfo_String = function(_, _, _, _) return true, "Take 1" end
+        reaper.SelectAllMediaItems = function(_, sel)
+          state.items_sel = {}
+          if sel then for _, it in ipairs(state.it_list) do state.items_sel[#state.items_sel + 1] = it end end
+        end
+        reaper.SetMediaItemSelected = function(it, sel)
+          for i, x in ipairs(state.items_sel) do
+            if x == it and not sel then table.remove(state.items_sel, i) break end
+          end
+          if sel then state.items_sel[#state.items_sel + 1] = it end
+        end
+        reaper.GetSelectedMediaItem = function(_, i)
+          local entry = state.items_sel[i + 1]
+          return entry
+        end
+        reaper.CountSelectedMediaItems = function() return #state.items_sel end
+        reaper.SetEditCurPos = function(sec) state.cursor = sec end
+        reaper.ValidatePtr2 = function() return true end
+        "##;
+
+const FX_MOCK_FOR_20: &str = r##"
+        local res_path = "__RES_PATH__"
+        reaper.GetResourcePath = function() return res_path end
+        reaper.PreventUIRefresh = reaper.PreventUIRefresh or function() end
+        reaper.UpdateArrange = reaper.PreventUIRefresh
+        reaper.ColorToNative = function(r, g, b) return r * 65536 + g * 256 + b end
+        reaper.GetMasterTrack = function() return 999 end
+
+        local state = __test_state
+        local master_track = { id = 999, name = "Master", D_VOL = 1.0, D_PAN = 0.0, B_MUTE = 0.0,
+          I_NCHAN = 2, B_MAINSEND = 0, I_SOLO = 0, I_FXEN = 1, fx = {}, sends = {} }
+        state.fx_by_id = {}
+        for i, t in ipairs(state.tracks) do
+          state.fx_by_id[t.id] = {}
+          t.sends = {}
+          t.B_MAINSEND = 1
+        end
+        state.fx_by_id[999] = {}
+        state.sends_by_id = {}
+        for _, t in ipairs(state.tracks) do state.sends_by_id[t.id] = t.sends end
+        state.sends_by_id[999] = master_track.sends
+
+        local function info_wrap(key, orig)
+          return function(id, ...)
+            local rec = (id == 999) and master_track or nil
+            if rec then
+              if key == "IP_TRACKNUMBER" then return 0 end
+              return rec[key] or 0
+            end
+            return orig(id, ...)
+          end
+        end
+        local orig_info = reaper.GetMediaTrackInfo_Value
+        local orig_set_info = reaper.SetMediaTrackInfo_Value
+        local orig_track_name = reaper.GetTrackName
+        local orig_set_name = reaper.GetSetMediaTrackInfo_String
+        reaper.GetMediaTrackInfo_Value = function(id, key)
+          if id == 999 then return info_wrap(key, orig_info)(999) end
+          return orig_info(id, key)
+        end
+        reaper.SetMediaTrackInfo_Value = function(id, key, value)
+          if id == 999 then master_track[key] = value return end
+          return orig_set_info(id, key, value)
+        end
+        reaper.GetTrackName = function(id, _)
+          if id == 999 then return true, "Master" end
+          return orig_track_name(id)
+        end
+        reaper.GetSetMediaTrackInfo_String = function(id, key, val, set)
+          if id == 999 then return true, "Master" end
+          return orig_set_name(id, key, val, set)
+        end
+
+        local orig_insert = reaper.InsertTrackAtIndex
+        reaper.InsertTrackAtIndex = function(index, sel)
+          orig_insert(index, sel)
+          local tr = reaper.GetTrack(0, index)
+          state.fx_by_id[tr] = {}
+          state.sends_by_id[tr] = {}
+        end
+        local orig_delete_track = reaper.DeleteTrack
+        reaper.DeleteTrack = function(id)
+          orig_delete_track(id)
+          state.fx_by_id[id] = nil
+          state.sends_by_id[id] = nil
+        end
+
+        local function make_eq_fx()
+          local bands = {}
+          for b = 0, 4 do
+            local bt = ({[0]="0", "8", "8", "1", "4"})[b] or "8"
+            bands[b] = { type_code = bt, enabled = b < 4, freq_norm = 0.25, gain_norm = 0.5, bw_norm = 0.3, bandidx = (b == 0 and 0 or (b - 1)) }
+          end
+          return {
+            name = "ReaEQ", is_eq = true, enabled = true, preset = "", preset_index = 0,
+            params = { [0]=0.25, [1]=0.5, [2]=0.3, [3]=0.25, [4]=0.5, [5]=0.3,
+                       [6]=0.25, [7]=0.5, [8]=0.3, [9]=0.25, [10]=0.5, [11]=0.3,
+                       [12]=0.1, [13]=0.5, [14]=0.5 },
+            param_names = { [0]="Band 1 Freq", [1]="Band 1 Gain", [2]="Band 1 BW" },
+            nc = { BANDTYPE0 = "0", BANDENABLED0 = "1", BANDTYPE1 = "8", BANDENABLED1 = "1",
+                   BANDTYPE2 = "8", BANDENABLED2 = "1", BANDTYPE3 = "1", BANDENABLED3 = "1",
+                   BANDTYPE4 = "4", BANDENABLED4 = "0" },
+            bands = bands, presets = {"Default", "Bright"}, preset_num = 1,
+          }
+        end
+
+        local function make_plugin_fx(name)
+          if name:find("ReaEQ") then return make_eq_fx() end
+          return {
+            name = name, enabled = true, preset = "", preset_index = 0,
+            params = { [0]=0.5, [1]=0.3, [2]=0.5 },
+            param_names = { [0]="Threshold", [1]="Shape", [2]="Mix" },
+            step_kind = { [0]="cont", [1]="enum", [2]="toggle" },
+            nc = {}, presets = {"Factory"}, preset_num = 1,
+          }
+        end
+        make_plugin_fx("ReaComp")
+        state.fx_by_id[101][1] = make_plugin_fx("ReaComp")
+        state.fx_by_id[101][2] = make_plugin_fx("ReaLimit")
+        state.fx_by_id[102][1] = make_plugin_fx("ReaEQ")
+
+        local function fx_list(owner, kind)
+          if kind == "take" then return state.take_fx end
+          return state.fx_by_id[owner] or {}
+        end
+        local function fx_entry(owner, idx, kind)
+          return fx_list(owner, kind)[idx + 1]
+        end
+
+        local function fx_api(prefix, kind)
+          reaper[prefix .. "GetCount"] = function(owner) return #fx_list(owner, kind) end
+          reaper[prefix .. "GetNumParams"] = function(owner, fx)
+            local c = 0
+            for _ in pairs(fx_entry(owner, fx, kind).params) do c = c + 1 end
+            return c
+          end
+          reaper[prefix .. "GetParamName"] = function(owner, fx, p)
+            local f = fx_entry(owner, fx, kind)
+            return true, f.param_names[p] or ("Param " .. p)
+          end
+          reaper[prefix .. "GetFXName"] = function(owner, fx)
+            local f = fx_entry(owner, fx, kind)
+            return f ~= nil, f and (f.renamed or f.name) or ""
+          end
+          reaper[prefix .. "GetEnabled"] = function(owner, fx) return fx_entry(owner, fx, kind).enabled end
+          reaper[prefix .. "SetEnabled"] = function(owner, fx, en) fx_entry(owner, fx, kind).enabled = en end
+          reaper[prefix .. "GetParam"] = function(owner, fx, p) return fx_entry(owner, fx, kind).params[p] or 0, 0, 1 end
+          reaper[prefix .. "SetParam"] = function(owner, fx, p, v)
+            local f = fx_entry(owner, fx, kind)
+            f.params[p] = v
+            __test_command(prefix .. "_set_param")
+            return true
+          end
+          reaper[prefix .. "GetParamNormalized"] = function(owner, fx, p) return fx_entry(owner, fx, kind).params[p] or 0 end
+          reaper[prefix .. "SetParamNormalized"] = function(owner, fx, p, v)
+            local f = fx_entry(owner, fx, kind)
+            f.params[p] = v
+            __test_command(prefix .. "_set_norm")
+            return true
+          end
+          reaper[prefix .. "FormatParamValueNormalized"] = function(owner, fx, p, v)
+            local f = fx_entry(owner, fx, kind)
+            if f.is_eq then
+              local pt = p % 3
+              local vc = math.max(0, math.min(1, v))
+              if pt == 0 then return true, string.format("%.1f Hz", 20 * (1200 ^ vc)) end
+              if pt == 1 then
+                local max_amp = 10 ^ (12 / 20)
+                local amp = vc <= 0.5 and (2 * vc) or (1 + (vc - 0.5) * 2 * (max_amp - 1))
+                if amp <= 1e-6 then return true, "-inf dB" end
+                return true, string.format("%.2f dB", 20 * math.log(amp, 10))
+              end
+              return true, string.format("%.2f oct", vc * 4)
+            end
+            if f.step_kind and f.step_kind[p] == "enum" then
+              return true, ({"Off", "Low", "High"})[math.floor(v * 2 + 0.5) + 1]
+            end
+            if f.step_kind and f.step_kind[p] == "toggle" then
+              return true, v >= 0.5 and "On" or "Off"
+            end
+            return true, string.format("%.2f dB", v * 60 - 60)
+          end
+          reaper[prefix .. "FormatParamValue"] = function(owner, fx, p, v)
+            local f = fx_entry(owner, fx, kind)
+            if f.is_eq then
+              return reaper[prefix .. "FormatParamValueNormalized"](owner, fx, p, v)
+            end
+            return true, string.format("%.2f", v)
+          end
+          reaper[prefix .. "GetParameterStepSizes"] = function(owner, fx, p)
+            local f = fx_entry(owner, fx, kind)
+            local k = f.step_kind and f.step_kind[p]
+            if k == "toggle" then return true, 1, 1, 1, true end
+            if k == "enum" then return true, 0.5, 0.5, 0.5, false end
+            return true, 0, 0, 0, false
+          end
+          reaper[prefix .. "GetInstrument"] = function() return -1 end
+          reaper[prefix .. "SetPresetByIndex"] = function(owner, fx, idx) return true end
+          reaper[prefix .. "GetPresetIndex"] = function(owner, fx)
+            local f = fx_entry(owner, fx, kind)
+            return (f.preset_num or 1) - 1, #(f.presets or {})
+          end
+          reaper[prefix .. "GetPreset"] = function(owner, fx)
+            local f = fx_entry(owner, fx, kind)
+            return true, (f.presets or { "Factory" })[f.preset_num or 1] or ""
+          end
+          reaper[prefix .. "SetPreset"] = function(owner, fx, name)
+            local f = fx_entry(owner, fx, kind)
+            for i, n in ipairs(f.presets or {}) do
+              if n == name then f.preset_num = i return true end
+            end
+            return false
+          end
+          reaper[prefix .. "GetParameterStepCount"] = function(owner, fx, p) return 0 end
+          reaper[prefix .. "GetParameterStepSizes2"] = reaper[prefix .. "GetParameterStepSizes"]
+        end
+        fx_api("TrackFX_", "track")
+        fx_api("TakeFX_", "take")
+
+        reaper.TrackFX_SetPresetByIndex = function(owner, fx, idx)
+          local f = fx_entry(owner, fx, "track")
+          if idx == -2 then f.factory_reset = true return true end
+          if f.presets and f.presets[idx + 1] then
+            f.preset_num = idx + 1
+            __test_command("TrackFX_preset_step")
+            return true
+          end
+          return false
+        end
+
+        reaper.TrackFX_AddByName = function(track, name, recfx, instantiate)
+          if instantiate == 0 then
+            for i, f in ipairs(fx_list(track, "track")) do
+              if f.name:find(name:gsub("%%", ""), 1, true) or f.name:find(name, 1, true) then return i - 1 end
+            end
+            return -1
+          end
+          local list = fx_list(track, "track")
+          local count = #list
+          local pos = (instantiate <= -1000) and (-1000 - instantiate) or count
+          if pos > count then pos = count end
+          local created
+          if name:lower():match("%.rfxchain$") then
+            created = { make_plugin_fx("ChainPartA"), make_plugin_fx("ChainPartB") }
+          else
+            created = { make_plugin_fx(name) }
+          end
+          for i = #created, 1, -1 do
+            table.insert(list, pos + 1, created[i])
+          end
+          __test_command("fx_add:" .. name)
+          return pos
+        end
+
+        reaper.TakeFX_AddByName = function(take, name, instantiate)
+          local list = state.take_fx
+          local count = #list
+          local pos = (instantiate <= -1000) and (-1000 - instantiate) or count
+          if pos > count then pos = count end
+          table.insert(list, pos + 1, make_plugin_fx(name))
+          __test_command("take_fx_add")
+          return pos
+        end
+
+        reaper.TrackFX_Delete = function(track, fx)
+          local list = fx_list(track, "track")
+          if not list[fx + 1] then return false end
+          table.remove(list, fx + 1)
+          __test_command("fx_delete")
+          return true
+        end
+        reaper.TakeFX_Delete = function(_, fx)
+          if not state.take_fx[fx + 1] then return false end
+          table.remove(state.take_fx, fx + 1)
+          __test_command("take_fx_delete")
+          return true
+        end
+        reaper.TrackFX_CopyToTrack = function(src, fx, dst, dest_fx, is_move)
+          local s = fx_list(src, "track")
+          local entry = table.remove(s, fx + 1)
+          table.insert(fx_list(dst, "track"), dest_fx + 1, entry)
+          __test_command(is_move and "fx_move_x" or "fx_copy_x")
+        end
+        reaper.TrackFX_Show = function() return true end
+        reaper.TrackFX_GetParameterStepCount = function() return 0 end
+
+        reaper.TrackFX_GetNamedConfigParm = function(owner, fx, key)
+          local f = fx_entry(owner, fx, "track")
+          if not f then return false, "" end
+          if key == "instance_oversample_shift" then return true, tostring(f.oversample or 0) end
+          if f.nc and f.nc[key] ~= nil then return true, f.nc[key] end
+          return false, ""
+        end
+        reaper.TrackFX_SetNamedConfigParm = function(owner, fx, key, value)
+          local f = fx_entry(owner, fx, "track")
+          if not f then return false end
+          if key == "instance_oversample_shift" then f.oversample = tonumber(value) or 0
+          elseif key == "renamed_name" then f.renamed = value
+          else
+            f.nc = f.nc or {}
+            f.nc[key] = tostring(value)
+            local bnum = tonumber(key:match("^BANDTYPE(%d+)$"))
+            if bnum and f.bands and f.bands[bnum] then f.bands[bnum].type_code = tostring(value) end
+            local ennum = tonumber(key:match("^BANDENABLED(%d+)$"))
+            if ennum and f.bands and f.bands[ennum] then f.bands[ennum].enabled = tostring(value) == "1" end
+          end
+          return true
+        end
+        reaper.TrackFX_GetEQ = function(track, instantiate)
+          for i, f in ipairs(fx_list(track, "track")) do
+            if f.is_eq then return i - 1 end
+          end
+          if instantiate then return reaper.TrackFX_AddByName(track, "ReaEQ", false, -1) end
+          return -1
+        end
+        reaper.TrackFX_GetEQParam = function(track, fx, p)
+          local f = fx_entry(track, fx, "track")
+          if not f or not f.is_eq then return false, 0, 0, 0, 0 end
+          local bnum = math.floor(p / 3)
+          local b = f.bands[bnum] or f.bands[0]
+          local pt = p % 3
+          local bt = tonumber(b.type_code) or 8
+          local normval = (pt == 0 and b.freq_norm) or (pt == 1 and b.gain_norm) or b.bw_norm
+          return true, (p == 0 and bnum == 0 and 1 or 2), b.bandidx, pt, normval
+        end
+        reaper.TrackFX_SetEQParam = function(track, fx, bandtype, bandidx, paramtype, val, isnorm)
+          local f = fx_entry(track, fx, "track")
+          local norm = val
+          if not isnorm then
+            if paramtype == 0 then
+              norm = math.log(math.max(20, math.min(24000, val)) / 20) / math.log(1200)
+            elseif paramtype == 1 then
+              local amp = 10 ^ (val / 20)
+              local max_amp = 10 ^ (12 / 20)
+              norm = amp <= 1 and (amp / 2) or (0.5 + (amp - 1) / (2 * (max_amp - 1)))
+            else
+              norm = val / 4
+            end
+          end
+          for b = 0, 4 do
+            local bb = f.bands[b]
+            local bt_cur = (b == 0 and 1 or 2)
+            if bb and bb.bandidx == bandidx and (bandtype == -1 or bt_cur == bandtype) then
+              if paramtype == 0 then bb.freq_norm = norm elseif paramtype == 1 then bb.gain_norm = norm else bb.bw_norm = norm end
+              f.params[b * 3 + paramtype] = norm
+              break
+            end
+          end
+          f.last_eq_set = { bandtype = bandtype, bandidx = bandidx, paramtype = paramtype, val = val, isnorm = isnorm }
+          __test_command("eq_set_param")
+          return true
+        end
+        reaper.TrackFX_SetEQBandEnabled = function(track, fx, bt, bi, enabled)
+          local f = fx_entry(track, fx, "track")
+          for b = 0, 4 do if f.bands[b].bandidx == bi then f.bands[b].enabled = enabled end end
+          __test_command("eq_band_enabled")
+          return true
+        end
+        reaper.TrackFX_GetEQBandEnabled = function(track, fx, bt, bi)
+          return fx_entry(track, fx, "track").bands[bi].enabled
+        end
+        reaper.TrackFX_SetPinMappings = function(track, fx, io, pin, low, high)
+          __test_command("pin_map:" .. fx .. ":" .. pin .. ":" .. low)
+          return true
+        end
+        reaper.TrackFX_GetFXName = function(track, fx)
+          local f = fx_entry(track, fx, "track")
+          return f ~= nil, f and (f.renamed or f.name) or ""
+        end
+
+        -- Sends / routing mocks
+        reaper.CreateTrackSend = function(src, dst)
+          local list = state.sends_by_id[src] or {}
+          state.sends_by_id[src] = list
+          list[#list + 1] = { dst = dst, D_VOL = 1.0, D_PAN = 0.0, B_MUTE = 0, I_SRCCHAN = 0, I_DSTCHAN = 0 }
+          __test_command("create_send")
+          return #list - 1
+        end
+        reaper.GetTrackNumSends = function(track, cat)
+          if cat == 1 then return 0 end
+          return #(state.sends_by_id[track] or {})
+        end
+        reaper.GetTrackSendInfo_Value = function(track, cat, idx, key)
+          local s = (state.sends_by_id[track] or {})[idx + 1]
+          if not s then return 0 end
+          if key == "P_DESTTRACK" then return s.dst end
+          return s[key] or 0
+        end
+        reaper.SetTrackSendInfo_Value = function(track, cat, idx, key, val)
+          local s = state.sends_by_id[track][idx + 1]
+          if type(val) == "boolean" then val = val and 1 or 0 end
+          s[key] = val
+          __test_command("set_send:" .. key)
+          return true
+        end
+
+        -- Take resolution for take_fx_*
+        state.take_fx = {}
+        reaper.GetMediaItem = function(_, idx) return idx == 0 and 201 or nil end
+        reaper.GetMediaItemTrack = function(item) return 101 end
+        reaper.GetActiveTake = function(item) return 301 end
+        reaper.GetTake = function(item, idx) return idx == 0 and 301 or nil end
+        reaper.GetMediaItemTakeInfo_Value = function(take, key) return key == "IP_TAKENUMBER" and 0 or 0 end
+        reaper.GetMediaItemInfo_Value = function(item, key) return 101 end
+        reaper.TakeFX_SetParam = function(take, fx, p, val)
+          local f = state.take_fx[fx + 1]
+          if not f then return false end
+          f.params[p] = val
+          __test_command("take_fx_set_param")
+          return true
+        end
+        reaper.TakeFX_SetEnabled = function(take, fx, en)
+          state.take_fx[fx + 1].enabled = en
+          __test_command("take_fx_set_enabled")
+        end
+
+        -- State chunk with FX blocks for save/get_chunk and staging track import
+        local function make_chunk_for(id, tag)
+          local list = state.fx_by_id[id] or {}
+          if #list == 0 then return "<TRACK\nNAME " .. id .. "\n>" end
+          local parts = { "<TRACK", tag, "SHOW 0" }
+          for i, f in ipairs(list) do
+            parts[#parts + 1] = "BYPASS 0 0 0\n<" .. f.name .. "\nPRESET " .. (f.preset or "") .. "\nWAK 0 0\n>\n"
+          end
+          parts[#parts + 1] = ">\n>"
+          return table.concat(parts, "\n")
+        end
+        reaper.GetTrackStateChunk = function(id, _, _)
+          return true, make_chunk_for(id, "<FXCHAIN")
+        end
+        reaper.SetTrackStateChunk = function(id, chunk, _)
+          state.fx_by_id[id] = state.fx_by_id[id] or {}
+          local count = 0
+          for line in (chunk .. "\n"):gmatch("(.-)\n") do
+            if line:match("^BYPASS") then count = count + 1 end
+          end
+          local list = {}
+          for i = 1, count do list[i] = make_plugin_fx("ImportedFX" .. i) end
+          state.fx_by_id[id] = list
+          __test_command("set_chunk")
+          return true
+        end
+        reaper.GetItemStateChunk = function(item, _, _)
+          local parts = { "<ITEM", "<TAKEFX" }
+          for i, f in ipairs(state.take_fx) do
+            parts[#parts + 1] = "BYPASS 0 0 0\n<" .. f.name .. "\nWAK 0 0\n>\n"
+          end
+          parts[#parts + 1] = ">\n>"
+          return true, table.concat(parts, "\n")
+        end
+        "##;
+
+
+#[test]
+fn lua_fx_set_param_async_never_extrapolates_and_settle_poll_idempotent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local norm_state = { [0] = { [0] = 1.0, [1] = 1.0 }, [1] = { [0] = 1.0, [1] = 1.0 } }
+        local queue = {}
+        local writes = {}
+        local poll_reads_since_write = 0
+        _G.__fx_async = { writes = writes, queue = queue, norm = norm_state, poll_reads = function() return poll_reads_since_write end }
+
+        reaper.GetTrack = function(_, i) return i == 0 and 101 or nil end
+        reaper.TrackFX_GetCount = function(tr) return tr == 101 and 2 or 0 end
+        reaper.TrackFX_GetNumParams = function() return 3 end
+        reaper.TrackFX_GetParamName = function(_, _, p) return p == 111 and "Threshold" or "Ceiling" end
+        reaper.TrackFX_GetFXName = function(_, fx) return fx == 1 and "iZotope Ozone 9" or "ReaComp" end
+        reaper.TrackFX_GetParam = function(_, fx, p) local n = norm_state[fx][p] or 1.0 return n, 0.0, 1.0 end
+        reaper.TrackFX_GetParamNormalized = function(_, fx, p)
+          if fx == 1 then poll_reads_since_write = poll_reads_since_write + 1 end
+          return norm_state[fx][p] or 1.0
+        end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, _, v) return true, string.format("%.2f dB", v * 20.0 - 20.0) end
+        reaper.TrackFX_GetParameterStepSizes = function() return false, 0, 0, 0, false end
+        reaper.TrackFX_SetParamNormalized = function(_, fx, p, v)
+          writes[#writes + 1] = { fx = fx, p = p, v = v }
+          if fx == 0 then
+            norm_state[0][p] = v
+          else
+            queue[#queue + 1] = { p = p, v = v }
+            poll_reads_since_write = 0
+          end
+          return true
+        end
+        reaper.TrackFX_SetParam = function(_, fx, p, v)
+          writes[#writes + 1] = { fx = fx, p = p, v = v, raw = true }
+          norm_state[fx][p] = v
+          return true
+        end
+        _G.__drain_ozone_one = function()
+          local w = table.remove(queue, 1)
+          if w then norm_state[1][w.p] = w.v end
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // Async Ozone param (fx=1, param=0 — index resolves to 0 on fx 1): target 0.725 (-5.50 dB).
+    let r = call_lua(&lua, temp.path(), "fx.set_param", json!({
+        "track_index": 0, "fx_index": 1, "param": 0, "normalized_value": 0.725,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["pending_settle"], true, "{r}");
+    assert_eq!(r["data"]["verified"], false);
+    assert_eq!(r["data"]["attempts"], 1, "{r}");
+    // Exactly ONE write to plugin, equal to exact target (NO 0.45 extrapolated overshoot!).
+    assert_eq!(lua.load("return #__fx_async.writes").eval::<i64>().unwrap(), 1);
+    let w0: f64 = lua.load("return __fx_async.writes[1].v").eval().unwrap();
+    assert!((w0 - 0.725).abs() < 1e-9, "bridge must write target only, got {w0}");
+
+    // Poll before plugin drain -> not exact, did_rewrite false; then drain queue and poll with expected target -> exact true.
+    let p_before = call_lua(&lua, temp.path(), "fx.param_settle_poll", json!({
+        "track_index": 0, "fx_index": 1, "param": 0,
+        "target_norm_value": 0.725, "normalized_value": 0.725,
+    }));
+    assert_eq!(p_before["ok"], true, "{p_before}");
+    assert_eq!(p_before["data"]["exact"], false);
+    assert_eq!(p_before["data"]["did_rewrite"], false);
+
+    lua.load("__drain_ozone_one()").exec().unwrap();
+    let p_after = call_lua(&lua, temp.path(), "fx.param_settle_poll", json!({
+        "track_index": 0, "fx_index": 1, "param": 0,
+        "target_norm_value": 0.725, "normalized_value": 0.725,
+    }));
+    assert_eq!(p_after["ok"], true, "{p_after}");
+    assert_eq!(p_after["data"]["exact"], true, "{p_after}");
+    assert_eq!(p_after["data"]["display_after"], "-5.50 dB");
+
+    // Idempotent rewrite poll sends target_norm_value, never an extrapolated value.
+    let p_rw = call_lua(&lua, temp.path(), "fx.param_settle_poll", json!({
+        "track_index": 0, "fx_index": 1, "param": 1,
+        "target_norm_value": 0.875, "rewrite_target": true,
+    }));
+    assert_eq!(p_rw["ok"], true, "{p_rw}");
+    assert_eq!(p_rw["data"]["did_rewrite"], true);
+    let last_w: f64 = lua.load("return __fx_async.writes[#__fx_async.writes].v").eval().unwrap();
+    assert!((last_w - 0.875).abs() < 1e-9, "rewrite must be exact target");
+    // Confirm no extrapolated guess (e.g. 0.75 or 0.45) appears anywhere in writes.
+    let all_writes_ok: bool = lua.load("for _, w in ipairs(__fx_async.writes) do if math.abs(w.v - 0.725) > 1e-9 and math.abs(w.v - 0.875) > 1e-9 then return false end end return true").eval().unwrap();
+    assert!(all_writes_ok, "extrapolated overshoot write found");
+
+    // Synchronous plugin (fx=0) still verified immediately with no settle pending.
+    let sync_ok = call_lua(&lua, temp.path(), "fx.set_param", json!({
+        "track_index": 0, "fx_index": 0, "param": 0, "normalized_value": 0.5,
+    }));
+    assert_eq!(sync_ok["data"]["verified"], true);
+    assert_eq!(sync_ok["data"]["pending_settle"], false);
+}
+
+#[test]
+fn lua_fx_eq_set_band_atomic_multi_field_and_conflicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, undo_log, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(FX_MOCK_FOR_20).exec().unwrap();
+
+    let undo_before = undo_log.borrow().len();
+    let r = call_lua(&lua, temp.path(), "fx.eq_set_band", json!({
+        "track_index": 1, "band": 1,
+        "freq_hz": 450.0, "gain_db": -3.0, "bw_octaves": 1.2,
+        "band_type": "Band", "enabled": true,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["applied_fields"], 3, "{r}");
+    assert_eq!(r["data"]["verified"], true, "{r}");
+    assert_eq!(r["data"]["fields"].as_array().unwrap().len(), 3);
+    assert!(r["data"]["fields"].as_array().unwrap().iter().all(|f| f["verified"] == true));
+    for k in ["freq_hz", "gain_db", "bw_octaves"] {
+        assert!(r["data"]["display_after_fields"][k].is_string(), "{r}");
+    }
+    assert_eq!(undo_log.borrow().len(), undo_before + 1, "multi-field EQ must produce ONE undo point");
+
+    // Conflicting generic value with physical fields rejected before any write.
+    let conflict = call_lua(&lua, temp.path(), "fx.eq_set_band", json!({
+        "track_index": 1, "band": 1, "freq_hz": 900.0, "value": 5.0, "paramtype": 1,
+    }));
+    assert_eq!(conflict["ok"], false, "{conflict}");
+
+    // Dry run multi-field returns all planned fields without applying.
+    let d = dry_run_lua(&lua, temp.path(), "fx.eq_set_band", json!({
+        "track_index": 1, "band": 1, "freq_hz": 800.0, "gain_db": -2.5,
+    }), "MCP: eq_multi_dry");
+    assert_eq!(d["ok"], true, "{d}");
+    assert_eq!(d["data"]["applied_fields"], 2);
+    assert_eq!(d["data"]["dry_run"], true);
+}
+
+#[test]
+fn lua_fx_envelope_set_points_display_units_pt_domain_and_replace() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local vst_norm = { [0] = 0.5, [1] = 0.5 }
+        local jsfx_raw = { [0] = -30.0 } -- JSFX slider raw in [-60..12]
+        local envs = {}
+        _G.__envs_20 = envs
+        local function make_env_store(key)
+          local e = { key = key, points = {} }
+          envs[key] = e
+          return e
+        end
+        reaper.GetTrack = function(_, i) return i == 0 and 101 or nil end
+        reaper.TrackFX_GetCount = function() return 2 end
+        reaper.TrackFX_GetNumParams = function() return 2 end
+        reaper.TrackFX_GetParamName = function(_, _, p) return p == 0 and "Band Gain" or "JS Threshold" end
+        reaper.TrackFX_GetFXName = function() return "Mock VST3 / JS" end
+        reaper.TrackFX_GetParam = function(_, _, p)
+          if p == 0 then return vst_norm[0], 0.0, 1.0 end
+          return jsfx_raw[0], -60.0, 12.0
+        end
+        reaper.TrackFX_GetParamNormalized = function(_, _, p)
+          if p == 0 then return vst_norm[0] end
+          return (jsfx_raw[0] - (-60.0)) / 72.0
+        end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, p, v)
+          if p == 0 then return true, string.format("%.2f dB", 60.0 * v - 30.0) end
+          return true, string.format("%.2f dB", -60.0 + 72.0 * v)
+        end
+        reaper.GetFXEnvelope = function(_, fx, p, create)
+          local key = fx .. ":" .. p
+          local e = envs[key]
+          if not e and create then e = make_env_store(key) end
+          return e
+        end
+        reaper.CountEnvelopePoints = function(e) return #e.points end
+        reaper.GetEnvelopePoint = function(e, i)
+          local pt = e.points[i + 1]
+          if not pt then return false end
+          return true, pt[1], pt[2], pt[3], pt[4], false
+        end
+        reaper.InsertEnvelopePointEx = function(e, _, t, v, shape, tension)
+          e.points[#e.points + 1] = { t, v, shape or 0, tension or 0 }
+          return true
+        end
+        reaper.DeleteEnvelopePointEx = function(e, _, i)
+          if not e.points[i + 1] then return false end
+          table.remove(e.points, i + 1)
+          return true
+        end
+        reaper.Envelope_SortPoints = function(e)
+          table.sort(e.points, function(a, b) return a[1] < b[1] end)
+          return true
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // Dry run on absent VST envelope must NOT create envelope and shows PT = norm for VST (0.2 for -18 dB).
+    let dry = dry_run_lua(&lua, temp.path(), "fx.envelope_set_points", json!({
+        "track_index": 0, "fx_index": 0, "param": 0, "points": [{"time": 1.0, "value": -18.0}, {"time": 3.0, "value": 0.0}],
+        "create": true,
+    }), "MCP: env_dry");
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["data"]["envelope_exists"], false);
+    assert_eq!(dry["data"]["would_create_envelope"], true);
+    let pt0: f64 = dry["data"]["points"][0]["pt_value"].as_f64().unwrap();
+    assert!((pt0 - 0.2).abs() < 1e-5, "VST PT for -18 dB must be normalized 0.2, got {pt0}");
+    assert!(lua.load("return __envs_20['0:0'] == nil").eval::<bool>().unwrap(), "dry run must not create envelope");
+
+    let r1 = call_lua(&lua, temp.path(), "fx.envelope_set_points", json!({
+        "track_index": 0, "fx_index": 0, "param": 0,
+        "points": [{"time": 1.0, "value": -18.0}, {"time": 3.0, "value": 0.0}],
+        "replace_in_range": true,
+    }));
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["data"]["verified"], true, "{r1}");
+    assert_eq!(r1["data"]["inserted"], 2);
+    let w0pt: f64 = r1["data"]["written"][0]["pt_value"].as_f64().unwrap();
+    assert!((w0pt - 0.2).abs() < 1e-5);
+    let w0fmt = r1["data"]["written"][0]["formatted_value"].as_str().unwrap_or("");
+    assert!(w0fmt.contains("-18"), "{r1}");
+
+    // Re-running with replace_in_range replaces instead of duplicating; readback PT values correct.
+    let r2 = call_lua(&lua, temp.path(), "fx.envelope_set_points", json!({
+        "track_index": 0, "fx_index": 0, "param": 0,
+        "points": [{"time": 1.0, "value": -12.0}, {"time": 3.0, "value": 3.0}],
+        "replace_in_range": true,
+    }));
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["data"]["total_points"], 2, "replace_in_range must not stack duplicates: {r2}");
+    assert_eq!(r2["data"]["replaced_points"], 2);
+
+    // JSFX param 1: display -5.8 dB -> raw slider PT -5.8 (in [-60..12] range).
+    let js = call_lua(&lua, temp.path(), "fx.envelope_set_points", json!({
+        "track_index": 0, "fx_index": 0, "param": 1,
+        "points": [{"time": 0.0, "value": -5.8}],
+    }));
+    assert_eq!(js["ok"], true, "{js}");
+    let js_pt: f64 = js["data"]["written"][0]["pt_value"].as_f64().unwrap();
+    assert!((js_pt - (-5.8)).abs() < 0.01, "JSFX PT must be raw slider value near -5.8 (2-decimal display resolution), got {js_pt}");
+}
+
+#[test]
+fn lua_render_stems_bounds_files_alias_and_async_render_jobs() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(RENDER_MOCK_FOR_20).exec().unwrap();
+    // Put stale time selection at 2.0..9.0 and project length known.
+    lua.load(
+        r#"
+        local state = __test_state
+        reaper.GetSet_LoopTimeRange = function(_, _, _, _, _) return 2.0, 9.0 end
+        reaper.GetSet_LoopTimeRange2 = function() return 2.0, 9.0 end
+        reaper.GetProjectLength = function() return 30.0 end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let folder = temp.path().join("stems_proj").to_string_lossy().into_owned();
+    let s_def = call_lua(&lua, temp.path(), "render.stems", json!({
+        "output_folder": folder, "track_indices": [0, 1], "overwrite": true,
+    }));
+    assert_eq!(s_def["ok"], true, "{s_def}");
+    assert_eq!(s_def["data"]["render_bounds_flag"], 0, "{s_def}");
+    assert_eq!(s_def["data"]["render_bounds"], "project");
+    assert!((s_def["data"]["start_time"].as_f64().unwrap() - 0.0).abs() < 1e-6);
+    assert!((s_def["data"]["end_time"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{s_def}");
+    assert!(s_def["data"]["files"].is_array(), "files alias missing");
+    assert_eq!(s_def["data"]["files"], s_def["data"]["stems"]);
+
+    let folder_ts = temp.path().join("stems_ts").to_string_lossy().into_owned();
+    let s_ts = call_lua(&lua, temp.path(), "render.stems", json!({
+        "output_folder": folder_ts, "track_indices": [0, 1], "overwrite": true, "render_bounds": "time_selection",
+    }));
+    assert_eq!(s_ts["ok"], true, "{s_ts}");
+    assert_eq!(s_ts["data"]["render_bounds_flag"], 1);
+    assert!((s_ts["data"]["start_time"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    assert!((s_ts["data"]["end_time"].as_f64().unwrap() - 9.0).abs() < 1e-6);
+
+    // Async render job via render.job_start: returns immediately with queued state, runs deferred step, writes job JSON.
+    lua.load(
+        r#"
+        __job_defers = {}
+        reaper.defer = function(fn) table.insert(__job_defers, fn) end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let out_wav = temp.path().join("async_mix.wav").to_string_lossy().into_owned();
+    let j = call_lua(&lua, temp.path(), "render.job_start", json!({
+        "kind": "render.project", "job_id": "renderjob-test-1",
+        "render_args": {"output_path": out_wav, "start_time": 0.0, "end_time": 5.0, "overwrite": true},
+    }));
+    assert_eq!(j["ok"], true, "{j}");
+    assert_eq!(j["data"]["state"], "queued");
+    assert_eq!(j["data"]["job_id"], "renderjob-test-1");
+
+    let job_file = temp.path().join("jobs").join("renderjob-test-1.json");
+    assert!(job_file.exists(), "job JSON must be written before deferred step runs");
+    let job_queued = read_json(&job_file);
+    assert_eq!(job_queued["state"], "queued");
+
+    // Execute first scheduled defer (job run_step) directly.
+    lua.load("__job_defers[1]()").exec().unwrap();
+    let job_done = read_json(&job_file);
+    assert_eq!(job_done["state"], "finished", "{job_done}");
+    assert_eq!(job_done["verified"], true);
+    assert_eq!(job_done["action"], "render.project");
+
+    // Invalid render_args rejected synchronously during pre-validation (no job file written).
+    let j_bad = call_lua(&lua, temp.path(), "render.job_start", json!({
+        "kind": "render.stems", "job_id": "renderjob-bad",
+        "render_args": {"output_folder": ""},
+    }));
+    assert_eq!(j_bad["ok"], false, "{j_bad}");
+    assert!(!temp.path().join("jobs").join("renderjob-bad.json").exists());
+}
