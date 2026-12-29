@@ -1263,7 +1263,8 @@ local(gi, ii, found_g, cnt_g)
   ) : (0);
   (g_arg_err != 0) ? (
     set_err("item_guid (guid) must be a non-empty GUID string");
-  ) : ( (g_val_found == 1) ? (
+  ) : (0);
+  (g_arg_err == 0 && g_val_found == 1) ? (
     norm_guid_eel(#it_req_guid, #it_norm_req);
     found_g = -1; ii = 0; cnt_g = CountMediaItems(0);
     while (ii < cnt_g && found_g < 0) (
@@ -1276,7 +1277,8 @@ local(gi, ii, found_g, cnt_g)
     ) : (
       g_arg_err = 1; set_err("Item not found for item_guid");
     );
-  )) : (
+  ) : (0);
+  (g_arg_err == 0 && g_val_found == 0) ? (
     arg_int(args, "item_index", 1, 0, 10000000);
     g_arg_err == 0 ? (
       gi = g_val_int;
@@ -1287,7 +1289,7 @@ local(gi, ii, found_g, cnt_g)
     ) : (
       set_err("Provide item_index (integer >= 0) or item_guid (guid)");
     );
-  );
+  ) : (0);
   g_it_res;
 );
 
