@@ -14,33 +14,74 @@ pub const META_CALL: &str = "reaper_tool_call";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ToolSearchParams {
-    /// Natural-language or keyword query describing the operation (e.g. "sidechain compressor", "quantize midi notes", "loudness LUFS").
-    pub query: String,
-    /// Maximum results to return (default 8, max 25).
+    /// Keyword/natural-language query. Optional when `prefix` and/or `read_only` is given (sorted filtered listing).
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Max results per page (default 8, max 25).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Results to skip for paging (default 0). Advance via returned `next_offset` while `has_more` is true.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Tool-name prefix filter (e.g. "fx_", "midi_"); narrows hits or lists matches without `query`.
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Filter read-only (true) or mutating (false) tools; usable without `query`.
+    #[serde(default)]
+    pub read_only: Option<bool>,
+    /// Include full inlined `input_schema` on each hit (default false: `properties` names only).
+    #[serde(default)]
+    pub include_schema: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ToolDescribeParams {
-    /// One tool name to describe (or use names for several tools at once).
+    /// One tool name to describe (or use `names` for several).
     #[serde(default)]
     pub name: Option<String>,
     /// Batch of tool names to describe in one call (up to 20).
     #[serde(default)]
     pub names: Option<Vec<String>>,
+    /// Also return `result_schema` per tool (declared output_schema or documented envelope schema; default false).
+    #[serde(default)]
+    pub include_result_schema: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ToolBatchStep {
+    /// Exact domain tool name (or legacy alias); meta-tools not allowed.
+    pub name: String,
+    /// Arguments object matching the tool input_schema (object or JSON object string).
+    #[serde(default, alias = "args")]
+    pub arguments: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ToolCallParams {
-    /// Exact tool name returned by reaper_tool_search or reaper_tool_describe.
+    /// Exact domain tool name. Omit when using `calls`.
+    #[serde(default)]
     pub name: String,
-    /// Arguments object matching the tool input_schema from reaper_tool_describe (object or JSON object string). For non-read-only tools describe the tool first, or pass dry_run: true on tools whose input_schema declares dry_run (other tools return DRY_RUN_UNSUPPORTED).
+    /// Arguments object matching target input_schema. Non-read-only tools need prior describe, dry_run: true, or confirm: true.
     #[serde(default, alias = "args")]
     pub arguments: Option<Value>,
-    /// Explicit caller confirmation for mutating targets that skips the in-process describe-first guard (for short-lived stdio scripts). Cannot bypass --read-only or --profile restrictions. Read-only targets never require describe.
+    /// Skip describe-first guard for mutating targets (never bypasses profile/read-only gates).
     #[serde(default)]
     pub confirm: Option<bool>,
+    /// Typed batch mode: {name, arguments} steps validated up front and run in one shared undo group. Mutually exclusive with `name`.
+    #[serde(default)]
+    pub calls: Option<Vec<ToolBatchStep>>,
+    /// In `calls` mode (default true): roll back completed steps on failure (`atomic: true`).
+    #[serde(default)]
+    pub atomic: Option<bool>,
+    /// Undo block label override (single call) or shared batch undo label (`calls`, default "MCP: batch_call").
+    #[serde(default)]
+    pub undo_label: Option<String>,
+    /// With `calls` and `atomic: false` (default true): stop after first failed step. `atomic: true` always stops and rolls back.
+    #[serde(default)]
+    pub stop_on_error: Option<bool>,
+    /// Single `name` shorthand: set `arguments.dry_run = true` (enables dry_run preview gate without prior describe).
+    #[serde(default)]
+    pub dry_run: Option<bool>,
 }
 
 pub fn is_meta_tool(name: &str) -> bool {
@@ -669,7 +710,7 @@ pub fn compact_tool_summary(tool: &Tool) -> Value {
     })
 }
 
-pub fn search_tools(query: &str, limit: usize, tools: &[Tool]) -> Vec<Value> {
+fn search_tools_ranked<'a>(query: &str, tools: &'a [Tool]) -> Vec<(&'a Tool, &'static str)> {
     let q_trimmed = query.trim().to_lowercase();
     let tokens = query_tokens(query);
     if tokens.is_empty() {
@@ -763,10 +804,14 @@ pub fn search_tools(query: &str, limit: usize, tools: &[Tool]) -> Vec<Value> {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.name.cmp(&b.name))
     });
-    scored
+    scored.into_iter().map(|(_, t, kind)| (t, kind)).collect()
+}
+
+pub fn search_tools(query: &str, limit: usize, tools: &[Tool]) -> Vec<Value> {
+    search_tools_ranked(query, tools)
         .into_iter()
         .take(limit.clamp(1, 25))
-        .map(|(_, t, kind)| {
+        .map(|(t, kind)| {
             let mut summary = compact_tool_summary(t);
             if let Some(obj) = summary.as_object_mut() {
                 obj.insert("match_kind".into(), json!(kind));
@@ -774,6 +819,13 @@ pub fn search_tools(query: &str, limit: usize, tools: &[Tool]) -> Vec<Value> {
             summary
         })
         .collect()
+}
+
+pub fn search_tools_matching<'a>(
+    query: &str,
+    tools: &'a [Tool],
+) -> Vec<(&'a Tool, &'static str)> {
+    search_tools_ranked(query, tools)
 }
 
 pub fn parse_arguments_object(arguments: Option<&Value>) -> Result<Map<String, Value>, String> {
@@ -823,7 +875,7 @@ pub fn build_instructions(config: &SurfaceConfig) -> String {
     match config.surface {
         ToolSurfaceMode::Compact => {
             extra.push_str(
-                "Mode is COMPACT: `tools/list` shows 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (all 252 domain tools remain reachable). Compact workflow:\n1. Use the direct anchor tools for common operations when one fits.\n2. For anything else call `reaper_tool_search(query)` by operation meaning — exact tool names always rank #1 (and legacy names return their replacement at #1 with `replaced_from`).\n3. Batch up to 20 names in `reaper_tool_describe` (`names: [...]`) to get exact `input_schema` before unfamiliar non-anchor tools.\n4. Call via `reaper_tool_call(name, arguments)` (or direct `tools/call` by canonical name). Non-read-only target tools must be described once OR given `dry_run: true` on tools whose schema declares `dry_run` (validates and previews without describe; tools without `dry_run` in schema return `DRY_RUN_UNSUPPORTED` without executing). An unreviewed mutation returns `DESCRIBE_REQUIRED` with `input_schema` inline and changes nothing. Undo labels and the operation journal use the real target tool name.\n",
+                "Mode is COMPACT: `tools/list` shows 21 core anchor tools plus `reaper_tool_search`, `reaper_tool_describe` and `reaper_tool_call` (all domain tools remain reachable). Compact workflow:\n1. Use the direct anchor tools for common operations when one fits.\n2. For anything else call `reaper_tool_search(query)` by operation meaning — exact tool names always rank #1 (and legacy names return their replacement at #1 with `replaced_from`). `reaper_tool_search` supports `offset`/`total`/`has_more`/`next_offset` paging, `prefix` (e.g. \"fx_\") and `read_only` filters (usable without `query` for deterministic enumeration), and `include_schema: true` for inline `input_schema` per hit.\n3. Batch up to 20 names in `reaper_tool_describe` (`names: [...]`) to get exact `input_schema` before unfamiliar non-anchor tools (`include_result_schema: true` adds `result_schema`).\n4. Call via `reaper_tool_call(name, arguments)` (or direct `tools/call` by canonical name), or pass `calls: [{name, arguments}, ...]` with optional `atomic` (default true) and `undo_label` for one-undo-group typed multi-tool transactions validated up front. Non-read-only target tools must be described once OR given `dry_run: true` on tools whose schema declares `dry_run` (validates and previews without describe; tools without `dry_run` in schema return `DRY_RUN_UNSUPPORTED` without executing). An unreviewed mutation returns `DESCRIBE_REQUIRED` with `input_schema` inline and changes nothing. Optional `undo_label` on a single `reaper_tool_call` overrides its bridge undo label. Undo labels and the operation journal use the real target tool name.\n",
             );
         }
         ToolSurfaceMode::Typed => {

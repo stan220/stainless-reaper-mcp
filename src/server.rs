@@ -143,13 +143,16 @@ struct FxBatchAddParams {
     /// Continue after a failed add/preset on a track (default true).
     #[serde(default)]
     continue_on_error: Option<bool>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct FxTargetEntry {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     fx_index: i64,
 }
 
@@ -169,46 +172,63 @@ struct FxBatchSetEnabledParams {
     fx_name: Option<String>,
     /// New enabled state for all resolved targets.
     enabled: bool,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxBatchSetPresetParams {
+    /// Explicit per-FX target entries [{track_index, fx_index}] to disambiguate exactly which plugin instance receives the preset (overrides track_indices/fx_name targeting).
     #[serde(default)]
     targets: Option<Vec<FxTargetEntry>>,
+    /// Zero-based track indices array whose FX chain should be targeted (0-based track indices).
     #[serde(default)]
     track_indices: Option<Vec<i64>>,
+    /// Zero-based FX index on each target track (used when fx_name is omitted). 0 = first FX slot on track.
     #[serde(default)]
     fx_index: Option<i64>,
+    /// FX plugin name or substring to target (used with track_indices or targets). Avoid ambiguous substrings when multiple FX share names — prefer explicit targets or fx_index.
     #[serde(default)]
     fx_name: Option<String>,
     /// Exact plugin preset name (verified against active preset readback).
     preset_name: String,
+    /// When true, include FX parameter values after preset load in the response (heavier payload; default false).
     #[serde(default)]
     include_params: bool,
+    /// When true, continue applying preset to remaining targets after a single target fails (per-target errors returned; default false stops).
     #[serde(default)]
     continue_on_error: Option<bool>,
+    /// Preview preset targeting and planned changes without loading presets or writing FX state.
     #[serde(default)]
     dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct SendBatchEditEntry {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Zero-based send slot index on the source track (0 = first send; from send_get_all).
     send_index: i64,
+    /// Volume/fader gain in decibels (dB) relative to unity: 0.0 dB = unity gain, -6 dB ≈ half amplitude, positive = boost. Omit to keep unchanged in batch entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume_db: Option<f64>,
+    /// Stereo pan position from -1.0 (full left) through 0.0 (center) to 1.0 (full right).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pan: Option<f64>,
+    /// Mute state (true = mute, false = unmute; omit in batch entries to keep unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mute: Option<bool>,
+    /// Operation mode string selecting behavior variant (see tool description or `enum` values for allowed modes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode: Option<String>,
+    /// When true, invert signal polarity/phase (180 degrees); false = normal polarity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phase_inverted: Option<bool>,
+    /// When true, render/convert or analyze in mono instead of stereo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mono: Option<bool>,
+    /// Source audio channel number/mask for send channel routing (1-based channel pair convention where 1 = channels 1/2 stereo, 3 = channels 3/4 — check send docs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     src_chan: Option<i64>,
     /// Destination channel pair start: 0=ch1/2, 2=ch3/4 (sidechain), etc.
@@ -220,13 +240,16 @@ struct SendBatchEditEntry {
 struct SendBatchEditParams {
     /// 1-200 send edits on distinct (track_index, send_index) pairs; all validated before any write.
     sends: Vec<SendBatchEditEntry>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct SendBatchDeleteEntry {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Zero-based send slot index on the source track (0 = first send; from send_get_all).
     send_index: i64,
 }
 
@@ -234,28 +257,38 @@ struct SendBatchDeleteEntry {
 struct SendBatchDeleteParams {
     /// 1-200 distinct {track_index, send_index} targets; deleted per track in descending send_index order.
     sends: Vec<SendBatchDeleteEntry>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct TempoBatchMarkerSpec {
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     position: Option<f64>,
+    /// Bar number (1-based musical bar numbering on the project tempo map).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bar: Option<i64>,
+    /// Tempo in beats per minute (BPM, > 0, typically 20..300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bpm: Option<f64>,
+    /// Time signature numerator (beats per bar, e.g. 4 for 4/4, 3 for 3/4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time_sig_num: Option<i64>,
+    /// Time signature denominator (beat value: 2, 4, 8, 16) for new tempo/time-signature marker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time_sig_denom: Option<i64>,
+    /// When true, tempo marker uses linear BPM interpolation to next marker; false = square (step) interpolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linear: Option<bool>,
+    /// When true, preserve audio item timing relative to source under tempo map changes (stretch/position behavior of TimeMap marker edit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keep_audio_in_place: Option<bool>,
+    /// Target BPM at ramp_to_bar for a one-step tempo ramp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ramp_to_bpm: Option<f64>,
+    /// End bar (bar number) of a one-step linear tempo ramp target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ramp_to_bar: Option<i64>,
 }
@@ -264,6 +297,7 @@ struct TempoBatchMarkerSpec {
 struct TempoBatchApplyParams {
     /// 1-200 tempo/time-signature marker specs (same fields as tempo_add_marker; distinct resolved times).
     markers: Vec<TempoBatchMarkerSpec>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     dry_run: bool,
 }
@@ -361,6 +395,12 @@ struct MidiNotesParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiReplaceRangeParams {
+    /// Optional optimistic-concurrency precondition: expected revision hash of the primary target MIDI item (obtained from `midi_get_notes` `revision_hash` of that item). On mismatch fails with STALE_MIDI_REVISION and performs zero writes.
+    #[serde(default)]
+    expected_revision_hash: Option<String>,
+    /// Alias for expected_revision_hash.
+    #[serde(default)]
+    if_match_revision: Option<String>,
     /// Track index (0-based) whose MIDI notes inside the range should be replaced. Existing MIDI items/regions are kept; a new MIDI item is created only if no existing MIDI item covers the full range.
     track_index: i64,
     /// Range start: beats (quarter notes on project tempo map from project start — matches midi_get_notes start_project_beats) when time_unit="beats" (default), or seconds when time_unit="seconds".
@@ -373,6 +413,7 @@ struct MidiReplaceRangeParams {
     /// "beats" (default, quarter notes) or "seconds".
     #[serde(default)]
     time_unit: Option<String>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     dry_run: bool,
 }
@@ -417,94 +458,133 @@ struct EnvelopeGetParams {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct EnvelopePointInput {
+    /// Automation point time in project timeline seconds (>= 0; matches envelope_get_points `time`).
     time: f64,
+    /// Parameter or automation point value in tool-specific units (track volume envelope: linear amplitude where 1.0 = 0 dB, 0.5 ≈ -6 dB; pan: -1.0..1.0; FX parameter: per plugin scale).
     value: f64,
+    /// Envelope point shape index (REAPER envelope shape code, e.g. 0 = linear, 1 = square, 2/3 = bezier/log — default 0 linear).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shape: Option<i64>,
+    /// Envelope curve tension value (typically -1.0..1.0; 0 = default curve) shaping point-to-point segment curve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tension: Option<f64>,
+    /// Whether this automation point is marked selected in REAPER (default false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct EnvelopeAddPointsParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Envelope selector name (e.g. "Volume", "Pan", "Mute", or FX parameter name for FX parameter envelopes).
     #[serde(default = "default_envelope_name")]
     envelope_name: String,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     #[serde(default = "default_all_tracks")]
     fx_index: i64,
+    /// Zero-based FX parameter index on the plugin (0-based; discover via fx_get_params).
     #[serde(default = "default_all_tracks")]
     param_index: i64,
+    /// Automation point objects array: each has `time` (project timeline seconds), `value` (envelope units — track volume envelope linear scale 1.0 = 0 dB, pan -1..1, or plugin parameter scale), and optional `shape`, `tension`, `selected`.
     points: Vec<EnvelopePointInput>,
+    /// When true, create the target envelope/track if it does not exist (default true for envelope writes).
     #[serde(default = "default_true")]
     create: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct EnvelopeDeletePointParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Envelope selector name (e.g. "Volume", "Pan", "Mute", or FX parameter name for FX parameter envelopes).
     #[serde(default = "default_envelope_name")]
     envelope_name: String,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     #[serde(default = "default_all_tracks")]
     fx_index: i64,
+    /// Zero-based FX parameter index on the plugin (0-based; discover via fx_get_params).
     #[serde(default = "default_all_tracks")]
     param_index: i64,
+    /// Zero-based envelope automation point index (0 = first point, matching envelope_get_points indices).
     point_index: i64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct EnvelopeClearParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Envelope selector name (e.g. "Volume", "Pan", "Mute", or FX parameter name for FX parameter envelopes).
     #[serde(default = "default_envelope_name")]
     envelope_name: String,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     #[serde(default = "default_all_tracks")]
     fx_index: i64,
+    /// Zero-based FX parameter index on the plugin (0-based; discover via fx_get_params).
     #[serde(default = "default_all_tracks")]
     param_index: i64,
+    /// Start time on the project timeline in seconds (>= 0; range must end after start_time).
     #[serde(default)]
     start_time: Option<f64>,
+    /// Range end position in project timeline seconds (must be greater than start time).
     #[serde(default)]
     end_time: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct EnvelopeArmParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Envelope selector name (e.g. "Volume", "Pan", "Mute", or FX parameter name for FX parameter envelopes).
     #[serde(default = "default_envelope_name")]
     envelope_name: String,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     #[serde(default = "default_all_tracks")]
     fx_index: i64,
+    /// Zero-based FX parameter index on the plugin (0-based; discover via fx_get_params).
     #[serde(default = "default_all_tracks")]
     param_index: i64,
+    /// Record-arm state to set on the track (true = arm for recording, false = unarm).
     #[serde(default)]
     arm: Option<bool>,
+    /// Target active state for the action (true = enable/activate, false = deactivate).
     #[serde(default)]
     active: Option<bool>,
+    /// When true, make envelope/panel visible in the envelope view; false hides it.
     #[serde(default)]
     visible: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct AutomationRangeInput {
+    /// Start time on the project timeline in seconds (>= 0; range must end after start_time).
     start_time: f64,
+    /// Range end position in project timeline seconds (must be greater than start time).
     end_time: f64,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct AutomationWriteSpec {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Envelope selector name (e.g. "Volume", "Pan", "Mute", or FX parameter name for FX parameter envelopes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     envelope_name: Option<String>,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fx_index: Option<i64>,
+    /// Zero-based FX parameter index on the plugin (0-based; discover via fx_get_params).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     param_index: Option<i64>,
+    /// When true, create the target envelope/track if it does not exist (default true for envelope writes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     create: Option<bool>,
+    /// Automation point objects array: each has `time` (project timeline seconds), `value` (envelope units — track volume envelope linear scale 1.0 = 0 dB, pan -1..1, or plugin parameter scale), and optional `shape`, `tension`, `selected`.
     points: Vec<EnvelopePointInput>,
+    /// Time ranges array of {start_time, end_time} in project seconds (inclusive replacement ranges for automation points; must have end_time >= start_time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ranges: Option<Vec<AutomationRangeInput>>,
+    /// When true, clear existing envelope points in the target range before inserting points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clear_existing_in_range: Option<bool>,
 }
@@ -513,6 +593,9 @@ struct AutomationWriteSpec {
 struct AutomationApplyParams {
     /// Non-empty array of envelope writes applied atomically in one undo with rollback on error.
     writes: Vec<AutomationWriteSpec>,
+    /// Preview automation writes without mutating envelopes: per-envelope selector, ranges, existing/replaced/appended point counts and point preview. Same validation as a live run.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -540,6 +623,7 @@ struct ItemInfoParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemSelectParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -548,14 +632,17 @@ struct ItemSelectParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Whether this automation point is marked selected in REAPER (default false).
     #[serde(default = "default_true")]
     selected: bool,
+    /// When true, select this item alone (deselect other items); when false, add/toggle without clearing others.
     #[serde(default)]
     exclusive: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemSplitParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -564,11 +651,13 @@ struct ItemSplitParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     position: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemSplitPositionsParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -583,6 +672,7 @@ struct ItemSplitPositionsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemDuplicateParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -591,13 +681,19 @@ struct ItemDuplicateParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Number of copies to create (1..100).
     count: i64,
+    /// Spacing in project seconds from source position to first copy (default 0 = item length). Copies are placed at position + k*spacing for k=1..count.
     #[serde(default)]
     spacing_sec: f64,
+    /// Optional 0-based fixed lane (`I_FIXEDLANE`) for every created copy; track must be in fixed-lane mode (`I_FREEMODE=2`) and lane_index < fixed lane count. Omit to keep the source item's lane.
+    #[serde(default)]
+    lane_index: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemMoveParams {
+    /// Project-global 0-based item index (from item_get_all). Ignored when item_guid/guid is given.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -606,11 +702,16 @@ struct ItemMoveParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// New absolute item start position on the project timeline in seconds (>= 0).
     new_position: f64,
+    /// Optional source start offset in seconds (`D_STARTOFFS`, offset into source media from source start, independent of item position). Omit to keep current offset.
+    #[serde(default)]
+    start_offset: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemLengthParams {
+    /// Project-global 0-based item index (from item_get_all). Use item_guid/guid to avoid positional index shifts.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -619,11 +720,16 @@ struct ItemLengthParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// New item length in project seconds (> 0).
     length: f64,
+    /// Optional source start offset in seconds (`D_STARTOFFS`, offset into source media from source start). Omit to keep current offset.
+    #[serde(default)]
+    start_offset: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemVolumeParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -632,11 +738,13 @@ struct ItemVolumeParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Volume/fader gain in decibels (dB) relative to unity: 0.0 dB = unity gain, -6 dB ≈ half amplitude, positive = boost. Omit to keep unchanged in batch entries.
     volume_db: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemMuteParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -645,6 +753,7 @@ struct ItemMuteParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Mute state (true = mute, false = unmute; omit in batch entries to keep unchanged).
     mute: bool,
 }
 
@@ -654,6 +763,7 @@ fn default_unchanged() -> f64 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemFadeParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -662,19 +772,26 @@ struct ItemFadeParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Fade-in length in seconds (>= 0; on batch entries omit to keep unchanged).
     #[serde(default = "default_unchanged")]
     fade_in: f64,
+    /// Fade-out length in seconds (>= 0; on batch entries omit to keep unchanged).
     #[serde(default = "default_unchanged")]
     fade_out: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemInsertMediaParams {
+    /// Zero-based destination track index (>= 0).
     track_index: i64,
     /// Absolute path to an audio or MIDI file.
     path: String,
+    /// Insert position in project timeline seconds (default 0, >= 0).
     #[serde(default)]
     position: f64,
+    /// Optional 0-based fixed lane index (`I_FIXEDLANE`) on a track in fixed-lane mode (`I_FREEMODE=2`); validated against track lane count. Omit for default lane.
+    #[serde(default)]
+    lane_index: Option<i64>,
 }
 
 fn default_midi_item_length() -> f64 {
@@ -683,6 +800,7 @@ fn default_midi_item_length() -> f64 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemCreateMidiParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
     /// Item position in project seconds (default 0). Alias start_seconds also accepted.
     #[serde(default)]
@@ -690,6 +808,7 @@ struct ItemCreateMidiParams {
     /// Alias for position in project seconds; conflicts with a different position value are rejected.
     #[serde(default)]
     start_seconds: Option<f64>,
+    /// Item length in project timeline seconds (> 0), unless tool specifies beats or time_unit.
     #[serde(default = "default_midi_item_length")]
     length: f64,
     /// Optional 0-based fixed lane index on tracks in fixed-lane mode (I_FREEMODE=2).
@@ -699,6 +818,7 @@ struct ItemCreateMidiParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemMoveToTrackParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -707,12 +827,13 @@ struct ItemMoveToTrackParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Destination zero-based track index for move/copy operations (>= 0).
     dest_track_index: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct ItemBatchEntrySpec {
-    /// Project-global zero-based item index (from item_get_all).
+    /// Project-global 0-based item index (from item_get_all). Prefer `item_guid`/`guid` — positional indices shift when items are inserted; ignored when item_guid/guid is given.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -724,16 +845,22 @@ struct ItemBatchEntrySpec {
     /// Set true to delete this item (deletes run last in descending index order).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delete: Option<bool>,
+    /// New item start position on project timeline in seconds (>= 0). Omit to keep current position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     position: Option<f64>,
+    /// New item length in project timeline seconds (> 0). Omit to keep current length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     length: Option<f64>,
+    /// New item take/item volume in dB (0 dB = unity, -6 dB ≈ half amplitude). Omit to keep current volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume_db: Option<f64>,
+    /// Item mute state (true = mute, false = unmute). Omit to keep current mute state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mute: Option<bool>,
+    /// Item fade-in length in seconds (>= 0). Omit to keep current fade-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fade_in: Option<f64>,
+    /// Item fade-out length in seconds (>= 0). Omit to keep current fade-out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fade_out: Option<f64>,
     /// Move the item to this destination zero-based track index (position preserved).
@@ -748,6 +875,12 @@ struct ItemBatchEntrySpec {
     /// Offset of the duplicate from source position in seconds (defaults to source length).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spacing_sec: Option<f64>,
+    /// Optional source start offset in seconds (`D_STARTOFFS`, offset into source media from source start >= 0). Sets it on the item, or on the created copy when `duplicate: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_offset: Option<f64>,
+    /// Optional 0-based fixed lane index (`I_FIXEDLANE`) on destination track (`move_to_track`/`duplicate_track` or item's track; requires `I_FREEMODE=2` and lane_index < fixed lane count). Applied after move on the edited item, or on the created copy when `duplicate: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lane_index: Option<i64>,
 }
 
 fn string_or_array_schema<T: JsonSchema>(
@@ -772,16 +905,20 @@ fn items_apply_entries_schema(generator: &mut schemars::SchemaGenerator) -> sche
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemsApplyParams {
-    /// Native array (preferred, or JSON-encoded string) of up to 200 item edits/moves/duplicates or {item_index, delete:true} entries.
+    /// Native array (preferred, or JSON-encoded string) of up to 200 entries addressed by `item_guid` (preferred; `guid` alias) or positional `item_index`: {item_guid, position?, length?, start_offset?, volume_db?, mute?, fade_in?, fade_out?, lane_index?, move_to_track?, duplicate?, duplicate_track?, spacing_sec?} or {item_guid, delete:true}.
     #[schemars(schema_with = "items_apply_entries_schema")]
     entries: Value,
     /// By default any invalid entry aborts the whole batch before writing. Pass true to apply valid entries and return success=true with partial=true and per-entry errors.
     #[serde(default)]
     allow_partial: Option<bool>,
+    /// Preview planned changes without mutating the project. Runs the exact same pre-validation as a live run (invalid entries with allow_partial=false return BATCH_VALIDATION_FAILED) and returns before/after `edits`, `moves`, `duplicates` and `deletes` details.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertNoteParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -790,8 +927,11 @@ struct MidiInsertNoteParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     channel: i64,
+    /// MIDI pitch/note number 0..127 (60 = C4 middle C), or -1 to keep current on edits where documented.
     pitch: i64,
+    /// MIDI note velocity 1..127 (1 = softest, 127 = hardest; 0 is note-off).
     velocity: i64,
     /// Note start in seconds (default time_unit) or in beats from item start when time_unit="beats".
     start_position: f64,
@@ -804,13 +944,18 @@ struct MidiInsertNoteParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct FxRemoveBatchEntrySpec {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Set true to apply to all FX on the target track (instead of fx_index/fx_indices).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     all: Option<bool>,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fx_index: Option<i64>,
+    /// Array of zero-based FX indices on the track (0-based; use fx_get_chain to look up indices).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fx_indices: Option<Vec<i64>>,
+    /// When true, include the track's virtual instrument slot (VSTi, FX index 0) in FX operations/removal (default false protects the instrument).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     include_instrument: Option<bool>,
 }
@@ -821,10 +966,15 @@ fn fx_remove_entries_schema(generator: &mut schemars::SchemaGenerator) -> schema
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct MidiBatchNoteSpec {
+    /// MIDI pitch/note number 0..127 (60 = C4 middle C), or -1 to keep current on edits where documented.
     pitch: i64,
+    /// MIDI note velocity 1..127 (1 = softest, 127 = hardest; 0 is note-off).
     velocity: i64,
+    /// Note start position (project seconds by default, or beats relative to item start when time_unit='beats' and schema allows).
     start: f64,
+    /// Note end position in the same time reference/unit as `start` (must be after `start`).
     end: f64,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel: Option<i64>,
 }
@@ -835,8 +985,10 @@ fn midi_notes_batch_schema(generator: &mut schemars::SchemaGenerator) -> schemar
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertNotesBatchParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -855,25 +1007,38 @@ struct MidiInsertNotesBatchParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiSetNoteParams {
+    /// Project-global 0-based MIDI item index (ignored when item_guid/guid is given).
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
-    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted. Not a note ID — notes are addressed by positional `note_index`.
     #[serde(default)]
     item_guid: Option<String>,
-    /// Alias for item_guid.
+    /// Alias for item_guid (item GUID, not note GUID).
     #[serde(default)]
     guid: Option<String>,
+    /// Positional note index in the take (0-based, after MIDI sort — get it from `midi_get_notes` `notes[].index`).
     note_index: i64,
+    /// New MIDI pitch 0..127 (60 = C4), or -1 to keep current pitch.
     #[serde(default = "default_unchanged_i64")]
     pitch: i64,
+    /// New MIDI velocity 1..127, or -1 to keep current velocity.
     #[serde(default = "default_unchanged_i64")]
     velocity: i64,
+    /// New note start position in absolute project timeline seconds (>= 0), or -1 to keep current start. Pass together with end_position so end > start.
     #[serde(default = "default_unchanged")]
     start_position: f64,
+    /// New note end position in absolute project timeline seconds (> start_position), or -1 to keep current end.
     #[serde(default = "default_unchanged")]
     end_position: f64,
+    /// MIDI channel 0..15 (0 = channel 1), or -1 to keep current channel.
     #[serde(default = "default_unchanged_i64")]
     channel: i64,
+    /// Optional optimistic-concurrency token from `midi_get_notes.revision_hash` (or alias `if_match_revision`). If the take's note state changed since it was read, returns STALE_MIDI_REVISION with {expected_hash, current_hash} and performs zero writes.
+    #[serde(default)]
+    expected_revision_hash: Option<String>,
+    /// Alias for expected_revision_hash.
+    #[serde(default)]
+    if_match_revision: Option<String>,
 }
 
 fn default_unchanged_i64() -> i64 {
@@ -882,19 +1047,28 @@ fn default_unchanged_i64() -> i64 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiNoteIndexParams {
+    /// Project-global 0-based MIDI item index (ignored when item_guid/guid is given).
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
-    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted. Item GUID, not a note ID.
     #[serde(default)]
     item_guid: Option<String>,
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Positional note index in the take (0-based, matching `midi_get_notes` `notes[].index`).
     note_index: i64,
+    /// Optional optimistic-concurrency token from `midi_get_notes.revision_hash` (or alias `if_match_revision`). On mismatch returns STALE_MIDI_REVISION with {expected_hash, current_hash} and deletes nothing.
+    #[serde(default)]
+    expected_revision_hash: Option<String>,
+    /// Alias for expected_revision_hash.
+    #[serde(default)]
+    if_match_revision: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiSelectNotesParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -903,13 +1077,16 @@ struct MidiSelectNotesParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// When true, select all notes/events; when false, deselect them.
     #[serde(default = "default_true")]
     select_all: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiProgramChangeParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -918,12 +1095,17 @@ struct MidiProgramChangeParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     channel: i64,
+    /// MIDI Program Change number 0..127 (0-based program index; e.g. 0 = Acoustic Grand Piano in GM).
     program: i64,
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     position: f64,
+    /// MIDI Bank Select MSB (CC0) value 0..127 sent before program change; omit to skip.
     #[serde(default)]
     #[schemars(schema_with = "nullable_integer_schema")]
     bank_msb: Option<i64>,
+    /// MIDI Bank Select LSB (CC32) value 0..127 sent before program change; omit to skip.
     #[serde(default)]
     #[schemars(schema_with = "nullable_integer_schema")]
     bank_lsb: Option<i64>,
@@ -935,7 +1117,9 @@ fn nullable_integer_schema(_generator: &mut schemars::SchemaGenerator) -> schema
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertCcParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -944,14 +1128,19 @@ struct MidiInsertCcParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     channel: i64,
+    /// MIDI Control Change number 0..127 (e.g. 7 = volume, 10 = pan).
     cc_number: i64,
+    /// MIDI Control Change value 0..127.
     cc_value: i64,
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     position: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiExtentsParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -960,12 +1149,15 @@ struct MidiExtentsParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Start position in quarter-note beats (QN from project beat 0 / pattern origin per tool).
     start_qn: f64,
+    /// End position in quarter-note beats (from project or pattern start per tool).
     end_qn: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiQuantizeParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -974,7 +1166,9 @@ struct MidiQuantizeParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Grid step size in seconds for position snapping.
     grid_seconds: f64,
+    /// Effect/humanization/quantization strength from 0.0 (no effect) to 1.0 (full strength) unless tool specifies otherwise.
     #[serde(default = "default_one")]
     strength: f64,
 }
@@ -993,6 +1187,7 @@ fn default_midi_velocity_amount() -> i64 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiHumanizeParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -1001,8 +1196,10 @@ struct MidiHumanizeParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Timing offset in milliseconds (negative = early/layback, positive = late, 0 = on grid).
     #[serde(default = "default_midi_timing_ms")]
     timing_ms: f64,
+    /// Velocity humanization/scaling amount (0..1 proportion or velocity delta per tool).
     #[serde(default = "default_midi_velocity_amount")]
     velocity_amount: i64,
 }
@@ -1051,16 +1248,22 @@ struct FxRemoveBatchParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxSetPresetParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     fx_index: i64,
+    /// Exact FX preset name to apply and verify by readback (from fx_list_presets).
     preset_name: String,
+    /// When true, include full FX parameter values/readback in the returned payload (larger response; default false).
     #[serde(default)]
     include_params: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxNavigatePresetParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     fx_index: i64,
     /// 1 selects the next preset; -1 selects the previous preset.
     direction: i64,
@@ -1068,14 +1271,19 @@ struct FxNavigatePresetParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxMoveParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     fx_index: i64,
+    /// Target zero-based index to move the item/FX to (0-based within its chain/container).
     new_index: i64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxRenameParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     fx_index: i64,
     /// Non-empty display label, at most 1000 characters.
     new_name: String,
@@ -1112,11 +1320,15 @@ struct FxParamsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SendCreateParams {
+    /// Source zero-based track index for a routing send (0-based track number, >= 0).
     source_track: i64,
+    /// Destination zero-based track index receiving the send/sidechain (0-based, >= 0).
     dest_track: i64,
+    /// Source MIDI channel mapping flag (REAPER channel flags: 0 = all/default, 1..16 = specific source channel — check send docs).
     #[serde(default)]
     #[schemars(schema_with = "nullable_integer_schema")]
     midi_source_channel: Option<i64>,
+    /// Destination MIDI channel mapping flag (REAPER channel flags: 0 = all/original, 1..16 = specific MIDI channel, 31 = disabled — check send docs).
     #[serde(default)]
     #[schemars(schema_with = "nullable_integer_schema")]
     midi_dest_channel: Option<i64>,
@@ -1124,7 +1336,9 @@ struct SendCreateParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SendIndexParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Zero-based send slot index on the source track (0 = first send; from send_get_all).
     send_index: i64,
 }
 
@@ -1136,6 +1350,7 @@ struct MarkerAddParams {
     /// Bar number as REAPER numbers bars (alternative to position).
     #[serde(default)]
     bar: Option<i64>,
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     #[serde(default)]
     name: String,
     /// Native REAPER marker color integer (0 = default).
@@ -1145,8 +1360,10 @@ struct MarkerAddParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MarkerAddRegionParams {
+    /// Start position (unit/reference frame per tool: project seconds by default, or beats when time_unit='beats'; for MIDI notes in batch specs absolute or relative per tool time_unit).
     #[serde(default)]
     start: Option<f64>,
+    /// End position (unit and reference frame per tool: project seconds by default, or beats when time_unit='beats').
     #[serde(default)]
     end: Option<f64>,
     /// First bar (alternative to start/end; give with end_bar).
@@ -1155,8 +1372,10 @@ struct MarkerAddRegionParams {
     /// Last bar, inclusive (converted to start of end_bar + 1).
     #[serde(default)]
     end_bar: Option<i64>,
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     #[serde(default)]
     name: String,
+    /// Marker/item/track color: REAPER native color integer (or RGB array/hex where schema allows).
     #[serde(default)]
     color: i64,
 }
@@ -1199,26 +1418,37 @@ struct TempoClearAllParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MarkerEditParams {
+    /// Zero-based marker enumeration index (from marker_get_all `index`, as returned by EnumProjectMarkers).
     #[serde(default)]
     marker_index: Option<i64>,
+    /// Marker/region number (REAPER user-facing marker number from AddProjectMarker2 / marker_get_all `number`, 1-based user numbering).
     #[serde(default)]
     marker_number: Option<i64>,
+    /// When true, entry/target is a time region (start+end) rather than a point marker; false = point marker.
     #[serde(default)]
     is_region: Option<bool>,
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     #[serde(default)]
     position: Option<f64>,
+    /// Bar number (1-based musical bar numbering on the project tempo map).
     #[serde(default)]
     bar: Option<i64>,
+    /// Start position (unit/reference frame per tool: project seconds by default, or beats when time_unit='beats'; for MIDI notes in batch specs absolute or relative per tool time_unit).
     #[serde(default)]
     start: Option<f64>,
+    /// End position (unit and reference frame per tool: project seconds by default, or beats when time_unit='beats').
     #[serde(default)]
     end: Option<f64>,
+    /// Start bar number (1-based musical bar).
     #[serde(default)]
     start_bar: Option<i64>,
+    /// End bar number (1-based bar index; region end or exclusive/inclusive per tool description).
     #[serde(default)]
     end_bar: Option<i64>,
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     #[serde(default)]
     name: Option<String>,
+    /// Marker/item/track color: REAPER native color integer (or RGB array/hex where schema allows).
     #[serde(default)]
     color: Option<i64>,
 }
@@ -1228,26 +1458,37 @@ struct MarkerApplyEntry {
     /// add (default), edit, or delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     action: Option<String>,
+    /// Zero-based marker enumeration index (from marker_get_all `index`, as returned by EnumProjectMarkers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     marker_index: Option<i64>,
+    /// Marker/region number (REAPER user-facing marker number from AddProjectMarker2 / marker_get_all `number`, 1-based user numbering).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     marker_number: Option<i64>,
+    /// When true, entry/target is a time region (start+end) rather than a point marker; false = point marker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     is_region: Option<bool>,
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     position: Option<f64>,
+    /// Bar number (1-based musical bar numbering on the project tempo map).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bar: Option<i64>,
+    /// Start position (unit/reference frame per tool: project seconds by default, or beats when time_unit='beats'; for MIDI notes in batch specs absolute or relative per tool time_unit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start: Option<f64>,
+    /// End position (unit and reference frame per tool: project seconds by default, or beats when time_unit='beats').
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end: Option<f64>,
+    /// Start bar number (1-based musical bar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start_bar: Option<i64>,
+    /// End bar number (1-based bar index; region end or exclusive/inclusive per tool description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end_bar: Option<i64>,
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    /// Marker/item/track color: REAPER native color integer (or RGB array/hex where schema allows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     color: Option<i64>,
 }
@@ -1256,6 +1497,9 @@ struct MarkerApplyEntry {
 struct MarkersApplyParams {
     /// Non-empty array (up to 1000) of add/edit/delete entries; validated before any write.
     entries: Vec<MarkerApplyEntry>,
+    /// Preview resolved marker/region add/edit/delete entries (`entries` with before/after positions, names, colors) without writing. Same validation as a live run.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1263,50 +1507,66 @@ struct TempoAddMarkerParams {
     /// Position in seconds (give position or bar).
     #[serde(default)]
     position: Option<f64>,
+    /// Bar number (1-based musical bar numbering on the project tempo map).
     #[serde(default)]
     bar: Option<i64>,
     /// Tempo > 0 and <= 960. Omit for a time-signature-only change.
     #[serde(default)]
     bpm: Option<f64>,
+    /// Time signature numerator (beats per bar, e.g. 4 for 4/4, 3 for 3/4).
     #[serde(default)]
     time_sig_num: Option<i64>,
+    /// Time signature denominator (beat value: 2, 4, 8, 16) for new tempo/time-signature marker.
     #[serde(default)]
     time_sig_denom: Option<i64>,
+    /// When true, tempo marker uses linear BPM interpolation to next marker; false = square (step) interpolation.
     #[serde(default)]
     linear: bool,
+    /// When true, preserve audio item timing relative to source under tempo map changes (stretch/position behavior of TimeMap marker edit).
     #[serde(default)]
     keep_audio_in_place: bool,
     /// Optional one-step linear ramp target tempo (give with ramp_to_bar).
     #[serde(default)]
     ramp_to_bpm: Option<f64>,
+    /// End bar (bar number) of a one-step linear tempo ramp target.
     #[serde(default)]
     ramp_to_bar: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TempoEditMarkerParams {
+    /// Zero-based marker enumeration index (from marker_get_all `index`, as returned by EnumProjectMarkers).
     #[serde(default)]
     marker_index: i64,
+    /// Tempo in beats per minute (BPM, > 0, typically 20..300).
     #[serde(default)]
     bpm: Option<f64>,
+    /// Time signature numerator (beats per bar, e.g. 4 for 4/4, 3 for 3/4).
     #[serde(default)]
     time_sig_num: Option<i64>,
+    /// Time signature denominator (beat value: 2, 4, 8, 16) for new tempo/time-signature marker.
     #[serde(default)]
     time_sig_denom: Option<i64>,
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     #[serde(default)]
     position: Option<f64>,
+    /// Bar number (1-based musical bar numbering on the project tempo map).
     #[serde(default)]
     bar: Option<i64>,
+    /// When true, tempo marker uses linear BPM interpolation to next marker; false = square (step) interpolation.
     #[serde(default)]
     linear: Option<bool>,
+    /// When true, preserve audio item timing relative to source under tempo map changes (stretch/position behavior of TimeMap marker edit).
     #[serde(default)]
     keep_audio_in_place: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TempoDeleteMarkerParams {
+    /// Zero-based marker enumeration index (from marker_get_all `index`, as returned by EnumProjectMarkers).
     #[serde(default)]
     marker_index: i64,
+    /// When true, preserve audio item timing relative to source under tempo map changes (stretch/position behavior of TimeMap marker edit).
     #[serde(default)]
     keep_audio_in_place: bool,
 }
@@ -1339,48 +1599,63 @@ struct UndoParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ProjectNotesParams {
+    /// Note specifications (native array or JSON array string of note objects with pitch, velocity, start/duration/end and optional channel).
     notes: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ProjectMetadataParams {
+    /// Title metadata tag string (song/item/preset title written to metadata).
     #[serde(default)]
     title: String,
+    /// Author metadata tag string written to project or render metadata.
     #[serde(default)]
     author: String,
+    /// Album tag string written to rendered media metadata.
     #[serde(default)]
     album: String,
+    /// Optional comment/note string stored in metadata or item/track notes.
     #[serde(default)]
     comment: String,
+    /// Musical genre or style name string (e.g. "rock", "electronic") influencing pattern/tempo defaults.
     #[serde(default)]
     genre: String,
+    /// Release/production year string or integer written to media metadata.
     #[serde(default)]
     year: String,
+    /// Track number (1-based IP_TRACKNUMBER convention where noted; prefer 0-based track_index in tool APIs).
     #[serde(default)]
     track_number: String,
+    /// Composer metadata tag string written to media/project metadata.
     #[serde(default)]
     composer: String,
+    /// ISRC metadata code string (12 characters) for render metadata.
     #[serde(default)]
     isrc: String,
+    /// Copyright metadata tag string written to rendered audio metadata.
     #[serde(default)]
     copyright: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ProjectNotesInfoParams {
+    /// Title metadata tag string (song/item/preset title written to metadata).
     #[serde(default)]
     title: String,
+    /// Author metadata tag string written to project or render metadata.
     #[serde(default)]
     author: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GridParams {
+    /// Musical grid division string/number (e.g. "1/8", 8) used to quantize/snap timing.
     grid_division: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RippleParams {
+    /// Operation mode string selecting behavior variant (see tool description or `enum` values for allowed modes).
     mode: i64,
 }
 
@@ -1389,15 +1664,19 @@ struct TrackCreateParams {
     /// Insert position, or -1 for the end.
     #[serde(default = "default_track_index")]
     index: i64,
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     #[serde(default)]
     name: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TrackSelectParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Whether this automation point is marked selected in REAPER (default false).
     #[serde(default = "default_true")]
     selected: bool,
+    /// When true, select this item alone (deselect other items); when false, add/toggle without clearing others.
     #[serde(default)]
     exclusive: bool,
 }
@@ -1426,6 +1705,45 @@ struct ProjectNewParams {
     /// How to handle unsaved changes in the current project: "save", "discard" or "cancel". Default avoids modal prompts by refusing when project is dirty.
     #[serde(default)]
     on_unsaved_changes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScriptInspectParams {
+    /// Path to a .lua or .eel script: absolute path, or relative path under REAPER's Scripts folder (must not contain '..').
+    #[serde(alias = "script_path")]
+    path: String,
+    /// Maximum bytes of script content to return (default 262144 = 256 KiB, max 4194304 = 4 MiB). Full file sha256 and size_bytes are always computed over the whole file; `truncated` indicates content was cut (cut at a UTF-8 boundary).
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectSwitchParams {
+    /// Project tab identifier returned by `project_list_open` (stable within session). Pass either `project_id` or `tab_index`.
+    #[serde(default)]
+    project_id: Option<String>,
+    /// Zero-based project tab index from `project_list_open`. Pass either `tab_index` or `project_id`.
+    #[serde(default)]
+    tab_index: Option<i64>,
+    /// Preview target switch without changing the active project tab.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectCloseParams {
+    /// Project tab identifier returned by `project_list_open`. Pass either `project_id` or `tab_index`.
+    #[serde(default)]
+    project_id: Option<String>,
+    /// Zero-based project tab index from `project_list_open`. Pass either `tab_index` or `project_id`.
+    #[serde(default)]
+    tab_index: Option<i64>,
+    /// How to handle unsaved changes in the target tab: "save" (save first, safety copy for untitled), "discard" (discard unsaved changes via non-modal noprompt load of clean template then close), or "cancel" (abort if dirty). Omit on a dirty tab -> UNSAVED_CHANGES error without closing or showing a modal dialog.
+    #[serde(default)]
+    on_unsaved_changes: Option<String>,
+    /// Preview close plan (`would_close`, `dirty`, `unsaved_blocked`) without closing anything.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 fn validate_unsaved_mode(mode: Option<&str>) -> Result<(), String> {
@@ -1751,6 +2069,7 @@ struct FxParallelCompressionParams {
     /// Bus track name (default "Parallel Comp Bus").
     #[serde(default = "default_parallel_bus_name")]
     bus_name: String,
+    /// Bus placement mode or relative position where the bus track is inserted (e.g. after source tracks / at end).
     #[serde(default)]
     bus_position: Option<i64>,
     /// Blend/send level from source to bus in dB (alias for send_db).
@@ -1797,12 +2116,16 @@ struct SidechainSetupParams {
     /// Pump amount 0..1 used to derive threshold/ratio when not explicit (default 0.7).
     #[serde(default)]
     amount: Option<f64>,
+    /// Compressor/envelope attack time in milliseconds.
     #[serde(default)]
     attack_ms: Option<f64>,
+    /// Release time in milliseconds (>= 1) for compressor/envelope release.
     #[serde(default)]
     release_ms: Option<f64>,
+    /// Ratio value (> 1.0 for compressor ratio; or gain ratio factor per tool).
     #[serde(default)]
     ratio: Option<f64>,
+    /// Threshold level in decibels (dB, e.g. -40.0 dBFS) for gating/silence/compression detection.
     #[serde(default)]
     threshold_db: Option<f64>,
     /// Compressor plugin name when finding/adding on target (default "ReaComp").
@@ -1831,8 +2154,10 @@ fn default_reacomp_name() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct FxChainEntrySpec {
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fx_index: Option<i64>,
     /// "add" (default), "find_or_add" or "find_only".
@@ -1847,25 +2172,33 @@ struct FxChainEntrySpec {
     /// Named config parameters (e.g. BANDTYPE0 / BANDENABLED0 for ReaEQ).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     named_config: Option<BTreeMap<String, Value>>,
+    /// FX preset name string to load onto the plugin after adding (must exist in FX preset list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preset: Option<String>,
+    /// FX/envelope/feature enabled state (true = enabled, false = bypassed/disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
+    /// Optional new name to rename an FX chain instance to in the chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renamed_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct FxChainTrackSpec {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Ordered FX chain specification array (plugin names or chain spec objects) to instantiate/setup on the track.
     fx_chain: Vec<FxChainEntrySpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct FxChainSendSpec {
+    /// Source zero-based track index for a routing send (0-based track number, >= 0).
     source_track: i64,
+    /// Volume/fader gain in decibels (dB) relative to unity: 0.0 dB = unity gain, -6 dB ≈ half amplitude, positive = boost. Omit to keep unchanged in batch entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume_db: Option<f64>,
+    /// Stereo pan position from -1.0 (full left) through 0.0 (center) to 1.0 (full right).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pan: Option<f64>,
 }
@@ -1881,22 +2214,28 @@ struct FxSetupChainParams {
     /// Target track index for single-track recipes ("vocal") or single-track generic setup; -1 master for "mastering" (default).
     #[serde(default)]
     track_index: Option<i64>,
+    /// Display name for the created bus/aux track (e.g. "Reverb Bus").
     #[serde(default)]
     bus_name: Option<String>,
+    /// Bus placement mode or relative position where the bus track is inserted (e.g. after source tracks / at end).
     #[serde(default)]
     bus_position: Option<i64>,
     /// Bus RGB color as [r, g, b] integers 0..255.
     #[serde(default)]
     bus_color: Option<Vec<i64>>,
+    /// Bus track fader volume in decibels (0 dB = unity).
     #[serde(default)]
     bus_volume_db: Option<f64>,
     /// FX entries for bus/master recipe or single-track setup.
     #[serde(default)]
     fx_chain: Option<Vec<FxChainEntrySpec>>,
+    /// Source track specs array for routing sends to the bus (each with `source_track` 0-based track index, optional `volume_db` and `pan`).
     #[serde(default)]
     sends_from: Option<Vec<FxChainSendSpec>>,
+    /// Source zero-based track indices array used as inputs/references for the operation.
     #[serde(default)]
     source_tracks: Option<Vec<i64>>,
+    /// Send level in decibels (dB, e.g. -12 = quieter send; -inf or very low = muted per bridge).
     #[serde(default)]
     send_db: Option<f64>,
     /// Remove previously [MIX]-tagged FX before applying mastering chain (default true for mastering).
@@ -1905,24 +2244,34 @@ struct FxSetupChainParams {
     /// Mastering limiter ceiling in dB (default -1.0).
     #[serde(default)]
     true_peak_db: Option<f64>,
+    /// High-pass filter cutoff frequency in Hz (e.g. 30 for master HP, 0 = off).
     #[serde(default)]
     hp_freq: Option<f64>,
+    /// Compressor threshold in dBFS (negative values, e.g. -18).
     #[serde(default)]
     comp_threshold_db: Option<f64>,
+    /// Compressor ratio (> 1.0, e.g. 4 = 4:1).
     #[serde(default)]
     comp_ratio: Option<f64>,
+    /// High-air shelf boost in dB for mastering chain preset (0 = no boost).
     #[serde(default)]
     air_boost_db: Option<f64>,
+    /// Low-mid mud cut depth in dB (typically negative, e.g. -2.5).
     #[serde(default)]
     mud_cut_db: Option<f64>,
+    /// High-mid harshness cut depth in dB (negative or positive magnitude per description, e.g. -3).
     #[serde(default)]
     harsh_cut_db: Option<f64>,
+    /// Plate reverb bus track name created/found for the mix FX chain.
     #[serde(default)]
     plate_bus_name: Option<String>,
+    /// Send level into plate reverb bus in decibels (dB, typically negative like -12).
     #[serde(default)]
     plate_send_db: Option<f64>,
+    /// Glue compressor threshold in dBFS (e.g. -14).
     #[serde(default)]
     glue_threshold_db: Option<f64>,
+    /// Glue compressor ratio (> 1.0, e.g. 2 or 4).
     #[serde(default)]
     glue_ratio: Option<f64>,
 }
@@ -1994,7 +2343,9 @@ fn default_take_index_minus_one() -> i64 {
 struct TakeFxAddParams {
     #[serde(flatten)]
     target: TakeFxTargetParams,
+    /// FX/plugin name or substring to match (e.g. "ReaEQ" or VST name). Disambiguation: if multiple FX match a substring, pass explicit track/fx indices instead of relying on first match.
     fx_name: String,
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     #[serde(default = "default_track_index")]
     position: i64,
 }
@@ -2003,6 +2354,7 @@ struct TakeFxAddParams {
 struct TakeFxRemoveParams {
     #[serde(flatten)]
     target: TakeFxTargetParams,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     fx_index: i64,
 }
 
@@ -2010,7 +2362,9 @@ struct TakeFxRemoveParams {
 struct TakeFxSetEnabledParams {
     #[serde(flatten)]
     target: TakeFxTargetParams,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     fx_index: i64,
+    /// FX/envelope/feature enabled state (true = enabled, false = bypassed/disabled).
     enabled: bool,
 }
 
@@ -2030,7 +2384,9 @@ struct TakeFxGetParamsParams {
 struct TakeFxSetParamParams {
     #[serde(flatten)]
     target: TakeFxTargetParams,
+    /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     fx_index: i64,
+    /// Zero-based FX parameter index on the plugin (0-based; discover via fx_get_params).
     param_index: i64,
     /// Raw TakeFX_SetParam value (in parameter range).
     value: f64,
@@ -2046,6 +2402,7 @@ struct TrackCompLaneParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemReverseParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default)]
     item_index: Option<i64>,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2054,8 +2411,10 @@ struct ItemReverseParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Array of project-global zero-based item indices (0-based from item_get_all).
     #[serde(default)]
     item_indices: Option<Vec<i64>>,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
     /// Desired reversed state when not toggling (default true).
@@ -2071,6 +2430,7 @@ struct ItemReverseParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemNormalizeParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default)]
     item_index: Option<i64>,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2079,8 +2439,10 @@ struct ItemNormalizeParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Array of project-global zero-based item indices (0-based from item_get_all).
     #[serde(default)]
     item_indices: Option<Vec<i64>>,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
     /// Target measurement: peak, true_peak, rms, lufs_i, lufs_m_max, lufs_s_max (default peak).
@@ -2100,6 +2462,7 @@ fn default_norm_target() -> String {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemGlueParams {
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default)]
     item_index: Option<i64>,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2146,8 +2509,10 @@ struct ItemFindSilenceParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemRemoveSilenceParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default)]
     item_index: Option<i64>,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2156,12 +2521,16 @@ struct ItemRemoveSilenceParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Threshold level in decibels (dB, e.g. -40.0 dBFS) for gating/silence/compression detection.
     #[serde(default)]
     threshold_db: Option<f64>,
+    /// Minimum segment length in seconds kept when splitting/removing silence (shorter pieces filtered).
     #[serde(default)]
     min_length_s: Option<f64>,
+    /// Extra padding in seconds kept around non-silent audio when trimming silence (>= 0).
     #[serde(default)]
     padding_s: Option<f64>,
+    /// Crossfade/fade duration in seconds (>= 0) applied around edits or removed silence cuts.
     #[serde(default)]
     fade_s: Option<f64>,
     /// "none" (default), "track" or "all".
@@ -2184,44 +2553,64 @@ struct ItemAddReverseReverbParams {
     track_index: i64,
     /// Approximate line start times in seconds (native array). Each snaps to the nearest word start within snap_s.
     words: Vec<f64>,
+    /// Lead-in time in seconds before the target point/phrase start for generated reverse reverb swell.
     #[serde(default)]
     lead_in_s: Option<f64>,
+    /// Phrase duration in seconds to slice for reverse-reverb swells (> 0).
     #[serde(default)]
     phrase_s: Option<f64>,
+    /// Duration/length in seconds (s = seconds; > 0).
     #[serde(default)]
     length_s: Option<f64>,
+    /// Level in decibels (dB, relative to unity 0 dB or target per tool).
     #[serde(default)]
     level_db: Option<f64>,
+    /// Center-swell level offset in dB relative to target reverse-reverb peak.
     #[serde(default)]
     center_db: Option<f64>,
+    /// Reverb room size parameter 0..1 (larger = bigger room/longer tail).
     #[serde(default)]
     room_size: Option<f64>,
+    /// Dampening amount (0..1 or dB per tool description) reducing high frequencies in the generated effect.
     #[serde(default)]
     dampening: Option<f64>,
+    /// High-pass filter cutoff frequency in Hz (0 or omitted disables HPF where supported).
     #[serde(default)]
     highpass_hz: Option<f64>,
+    /// Low-pass filter starting cutoff frequency in Hz (for filter sweep).
     #[serde(default)]
     lowpass_from_hz: Option<f64>,
+    /// Low-pass filter ending cutoff frequency in Hz (for filter sweep).
     #[serde(default)]
     lowpass_to_hz: Option<f64>,
+    /// Low-pass filter cutoff curve progression points/tokens for reverse-reverb filter sweep.
     #[serde(default)]
     lowpass_curve: Option<f64>,
+    /// Handoff timing parameter (seconds or normalized curve parameter per reverse-reverb planner).
     #[serde(default)]
     handoff: Option<Vec<ReverseReverbHandoffPoint>>,
+    /// Phrase fade length in seconds at phrase boundary in reverse-reverb generation.
     #[serde(default)]
     phrase_fade_s: Option<f64>,
+    /// Center-swell fall/decay time in seconds (>= 0).
     #[serde(default)]
     center_fall_s: Option<f64>,
+    /// Snap/grid step in seconds for reverse-reverb slice boundaries (>= 0).
     #[serde(default)]
     snap_s: Option<f64>,
+    /// Threshold level in decibels (dB, e.g. -40.0 dBFS) for gating/silence/compression detection.
     #[serde(default)]
     threshold_db: Option<f64>,
+    /// Minimum silence duration in seconds required to qualify for silence detection/removal.
     #[serde(default)]
     min_silence_s: Option<f64>,
+    /// Destination folder path for rendered output files (absolute path or relative to project media path per tool).
     #[serde(default)]
     output_folder: Option<String>,
+    /// Source track/item/marker name string used to look up source material.
     #[serde(default)]
     source_name: Option<String>,
+    /// Track name or substring to find (exact names avoid ambiguity when several tracks share a substring).
     #[serde(default)]
     track_name: Option<String>,
 }
@@ -2240,34 +2629,57 @@ struct ItemInsertMidiFileParams {
     #[serde(default)]
     #[schemars(schema_with = "crate::any_json_schema")]
     length: Option<Value>,
+    /// Whether loop source mode is enabled on the inserted/created item (`loop` key in JSON).
     #[serde(default = "default_true", rename = "loop")]
     loop_on: bool,
+    /// When true, clear existing MIDI events in the target range before inserting new events.
     #[serde(default)]
     replace_existing_in_range: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemDeleteInRangeParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
     /// Range object (e.g. {"type":"time_selection"} or {"type":"time","seconds":start} with end_time/length_seconds, or range with end).
     #[serde(default)]
     #[schemars(schema_with = "crate::any_json_schema")]
     range: Option<Value>,
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     #[serde(default)]
     #[schemars(schema_with = "crate::any_json_schema")]
     position: Option<Value>,
+    /// Range end position in project timeline seconds (must be greater than start time).
     #[serde(default)]
     end_time: Option<f64>,
+    /// Length/duration in project timeline seconds (must be > 0).
     #[serde(default)]
     length_seconds: Option<f64>,
+    /// Length expressed in musical bars (bar count on project tempo map; must be > 0).
     #[serde(default)]
     length_bars: Option<f64>,
+    /// When true, apply to every track in the project (ignores track_index).
     #[serde(default)]
     all_tracks: bool,
-    /// Preview deletion without removing media items.
+    /// Preview deletion without removing media items. Returns `items` array with item_index, guid, position, length, lane_index, take_name and planned action.
     #[serde(default)]
     dry_run: Option<bool>,
+    /// Optional start time in project seconds (alternative to range/position start).
+    #[serde(default)]
+    start_time: Option<f64>,
+    /// Optional lane filter: only affect items with `I_FIXEDLANE` in this array of 0-based fixed lane indices. Protects non-target fixed lanes.
+    #[serde(default)]
+    lanes: Option<Vec<i64>>,
+    /// When true, only affect playing unmuted items (item `B_MUTE == 0` and fixed-lane `C_LANEPLAYS` in {1,2} with `C_ALLLANESPLAY != 0`), preserving silent/alternate take lanes.
+    #[serde(default)]
+    only_playing: Option<bool>,
+    /// When true, split boundary-crossing items with SplitMediaItem and remove only the overlapping portion inside the range, keeping non-overlapping lead-in/tail pieces intact (instead of deleting boundary items whole).
+    #[serde(default)]
+    trim_boundary_items: Option<bool>,
+    /// Optional boundary mode: "delete" (default: delete whole overlapping items) or "trim_to_range" (same as trim_boundary_items=true).
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2276,31 +2688,40 @@ struct TrackMoveParams {
     track_indices: Vec<i64>,
     /// Target position: move to immediately above this track index counted BEFORE the move (track_count = move to end).
     before_index: i64,
+    /// When true, move tracks inside the target folder track context rather than outside it.
     #[serde(default)]
     into_folder: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TrackClickParams {
+    /// Start position (unit/reference frame per tool: project seconds by default, or beats when time_unit='beats'; for MIDI notes in batch specs absolute or relative per tool time_unit).
     #[serde(default)]
     start: Option<f64>,
     /// End of click item in seconds (defaults to project length; required on empty projects).
     #[serde(default)]
     end: Option<f64>,
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     #[serde(default)]
     name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct RoutingSendSpec {
+    /// Source zero-based track index for a routing send (0-based track number, >= 0).
     pub source_track: i64,
+    /// Destination zero-based track index receiving the send/sidechain (0-based, >= 0).
     pub dest_track: i64,
+    /// Volume/fader gain in decibels (dB) relative to unity: 0.0 dB = unity gain, -6 dB ≈ half amplitude, positive = boost. Omit to keep unchanged in batch entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume_db: Option<f64>,
+    /// Stereo pan position from -1.0 (full left) through 0.0 (center) to 1.0 (full right).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pan: Option<f64>,
+    /// Source MIDI channel mapping flag (REAPER channel flags: 0 = all/default, 1..16 = specific source channel — check send docs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     midi_source_channel: Option<i64>,
+    /// Destination MIDI channel mapping flag (REAPER channel flags: 0 = all/original, 1..16 = specific MIDI channel, 31 = disabled — check send docs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     midi_dest_channel: Option<i64>,
 }
@@ -2313,23 +2734,31 @@ struct RoutingApplyParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct TrackConfigEntry {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    /// Volume/fader gain in decibels (dB) relative to unity: 0.0 dB = unity gain, -6 dB ≈ half amplitude, positive = boost. Omit to keep unchanged in batch entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume_db: Option<f64>,
+    /// Stereo pan position from -1.0 (full left) through 0.0 (center) to 1.0 (full right).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pan: Option<f64>,
+    /// Mute state (true = mute, false = unmute; omit in batch entries to keep unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mute: Option<bool>,
+    /// Solo state of the track (true = solo, false = unsolo; omit to leave unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     solo: Option<bool>,
     /// RGB array [r, g, b] (0..255) or "#RRGGBB" hex string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "crate::any_json_schema")]
     color: Option<Value>,
+    /// Track folder depth offset (-1 closes folder, 0 = normal, 1 = opens child folder depth).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folder_depth: Option<i64>,
+    /// When true, track master/parent send is enabled (audio routed to master/folder parent); false disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     master_send: Option<bool>,
 }
@@ -2341,12 +2770,17 @@ struct TracksConfigureParams {
     /// Create tracks up to max track_index when missing (default false: missing tracks are rejected before any write).
     #[serde(default)]
     create_missing: bool,
+    /// Preview per-track before/after property diffs (and tracks `create_missing` would create) without writing tracks. Same validation as a live run.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertCcRampParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2355,26 +2789,36 @@ struct MidiInsertCcRampParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// MIDI Control Change controller number 0..127 (alias of cc_number on MIDI tools).
     cc: i64,
+    /// Starting parameter value at the beginning of an automation ramp (tool-specific units).
     start_value: i64,
+    /// Target parameter value at the end of the automation ramp/curve (tool units).
     end_value: i64,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     start_beat: f64,
+    /// End beat position (beats; reference frame per tool description).
     end_beat: f64,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     #[serde(default)]
     channel: Option<i64>,
     /// Curve shape: square, linear, slow_start_end, fast_start, fast_end, bezier (default linear for the ramp segment).
     #[serde(default)]
     shape: Option<String>,
+    /// Envelope curve tension value (typically -1.0..1.0; 0 = default curve) shaping point-to-point segment curve.
     #[serde(default)]
     tension: Option<f64>,
+    /// When true, replace existing content in the target range/track instead of adding on top.
     #[serde(default)]
     replace: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertPitchBendParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2387,20 +2831,26 @@ struct MidiInsertPitchBendParams {
     semitones: f64,
     /// Position in beats from item start.
     beat: f64,
+    /// Pitch-bend range in semitones (default 2).
     #[serde(default)]
     bend_range: Option<f64>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     #[serde(default)]
     channel: Option<i64>,
+    /// Envelope point shape index (REAPER envelope shape code, e.g. 0 = linear, 1 = square, 2/3 = bezier/log — default 0 linear).
     #[serde(default)]
     shape: Option<String>,
+    /// When true, replace existing content in the target range/track instead of adding on top.
     #[serde(default)]
     replace: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertPitchBendRampParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2409,26 +2859,37 @@ struct MidiInsertPitchBendRampParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Starting pitch offset in semitones for pitch ramp/transpose start.
     start_semitones: f64,
+    /// Ending pitch offset in semitones for a glide/ramp target (semitones, e.g. -12 = octave down).
     end_semitones: f64,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     start_beat: f64,
+    /// End beat position (beats; reference frame per tool description).
     end_beat: f64,
+    /// Pitch-bend range in semitones (default 2).
     #[serde(default)]
     bend_range: Option<f64>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     #[serde(default)]
     channel: Option<i64>,
+    /// Envelope point shape index (REAPER envelope shape code, e.g. 0 = linear, 1 = square, 2/3 = bezier/log — default 0 linear).
     #[serde(default)]
     shape: Option<String>,
+    /// Envelope curve tension value (typically -1.0..1.0; 0 = default curve) shaping point-to-point segment curve.
     #[serde(default)]
     tension: Option<f64>,
+    /// When true, replace existing content in the target range/track instead of adding on top.
     #[serde(default)]
     replace: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertAftertouchParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2439,14 +2900,18 @@ struct MidiInsertAftertouchParams {
     guid: Option<String>,
     /// Aftertouch pressure 0..127.
     pressure: i64,
+    /// Beat within the bar (1-based; 1 = downbeat).
     beat: f64,
     /// Optional note pitch for polyphonic aftertouch; omit for channel pressure.
     #[serde(default)]
     pitch: Option<i64>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     #[serde(default)]
     channel: Option<i64>,
+    /// Envelope point shape index (REAPER envelope shape code, e.g. 0 = linear, 1 = square, 2/3 = bezier/log — default 0 linear).
     #[serde(default)]
     shape: Option<String>,
+    /// When true, replace existing content in the target range/track instead of adding on top.
     #[serde(default)]
     replace: Option<bool>,
 }
@@ -2465,34 +2930,49 @@ struct MidiBatchEventInput {
     /// Note duration (beats with beat placement, or seconds; see time_unit / duration_seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duration: Option<f64>,
+    /// Duration in beats (quarter-note beats on project/item tempo map; must be > 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duration_beats: Option<f64>,
+    /// Duration in project timeline seconds (must be > 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duration_seconds: Option<f64>,
+    /// Start time in project timeline seconds (>= 0; alternative to position/range).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start_seconds: Option<f64>,
+    /// MIDI Control Change controller number 0..127 (alias of cc_number on MIDI tools).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cc: Option<i64>,
+    /// Parameter or automation point value in tool-specific units (track volume envelope: linear amplitude where 1.0 = 0 dB, 0.5 ≈ -6 dB; pan: -1.0..1.0; FX parameter: per plugin scale).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value: Option<i64>,
+    /// Transposition interval in semitones (negative = down, positive = up, 0 = unison).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     semitones: Option<f64>,
+    /// MIDI Program Change number 0..127 (0-based program index; e.g. 0 = Acoustic Grand Piano in GM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     program: Option<i64>,
+    /// MIDI Bank Select MSB (CC0) value 0..127 sent before program change; omit to skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bank_msb: Option<i64>,
+    /// MIDI Bank Select LSB (CC32) value 0..127 sent before program change; omit to skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bank_lsb: Option<i64>,
+    /// MIDI aftertouch / channel pressure value 0..127.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pressure: Option<i64>,
+    /// MIDI pitch/note number 0..127 (60 = C4 middle C), or -1 to keep current on edits where documented.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pitch: Option<i64>,
+    /// MIDI note velocity 1..127 (1 = softest, 127 = hardest; 0 is note-off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     velocity: Option<i64>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel: Option<i64>,
+    /// Envelope point shape index (REAPER envelope shape code, e.g. 0 = linear, 1 = square, 2/3 = bezier/log — default 0 linear).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shape: Option<String>,
+    /// Envelope curve tension value (typically -1.0..1.0; 0 = default curve) shaping point-to-point segment curve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tension: Option<f64>,
 }
@@ -2513,23 +2993,31 @@ struct MidiInsertEventsBatchParams {
     track_index: Option<i64>,
     /// Native array of event objects (all validated before any write).
     events: Vec<MidiBatchEventInput>,
+    /// Pitch-bend range in semitones (default 2).
     #[serde(default)]
     bend_range: Option<f64>,
+    /// When true, replace existing content in the target range/track instead of adding on top.
     #[serde(default)]
     replace: Option<bool>,
     /// Time unit for event time/duration on a new item: "seconds" or "beats".
     #[serde(default)]
     time_unit: Option<String>,
+    /// Start time in project timeline seconds (>= 0; alternative to position/range).
     #[serde(default)]
     start_seconds: Option<f64>,
+    /// Start position in quarter-note beats (on project tempo map from time 0 unless tool states item-relative; must be >= 0).
     #[serde(default)]
     start_beats: Option<f64>,
+    /// Start bar number (1-based musical bar).
     #[serde(default)]
     start_bar: Option<f64>,
+    /// Length/duration in project timeline seconds (must be > 0).
     #[serde(default)]
     length_seconds: Option<f64>,
+    /// Length in beats (quarter-note beats; must be > 0).
     #[serde(default)]
     length_beats: Option<f64>,
+    /// Timeline position in project seconds (absolute project time from time 0; bar/cursor object also accepted where position is an object).
     #[serde(default)]
     position: Option<f64>,
     /// Optional 0-based fixed lane index (on fixed-lane tracks I_FREEMODE=2) for the created item.
@@ -2572,8 +3060,10 @@ struct MidiGetEventsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiSetEventParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2584,26 +3074,35 @@ struct MidiSetEventParams {
     guid: Option<String>,
     /// Event index from midi_get_events.
     event_index: i64,
+    /// Parameter or automation point value in tool-specific units (track volume envelope: linear amplitude where 1.0 = 0 dB, 0.5 ≈ -6 dB; pan: -1.0..1.0; FX parameter: per plugin scale).
     #[serde(default)]
     value: Option<f64>,
+    /// Beat within the bar (1-based; 1 = downbeat).
     #[serde(default)]
     beat: Option<f64>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     #[serde(default)]
     channel: Option<i64>,
+    /// Envelope point shape index (REAPER envelope shape code, e.g. 0 = linear, 1 = square, 2/3 = bezier/log — default 0 linear).
     #[serde(default)]
     shape: Option<String>,
+    /// Envelope curve tension value (typically -1.0..1.0; 0 = default curve) shaping point-to-point segment curve.
     #[serde(default)]
     tension: Option<f64>,
+    /// Pitch-bend range in semitones (default 2).
     #[serde(default)]
     bend_range: Option<f64>,
+    /// When true, replace existing content in the target range/track instead of adding on top.
     #[serde(default)]
     replace: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiDeleteEventsParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     track_index: Option<i64>,
+    /// Project-global zero-based item index (from item_get_all). Prefer item_guid/guid when supplied; 0-based global index across all tracks.
     #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
     /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
@@ -2618,10 +3117,13 @@ struct MidiDeleteEventsParams {
     /// Specific CC number (0..127) filter.
     #[serde(default)]
     cc: Option<i64>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     #[serde(default)]
     channel: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// Delete only a specific CC event by its current index (replaces old midi_delete_cc).
@@ -2645,17 +3147,22 @@ struct MidiTransposeParams {
     track_index: Option<i64>,
     /// Signed pitch shift in semitones (-127..127).
     semitones: i64,
+    /// Lower MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_low: Option<i64>,
+    /// Upper MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_high: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// MIDI channel -1 (all channels, default) or 0..15.
     #[serde(default)]
     channel: Option<i64>,
+    /// When true, include note arrays/details in the returned analysis or plan payload.
     #[serde(default)]
     return_notes: bool,
 }
@@ -2675,17 +3182,22 @@ struct MidiNudgeParams {
     track_index: Option<i64>,
     /// Signed beat shift (+ later, - earlier).
     amount_beats: f64,
+    /// Lower MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_low: Option<i64>,
+    /// Upper MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_high: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// MIDI channel -1 (all channels, default) or 0..15.
     #[serde(default)]
     channel: Option<i64>,
+    /// When true, include note arrays/details in the returned analysis or plan payload.
     #[serde(default)]
     return_notes: bool,
 }
@@ -2703,19 +3215,26 @@ struct MidiRampVelocityParams {
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
+    /// Starting MIDI note velocity 1..127 at start of velocity ramp.
     start_velocity: i64,
+    /// Target MIDI note velocity 1..127 at the end of a velocity ramp.
     end_velocity: i64,
+    /// Lower MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_low: Option<i64>,
+    /// Upper MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_high: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// MIDI channel -1 (all channels, default) or 0..15.
     #[serde(default)]
     channel: Option<i64>,
+    /// When true, include note arrays/details in the returned analysis or plan payload.
     #[serde(default)]
     return_notes: bool,
 }
@@ -2736,23 +3255,31 @@ struct MidiScaleVelocityParams {
     /// "multiply", "set" or "compress".
     #[serde(default)]
     mode: Option<String>,
+    /// Ratio value (> 1.0 for compressor ratio; or gain ratio factor per tool).
     #[serde(default)]
     ratio: Option<f64>,
+    /// Parameter or automation point value in tool-specific units (track volume envelope: linear amplitude where 1.0 = 0 dB, 0.5 ≈ -6 dB; pan: -1.0..1.0; FX parameter: per plugin scale).
     #[serde(default)]
     value: Option<i64>,
+    /// Pivot point value for stretching/scaling timing or velocity around a reference point.
     #[serde(default)]
     pivot: Option<i64>,
+    /// Lower MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_low: Option<i64>,
+    /// Upper MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_high: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// MIDI channel -1 (all channels, default) or 0..15.
     #[serde(default)]
     channel: Option<i64>,
+    /// When true, include note arrays/details in the returned analysis or plan payload.
     #[serde(default)]
     return_notes: bool,
 }
@@ -2772,21 +3299,28 @@ struct MidiStrumParams {
     track_index: Option<i64>,
     /// Total first-to-last onset span within each chord in beats (>= 0).
     spread_beats: f64,
+    /// Direction mode string (e.g. "forward"/"reverse"/"up"/"down") for the operation.
     #[serde(default)]
     direction: Option<String>,
+    /// Window length in beats over which harmony/chords are analyzed.
     #[serde(default)]
     chord_window_beats: Option<f64>,
+    /// Lower MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_low: Option<i64>,
+    /// Upper MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_high: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// MIDI channel -1 (all channels, default) or 0..15.
     #[serde(default)]
     channel: Option<i64>,
+    /// When true, include note arrays/details in the returned analysis or plan payload.
     #[serde(default)]
     return_notes: bool,
 }
@@ -2810,19 +3344,25 @@ struct MidiSnapToScaleParams {
     #[serde(default)]
     #[schemars(schema_with = "crate::any_json_schema")]
     mode: Option<Value>,
+    /// Direction mode string (e.g. "forward"/"reverse"/"up"/"down") for the operation.
     #[serde(default)]
     direction: Option<String>,
+    /// Lower MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_low: Option<i64>,
+    /// Upper MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_high: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// MIDI channel -1 (all channels, default) or 0..15.
     #[serde(default)]
     channel: Option<i64>,
+    /// When true, include note arrays/details in the returned analysis or plan payload.
     #[serde(default)]
     return_notes: bool,
 }
@@ -2842,19 +3382,25 @@ struct MidiStretchParams {
     track_index: Option<i64>,
     /// Timing stretch factor (> 0, e.g. 2.0 for double length, 0.5 for half).
     factor: f64,
+    /// Pivot beat position (beats from reference start) around which MIDI timing stretches.
     #[serde(default)]
     pivot_beat: Option<f64>,
+    /// Lower MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_low: Option<i64>,
+    /// Upper MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_high: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// MIDI channel -1 (all channels, default) or 0..15.
     #[serde(default)]
     channel: Option<i64>,
+    /// When true, include note arrays/details in the returned analysis or plan payload.
     #[serde(default)]
     return_notes: bool,
 }
@@ -2878,21 +3424,28 @@ struct MidiLegatoParams {
     /// "chordal" or "per_pitch".
     #[serde(default)]
     voice: Option<String>,
+    /// Maximum allowed note/phrase gap in beats (notes separated by larger gaps form new phrases).
     #[serde(default)]
     max_gap_beats: Option<f64>,
+    /// Length in beats (quarter-note beats; must be > 0).
     #[serde(default)]
     length_beats: Option<f64>,
+    /// Lower MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_low: Option<i64>,
+    /// Upper MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_high: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// MIDI channel -1 (all channels, default) or 0..15.
     #[serde(default)]
     channel: Option<i64>,
+    /// When true, include note arrays/details in the returned analysis or plan payload.
     #[serde(default)]
     return_notes: bool,
 }
@@ -2913,19 +3466,25 @@ struct MidiRemoveOverlapsParams {
     /// "trim" or "delete".
     #[serde(default)]
     mode: Option<String>,
+    /// Minimum kept note/item segment length in beats (shorter pieces are dropped or merged).
     #[serde(default)]
     min_length_beats: Option<f64>,
+    /// Lower MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_low: Option<i64>,
+    /// Upper MIDI pitch bound 0..127 (inclusive) for filtering/selecting notes.
     #[serde(default)]
     pitch_high: Option<i64>,
+    /// Start beat position (beats; reference frame per tool: project beats or item-relative beats).
     #[serde(default)]
     start_beat: Option<f64>,
+    /// End beat position (beats; reference frame per tool description).
     #[serde(default)]
     end_beat: Option<f64>,
     /// MIDI channel -1 (all channels, default) or 0..15.
     #[serde(default)]
     channel: Option<i64>,
+    /// When true, include note arrays/details in the returned analysis or plan payload.
     #[serde(default)]
     return_notes: bool,
 }
@@ -2994,6 +3553,7 @@ struct ActionRunParams {
     /// Numeric action command ID (alternative: action_id).
     #[serde(default)]
     command_id: Option<i64>,
+    /// REAPER action command ID (integer or named action ID string) to trigger via Main_OnCommand / NamedCommandLookup.
     #[serde(default)]
     action_id: Option<i64>,
     /// Named command ID such as "_RS..." or "_SWS_..." (leading underscore optional).
@@ -3019,6 +3579,7 @@ struct ViewZoomParams {
     /// "project" (default: zoom whole project) or "selection" (zoom to active time selection).
     #[serde(default = "default_view_zoom_mode")]
     mode: String,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     dry_run: bool,
 }
@@ -3032,14 +3593,18 @@ struct BatchCommandSpec {
     /// Bridge command name (e.g. "fx.set_param", "track.rename"). Alternative key: type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command: Option<String>,
+    /// Alternative key for bridge command name (`type` in JSON); give either `command` or `type` per step.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
     cmd_type: Option<String>,
+    /// Arguments object for this bridge command step (JSON object matching bridge command payload keys).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "crate::any_json_schema")]
     args: Option<Value>,
+    /// Alias for `args`: JSON object of arguments for this bridge command step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "crate::any_json_schema")]
     payload: Option<Value>,
+    /// Per-step dry_run override (true previews this step without applying it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dry_run: Option<bool>,
 }
@@ -3108,6 +3673,29 @@ struct BridgeRunScriptFileParams {
     /// Bridge response timeout in seconds (default 30, max 650).
     #[serde(default)]
     timeout_seconds: Option<f64>,
+    /// Optional SHA-256 hex digest (64 hex chars, optional "sha256:" prefix) of the script file's exact bytes (from `script_inspect`). Verified before executing — on mismatch fails with SCRIPT_HASH_MISMATCH without running anything. Recommended after inspecting via script_inspect.
+    #[serde(default)]
+    expected_sha256: Option<String>,
+}
+
+fn sha256_file_digest(path: &std::path::Path) -> Result<(String, u64), String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read script file {}: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    let digest = h.finalize();
+    let hex = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    Ok((hex, bytes.len() as u64))
+}
+
+fn normalize_expected_sha256(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(&trimmed).trim().to_string();
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("expected_sha256 must be a 64-character hex SHA-256 digest".into());
+    }
+    Ok(Some(hex))
 }
 
 fn bridge_script_file_args(params: &BridgeRunScriptFileParams) -> Result<Value, String> {
@@ -3129,11 +3717,13 @@ fn bridge_script_file_args(params: &BridgeRunScriptFileParams) -> Result<Value, 
     {
         return Err("timeout_seconds must be finite and between 0.1 and 650".into());
     }
+    let expected_sha = normalize_expected_sha256(params.expected_sha256.as_deref())?;
     let mut args = json!({
         "script_path": path,
         "persist": params.persist.unwrap_or(false),
         "allow_bridge_script": params.allow_bridge_script.unwrap_or(false),
         "dry_run": params.dry_run,
+        "expected_sha256": expected_sha,
     });
     if engine != "auto" {
         args["engine"] = json!(engine);
@@ -3294,13 +3884,20 @@ struct BatchExecuteParams {
     /// Native array of commands to run as ONE named undo block ("MCP: batch_execute"). Use command/args for a single raw command instead.
     #[serde(default)]
     commands: Option<Vec<BatchCommandSpec>>,
+    /// Single raw bridge command name to execute (alternative to `commands` array). Bridge command name, NOT MCP tool name.
     #[serde(default)]
     command: Option<String>,
+    /// Arguments object for the single raw bridge `command` (used together with top-level `command`).
     #[serde(default)]
     #[schemars(schema_with = "crate::any_json_schema")]
     args: Option<Value>,
+    /// When true (default), stop executing subsequent batch steps on the first failing step. Ignored when atomic=true (which always stops and rolls back).
     #[serde(default)]
     stop_on_error: Option<bool>,
+    /// When true, on step failure roll back already-completed steps in the batch (undo of the shared MCP: batch_execute block) and return rolled_back=true. Implies stop_on_error=true. Default false preserves earlier partial-apply behavior.
+    #[serde(default)]
+    atomic: bool,
+    /// Preview all batch steps without executing mutations (passes dry_run to each bridge step handler).
     #[serde(default)]
     dry_run: bool,
 }
@@ -3323,6 +3920,7 @@ struct ScriptRunParams {
     /// Execution timeout in seconds via debug hook (default 30, max 600).
     #[serde(default)]
     timeout_seconds: Option<f64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     dry_run: bool,
     /// Explicitly opt out of timeout enforcement if debug.sethook is unavailable (risk of hanging REAPER).
@@ -3367,6 +3965,7 @@ struct ChopPipelineParams {
     mute_original: Option<bool>,
     /// PRNG seed for permutations.
     seed: Option<i64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3384,7 +3983,9 @@ struct ChopToChordTonesParams {
     bpm: Option<f64>,
     /// Source root note name (e.g. "C").
     source_root: Option<String>,
+    /// Source musical key string (original key of material being transposed/analyzed).
     source_key: Option<String>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3394,6 +3995,7 @@ struct ChopStackParams {
     item_indices: Vec<i64>,
     /// Layer pitch intervals in semitones (default [7, 12]).
     intervals_semitones: Option<Vec<f64>>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3406,12 +4008,15 @@ struct ComposeArrangementParams {
     clear_existing: Option<bool>,
     /// Allow more than 2 tracks or 30 notes (max 64 tracks / 5000 notes).
     allow_large: Option<bool>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ComposeEditSectionParams {
+    /// Start time on the project timeline in seconds (>= 0; range must end after start_time).
     start_time: f64,
+    /// Range end position in project timeline seconds (must be greater than start time).
     end_time: f64,
     /// "all" (default) or array of {track_index, notes?, ccs?}.
     #[schemars(schema_with = "crate::any_json_schema")]
@@ -3420,6 +4025,7 @@ struct ComposeEditSectionParams {
     mode: Option<String>,
     /// Trim touched MIDI items to [start_time, end_time] (default false).
     trim_item: Option<bool>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3438,11 +4044,17 @@ struct ComposeChordsParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Start position in quarter-note beats (QN from project beat 0 / pattern origin per tool).
     start_qn: Option<f64>,
+    /// Duration of each chord in quarter-note beats (QN >= 0).
     chord_duration_qn: Option<f64>,
+    /// MIDI note velocity 1..127 (1 = softest, 127 = hardest; 0 is note-off).
     velocity: Option<i64>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     channel: Option<i64>,
+    /// Base MIDI octave for chord voicings (e.g. 4 = around C4/middle C).
     base_octave: Option<i64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3460,16 +4072,23 @@ struct ComposeDrumPatternParams {
     /// Alias for item_guid.
     #[serde(default)]
     guid: Option<String>,
+    /// Grid subdivisions per bar (e.g. 16 for 16th-note grid in 4/4, integer >= 1).
     steps_per_bar: Option<i64>,
+    /// Number of bars to generate or cover (integer >= 1).
     bar_count: Option<i64>,
+    /// MIDI note velocity 1..127 (1 = softest, 127 = hardest; 0 is note-off).
     velocity: Option<i64>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     channel: Option<i64>,
+    /// Start position in quarter-note beats (QN from project beat 0 / pattern origin per tool).
     start_qn: Option<f64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ComposeResetParams {
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3483,6 +4102,7 @@ struct ComposeDemoProjectParams {
     clear_markers: Option<bool>,
     /// Prefix for the 7 demo track names.
     name_prefix: Option<String>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3508,6 +4128,7 @@ struct LoopLoadParams {
     project_bpm: Option<f64>,
     /// Stretch loops to project tempo preserving pitch (default true).
     match_tempo: Option<bool>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3568,20 +4189,27 @@ struct InstrumentInventoryParams {
     track: Option<Value>,
     /// Zero-based track index target for save/load.
     track_index: Option<i64>,
+    /// Sample/library name or category filter string for instrument library lookup.
     library: Option<String>,
+    /// Plugin/FX name string (e.g. "ReaEQ", VSTi name) used to look up presets/instruments.
     plugin: Option<String>,
+    /// Custom mapping overrides object or map names array for drum/instrument maps.
     #[schemars(schema_with = "crate::any_json_schema")]
     maps: Option<Value>,
     /// Playable MIDI range [low, high].
     range: Option<Vec<i64>>,
+    /// Articulation names array to include/filter for the drum map or instrument.
     #[schemars(schema_with = "crate::any_json_schema")]
     articulations: Option<Value>,
+    /// Tags array of strings categorizing the library item, preset or style search.
     tags: Option<Vec<String>>,
+    /// Note specifications (native array or JSON array string of note objects with pitch, velocity, start/duration/end and optional channel).
     notes: Option<String>,
     /// Allow replacing an existing saved user chain/entry.
     overwrite: Option<bool>,
     /// Allow loading onto a track that already has FX.
     allow_existing_fx: Option<bool>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3597,6 +4225,7 @@ struct InstrumentInsertAuditionParams {
     start_seconds: Option<f64>,
     /// Base MIDI pitch 0..115 (default 69).
     pitch: Option<i64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3643,13 +4272,16 @@ struct DrumInsertGrooveParams {
     track: Option<Value>,
     /// Target track index (takes precedence).
     track_index: Option<i64>,
+    /// Target track display name used to find destination track by name.
     target_track_name: Option<String>,
     /// Insert position: seconds number or position object {type:"bar",bar:N} (default cursor).
     #[schemars(schema_with = "crate::any_json_schema")]
     position: Option<Value>,
+    /// Absolute position on project timeline in seconds (>= 0).
     position_sec: Option<f64>,
     /// Default drum kit map name if DSL omits @map (default GM Standard).
     map: Option<String>,
+    /// Random seed integer for reproducible humanization/variation/generation (same seed = same output).
     seed: Option<i64>,
     /// Humanize amount 0..100 (default 20).
     humanize: Option<f64>,
@@ -3665,6 +4297,7 @@ struct DrumInsertGrooveParams {
     candidates: Option<Vec<String>>,
     /// In candidates mode, also insert the winning DSL candidate (default false).
     apply_best: Option<bool>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3694,6 +4327,7 @@ struct DrumHumanizeTakeParams {
     #[serde(default)]
     #[schemars(schema_with = "crate::any_json_schema")]
     lane_offsets_ms: Option<Value>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3702,6 +4336,7 @@ struct RiffInsertParams {
     /// Destination track name or integer index.
     #[schemars(schema_with = "crate::any_json_schema")]
     track: Option<Value>,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: Option<i64>,
     /// Optional global item index of an existing MIDI item to write into.
     item_index: Option<i64>,
@@ -3715,7 +4350,9 @@ struct RiffInsertParams {
     part: Option<String>,
     /// Built-in riff preset: demo (default) or dropcs.
     riff: Option<String>,
+    /// Inline bar-structure/DSL text describing sections/chords (alternative to bars_file).
     bars_text: Option<String>,
+    /// Path to a JSON file containing bar structure/DSL (alternative to inline bars_text).
     bars_file: Option<String>,
     /// Chord chart e.g. "Am | F | C G" (required for part=keys, feeds '*' cells and bass roots).
     chords: Option<String>,
@@ -3728,24 +4365,36 @@ struct RiffInsertParams {
     /// Insert position in seconds or position object (default 0.0).
     #[schemars(schema_with = "crate::any_json_schema")]
     position: Option<Value>,
+    /// Tempo in beats per minute (BPM) for generated material.
     tempo: Option<f64>,
+    /// When true, also set project tempo map to the tool's tempo (default false leaves project tempo untouched).
     set_project_tempo: Option<bool>,
+    /// Random seed integer for reproducible humanization/variation/generation (same seed = same output).
     seed: Option<i64>,
+    /// When true, replace existing content in the target range/track instead of adding on top.
     replace: Option<bool>,
     /// Keys pattern for part=keys: pad, block, arp, broken, stabs, strings (default pad).
     pattern: Option<String>,
+    /// Chord voicing style string (e.g. "close", "open", "drop2", "rootless") controlling chord inversions/spread.
     voicing: Option<String>,
+    /// Number of bars (or bar count array) defining pattern length.
     bars: Option<i64>,
+    /// Grid subdivisions per bar (e.g. 16 for 16th-note grid in 4/4, integer >= 1).
     steps_per_bar: Option<i64>,
+    /// Humanization amount/strength (0..1 or timing/velocity variation per tool description; 0 = exact grid).
     #[schemars(schema_with = "crate::any_json_schema")]
     humanize: Option<Value>,
+    /// MIDI channel index 0..15 (0 = MIDI channel 1) unless tool specifies otherwise; check tool description.
     channel: Option<i64>,
+    /// Allowed MIDI pitch range [min_pitch, max_pitch] (0..127) constraining generated notes.
     #[schemars(schema_with = "crate::any_json_schema")]
     note_range: Option<Value>,
     /// Optional articulation -> MIDI keyswitch pitch (or {pitch, channel}) map to emit keyswitches on articulation changes.
     #[schemars(schema_with = "crate::any_json_schema")]
     articulation_map: Option<Value>,
+    /// MIDI channel 0..15 reserved for keyswitch articulation notes.
     keyswitch_channel: Option<i64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3754,36 +4403,52 @@ struct ComposeBandJamParams {
     /// Track name or index for left guitar (default name "guitar-l"; created if missing).
     #[schemars(schema_with = "crate::any_json_schema")]
     guitar_l: Option<Value>,
+    /// Right rhythm guitar part/voicing option or boolean enabling right guitar layer.
     #[schemars(schema_with = "crate::any_json_schema")]
     guitar_r: Option<Value>,
+    /// Bass voice/instrument config object or boolean enabling bass in the generated arrangement.
     #[schemars(schema_with = "crate::any_json_schema")]
     bass: Option<Value>,
+    /// Drums voice/pattern configuration object (or false to omit drums in generated arrangement).
     #[schemars(schema_with = "crate::any_json_schema")]
     drums: Option<Value>,
     /// Riff preset: demo (default) or dropcs.
     riff: Option<String>,
+    /// Inline bar-structure/DSL text describing sections/chords (alternative to bars_file).
     bars_text: Option<String>,
+    /// Path to a JSON file containing bar structure/DSL (alternative to inline bars_text).
     bars_file: Option<String>,
     /// Optional drum DSL for drums leg (otherwise a groove aligned to riff tempo and bars).
     dsl_text: Option<String>,
+    /// Path to a saved arrangement/compose DSL file to load (alternative to inline spec).
     dsl_path: Option<String>,
     /// Seeds array of integers (default [101,202,303]).
     seeds: Option<Vec<i64>>,
+    /// Lowest string/note reference (pitch number or note name) limiting arrangement voicings.
     low_string: Option<i64>,
     /// Start position in seconds or position object (default 0).
     #[schemars(schema_with = "crate::any_json_schema")]
     position: Option<Value>,
+    /// Tempo in beats per minute (BPM) for generated material.
     tempo: Option<f64>,
+    /// When true, also set project tempo map to the tool's tempo (default false leaves project tempo untouched).
     set_project_tempo: Option<bool>,
     /// Replace overlapping items on target tracks (default true).
     replace: Option<bool>,
+    /// Mapping name or object specifying note/drum/pitch mapping.
     map: Option<String>,
+    /// Drum key/instrument mapping name, preset ID or path used to interpret MIDI pitches as drum pieces.
     drum_map: Option<String>,
+    /// Time signature/meter string (e.g. "4/4", "3/4", "6/8") for the generated composition.
     meter: Option<String>,
+    /// Chord progression array or string (e.g. ["Am", "F", "C", "G"] or "Am F C G") for generation/arrangement.
     chords: Option<String>,
+    /// Musical key string (e.g. "A", "C#", "Bb") for composition, transpose or key detection.
     key: Option<String>,
+    /// Optional articulation/sound mapping object or map filename for drum keyswitch articulations.
     #[schemars(schema_with = "crate::any_json_schema")]
     articulation_map: Option<Value>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3802,6 +4467,7 @@ struct ComposeSongPlanParams {
     track_prefix: Option<String>,
     /// After verifying draft in its new tab, empty that tab's tracks/markers and keep original project active (default false).
     cleanup_tab: Option<bool>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3811,6 +4477,7 @@ struct MixRecipeParams {
     action: String,
     /// Recipe JSON file path.
     path: String,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3833,6 +4500,7 @@ struct MixEngineParams {
     /// Explicit map of track_index (string key) to role name overriding name matching.
     #[schemars(schema_with = "crate::any_json_schema")]
     role_overrides: Option<Value>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3841,6 +4509,7 @@ struct FxLinkMidiCcParams {
     /// Target track name or index.
     #[schemars(schema_with = "crate::any_json_schema")]
     track: Option<Value>,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: Option<i64>,
     /// FX chain index (exclusive with fx_name_contains).
     fx_index: Option<i64>,
@@ -3863,6 +4532,7 @@ struct FxLinkMidiCcParams {
     scale: Option<f64>,
     /// Link offset -1..1 (default 0).
     offset: Option<f64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     dry_run: Option<bool>,
 }
 
@@ -3879,14 +4549,19 @@ fn check_finite_min(value: Option<f64>, name: &str, minimum: f64) -> Result<(), 
 struct RenderProjectParams {
     /// Absolute output file path (its extension selects format unless format is given).
     output_path: String,
+    /// Start time on the project timeline in seconds (>= 0; range must end after start_time).
     #[serde(default)]
     start_time: Option<f64>,
+    /// Range end position in project timeline seconds (must be greater than start time).
     #[serde(default)]
     end_time: Option<f64>,
+    /// Extra tail length in seconds appended after the render range end to capture reverb/release decay.
     #[serde(default)]
     tail_seconds: Option<f64>,
+    /// When true, overwrite an existing file at the target path without prompting; false fails if file exists.
     #[serde(default)]
     overwrite: bool,
+    /// When true, skip automatic post-insertion cleanup/sorting/extra processing.
     #[serde(default)]
     skip_postprocessing: bool,
     /// Seconds to wait asynchronously before rendering (0-300).
@@ -3895,6 +4570,7 @@ struct RenderProjectParams {
     /// Optional format override: wav, mp3, ogg, flac or aiff.
     #[serde(default)]
     format: Option<String>,
+    /// Audio level threshold in dB below which passages are treated as silence by detection tools.
     #[serde(default)]
     sound_threshold_db: Option<f64>,
     /// Render only these tracks mixed together through the master bus (other tracks are temporarily muted during render and restored after). Mutually exclusive with exclude_track_indices.
@@ -3921,19 +4597,25 @@ struct RenderStemsParams {
     /// Optional array of track indices (default: all tracks with items).
     #[serde(default)]
     track_indices: Option<Vec<i64>>,
+    /// When true, render/route through the master FX chain; false bypasses master processing.
     #[serde(default)]
     through_master: bool,
+    /// Start time on the project timeline in seconds (>= 0; range must end after start_time).
     #[serde(default)]
     start_time: Option<f64>,
+    /// Range end position in project timeline seconds (must be greater than start time).
     #[serde(default)]
     end_time: Option<f64>,
     /// REAPER filename pattern; defaults to $track.
     #[serde(default = "default_stem_pattern")]
     name_pattern: String,
+    /// When true, overwrite an existing file at the target path without prompting; false fails if file exists.
     #[serde(default)]
     overwrite: bool,
+    /// When true, skip automatic post-insertion cleanup/sorting/extra processing.
     #[serde(default)]
     skip_postprocessing: bool,
+    /// Output/render format string or codec token (e.g. "wav", "flac" — check tool schema).
     #[serde(default = "default_wav_format")]
     format: String,
 }
@@ -3942,31 +4624,42 @@ struct RenderStemsParams {
 struct RenderRegionParams {
     /// Enumeration index of a region from marker_get_all (is_region=true).
     region_index: i64,
+    /// Destination file path for output/rendered file (absolute path preferred).
     output_path: String,
+    /// Extra tail length in seconds appended after the render range end to capture reverb/release decay.
     #[serde(default)]
     tail_seconds: Option<f64>,
+    /// When true, overwrite an existing file at the target path without prompting; false fails if file exists.
     #[serde(default)]
     overwrite: bool,
+    /// When true, skip automatic post-insertion cleanup/sorting/extra processing.
     #[serde(default)]
     skip_postprocessing: bool,
+    /// Output/render format string or codec token (e.g. "wav", "flac" — check tool schema).
     #[serde(default)]
     format: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RenderRegionsParams {
+    /// Destination folder path for rendered output files (absolute path or relative to project media path per tool).
     output_folder: String,
     /// Optional array of region indices from marker_get_all (default: all regions).
     #[serde(default)]
     region_indices: Option<Vec<i64>>,
+    /// Naming pattern string with tokens (e.g. "$track", "$region", "$number") for naming tracks/items/render files.
     #[serde(default)]
     name_pattern: Option<String>,
+    /// Extra tail length in seconds appended after the render range end to capture reverb/release decay.
     #[serde(default)]
     tail_seconds: Option<f64>,
+    /// When true, overwrite an existing file at the target path without prompting; false fails if file exists.
     #[serde(default)]
     overwrite: bool,
+    /// When true, skip automatic post-insertion cleanup/sorting/extra processing.
     #[serde(default)]
     skip_postprocessing: bool,
+    /// Output/render format string or codec token (e.g. "wav", "flac" — check tool schema).
     #[serde(default = "default_wav_format")]
     format: String,
 }
@@ -3975,6 +4668,7 @@ struct RenderRegionsParams {
 struct RenderItemFxParams {
     /// Array of global item indices (as in item_get_all).
     item_indices: Vec<i64>,
+    /// When true, include track FX chains in returned track/structure details (default false).
     #[serde(default)]
     include_track_fx: bool,
     /// Preview render without creating takes.
@@ -3984,20 +4678,28 @@ struct RenderItemFxParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RenderMetadataParams {
+    /// Title metadata tag string (song/item/preset title written to metadata).
     #[serde(default)]
     title: Option<String>,
+    /// Artist metadata tag string for render/file metadata.
     #[serde(default)]
     artist: Option<String>,
+    /// Album tag string written to rendered media metadata.
     #[serde(default)]
     album: Option<String>,
+    /// Release/production year string or integer written to media metadata.
     #[serde(default)]
     year: Option<String>,
+    /// Musical genre or style name string (e.g. "rock", "electronic") influencing pattern/tempo defaults.
     #[serde(default)]
     genre: Option<String>,
+    /// Track number (1-based IP_TRACKNUMBER convention where noted; prefer 0-based track_index in tool APIs).
     #[serde(default)]
     track_number: Option<String>,
+    /// ISRC metadata code string (12 characters) for render metadata.
     #[serde(default)]
     isrc: Option<String>,
+    /// Optional comment/note string stored in metadata or item/track notes.
     #[serde(default)]
     comment: Option<String>,
     /// Explicitly set embed-metadata option; omitted leaves automatic behavior.
@@ -4016,18 +4718,23 @@ struct TrackDeleteParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TrackTemplateSaveParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     name: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TrackTemplateApplyParams {
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     name: String,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     track_index: i64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TrackTemplateDeleteParams {
+    /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     name: String,
 }
 
@@ -4082,6 +4789,22 @@ fn reaper_api_call_is_read_only(map: &serde_json::Map<String, Value>) -> bool {
         return bool_at(set_pos as usize) == Some(false);
     }
     false
+}
+
+fn result_schema_for_tool(t: &Tool) -> Value {
+    if let Some(os) = &t.output_schema {
+        crate::surface::inline_local_schema_refs(&Value::Object(os.as_ref().clone()))
+    } else {
+        json!({
+            "type": "object",
+            "properties": {
+                "success": {"type": "boolean", "description": "False on failure; error details are in `error`."},
+                "data": {"type": "object", "description": "Bridge payload on success for bridge-backed tools (fields documented in tool description). Some tools return their result fields at top level instead."},
+                "error": {"type": "object", "description": "Present when success is false: {code, message, retryable, details?}."}
+            },
+            "additionalProperties": true
+        })
+    }
 }
 
 fn inlined_tool_schema(tool: &Tool) -> Value {
@@ -4358,6 +5081,42 @@ fn command_error(code: &str, message: impl Into<String>) -> String {
     .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#))
 }
 
+struct TypedBatchStep {
+    orig_index: usize,
+    target_name: String,
+    arguments: serde_json::Map<String, Value>,
+    direct_cmd: Option<String>,
+    legacy_from: Option<String>,
+}
+
+struct TypedBatchPlan {
+    steps: Vec<TypedBatchStep>,
+    atomic: bool,
+    stop_on_error: bool,
+    undo_label: String,
+}
+
+fn calltool_response_value(resp: &CallToolResponse) -> Value {
+    if let CallToolResponse::Complete(res) = resp
+        && let Some(ContentBlock::Text(t)) = res.content.first()
+    {
+        return serde_json::from_str::<Value>(&t.text)
+            .unwrap_or_else(|e| json!({"success": false, "text": t.text, "parse_error": e.to_string()}));
+    }
+    json!({"success": false, "error": {"code": "INTERNAL_ROUTING", "message": "Unexpected non-text tool response"}})
+}
+
+fn batch_call_response(body: &Value, is_error: bool) -> CallToolResponse {
+    let text = serde_json::to_string_pretty(body)
+        .unwrap_or_else(|e| format!(r#"{{"success":false,"error":{{"code":"SERIALIZE","message":"{e}"}}}}"#));
+    let res = if is_error {
+        CallToolResult::error(vec![ContentBlock::text(text)])
+    } else {
+        CallToolResult::success(vec![ContentBlock::text(text)])
+    };
+    CallToolResponse::Complete(res)
+}
+
 #[derive(Debug, Clone)]
 pub struct ReaperUnifiedServer {
     bridge: Arc<BridgeClient>,
@@ -4365,6 +5124,8 @@ pub struct ReaperUnifiedServer {
     operation_logger: Arc<OperationLogger>,
     surface: crate::surface::SurfaceConfig,
     described_tools: Arc<Mutex<HashSet<String>>>,
+    undo_label_override: Arc<Mutex<Option<String>>>,
+    batch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ReaperUnifiedServer {
@@ -4428,12 +5189,489 @@ impl ReaperUnifiedServer {
             operation_logger,
             surface: surface_cfg,
             described_tools: Arc::new(Mutex::new(HashSet::new())),
+            undo_label_override: Arc::new(Mutex::new(None)),
+            batch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     async fn execute_planned(&self, plan: crate::consolidated::BridgePlan) -> String {
         self.execute_bridge(plan.command, plan.args, plan.undo_label)
             .await
+    }
+}
+
+impl ReaperUnifiedServer {
+    fn set_undo_label_override(&self, val: Option<String>) -> Option<String> {
+        match self.undo_label_override.lock() {
+            Ok(mut g) => std::mem::replace(&mut *g, val),
+            Err(_) => None,
+        }
+    }
+
+    async fn execute_bridge_json_direct(
+        &self,
+        command: &str,
+        args: Value,
+        undo_label: Option<String>,
+    ) -> Value {
+        let cleaned = strip_nulls(args);
+        let mut request = self.bridge.new_request(command, cleaned.clone());
+        request.dry_run = cleaned.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        request.undo_label = undo_label;
+        match self.bridge.execute(request).await {
+            Ok(response) if response.ok => json!({
+                "success": true,
+                "id": response.id,
+                "engine": response.engine.unwrap_or_else(|| "lua".into()),
+                "data": response.data,
+            }),
+            Ok(response) => {
+                let mut eb = response
+                    .error
+                    .and_then(|e| serde_json::to_value(e).ok())
+                    .unwrap_or_else(|| json!({"code": "COMMAND_FAILED", "message": "Unknown bridge error"}));
+                if let Some(obj) = eb.as_object_mut()
+                    && obj.get("message").and_then(Value::as_str).is_some_and(|m| m.starts_with("UNSAVED_CHANGES"))
+                {
+                    obj.insert("code".into(), json!("UNSAVED_CHANGES"));
+                    obj.insert("retryable".into(), json!(false));
+                }
+                json!({"success": false, "id": response.id, "engine": response.engine, "error": eb})
+            }
+            Err(err) => {
+                let outcome_unknown = matches!(
+                    &err,
+                    crate::bridge::client::BridgeError::Timeout { outcome_unknown: true, .. }
+                );
+                json!({
+                    "success": false,
+                    "error": {"code": "BRIDGE_TRANSPORT_ERROR", "message": err.to_string(), "retryable": false, "outcome_unknown": outcome_unknown}
+                })
+            }
+        }
+    }
+
+    fn prepare_tool_calls_batch(
+        &self,
+        p: &crate::surface::ToolCallParams,
+    ) -> Result<TypedBatchPlan, Box<CallToolResponse>> {
+        use crate::surface as s;
+        let calls = p.calls.as_ref().cloned().unwrap_or_default();
+        if calls.is_empty() || calls.len() > 100 {
+            return Err(Box::new(tool_error_json(
+                "INVALID_PARAMETER",
+                "reaper_tool_call `calls` must contain 1..100 step objects",
+                Some(json!({"pre_validation_failed": true, "executed_steps": 0, "completed": [], "rolled_back": false})),
+            )));
+        }
+        let undo_label = p
+            .undo_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("MCP: batch_call")
+            .to_string();
+        if undo_label.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) || undo_label.chars().count() > 120 {
+            return Err(Box::new(tool_error_json(
+                "INVALID_PARAMETER",
+                "undo_label must be 1..120 printable characters without line breaks",
+                None,
+            )));
+        }
+        let atomic = p.atomic.unwrap_or(true);
+        let stop_on_error = if atomic { true } else { p.stop_on_error.unwrap_or(true) };
+        let caller_confirmed = p.confirm.unwrap_or(false);
+        let domain = Self::domain_catalog();
+
+        let mut steps = Vec::with_capacity(calls.len());
+        let mut validation_errors: Vec<Value> = Vec::new();
+        let mut describe_missing: Vec<(String, Value)> = Vec::new();
+        let mut seen_describe: HashSet<String> = HashSet::new();
+
+        for (idx, step) in calls.iter().enumerate() {
+            let requested_name = step.name.trim().to_string();
+            let mut push_err = |code: &str, message: String, extra: Option<Value>| {
+                let mut e = json!({"code": code, "message": message});
+                if let (Some(obj), Some(Value::Object(ex))) = (e.as_object_mut(), extra) {
+                    for (k, v) in ex { obj.insert(k, v); }
+                }
+                validation_errors.push(json!({"index": idx, "name": requested_name, "error": e}));
+            };
+
+            if requested_name.is_empty() || s::is_meta_tool(&requested_name) {
+                push_err(
+                    "INVALID_PARAMETER",
+                    if requested_name.is_empty() {
+                        "step name must be a non-empty domain tool name".into()
+                    } else {
+                        format!("meta-tool '{requested_name}' cannot be nested inside `calls` batch (use domain tools only)")
+                    },
+                    None,
+                );
+                continue;
+            }
+            let alias = if domain.iter().any(|t| t.name == requested_name) {
+                None
+            } else {
+                crate::legacy_aliases::find_legacy_alias(&requested_name)
+            };
+            let target_name = alias
+                .map(|a| a.new_name.to_string())
+                .unwrap_or_else(|| requested_name.clone());
+            let Some(target) = domain.iter().find(|t| t.name == target_name) else {
+                let names: Vec<&str> = domain.iter().map(|t| t.name.as_ref()).collect();
+                let hints = s::did_you_mean(&requested_name, &names, 3);
+                push_err(
+                    "TOOL_NOT_FOUND",
+                    format!("Unknown tool '{requested_name}'. Did you mean: {}?", hints.join(", ")),
+                    Some(json!({"did_you_mean": hints})),
+                );
+                continue;
+            };
+            let target_ro = s::tool_is_read_only(target);
+            if !s::domain_tool_allowed(&self.surface, &target_name, target_ro) {
+                let code = if self.surface.read_only && !target_ro {
+                    "READ_ONLY_PROFILE"
+                } else {
+                    "TOOL_NOT_IN_PROFILE"
+                };
+                push_err(
+                    code,
+                    format!("Tool '{target_name}' is not allowed by the active surface configuration"),
+                    None,
+                );
+                continue;
+            }
+            if let Some(a) = alias.filter(|a| !a.auto_execute) {
+                push_err(
+                    "REPLACED_TOOL",
+                    format!("Legacy tool '{requested_name}' cannot be auto-executed safely; use replacement '{target_name}' directly"),
+                    Some(json!({"replaced_from": a.old_name, "replacement": crate::legacy_aliases::replacement_details(a)})),
+                );
+                continue;
+            }
+            let caller_map = match s::parse_arguments_object(step.arguments.as_ref()) {
+                Ok(m) => m,
+                Err(msg) => {
+                    push_err("INVALID_PARAMETER", msg, None);
+                    continue;
+                }
+            };
+            let map = if let Some(a) = alias {
+                crate::legacy_aliases::translate_alias_args(a, &caller_map)
+            } else {
+                caller_map
+            };
+            if let Some((code, msg)) = alias.and_then(|a| crate::legacy_aliases::validate_direct_args(a, &map)) {
+                push_err(code, msg, None);
+                continue;
+            }
+            let target_supports_dry_run = target
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|props| props.contains_key("dry_run"));
+            let caller_dry_run = map.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let is_dry_run = target_supports_dry_run && caller_dry_run;
+            if caller_dry_run && !target_supports_dry_run {
+                push_err(
+                    "DRY_RUN_UNSUPPORTED",
+                    format!("Tool '{target_name}' does not declare dry_run support in its input_schema; dry_run would be ignored"),
+                    Some(json!({"input_schema": inlined_tool_schema(target)})),
+                );
+                continue;
+            }
+            if let Some(schema_resp) = validate_reaper_tool_call_args(&target_name, &map, target) {
+                let err_obj = calltool_response_value(&schema_resp)
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"code": "INVALID_PARAMETER", "message": format!("Invalid arguments for '{target_name}'")}));
+                let code_s = err_obj.get("code").and_then(Value::as_str).unwrap_or("INVALID_PARAMETER").to_string();
+                let msg_s = err_obj.get("message").and_then(Value::as_str).unwrap_or("Invalid arguments").to_string();
+                let mut extra_obj = err_obj.as_object().cloned().unwrap_or_default();
+                extra_obj.remove("code");
+                extra_obj.remove("message");
+                push_err(&code_s, msg_s, Some(Value::Object(extra_obj)));
+                continue;
+            }
+            let already_described = self
+                .described_tools
+                .lock()
+                .map(|set| set.contains(&target_name))
+                .unwrap_or(false);
+            if !target_ro
+                && !already_described
+                && !is_dry_run
+                && !caller_confirmed
+                && !(target_name == "reaper_api_call" && reaper_api_call_is_read_only(&map))
+                && seen_describe.insert(target_name.clone())
+            {
+                if let Ok(mut set) = self.described_tools.lock() {
+                    set.insert(target_name.clone());
+                }
+                describe_missing.push((
+                    target_name.clone(),
+                    json!({
+                        "name": target_name,
+                        "description": target.description,
+                        "input_schema": inlined_tool_schema(target),
+                    }),
+                ));
+            }
+            let direct_cmd = alias.and_then(|a| a.direct_bridge_command.map(str::to_string));
+            let legacy_from = alias.map(|a| a.old_name.to_string());
+            steps.push(TypedBatchStep {
+                orig_index: idx,
+                target_name,
+                arguments: map,
+                direct_cmd,
+                legacy_from,
+            });
+        }
+
+        if !validation_errors.is_empty() {
+            let first_idx = validation_errors
+                .first()
+                .and_then(|e| e.get("index").and_then(Value::as_u64))
+                .unwrap_or(0) as usize;
+            let first_err = validation_errors
+                .first()
+                .and_then(|e| e.get("error"))
+                .cloned()
+                .unwrap_or_else(|| json!({"code": "INVALID_PARAMETER"}));
+            let mut first_err_obj = first_err.as_object().cloned().unwrap_or_default();
+            first_err_obj.insert("pre_validation_failed".into(), json!(true));
+            first_err_obj.insert("executed_steps".into(), json!(0));
+            first_err_obj.insert("rolled_back".into(), json!(false));
+            return Err(Box::new(batch_call_response(
+                &json!({
+                    "success": false,
+                    "pre_validation_failed": true,
+                    "executed_steps": 0,
+                    "failed_index": first_idx,
+                    "rolled_back": false,
+                    "completed": [],
+                    "completed_count": 0,
+                    "error": Value::Object(first_err_obj),
+                    "errors": validation_errors,
+                    "undo_label": undo_label,
+                }),
+                true,
+            )));
+        }
+
+        if !describe_missing.is_empty() {
+            let names: Vec<&String> = describe_missing.iter().map(|(n, _)| n).collect();
+            let schemas: Vec<Value> = describe_missing.iter().map(|(_, s)| s.clone()).collect();
+            let single_schema = if schemas.len() == 1 { schemas[0].get("input_schema").cloned() } else { None };
+            let mut body = json!({
+                "success": false,
+                "error": {
+                    "code": "DESCRIBE_REQUIRED",
+                    "message": format!("{} mutating tool(s) in `calls` were not described first: {}. Review included input_schema, then retry the same batch (now unlocked) or pass confirm: true. Zero steps were executed.", describe_missing.len(), names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")),
+                    "retryable": false,
+                    "tools": names,
+                    "schemas": schemas,
+                    "pre_validation_failed": true,
+                    "executed_steps": 0,
+                    "rolled_back": false,
+                },
+                "pre_validation_failed": true,
+                "executed_steps": 0,
+                "rolled_back": false,
+                "completed": [],
+            });
+            if let Some(sc) = single_schema {
+                body["error"]["input_schema"] = sc;
+            }
+            return Err(Box::new(batch_call_response(&body, true)));
+        }
+
+        Ok(TypedBatchPlan { steps, atomic, stop_on_error, undo_label })
+    }
+
+    async fn run_tool_calls_batch(
+        &self,
+        plan: TypedBatchPlan,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        let _batch_guard = self.batch_lock.lock().await;
+        let begin_resp = self
+            .execute_bridge_json_direct(
+                "transaction.begin",
+                json!({"undo_label": plan.undo_label}),
+                Some(plan.undo_label.clone()),
+            )
+            .await;
+        if begin_resp.get("success").and_then(Value::as_bool) != Some(true) {
+            let err_obj = begin_resp.get("error").cloned().unwrap_or_else(|| begin_resp.clone());
+            return batch_call_response(
+                &json!({
+                    "success": false,
+                    "failed_index": Value::Null,
+                    "executed_steps": 0,
+                    "rolled_back": false,
+                    "completed": [],
+                    "completed_count": 0,
+                    "error": err_obj,
+                    "hint": "Could not open shared bridge undo block on Lua bridge (is Lua bridge running? bridge_get_status / reaper_setup). Zero batch steps were executed.",
+                }),
+                true,
+            );
+        }
+
+        let prev_undo_override = self.set_undo_label_override(Some(plan.undo_label.clone()));
+        let router = Self::tool_router();
+        let mut completed: Vec<Value> = Vec::new();
+        let mut results: Vec<Value> = Vec::new();
+        let mut errors: Vec<Value> = Vec::new();
+        let mut first_failed: Option<usize> = None;
+        let mut first_error: Value = Value::Null;
+        let mut saw_outcome_unknown = false;
+        let mut executed_steps = 0usize;
+
+        for step in &plan.steps {
+            let (body, failed) = if let Some(cmd) = &step.direct_cmd {
+                let raw = self
+                    .execute_mutation(
+                        cmd,
+                        Value::Object(step.arguments.clone()),
+                        step.legacy_from.as_deref().unwrap_or(&step.target_name),
+                    )
+                    .await;
+                let v = serde_json::from_str::<Value>(&raw)
+                    .unwrap_or_else(|e| json!({"success": false, "error": {"code": "PARSE_ERROR", "message": e.to_string()}}));
+                let f = v.get("success") == Some(&json!(false)) || v.get("ok") == Some(&json!(false));
+                (v, f)
+            } else {
+                let mut inner_req = CallToolRequestParams::default();
+                inner_req.name = step.target_name.clone().into();
+                inner_req.arguments = Some(step.arguments.clone());
+                match router
+                    .call(ToolCallContext::new(self, inner_req, context.clone()))
+                    .await
+                {
+                    Ok(resp) => {
+                        let b = calltool_response_value(&resp);
+                        let flag_err = match &resp {
+                            CallToolResponse::Complete(r) => r.is_error == Some(true),
+                            _ => false,
+                        };
+                        let f = flag_err
+                            || b.get("success") == Some(&json!(false))
+                            || b.get("ok") == Some(&json!(false));
+                        (b, f)
+                    }
+                    Err(e) => (
+                        json!({"success": false, "error": {"code": "MCP_TOOL_ERROR", "message": e.message.to_string()}}),
+                        true,
+                    ),
+                }
+            };
+            executed_steps += 1;
+            if failed {
+                let err_obj = body
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| body.clone());
+                let ou = body.get("outcome_unknown").and_then(Value::as_bool) == Some(true)
+                    || err_obj.get("outcome_unknown").and_then(Value::as_bool) == Some(true);
+                if ou {
+                    saw_outcome_unknown = true;
+                }
+                results.push(json!({"index": step.orig_index, "name": step.target_name, "success": false, "data": body}));
+                errors.push(json!({"index": step.orig_index, "name": step.target_name, "error": err_obj}));
+                if first_failed.is_none() {
+                    first_failed = Some(step.orig_index);
+                    first_error = err_obj;
+                }
+                if plan.atomic || plan.stop_on_error {
+                    break;
+                }
+            } else {
+                completed.push(json!({"index": step.orig_index, "name": step.target_name}));
+                results.push(json!({"index": step.orig_index, "name": step.target_name, "success": true, "data": body}));
+            }
+        }
+
+        self.set_undo_label_override(prev_undo_override);
+
+        let has_failure = first_failed.is_some();
+        let do_rollback = has_failure && plan.atomic && !saw_outcome_unknown;
+        let end_resp = self
+            .execute_bridge_json_direct(
+                "transaction.end",
+                json!({"committed": !do_rollback, "undo_label": plan.undo_label}),
+                Some(plan.undo_label.clone()),
+            )
+            .await;
+        let end_data = end_resp.get("data").cloned().unwrap_or_else(|| json!({}));
+        let rolled_back = if do_rollback {
+            end_data.get("rolled_back").and_then(Value::as_bool).unwrap_or(false)
+        } else {
+            false
+        };
+        let undone_steps = end_data.get("undone_steps").and_then(Value::as_u64).unwrap_or(0);
+        let completed_count = completed.len();
+
+        if let Some(failed_idx) = first_failed {
+            let mut body = json!({
+                "success": false,
+                "failed_index": failed_idx,
+                "rolled_back": rolled_back,
+                "undone_steps": undone_steps,
+                "completed": completed,
+                "completed_count": completed_count,
+                "completed_indices": completed.iter().map(|c| c["index"].clone()).collect::<Vec<_>>(),
+                "executed_steps": executed_steps,
+                "total_steps": plan.steps.len(),
+                "error": first_error,
+                "errors": errors,
+                "results": results,
+                "atomic": plan.atomic,
+                "undo_label": plan.undo_label,
+            });
+            if !do_rollback && plan.atomic && saw_outcome_unknown {
+                body["outcome_unknown"] = json!(true);
+                body["hint"] = json!("Batch aborted after outcome_unknown timeout; partial changes are grouped in the named undo block and were NOT auto-undone (late execution may still land). Inspect project state with read tools before acting.");
+            } else if !plan.atomic {
+                body["hint"] = json!("atomic=false: earlier completed steps were kept and remain grouped in the named undo block.");
+            } else if !rolled_back {
+                body["hint"] = json!("Rollback requested but undo stack did not return to pre-batch top (or transaction.end failed); inspect undo state via project_read section='undo_state' and project_undo if needed.");
+            }
+            return batch_call_response(&body, true);
+        }
+
+        if end_resp.get("success").and_then(Value::as_bool) != Some(true) {
+            return batch_call_response(
+                &json!({
+                    "success": false,
+                    "failed_index": Value::Null,
+                    "rolled_back": false,
+                    "completed": completed,
+                    "completed_count": completed_count,
+                    "error": end_resp.get("error").cloned().unwrap_or(end_resp),
+                    "warning": "All steps executed but closing the shared undo block failed; inspect undo history before undoing manually.",
+                }),
+                true,
+            );
+        }
+
+        batch_call_response(
+            &json!({
+                "success": true,
+                "committed": true,
+                "rolled_back": false,
+                "completed": completed,
+                "completed_count": completed_count,
+                "completed_indices": completed.iter().map(|c| c["index"].clone()).collect::<Vec<_>>(),
+                "total_steps": plan.steps.len(),
+                "results": results,
+                "atomic": plan.atomic,
+                "undo_label": plan.undo_label,
+            }),
+            false,
+        )
     }
 }
 
@@ -4482,7 +5720,12 @@ impl ReaperUnifiedServer {
             .unwrap_or(false);
         let mut request = self.bridge.new_request(command, cleaned_args);
         request.dry_run = is_dry_run;
-        request.undo_label = undo_label;
+        request.undo_label = self
+            .undo_label_override
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or(undo_label);
         let effective_timeout = bridge_request_timeout(command, timeout);
         let result = match effective_timeout {
             Some(timeout) => self.bridge.execute_with_timeout(request, timeout).await,
@@ -4504,6 +5747,18 @@ impl ReaperUnifiedServer {
                         if e.message.starts_with("UNSAVED_CHANGES") {
                             v["code"] = json!("UNSAVED_CHANGES");
                             v["retryable"] = json!(false);
+                        }
+                        let hoist_pair = v
+                            .get("details")
+                            .and_then(|d| match (d.get("expected_hash"), d.get("current_hash")) {
+                                (Some(eh), Some(ch)) => Some((eh.clone(), ch.clone())),
+                                _ => None,
+                            });
+                        if let Some((eh, ch)) = hoist_pair
+                            && let Some(obj) = v.as_object_mut()
+                        {
+                            obj.insert("expected_hash".into(), eh);
+                            obj.insert("current_hash".into(), ch);
                         }
                         v
                     });
@@ -4861,7 +6116,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Atomically apply a batch of marker/region add, edit and delete entries in one undo step. Every entry is validated before any write; edits/adds run before deletes so indices cannot shift under deletes. Prefer this over individual marker_add/marker_edit/marker_delete or bridge_batch_execute for multi-marker changes."#
+        description = r#"Atomically apply a batch of marker/region add, edit and delete entries in one undo step. Every entry is validated before any write; edits/adds run before deletes so indices cannot shift under deletes. Supports dry_run: true (same validation, returns `entries` preview list with action, resolved position/end time, name and before/after objects without writing). Live run returns applied counts and full post-edit `markers` list. Prefer this over individual marker_add/marker_edit/marker_delete or bridge_batch_execute for multi-marker changes."#
     )]
     async fn marker_batch_apply(
         &self,
@@ -4872,7 +6127,7 @@ impl ReaperUnifiedServer {
         }
         self.execute_mutation(
             "markers.apply",
-            json!({"entries": params.entries}),
+            json!({"entries": params.entries, "dry_run": params.dry_run}),
             "markers_apply",
         )
         .await
@@ -5106,7 +6361,7 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Apply a preset to FX across multiple tracks in one named undo step, with preset readback verification per FX. Target via targets=[{track_index, fx_index}], or track_indices + fx_index, or track_indices + fx_name substring. All targets validated before applying; continue_on_error defaults to true.")]
+    #[tool(description = "Apply a preset to FX across multiple tracks in one named undo step, with preset readback verification per FX. Target via targets=[{track_index, fx_index}], or track_indices + fx_index, or track_indices + fx_name substring. All targets validated before applying; continue_on_error defaults to true. Disambiguation: if fx_name matches multiple plugins and intent is ambiguous, do not assume first match — list candidates and confirm exact track_index/fx_index (or use targets) with the user.")]
     async fn fx_batch_set_preset(&self, Parameters(params): Parameters<FxBatchSetPresetParams>) -> String {
         if params.preset_name.is_empty() {
             return command_error("INVALID_PARAMETER", "preset_name must be non-empty");
@@ -5259,7 +6514,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Get MIDI notes with channel, pitch, velocity, project-time seconds (start, end, duration) AND item-relative quarter-note beats (start_beats, end_beats, duration_beats), selection and mute. Beats round-trip directly into midi_insert_note / midi_insert_notes_batch with time_unit='beats'. Read-only."
+        description = "Get MIDI notes (channel, pitch, velocity, project seconds start/end/duration, item-relative start_beats/end_beats/duration_beats for time_unit='beats' round-trip, selection, mute, 0-based `index`) plus `revision_hash` (take content hash). Pass `revision_hash` as `expected_revision_hash` to midi_set_note/midi_delete_note to reject stale note_index edits with STALE_MIDI_REVISION. Read-only."
     )]
     async fn midi_get_notes(&self, Parameters(params): Parameters<MidiNotesParams>) -> String {
         self.execute_read_only(
@@ -5498,7 +6753,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Atomically apply automation point writes to one or more envelopes in one named undo step. Declared ranges mean inclusive replacement; no ranges mean append. Any failure rolls back all mutated envelopes and creates no undo step. For a single envelope's simple point add or clear use envelope_add_points or envelope_clear."#
+        description = r#"Atomically apply automation point writes to one or more envelopes in one named undo step. Declared ranges mean inclusive replacement; no ranges mean append. Any failure rolls back all mutated envelopes and creates no undo step. Supports dry_run: true (same validation; returns `writes` with selector, ranges, replaced_point_count, appended_point_count, existing_point_count, total_points_after and points_preview, without writing). Live run returns per-envelope inserted/replaced/total_points with verified=true. For a single envelope's simple point add or clear use envelope_add_points or envelope_clear."#
     )]
     async fn envelope_batch_apply(
         &self,
@@ -5509,7 +6764,7 @@ impl ReaperUnifiedServer {
         }
         self.execute_mutation(
             "automation.apply",
-            json!({"writes": params.writes}),
+            json!({"writes": params.writes, "dry_run": params.dry_run}),
             "automation_apply",
         )
         .await
@@ -5649,12 +6904,12 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Clone an item 1-100 times with independent item/take identities and fixed spacing."
+        description = "Clone an item 1-100 times with independent item/take identities and fixed spacing. Supports optional lane_index (I_FIXEDLANE) on fixed-lane tracks. Returns clones with item_index, guid, position, length and lane_index."
     )]
     async fn item_duplicate(&self, Parameters(params): Parameters<ItemDuplicateParams>) -> String {
         self.execute_mutation(
             "item.duplicate",
-            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "count": params.count, "spacing_sec": params.spacing_sec}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "count": params.count, "spacing_sec": params.spacing_sec, "lane_index": params.lane_index}),
             "item_duplicate",
         )
         .await
@@ -5682,11 +6937,14 @@ impl ReaperUnifiedServer {
         result
     }
 
-    #[tool(description = "Move an item to a non-negative absolute project-time position.")]
+    #[tool(description = "Move an item to a non-negative absolute project-time position (seconds). Optional start_offset (seconds into source media, D_STARTOFFS) slides the source window independently of position. Returns observed post-edit item readback (position, length, source_offset, guid, lane_index, etc.).")]
     async fn item_move(&self, Parameters(params): Parameters<ItemMoveParams>) -> String {
+        if params.start_offset.is_some_and(|v| !v.is_finite() || v < 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", "start_offset must be finite and >= 0");
+        }
         self.execute_mutation(
             "item.move",
-            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "new_position": params.new_position}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "new_position": params.new_position, "start_offset": params.start_offset}),
             "item_move",
         )
         .await
@@ -5707,17 +6965,20 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Set an item's length in seconds; length must be greater than zero.")]
+    #[tool(description = "Set an item's length in seconds (length must be > 0) with optional start_offset (seconds into source media, D_STARTOFFS). Returns observed post-edit item readback (length, position, source_offset, guid, etc.).")]
     async fn item_set_length(&self, Parameters(params): Parameters<ItemLengthParams>) -> String {
+        if params.start_offset.is_some_and(|v| !v.is_finite() || v < 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", "start_offset must be finite and >= 0");
+        }
         self.execute_mutation(
             "item.set_length",
-            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "length": params.length}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "length": params.length, "start_offset": params.start_offset}),
             "item_set_length",
         )
         .await
     }
 
-    #[tool(description = "Set an item's volume in dB, where 0 dB is unity gain.")]
+    #[tool(description = "Set an item's volume in dB, where 0 dB is unity gain. Returns observed post-edit item readback (volume_db, position, length, guid, source_offset, etc.).")]
     async fn item_set_volume(&self, Parameters(params): Parameters<ItemVolumeParams>) -> String {
         self.execute_mutation(
             "item.set_volume",
@@ -5727,7 +6988,7 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Mute or unmute an item.")]
+    #[tool(description = "Mute or unmute an item. Returns observed post-edit item readback (mute, position, length, guid, lane_index, will_play, etc.).")]
     async fn item_set_mute(&self, Parameters(params): Parameters<ItemMuteParams>) -> String {
         self.execute_mutation(
             "item.set_mute",
@@ -5737,7 +6998,7 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Set item fade-in/out from 0 to 60 seconds; -1 leaves a fade unchanged.")]
+    #[tool(description = "Set item fade-in/out from 0 to 60 seconds; -1 leaves a fade unchanged. Returns observed post-edit item readback (fade_in, fade_out, guid, etc.).")]
     async fn item_set_fade(&self, Parameters(params): Parameters<ItemFadeParams>) -> String {
         self.execute_mutation(
             "item.set_fade",
@@ -5748,7 +7009,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Insert an audio or MIDI file on a numbered track at a non-negative position."
+        description = "Insert an audio or MIDI file on a numbered track at a non-negative position (seconds). Optional lane_index sets I_FIXEDLANE on a fixed-lane track (validated). Returns full item info readback."
     )]
     async fn item_insert_media(
         &self,
@@ -5760,7 +7021,7 @@ impl ReaperUnifiedServer {
         };
         self.execute_mutation(
             "item.insert_media",
-            json!({"track_index": params.track_index, "path": path.to_string_lossy(), "position": params.position}),
+            json!({"track_index": params.track_index, "path": path.to_string_lossy(), "position": params.position, "lane_index": params.lane_index}),
             "item_insert_media",
         )
         .await
@@ -5788,7 +7049,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Apply up to 200 item edits/moves/duplicates/deletes across the project in one batch undo step. Entries is a native array (preferred) or legacy JSON string of {item_index, position?, length?, volume_db?, mute?, fade_in?, fade_out?, move_to_track?, duplicate?, duplicate_track?, spacing_sec?} or {item_index, delete:true}; deletes run last in descending index order and global item_index is resolved to item pointers up front so moves/duplicates do not shift subsequent operations. By default every entry is validated before any write and any invalid entry aborts the whole batch with BATCH_VALIDATION_FAILED (no partial writes); allow_partial=true applies valid entries and returns success=true with partial=true and per-entry errors. Prefer this over bridge_batch_execute or script_run for multi-item edits."#
+        description = r#"Apply up to 200 item edits/moves/duplicates/deletes across the project in one batch undo step. Each entry in `entries` (native array preferred, or legacy JSON string) targets an item by `item_guid`/`guid` (preferred, stable) or positional `item_index` (0-based global, resolved to item pointers up front) and may set position (seconds, project timeline), length (seconds > 0), start_offset (seconds into source media, D_STARTOFFS), volume_db, mute, fade_in/fade_out (seconds), lane_index (0-based I_FIXEDLANE on fixed-lane destination track, validated), move_to_track (0-based track index), or duplicate=true (with optional duplicate_track and spacing_sec). `lane_index` and `start_offset` apply to the edited item after move, or to the created copy when duplicate=true (other edit fields on a duplicate entry still edit the source item as before). Set delete:true to delete (deletes run last in descending item index order; duplicates run after non-delete edits). By default every entry is validated before any write and any invalid entry aborts the whole batch with BATCH_VALIDATION_FAILED (no partial writes); allow_partial=true applies valid entries and returns success=true with partial=true and per-entry errors. Supports dry_run: true: same pre-validation (returns BATCH_VALIDATION_FAILED on invalid entries when allow_partial=false, with preview in error.details) and rich planned-change preview {dry_run, would_apply_count, edits:[{item_guid, item_index, before, after}], moves:[...], duplicates:[...], deletes:[...], errors} without mutating. Live run returns {success, applied, moved, duplicated, clones:[{item_index, guid, track_index, position, lane_index}], errors}. Prefer this over bridge_batch_execute or script_run for multi-item edits."#
     )]
     async fn item_batch_apply(&self, Parameters(params): Parameters<ItemsApplyParams>) -> String {
         let entries = match host::normalize_items_apply_entries(&params.entries) {
@@ -5797,7 +7058,7 @@ impl ReaperUnifiedServer {
         };
         self.execute_mutation(
             "item.apply_batch",
-            json!({"entries": entries, "allow_partial": params.allow_partial}),
+            json!({"entries": entries, "allow_partial": params.allow_partial, "dry_run": params.dry_run}),
             "items_apply",
         )
         .await
@@ -5860,7 +7121,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Edit a MIDI note; each -1 value keeps the corresponding current property."
+        description = "Edit a MIDI note by 0-based positional `note_index` in a MIDI item (identified by `item_guid`/`guid` or `item_index`); each -1 value keeps the corresponding current property. Units: `start_position`/`end_position` are absolute project timeline seconds (not beats and not item-relative — convert with midi_get_notes `start`/`end`); `pitch` 0..127, `velocity` 1..127, `channel` 0..15. Optional `expected_revision_hash` (alias `if_match_revision`) from `midi_get_notes.revision_hash` guards against concurrent piano-roll/script edits: on mismatch returns STALE_MIDI_REVISION ({expected_hash, current_hash} in error and error.details) with zero writes. Returns observed post-edit readback {index, channel, pitch, velocity, start, end, revision_hash} reflecting host state after write and MIDI sort (pass fresh `revision_hash` to chain subsequent note edits)."
     )]
     async fn midi_set_note(&self, Parameters(params): Parameters<MidiSetNoteParams>) -> String {
         self.execute_mutation(
@@ -5868,6 +7129,7 @@ impl ReaperUnifiedServer {
             json!({
                 "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "note_index": params.note_index,
+                "expected_revision_hash": params.expected_revision_hash.as_ref().or(params.if_match_revision.as_ref()),
                 "pitch": params.pitch,
                 "velocity": params.velocity,
                 "start_position": params.start_position,
@@ -5879,14 +7141,14 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Delete one MIDI note by its current zero-based index.")]
+    #[tool(description = "Delete one MIDI note by its current 0-based positional index (`note_index` from midi_get_notes `notes[].index`; `item_guid` is the item GUID, REAPER notes have no GUID). Supports optional `expected_revision_hash` (alias `if_match_revision`) from `midi_get_notes.revision_hash`: stale hash returns STALE_MIDI_REVISION ({expected_hash, current_hash}) without deleting anything. Returns observed post-delete readback {deleted_index, remaining_notes, deleted:{pitch, velocity, channel, start, end}, revision_hash} — use fresh `revision_hash` before the next positional note edit.")]
     async fn midi_delete_note(
         &self,
         Parameters(params): Parameters<MidiNoteIndexParams>,
     ) -> String {
         self.execute_mutation(
             "midi.delete_note",
-            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "note_index": params.note_index}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "note_index": params.note_index, "expected_revision_hash": params.expected_revision_hash.as_ref().or(params.if_match_revision.as_ref())}),
             "midi_delete_note",
         )
         .await
@@ -7971,7 +9233,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Delete media items overlapping a time range on one track (or all_tracks=true) with dry-run preview and removed-count readback."
+        description = r#"Delete media items overlapping a time range on one track (track_index) or all tracks (all_tracks=true). By default deletes whole overlapping items. Fixed-lane comp safety options: `lanes` (array of 0-based I_FIXEDLANE indices to restrict to), `only_playing` (true = skip muted items and non-playing lanes C_LANEPLAYS not in {1,2} / C_ALLLANESPLAY=0), and `trim_boundary_items: true` (or `mode: "trim_to_range"`) to SplitMediaItem boundary-crossing clips and remove ONLY the part inside the range so lead-in/tail clips outside the range survive. Supports dry_run: true returning rich `items` list (item_index, track_item_index, guid, track_index, position, length, lane_index, take_name, is_boundary, action, kept_intervals) alongside would_remove_count. Live run returns removed_count, trimmed_boundary_count, deleted list and remaining item_count."#
     )]
     async fn item_delete_in_range(
         &self,
@@ -7979,6 +9241,20 @@ impl ReaperUnifiedServer {
     ) -> String {
         if !params.all_tracks && params.track_index.is_none() {
             return command_error("INVALID_PARAMETER", "Give track_index or all_tracks=true");
+        }
+        if params.start_time.is_some_and(|x| !x.is_finite() || x < 0.0) {
+            return command_error("VALUE_OUT_OF_RANGE", "start_time must be finite and >= 0");
+        }
+        if params.mode.as_deref().is_some_and(|m| m != "delete" && m != "trim_to_range") {
+            return command_error("INVALID_PARAMETER", "mode must be 'delete' or 'trim_to_range'");
+        }
+        if params.mode.as_deref() == Some("delete") && params.trim_boundary_items == Some(true) {
+            return command_error("INVALID_PARAMETER", "mode='delete' conflicts with trim_boundary_items=true");
+        }
+        if let Some(lanes) = &params.lanes
+            && lanes.iter().any(|l| *l < 0)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "lanes must contain 0-based non-negative lane indices");
         }
         for (v, n) in [
             (params.end_time, "end_time"),
@@ -7998,7 +9274,9 @@ impl ReaperUnifiedServer {
                 "track_index": params.track_index, "range": params.range, "position": params.position,
                 "end_time": params.end_time, "length_seconds": params.length_seconds,
                 "length_bars": params.length_bars, "all_tracks": params.all_tracks,
-                "dry_run": params.dry_run,
+                "dry_run": params.dry_run, "start_time": params.start_time,
+                "lanes": params.lanes, "only_playing": params.only_playing,
+                "trim_boundary_items": params.trim_boundary_items, "mode": params.mode,
             }),
             "item_delete_in_range",
         )
@@ -8164,15 +9442,20 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "reaper_tool_search",
-        description = r#"Discover domain tools not listed in tools/list (compact surface). Search by natural language or keywords over tool names and descriptions within the active profile. Returns {query, count, tools: [{name, description, read_only, required, properties, match_kind}]}. Exact tool names and legacy 1.4.0 tool names (returned with replaced_from and a note) always rank #1. Use reaper_tool_describe(name) for exact input_schema, then reaper_tool_call(name, arguments). Read-only."#
+        description = r#"Find domain tools (or enumerate them deterministically) within the active profile. Pass `query` (keywords/natural language), `prefix` (e.g. "fx_") and/or `read_only` filter; `query` is optional when `prefix` or `read_only` is given (sorted alphabetical listing). Paged via `offset`/`limit` (default 8, max 25): returns exact `total`, `count`, `has_more` and `next_offset`. `include_schema: true` adds full inlined `input_schema` per hit. Exact tool names rank #1; legacy names return their replacement with `replaced_from`. Read-only."#
     )]
     async fn reaper_tool_search(
         &self,
         Parameters(params): Parameters<crate::surface::ToolSearchParams>,
     ) -> String {
-        let query = params.query.trim();
-        if query.is_empty() {
-            return command_error("INVALID_PARAMETER", "query must be a non-empty string");
+        let query = params.query.as_deref().unwrap_or("").trim();
+        let prefix = params.prefix.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        let read_only_filter = params.read_only;
+        if query.is_empty() && prefix.is_none() && read_only_filter.is_none() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "query must be a non-empty string unless `prefix` and/or `read_only` filter is supplied",
+            );
         }
         let allowed: Vec<Tool> = Self::domain_catalog()
             .into_iter()
@@ -8183,37 +9466,93 @@ impl ReaperUnifiedServer {
                     crate::surface::tool_is_read_only(t),
                 )
             })
+            .filter(|t| {
+                prefix.is_none_or(|p| t.name.starts_with(p))
+                    && read_only_filter
+                        .is_none_or(|ro| crate::surface::tool_is_read_only(t) == ro)
+            })
             .collect();
         let limit = params.limit.unwrap_or(8).clamp(1, 25);
-        let mut results = crate::surface::search_tools(query, limit, &allowed);
-        if let Some(alias) = crate::legacy_aliases::find_legacy_alias(query)
+        let offset = params.offset.unwrap_or(0);
+        let include_schema = params.include_schema.unwrap_or(false);
+
+        let matched: Vec<(&Tool, Option<&'static str>)> = if query.is_empty() {
+            let mut tools_sorted: Vec<&Tool> = allowed.iter().collect();
+            tools_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+            tools_sorted.into_iter().map(|t| (t, None)).collect()
+        } else {
+            crate::surface::search_tools_matching(query, &allowed)
+                .into_iter()
+                .map(|(t, kind)| (t, Some(kind)))
+                .collect()
+        };
+        let mut total = matched.len();
+        let mut ordered: Vec<(&Tool, Option<String>)> = matched
+            .into_iter()
+            .map(|(t, kind)| (t, kind.map(str::to_string)))
+            .collect();
+
+        if !query.is_empty()
+            && let Some(alias) = crate::legacy_aliases::find_legacy_alias(query)
             && let Some(target) = allowed.iter().find(|t| t.name == alias.new_name)
         {
-            let mut summary = crate::surface::compact_tool_summary(target);
-            if let Some(obj) = summary.as_object_mut() {
-                obj.insert("match_kind".into(), json!("legacy_alias"));
-                obj.insert("replaced_from".into(), json!(alias.old_name));
-                obj.insert("note".into(), json!(format!(
-                    "Legacy tool '{}' was removed and replaced by '{}'. Its arguments are translated automatically when called via reaper_tool_call (or direct tools/call).",
-                    alias.old_name, alias.new_name
-                )));
-            }
-            results.retain(|r| r["name"].as_str() != Some(alias.new_name));
-            results.insert(0, summary);
-            results.truncate(limit);
+            ordered.retain(|(t, _)| t.name != target.name);
+            ordered.insert(0, (target, Some("legacy_alias".into())));
+            total = ordered.len();
         }
+
+        let results: Vec<Value> = ordered
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(t, kind)| {
+                let mut summary = crate::surface::compact_tool_summary(t);
+                if let Some(obj) = summary.as_object_mut() {
+                    if let Some(k) = kind {
+                        obj.insert("match_kind".into(), json!(k));
+                    }
+                    if kind.as_deref() == Some("legacy_alias")
+                        && let Some(alias) = crate::legacy_aliases::find_legacy_alias(query)
+                    {
+                        obj.insert("replaced_from".into(), json!(alias.old_name));
+                        obj.insert("note".into(), json!(format!(
+                            "Legacy tool '{}' was removed and replaced by '{}'. Its arguments are translated automatically when called via reaper_tool_call (or direct tools/call).",
+                            alias.old_name, alias.new_name
+                        )));
+                    }
+                    if include_schema {
+                        obj.insert("input_schema".into(), inlined_tool_schema(t));
+                    }
+                }
+                summary
+            })
+            .collect();
+        let count = results.len();
+        let end = offset.saturating_add(count);
+        let has_more = end < total;
+        let next_offset = if has_more { json!(end) } else { Value::Null };
         serde_json::to_string_pretty(&json!({
-            "query": query,
-            "count": results.len(),
+            "query": if query.is_empty() { Value::Null } else { json!(query) },
+            "prefix": prefix,
+            "read_only": read_only_filter,
+            "count": count,
+            "total": total,
+            "offset": offset,
+            "has_more": has_more,
+            "next_offset": next_offset,
             "tools": results,
-            "hint": "Call reaper_tool_describe(name) for exact input_schema, then reaper_tool_call(name, arguments). Non-read-only tools require describe or dry_run=true.",
+            "hint": if include_schema {
+                "input_schema is inline: call reaper_tool_call(name, arguments) directly (non-read-only tools require describe or dry_run=true/confirm=true, and search does not unlock describe)."
+            } else {
+                "Call reaper_tool_describe(name) for exact input_schema, then reaper_tool_call(name, arguments). Non-read-only tools require describe or dry_run=true. Or re-run search with include_schema=true."
+            },
         }))
         .unwrap_or_else(|e| format!(r#"{{"success":false,"error":"{e}"}}"#))
     }
 
     #[tool(
         name = "reaper_tool_describe",
-        description = r#"Get the exact description, inputSchema and read_only flag for one or more domain tool names (pass name or names array, up to 20 per call). Returns {count, tools: [{name, description, read_only, input_schema, annotations}], not_found, not_allowed}. Tools outside the active profile are listed in not_allowed without schemas. Legacy 1.4.0 tool names are also accepted and return the replacement schema with replaced_from and argument_map. Describing a tool (or its legacy alias) unlocks mutating calls via reaper_tool_call. Read-only."#
+        description = r#"Get exact description, inlined input_schema and read_only flag for domain tool name(s) (`name` or `names`, up to 20). Returns {count, tools, not_found, not_allowed}; disallowed tools appear in not_allowed without schemas. `include_result_schema: true` adds `result_schema` per entry. Legacy 1.4.0 names return replacement schema with argument_map. Describing unlocks mutating reaper_tool_call. Read-only."#
     )]
     async fn reaper_tool_describe(
         &self,
@@ -8254,24 +9593,32 @@ impl ReaperUnifiedServer {
                     if let Ok(mut described) = self.described_tools.lock() {
                         described.insert(name.clone());
                     }
-                    tools.push(json!({
+                    let mut entry = json!({
                         "name": t.name,
                         "description": t.description,
                         "read_only": crate::surface::tool_is_read_only(t),
                         "input_schema": inlined_tool_schema(t),
                         "annotations": t.annotations,
-                    }));
+                    });
+                    if params.include_result_schema.unwrap_or(false) {
+                        entry["result_schema"] = result_schema_for_tool(t);
+                    }
+                    tools.push(entry);
                 } else {
                     not_allowed.push(name);
                 }
             } else if let Some(t) = meta.iter().find(|t| t.name == name) {
-                tools.push(json!({
+                let mut entry = json!({
                     "name": t.name,
                     "description": t.description,
                     "read_only": crate::surface::tool_is_read_only(t),
                     "input_schema": t.input_schema,
                     "annotations": t.annotations,
-                }));
+                });
+                if params.include_result_schema.unwrap_or(false) {
+                    entry["result_schema"] = result_schema_for_tool(t);
+                }
+                tools.push(entry);
             } else if let Some(alias) = crate::legacy_aliases::find_legacy_alias(&name) {
                 if let Some(t) = domain.iter().find(|t| t.name == alias.new_name) {
                     if crate::surface::domain_tool_allowed(
@@ -8282,7 +9629,7 @@ impl ReaperUnifiedServer {
                         if let Ok(mut described) = self.described_tools.lock() {
                             described.insert(t.name.to_string());
                         }
-                        tools.push(json!({
+                        let mut entry = json!({
                             "name": t.name,
                             "requested_name": name,
                             "description": t.description,
@@ -8293,7 +9640,11 @@ impl ReaperUnifiedServer {
                             "deprecation_warning": format!("Tool '{}' is a legacy alias of '{}'; describe or call '{}' directly in new code.", alias.old_name, alias.new_name, alias.new_name),
                             "argument_map": crate::legacy_aliases::argument_map_value(alias),
                             "example_arguments": crate::legacy_aliases::example_target_arguments(alias),
-                        }));
+                        });
+                        if params.include_result_schema.unwrap_or(false) {
+                            entry["result_schema"] = result_schema_for_tool(t);
+                        }
+                        tools.push(entry);
                     } else {
                         not_allowed.push(name);
                     }
@@ -8315,7 +9666,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "reaper_tool_call",
-        description = r#"Execute a domain tool by exact name discovered via reaper_tool_search. Pass name and arguments (object matching input_schema from reaper_tool_describe). Non-read-only target tools must first be passed to reaper_tool_describe (or given dry_run: true on tools whose schema supports dry_run; dry_run on a tool without dry_run in its schema returns DRY_RUN_UNSUPPORTED without executing). An unreviewed mutation returns DESCRIBE_REQUIRED with its input_schema without executing (or pass top-level confirm: true on reaper_tool_call to skip the describe round-trip explicitly for short-lived stdio scripts; read-only targets and read-only reaper_api_call calls never require describe). Arguments are pre-checked against input_schema: unknown field names, missing required fields and primitive type mismatches return INVALID_PARAMETER with field-level details and inlined $ref schema (local $defs are inlined in reaper_tool_describe too). Respects the active profile and read-only restrictions (never bypasses them). Legacy 1.4.0 tool names (e.g. track_set_volume, send_set_volume) are also accepted and translated automatically with a deprecation_warning field in the returned JSON (send_set_* aliases call their original native bridge command directly to preserve range semantics). Unknown names return TOOL_NOT_FOUND with did_you_mean suggestions. Logs journal entries and undo labels under the real target tool name. Annotations refer to potential mutating targets."#
+        description = r#"Run a domain tool by exact name with `arguments`, or a typed multi-tool transaction via `calls: [{name, arguments}, ...]` (omit `name`). Single mode: non-read-only targets need prior reaper_tool_describe, `dry_run: true` (in `arguments` or top-level `dry_run`), or `confirm: true`; unreviewed mutations return DESCRIBE_REQUIRED with input_schema and change nothing. dry_run on tools without dry_run in schema returns DRY_RUN_UNSUPPORTED. Arguments are pre-checked against input_schema (INVALID_PARAMETER on unknown/missing/wrong-type fields). Respects profile/read_only gates. Legacy names auto-translate with deprecation_warning. Optional `undo_label` overrides undo label. `calls` mode: all steps schema-validated up front (INVALID_PARAMETER, zero steps run), one shared undo group (`undo_label`, default "MCP: batch_call"), `atomic: true` (default) rolls back on failure returning {success:false, failed_index, rolled_back, error, completed}; `atomic: false` keeps completed steps (`stop_on_error` default true). Annotations refer to potential mutating targets."#
     )]
     async fn reaper_tool_call(
         &self,
@@ -8430,7 +9781,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Configure multiple tracks at once (name, volume_db, pan, mute, solo, color RGB/hex, folder_depth, master_send) in one named undo with full track info readback. All tracks validated before writing unless create_missing=true. Prefer this over repeated track_write or bridge_batch_execute for multi-track setup."#
+        description = r#"Configure multiple tracks at once (name, volume_db, pan, mute, solo, color RGB/hex, folder_depth, master_send) in one named undo with full track info readback. All tracks validated before writing unless create_missing=true. Supports dry_run: true (same validation; returns per-track `tracks` list with track_index, will_create, before and planned `after` properties without writing or creating tracks). Live run returns `tracks` with full build_track_info readback. Prefer this over repeated track_write or bridge_batch_execute for multi-track setup."#
     )]
     async fn track_batch_configure(
         &self,
@@ -8453,7 +9804,7 @@ impl ReaperUnifiedServer {
         }
         self.execute_mutation(
             "tracks.configure",
-            json!({"tracks": params.tracks, "create_missing": params.create_missing}),
+            json!({"tracks": params.tracks, "create_missing": params.create_missing, "dry_run": params.dry_run}),
             "tracks_configure",
         )
         .await
@@ -8915,7 +10266,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Atomically replace MIDI notes within a beat/second range on a track without wiping unrelated items or regions. Deletes notes starting/overlapping the range on overlapping MIDI items, then inserts the provided notes (offsets relative to range start in notes[].start/duration). Safer alternative to midi_wipe_all for rebuilding a drum section. Supports dry_run and one undo block."
+        description = "Atomically replace MIDI notes within a beat/second range on a track without wiping unrelated items or regions. Deletes notes starting/overlapping the range on overlapping MIDI items, then inserts the provided notes (offsets relative to range start in notes[].start/duration). Safer alternative to midi_wipe_all for rebuilding a drum section. Supports dry_run and one undo block. Optional `expected_revision_hash` (alias `if_match_revision`) checks the primary target take (the item covering the full range, else first overlapping MIDI item) against a hash from `midi_get_notes.revision_hash`; mismatch returns STALE_MIDI_REVISION before any note deletion. dry_run also returns `target_item_index` and `target_revision_hash`."
     )]
     async fn midi_replace_range(
         &self,
@@ -8958,6 +10309,7 @@ impl ReaperUnifiedServer {
                 "notes": params.notes,
                 "time_unit": params.time_unit.unwrap_or_else(|| "beats".into()),
                 "dry_run": params.dry_run,
+                "expected_revision_hash": params.expected_revision_hash.as_ref().or(params.if_match_revision.as_ref()),
             }),
             "midi_replace_range",
         )
@@ -9072,7 +10424,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Low-level batch of raw bridge command names (e.g. item.apply_batch, markers.apply — bridge command names, NOT MCP tool names) executed in one undo block labeled MCP: batch_execute. Validates command names and argument object structure before execution; on a step failure, default stop_on_error=true stops after that step (already-completed earlier steps are NOT rolled back automatically, but share the single MCP: batch_execute undo block) and returns success=false, failed_index and an errors array. Supports dry_run. Prefer dedicated MCP tools when one exists (item_batch_apply, marker_batch_apply, track_batch_configure)."#
+        description = r#"Low-level batch of raw bridge command names (e.g. item.apply_batch, markers.apply — bridge command names, NOT MCP tool names) executed in one undo block labeled MCP: batch_execute. Validates command names and argument object structure before execution; on a step failure, default stop_on_error=true stops after that step (by default already-completed earlier steps are NOT rolled back automatically, only grouped in the shared MCP: batch_execute undo block). Pass `atomic: true` to automatically undo/roll back prior completed steps on failure (`rolled_back` and `undone_steps` in response; `atomic` implies stop_on_error=true). Returns success=false, failed_index, rolled_back and an errors array. Supports dry_run. Prefer dedicated MCP tools when one exists (item_batch_apply, marker_batch_apply, track_batch_configure) or typed `reaper_tool_call` `calls` for atomic cross-tool transactions with Rust schema validation."#
     )]
     async fn bridge_batch_execute(
         &self,
@@ -9369,7 +10721,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "script_run",
-        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with ReaScript API. NEVER use script_run to start, restart or reload bridge scripts — its sandbox blocks reaper.defer, so a bridge launched or removed here dies and cannot restart (use reaper_setup(reload_stale_bridges=true) or bridge_run_script_file with engine="lua"/"eel2" on the surviving bridge instead). Exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute) plus pure json.encode/json.decode. Enforces timeout via instruction hooks on main and script-created coroutines, groups changes into one undo block (partial edits on timeout/error reverted via project_undo). dry_run checks file readability and Lua syntax without running. OUTPUT SHAPE: read data.return_value (FIRST Lua return value; return one value/table — data.return_count shows how many were returned) and data.output (captured print and ShowConsoleMsg), plus data.ran, data.return_count. TABLES IN return_value: contiguous Lua arrays (keys 1..n) become real JSON arrays; other tables become JSON objects with string keys. Lua multi-return trap: reaper.GetTrackName, TrackFX_GetFXName, GetSetMediaTrackInfo_String return (boolean_ok, string) — always write `local _, name = reaper.GetTrackName(tr)`, never `local name = ...` (which is boolean true). Global `args` and vararg carry `args` input. String literals: standard double-quoted Lua strings pass through verbatim; if an outer client mangles inner double quotes, use Lua long-bracket literals like [[I_FREEZECOUNT]] (no inner double quotes needed). Sandbox uses RAW REAPER Lua bindings (same calling convention as ReaScript Lua): (a) multi-return (boolean_ok, string) getters return boolean first — ALWAYS `local _, name = reaper.TrackFX_GetPreset(tr, fx)`, `local _, name = reaper.GetTrackName(tr)` (never single-var capture which gets boolean true); (b) `TrackFX_GetPinMappings(tr, fx, isoutput, pin)` returns `(low32, high32)` — arg 3 is isoutput, arg 4 is integer pin index (`high32` is a return value, NOT a boolean input); (c) `SetEditCurPos(time, moveview, seekplay)` takes 3 args and NO proj (passing 4 args like `(0, t, ...)` puts fractional `t` in boolean `moveview` and raises "number has no integer representation"; use `SetEditCurPos(t, false, false)` or `SetEditCurPos2(0, t, false, false)`); (d) `reaper.GetTrack(0, idx)` needs explicit proj=0 and `reaper.GetMasterTrack(0)` needs `0` (`GetMasterTrack()` with no args fails). Undo: undo_label sets block name; suppress_undo=true skips Undo_BeginBlock/EndBlock for self-restoring diagnostic scripts. Prefer dedicated tools or reaper_api_call for single calls."#
+        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with ReaScript API. NEVER use script_run to start, restart or reload bridge scripts — its sandbox blocks reaper.defer, so a bridge launched or removed here dies and cannot restart (use reaper_setup(reload_stale_bridges=true) or bridge_run_script_file with engine="lua"/"eel2" on the surviving bridge instead). Exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute) plus pure json.encode/json.decode. Enforces timeout via instruction hooks on main and script-created coroutines, groups changes into one undo block (partial edits on timeout/error stay grouped in that one named undo block — revert with a single project_undo; they are NOT auto-reverted). dry_run checks file readability and Lua syntax without running. OUTPUT SHAPE: read data.return_value (FIRST Lua return value; return one value/table — data.return_count shows how many were returned) and data.output (captured print and ShowConsoleMsg), plus data.ran, data.return_count. TABLES IN return_value: contiguous Lua arrays (keys 1..n) become real JSON arrays; other tables become JSON objects with string keys. Lua multi-return trap: reaper.GetTrackName, TrackFX_GetFXName, GetSetMediaTrackInfo_String return (boolean_ok, string) — always write `local _, name = reaper.GetTrackName(tr)`, never `local name = ...` (which is boolean true). Global `args` and vararg carry `args` input. String literals: standard double-quoted Lua strings pass through verbatim; if an outer client mangles inner double quotes, use Lua long-bracket literals like [[I_FREEZECOUNT]] (no inner double quotes needed). Sandbox uses RAW REAPER Lua bindings (same calling convention as ReaScript Lua): (a) multi-return (boolean_ok, string) getters return boolean first — ALWAYS `local _, name = reaper.TrackFX_GetPreset(tr, fx)`, `local _, name = reaper.GetTrackName(tr)` (never single-var capture which gets boolean true); (b) `TrackFX_GetPinMappings(tr, fx, isoutput, pin)` returns `(low32, high32)` — arg 3 is isoutput, arg 4 is integer pin index (`high32` is a return value, NOT a boolean input); (c) `SetEditCurPos(time, moveview, seekplay)` takes 3 args and NO proj (passing 4 args like `(0, t, ...)` puts fractional `t` in boolean `moveview` and raises "number has no integer representation"; use `SetEditCurPos(t, false, false)` or `SetEditCurPos2(0, t, false, false)`); (d) `reaper.GetTrack(0, idx)` needs explicit proj=0 and `reaper.GetMasterTrack(0)` needs `0` (`GetMasterTrack()` with no args fails). Sandbox enumeration: `pairs(reaper)` is empty on the reaper proxy (functions are exposed via __index only) — probe availability with `reaper.APIExists("Name")`. `PCM_Source_BuildFromFile` is not an exported ReaScript method: for exact-trim items from a file without moving edit cursor clone a chunk with `<SOURCE WAVE` + `FILE` via SetItemStateChunk (strip GUID/IGUID/IID lines, SEL 0, pass chunk via `args` JSON not inline Windows paths, verify GetMediaSourceLength(src) >= D_STARTOFFS + D_LENGTH). Undo: undo_label sets block name; suppress_undo=true skips Undo_BeginBlock/EndBlock for self-restoring diagnostic scripts. For atomic typed multi-tool transactions prefer reaper_tool_call(calls=[...]) which auto-rolls-back on failure with atomic=true. Prefer dedicated tools or reaper_api_call for single calls."#
     )]
     async fn script_run(&self, Parameters(params): Parameters<ScriptRunParams>) -> String {
         let path = params.path.or(params.script_path);
@@ -9406,7 +10758,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "bridge_run_script_file",
-        description = r#"Run a .lua or .eel script FILE at top level of REAPER (AddRemoveReaScript + Main_OnCommand), OUTSIDE the script_run sandbox (reaper.defer works; scripts must not assume global `args`). Runs via the chosen bridge (`engine`: auto/lua/eel2), so it still works when one bridge is dead — e.g. engine="lua" when only Lua bridge is alive, or engine="eel2" when only EEL2 bridge is alive. To recover a completely stopped bridge script you may pass allow_bridge_script=true deliberately (prefer reaper_setup(reload_stale_bridges=true) for normal stale reloads; bridge scripts themselves refuse duplicate instances quietly). NEVER use script_run to start/restart bridges (sandbox blocks defer). Non-persistent by default (persist=false). Returns {ran, command_id, script_path, persist, runner} (or dry_run plan)."#
+        description = r#"Run a .lua or .eel script FILE at top level of REAPER (AddRemoveReaScript + Main_OnCommand), OUTSIDE the script_run sandbox (reaper.defer works; scripts must not assume global `args`). Runs via the chosen bridge (`engine`: auto/lua/eel2), so it still works when one bridge is dead — e.g. engine="lua" when only Lua bridge is alive, or engine="eel2" when only EEL2 bridge is alive. Security: run read-only `script_inspect` on the script first and pass its `sha256` as `expected_sha256` — if the file's current SHA-256 differs, execution is refused with SCRIPT_HASH_MISMATCH (expected_sha256/actual_sha256 reported) and zero side effects. To recover a completely stopped bridge script you may pass allow_bridge_script=true deliberately (prefer reaper_setup(reload_stale_bridges=true) for normal stale reloads). NEVER use script_run to start/restart bridges (sandbox blocks defer). Non-persistent by default (persist=false). Returns {ran, command_id, script_path, persist, runner} (or dry_run plan)."#
     )]
     async fn bridge_run_script_file(
         &self,
@@ -9416,12 +10768,122 @@ impl ReaperUnifiedServer {
             Ok(v) => v,
             Err(msg) => return command_error("INVALID_PARAMETER", msg),
         };
+        if let Some(expected) = normalize_expected_sha256(params.expected_sha256.as_deref()).ok().flatten() {
+            let raw_path = std::path::Path::new(params.script_path.trim());
+            let full_path = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                crate::bridge::client::reaper_resource_dir().join(raw_path)
+            };
+            match sha256_file_digest(&full_path) {
+                Ok((actual, _)) if actual == expected => {}
+                Ok((actual, size_bytes)) => {
+                    return serde_json::to_string_pretty(&json!({
+                        "success": false,
+                        "error": {
+                            "code": "SCRIPT_HASH_MISMATCH",
+                            "message": format!("Script SHA-256 does not match expected_sha256; refusing to run {}", params.script_path),
+                            "retryable": false,
+                            "expected_sha256": expected,
+                            "actual_sha256": actual,
+                            "details": {"expected_sha256": expected, "actual_sha256": actual, "size_bytes": size_bytes, "script_path": full_path.to_string_lossy()},
+                        }
+                    })).unwrap_or_else(|e| command_error("SCRIPT_HASH_MISMATCH", e.to_string()));
+                }
+                Err(err) => {
+                    return serde_json::to_string_pretty(&json!({
+                        "success": false,
+                        "error": {
+                            "code": "SCRIPT_NOT_FOUND",
+                            "message": err,
+                            "retryable": false,
+                        }
+                    })).unwrap_or_else(|e| command_error("SCRIPT_NOT_FOUND", e.to_string()));
+                }
+            }
+        }
         let timeout_s = params.timeout_seconds.unwrap_or(30.0).clamp(0.1, 650.0);
         self.execute_bridge_with_timeout(
             "script.run_top_level",
             args,
             Some("MCP: bridge_run_script_file".into()),
             Duration::from_secs_f64(timeout_s),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "script_inspect",
+        description = r#"Read a ReaScript file's source and SHA-256 before running it (TOCTOU-safe inspection step). `path` may be absolute or relative to REAPER's Scripts folder (.lua or .eel only; relative paths containing '..' are rejected). Returns {path, requested_path, content, sha256, size_bytes, returned_bytes, truncated, max_bytes} — `sha256` and `size_bytes` are always computed over the FULL file even when `truncated` is true (content cut at UTF-8 boundary at `max_bytes`). Inspect content and ensure `truncated: false` (or raise `max_bytes`) before offering to run an existing script, then pass `sha256` as `expected_sha256` to `bridge_run_script_file` to fail with SCRIPT_HASH_MISMATCH if the file changed. Read-only."#
+    )]
+    async fn script_inspect(&self, Parameters(params): Parameters<ScriptInspectParams>) -> String {
+        if params.path.trim().is_empty() {
+            return command_error("INVALID_PARAMETER", "path must be a non-empty string");
+        }
+        if params.max_bytes.is_some_and(|m| m == 0 || m > 4_194_304) {
+            return command_error("VALUE_OUT_OF_RANGE", "max_bytes must be between 1 and 4194304");
+        }
+        self.execute_read_only(
+            "script.inspect",
+            json!({"path": params.path, "max_bytes": params.max_bytes}),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "project_list_open",
+        description = r#"List open REAPER project tabs (not files on disk) with `project_id` (session identifier for project_switch/project_close), 0-based `tab_index`, `name`, `path` (empty if untitled), `is_active` and `is_dirty` (note REAPER `IsProjectDirty` returns 0 when 'undo/prompt to save' is disabled in preferences). Returns {projects: [...], count, active_project_id}. Use before writing to multi-version mixes so edits do not land in the wrong tab. Read-only."#
+    )]
+    async fn project_list_open(&self) -> String {
+        self.execute_read_only("project.list_open", json!({})).await
+    }
+
+    #[tool(
+        name = "project_switch",
+        description = r#"Switch the active REAPER project tab to an ALREADY-OPEN tab by `project_id` (from project_list_open) or `tab_index` (pass exactly one) via SelectProjectInstance, without re-opening from disk. Returns readback of the newly active project {switched, already_active, project: {project_id, tab_index, name, path, is_active, is_dirty}, active_project_id}. Supports dry_run. Track/item/FX tools always act on the active project after switching."#
+    )]
+    async fn project_switch(&self, Parameters(params): Parameters<ProjectSwitchParams>) -> String {
+        if params.project_id.is_some() == params.tab_index.is_some() {
+            return command_error("INVALID_PARAMETER", "Pass exactly one of project_id or tab_index");
+        }
+        if params.project_id.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            return command_error("INVALID_PARAMETER", "project_id must be non-empty");
+        }
+        if params.tab_index.is_some_and(|t| t < 0) {
+            return command_error("VALUE_OUT_OF_RANGE", "tab_index must be >= 0");
+        }
+        self.execute_bridge(
+            "project.switch",
+            json!({"project_id": params.project_id, "tab_index": params.tab_index, "dry_run": params.dry_run}),
+            None,
+        )
+        .await
+    }
+
+    #[tool(
+        name = "project_close",
+        description = r#"Close an open REAPER project tab by `project_id` (from project_list_open) or `tab_index` (pass exactly one) non-modally. `on_unsaved_changes` mirrors project_open: "save" (save first; untitled saved to a safety .rpp under bridge root), "discard" (discard unsaved changes via non-modal noprompt clean-template load then close), or "cancel" (abort if dirty). Omit on a dirty tab (or "cancel" on dirty) -> returns UNSAVED_CHANGES error WITHOUT closing and without a modal Save dialog. Closes via action 40860 after SelectProjectInstance and restores prior active tab focus when it survives. Supports dry_run. Returns {closed, closed_project_id, remaining_count, projects, active_project_id}."#
+    )]
+    async fn project_close(&self, Parameters(params): Parameters<ProjectCloseParams>) -> String {
+        if params.project_id.is_some() == params.tab_index.is_some() {
+            return command_error("INVALID_PARAMETER", "Pass exactly one of project_id or tab_index");
+        }
+        if params.project_id.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            return command_error("INVALID_PARAMETER", "project_id must be non-empty");
+        }
+        if params.tab_index.is_some_and(|t| t < 0) {
+            return command_error("VALUE_OUT_OF_RANGE", "tab_index must be >= 0");
+        }
+        if let Err(e) = validate_unsaved_mode(params.on_unsaved_changes.as_deref()) {
+            return command_error("INVALID_PARAMETER", e);
+        }
+        self.execute_bridge(
+            "project.close",
+            json!({
+                "project_id": params.project_id, "tab_index": params.tab_index,
+                "on_unsaved_changes": params.on_unsaved_changes, "dry_run": params.dry_run,
+            }),
+            None,
         )
         .await
     }
@@ -10224,6 +11686,8 @@ impl ServerHandler for ReaperUnifiedServer {
         let mut effective_request = request.clone();
         let mut direct_exec: Option<(String, Value, String)> = None;
         let mut pre_blocked: Option<CallToolResponse> = None;
+        let mut batch_plan: Option<TypedBatchPlan> = None;
+        let mut single_undo_label: Option<String> = None;
 
         if raw_tool == s::META_CALL {
             match serde_json::from_value::<s::ToolCallParams>(raw_args.clone()) {
@@ -10236,7 +11700,28 @@ impl ServerHandler for ReaperUnifiedServer {
                         None,
                     ));
                 }
+                Ok(p) if p.calls.is_some() => {
+                    log_tool = "reaper_tool_call".to_string();
+                    if !p.name.trim().is_empty() {
+                        pre_blocked = Some(tool_error_json(
+                            "INVALID_PARAMETER",
+                            "reaper_tool_call accepts either `name` or `calls`, not both",
+                            Some(json!({"pre_validation_failed": true, "executed_steps": 0})),
+                        ));
+                    } else {
+                        match self.prepare_tool_calls_batch(&p) {
+                            Ok(plan) => batch_plan = Some(plan),
+                            Err(resp) => pre_blocked = Some(*resp),
+                        }
+                    }
+                }
                 Ok(p) => {
+                    single_undo_label = p
+                        .undo_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     let caller_confirmed = p.confirm.unwrap_or(false);
                     let requested_name = p.name.trim().to_string();
                     let alias = if domain.iter().any(|t| t.name == requested_name) {
@@ -10296,11 +11781,16 @@ impl ServerHandler for ReaperUnifiedServer {
                                         Some(tool_error_json("INVALID_PARAMETER", &msg, None));
                                 }
                                 Ok(caller_map) => {
-                                    let map = if let Some(a) = alias {
+                                    let mut map = if let Some(a) = alias {
                                         crate::legacy_aliases::translate_alias_args(a, &caller_map)
                                     } else {
                                         caller_map
                                     };
+                                    if p.dry_run == Some(true)
+                                        && map.get("dry_run").map(Value::is_null).unwrap_or(true)
+                                    {
+                                        map.insert("dry_run".to_string(), json!(true));
+                                    }
                                     log_args = Value::Object(map.clone());
                                     let target_supports_dry_run = target
                                         .input_schema
@@ -10422,15 +11912,27 @@ impl ServerHandler for ReaperUnifiedServer {
         let dispatch = std::panic::AssertUnwindSafe(async move {
             if let Some(resp) = pre_blocked {
                 Ok(resp)
+            } else if let Some(plan) = batch_plan {
+                Ok(self.run_tool_calls_batch(plan, context).await)
             } else if let Some((cmd, args, legacy_name)) = direct_exec {
                 Ok(CallToolResponse::Complete(CallToolResult::success(vec![
                     ContentBlock::text(self.execute_mutation(&cmd, args, &legacy_name).await),
                 ])))
             } else {
                 let router = Self::tool_router();
-                router
-                    .call(ToolCallContext::new(self, effective_request, context))
-                    .await
+                if let Some(lbl) = single_undo_label {
+                    let _batch_lock = self.batch_lock.lock().await;
+                    let prev = self.set_undo_label_override(Some(lbl));
+                    let res = router
+                        .call(ToolCallContext::new(self, effective_request, context))
+                        .await;
+                    self.set_undo_label_override(prev);
+                    res
+                } else {
+                    router
+                        .call(ToolCallContext::new(self, effective_request, context))
+                        .await
+                }
             }
         });
         let result = match futures::FutureExt::catch_unwind(dispatch).await {
@@ -10787,8 +12289,8 @@ mod tests {
         );
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 255);
-        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 252);
+        assert_eq!(router.list_all().len(), 259);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 256);
         let brs = router.get("bridge_run_script_file").unwrap();
         for f in ["script_path", "engine", "persist", "allow_bridge_script", "dry_run"] {
             assert!(brs.input_schema["properties"].get(f).is_some(), "missing {f}");
@@ -10800,6 +12302,7 @@ mod tests {
             allow_bridge_script: None,
             dry_run: false,
             timeout_seconds: None,
+            expected_sha256: None,
         };
         let a = bridge_script_file_args(&base).unwrap();
         assert_eq!(a["engine"], "lua");
@@ -11371,7 +12874,7 @@ mod block11_tests {
             );
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 255);
+        assert_eq!(listed.len(), 259);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
@@ -11602,7 +13105,7 @@ mod surface_handler_tests {
             surface: ToolSurfaceMode::Typed,
         })
         .await;
-        assert_eq!(typed.list_tools().await.len(), 252);
+        assert_eq!(typed.list_tools().await.len(), 256);
     }
 
     #[tokio::test]
@@ -12366,5 +13869,757 @@ mod audit_fix_server_tests {
         let cc: ComposeChordsParams = serde_json::from_value(json!({"item_guid": "G-1", "chords": "Am"})).unwrap();
         assert_eq!(cc.track_index, None);
         assert_eq!(cc.item_guid.as_deref(), Some("G-1"));
+    }
+}
+
+#[cfg(test)]
+mod issue16_18_dx_tests {
+    use super::*;
+    fn resolve_local_ref<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+        if let Some(r) = schema.get("$ref").and_then(Value::as_str)
+            && let Some(name) = r.strip_prefix("#/$defs/").or_else(|| r.strip_prefix("#/definitions/"))
+            && let Some(def) = root.get("$defs").or_else(|| root.get("definitions")).and_then(|d| d.get(name))
+        {
+            return def;
+        }
+        schema
+    }
+
+    fn check_props_descriptions(schema: &Value, root: &Value, path: &str, depth: usize, missing: &mut Vec<String>) {
+        if depth > 8 {
+            return;
+        }
+        let schema = resolve_local_ref(schema, root);
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            for (k, v) in props {
+                let desc = v.get("description").and_then(Value::as_str).unwrap_or("").trim();
+                if desc.is_empty() {
+                    missing.push(format!("{path}.{k}"));
+                }
+                check_props_descriptions(v, root, &format!("{path}.{k}"), depth + 1, missing);
+            }
+        }
+        if let Some(items) = schema.get("items") {
+            check_props_descriptions(items, root, &format!("{path}[]"), depth + 1, missing);
+        }
+        for comb in ["anyOf", "oneOf", "allOf"] {
+            if let Some(arr) = schema.get(comb).and_then(Value::as_array) {
+                for (i, sub) in arr.iter().enumerate() {
+                    check_props_descriptions(sub, root, &format!("{path}.{comb}[{i}]"), depth + 1, missing);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mutating_tool_schema_properties_have_descriptions() {
+        let mut domain_or_meta: Vec<Tool> = ReaperUnifiedServer::domain_catalog();
+        domain_or_meta.extend(ReaperUnifiedServer::meta_catalog());
+        let mut missing = Vec::new();
+        for t in &domain_or_meta {
+            if crate::surface::tool_is_read_only(t) {
+                continue;
+            }
+            let schema = Value::Object(t.input_schema.as_ref().clone());
+            check_props_descriptions(&schema, &schema, t.name.as_ref(), 0, &mut missing);
+        }
+        if !missing.is_empty() {
+            println!("MISSING DESCRIPTIONS ({}):\n{}", missing.len(), missing.join("\n"));
+        }
+        assert!(missing.is_empty(), "{} mutating schema properties lack description", missing.len());
+    }
+
+    #[test]
+    fn eel2_and_rust_parity_for_new_bridge_features_present() {
+        let eel = include_str!("../bridge/stainless_reaper_mcp_bridge.eel");
+        for tok in [
+            "function midi_rev_hash_into(take_h, out_slot)",
+            "function check_midi_rev_guard(args)",
+            "sprintf(out_slot, \"%010.0f%010.0f\", h1, h2);",
+            "check_midi_rev_guard(args)",
+            "set_err_code(\"STALE_MIDI_REVISION\"",
+            "emit_jstr(#rev_exp_b);",
+            "arg_num(args, \"start_offset\"",
+            "kv_num(\"source_offset\"",
+        ] {
+            assert!(eel.contains(tok), "EEL2 bridge missing parity token: {tok}");
+        }
+        // Ensure MIDI revision guard precedes MIDI_SetNote / MIDI_DeleteNote in EEL handlers.
+        let s1 = eel.find("function ext1_1089(args)").unwrap();
+        let e1 = s1 + eel[s1..].find("function ext2_1089()").unwrap();
+        let body1 = &eel[s1..e1];
+        assert!(body1.find("check_midi_rev_guard").unwrap() < body1.find("MIDI_SetNote").unwrap());
+    }
+}
+
+#[cfg(test)]
+mod issue16_18_rust_feature_tests {
+    use super::*;
+    use crate::surface::{SurfaceConfig, ToolDescribeParams, ToolSearchParams};
+    use rmcp::ServiceExt;
+
+    #[tokio::test]
+    async fn tool_search_pagination_filters_include_schema_and_describe_result_schema() {
+        let server = ReaperUnifiedServer::new();
+        // Exact match paging with query.
+        let page1: Value = serde_json::from_str(
+            &server
+                .reaper_tool_search(Parameters(ToolSearchParams {
+                    query: Some("track".into()),
+                    limit: Some(5),
+                    offset: Some(0),
+                    prefix: None,
+                    read_only: None,
+                    include_schema: None,
+                }))
+                .await,
+        )
+        .unwrap();
+        assert_eq!(page1["offset"], 0);
+        assert_eq!(page1["count"], 5);
+        assert!(page1["total"].as_u64().unwrap() > 5, "{page1}");
+        assert_eq!(page1["has_more"], true);
+        assert_eq!(page1["next_offset"], 5);
+        let page2: Value = serde_json::from_str(
+            &server
+                .reaper_tool_search(Parameters(ToolSearchParams {
+                    query: Some("track".into()),
+                    limit: Some(5),
+                    offset: Some(5),
+                    prefix: None,
+                    read_only: None,
+                    include_schema: None,
+                }))
+                .await,
+        )
+        .unwrap();
+        assert_eq!(page1["total"], page2["total"]);
+        assert_eq!(page2["offset"], 5);
+        let p1_names: Vec<&str> = page1["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        for t in page2["tools"].as_array().unwrap() {
+            assert!(!p1_names.contains(&t["name"].as_str().unwrap()), "pages overlap: {t}");
+            assert!(t.get("input_schema").is_none(), "include_schema defaults false");
+        }
+
+        // Last page has_more=false and next_offset=null.
+        let total = page1["total"].as_u64().unwrap() as usize;
+        let last_page: Value = serde_json::from_str(
+            &server
+                .reaper_tool_search(Parameters(ToolSearchParams {
+                    query: Some("track".into()),
+                    limit: Some(25),
+                    offset: Some(total.saturating_sub(3)),
+                    prefix: None,
+                    read_only: None,
+                    include_schema: None,
+                }))
+                .await,
+        )
+        .unwrap();
+        assert_eq!(last_page["has_more"], false, "{last_page}");
+        assert_eq!(last_page["next_offset"], Value::Null);
+
+        // Prefix-only enumeration without query, deterministic alphabetical order, exact total.
+        let fx_all: Value = serde_json::from_str(
+            &server
+                .reaper_tool_search(Parameters(ToolSearchParams {
+                    query: None,
+                    limit: Some(25),
+                    offset: Some(0),
+                    prefix: Some("midi_".into()),
+                    read_only: None,
+                    include_schema: Some(true),
+                }))
+                .await,
+        )
+        .unwrap();
+        assert_eq!(fx_all["query"], Value::Null);
+        assert!(fx_all["total"].as_u64().unwrap() >= 25, "{fx_all}");
+        assert_eq!(fx_all["has_more"], true);
+        let tools = fx_all["tools"].as_array().unwrap();
+        for t in tools {
+            assert!(t["name"].as_str().unwrap().starts_with("midi_"));
+            assert!(t["input_schema"]["properties"].is_object(), "inline input_schema present: {t}");
+            assert!(t["input_schema"]["type"].is_string() || t["input_schema"]["anyOf"].is_array());
+        }
+        let mut collected = 0usize;
+        let mut seen_names = HashSet::new();
+        let mut offset = 0usize;
+        loop {
+            let p: Value = serde_json::from_str(
+                &server
+                    .reaper_tool_search(Parameters(ToolSearchParams {
+                        query: None,
+                        limit: Some(25),
+                        offset: Some(offset),
+                        prefix: Some("midi_".into()),
+                        read_only: None,
+                        include_schema: None,
+                    }))
+                    .await,
+            )
+            .unwrap();
+            for t in p["tools"].as_array().unwrap() {
+                let n = t["name"].as_str().unwrap().to_string();
+                assert!(seen_names.insert(n.clone()), "duplicate {n} across pages");
+            }
+            collected += p["count"].as_u64().unwrap() as usize;
+            offset += p["count"].as_u64().unwrap() as usize;
+            if p["has_more"] != json!(true) { break; }
+        }
+        assert_eq!(collected as u64, fx_all["total"].as_u64().unwrap());
+
+        // read_only filters with query omitted.
+        let ro_only: Value = serde_json::from_str(
+            &server
+                .reaper_tool_search(Parameters(ToolSearchParams {
+                    query: None,
+                    limit: Some(25),
+                    offset: Some(0),
+                    prefix: Some("item_".into()),
+                    read_only: Some(true),
+                    include_schema: None,
+                }))
+                .await,
+        )
+        .unwrap();
+        assert!(ro_only["tools"].as_array().unwrap().iter().all(|t| t["read_only"] == true));
+
+        let mut_only: Value = serde_json::from_str(
+            &server
+                .reaper_tool_search(Parameters(ToolSearchParams {
+                    query: None,
+                    limit: Some(25),
+                    offset: Some(0),
+                    prefix: Some("item_".into()),
+                    read_only: Some(false),
+                    include_schema: None,
+                }))
+                .await,
+        )
+        .unwrap();
+        assert!(mut_only["tools"].as_array().unwrap().iter().all(|t| t["read_only"] == false));
+
+        // New read-only flags on project_list_open and script_inspect in domain_catalog.
+        for name in ["project_list_open", "script_inspect"] {
+            let t = ReaperUnifiedServer::domain_catalog().into_iter().find(|t| t.name == name).unwrap();
+            assert!(crate::surface::tool_is_read_only(&t), "{name} must be read-only");
+        }
+        for name in ["project_switch", "project_close"] {
+            let t = ReaperUnifiedServer::domain_catalog().into_iter().find(|t| t.name == name).unwrap();
+            assert!(!crate::surface::tool_is_read_only(&t), "{name} must be mutating");
+        }
+
+        // No query and no filters -> INVALID_PARAMETER.
+        let err: Value = serde_json::from_str(
+            &server
+                .reaper_tool_search(Parameters(ToolSearchParams {
+                    query: None,
+                    limit: None,
+                    offset: None,
+                    prefix: None,
+                    read_only: None,
+                    include_schema: None,
+                }))
+                .await,
+        )
+        .unwrap();
+        assert_eq!(err["success"], false);
+        assert_eq!(err["error"]["code"], "INVALID_PARAMETER");
+
+        // Describe include_result_schema flag and default omission.
+        let desc_default: Value = serde_json::from_str(
+            &server
+                .reaper_tool_describe(Parameters(ToolDescribeParams {
+                    name: Some("item_batch_apply".into()),
+                    names: None,
+                    include_result_schema: None,
+                }))
+                .await,
+        )
+        .unwrap();
+        assert!(desc_default["tools"][0].get("result_schema").is_none());
+        let ibs = &desc_default["tools"][0]["input_schema"];
+        assert!(ibs.get("$defs").is_none(), "input_schema is inlined");
+        let entries_props = &ibs["properties"]["entries"]["anyOf"][0]["items"]["properties"];
+        for k in ["item_guid", "start_offset", "lane_index"] {
+            assert!(entries_props.get(k).is_some(), "item_batch_apply entries expose {k}");
+        }
+
+        let desc_rs: Value = serde_json::from_str(
+            &server
+                .reaper_tool_describe(Parameters(ToolDescribeParams {
+                    name: Some("item_move".into()),
+                    names: None,
+                    include_result_schema: Some(true),
+                }))
+                .await,
+        )
+        .unwrap();
+        assert!(desc_rs["tools"][0]["result_schema"].is_object(), "{desc_rs}");
+        for p in ["item_index", "new_position", "start_offset"] {
+            assert!(desc_rs["tools"][0]["input_schema"]["properties"][p]["description"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        // New tools exposed via search include_schema and describe schemas with expected fields.
+        let desc_new: Value = serde_json::from_str(
+            &server
+                .reaper_tool_describe(Parameters(ToolDescribeParams {
+                    name: None,
+                    names: Some(vec![
+                        "script_inspect".into(),
+                        "project_list_open".into(),
+                        "project_switch".into(),
+                        "project_close".into(),
+                    ]),
+                    include_result_schema: None,
+                }))
+                .await,
+        )
+        .unwrap();
+        assert_eq!(desc_new["count"], 4, "{desc_new}");
+        assert_eq!(desc_new["tools"][0]["input_schema"]["required"], json!(["path"]));
+
+        // Instructions include disambiguation rule and batch calls support.
+        let info = server.get_info();
+        let instructions = info.instructions.unwrap();
+        assert!(instructions.contains("Disambiguation rule"), "{instructions}");
+        assert!(instructions.contains("do NOT silently pick the first match"), "{instructions}");
+    }
+
+    // Minimal in-process MCP pipe for exercising ServerHandler::call_tool routing.
+    struct Pipe {
+        reader: tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        next_id: i64,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Pipe {
+        async fn init(&mut self) {
+            self.request(
+                "initialize",
+                json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "issue16-18-test", "version": "1"}}),
+            )
+            .await;
+            self.notify("notifications/initialized", json!({})).await;
+        }
+
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+            line.push('\n');
+            tokio::io::AsyncWriteExt::write_all(&mut self.writer, line.as_bytes()).await.unwrap();
+            tokio::io::AsyncWriteExt::flush(&mut self.writer).await.unwrap();
+            loop {
+                let mut buf = String::new();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    tokio::io::AsyncBufReadExt::read_line(&mut self.reader, &mut buf),
+                )
+                .await
+                .expect("RPC timeout")
+                .unwrap();
+                assert!(n > 0, "pipe closed");
+                let v: Value = serde_json::from_str(buf.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "{v}");
+                    return v["result"].clone();
+                }
+            }
+        }
+
+        async fn notify(&mut self, method: &str, params: Value) {
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "method": method, "params": params})).unwrap();
+            line.push('\n');
+            tokio::io::AsyncWriteExt::write_all(&mut self.writer, line.as_bytes()).await.unwrap();
+            tokio::io::AsyncWriteExt::flush(&mut self.writer).await.unwrap();
+        }
+
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+            let res = self.request("tools/call", json!({"name": name, "arguments": args})).await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            let parsed: Value = serde_json::from_str(text).unwrap_or(json!({"raw": text}));
+            (parsed, is_err)
+        }
+    }
+
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    struct FakeBridge {
+        pipe: Pipe,
+        seen: Arc<Mutex<Vec<crate::bridge::protocol::BridgeRequest>>>,
+        bridge_task: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn start_fake(cfg: SurfaceConfig) -> FakeBridge {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let bc = crate::bridge::BridgeClient::with_root(root.clone())
+            .with_adapter(crate::bridge::BridgeAdapterMode::Lua)
+            .with_eel2_fallback(true);
+        let server = ReaperUnifiedServer::with_bridge_and_surface_config(bc, cfg);
+        let (cs, ss) = tokio::io::duplex(8 * 1024 * 1024);
+        let server_task = tokio::spawn(async move {
+            let service = server.serve(ss).await.expect("server starts");
+            let _ = service.waiting().await;
+        });
+        let seen: Arc<Mutex<Vec<crate::bridge::protocol::BridgeRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = seen.clone();
+        let root_t = root.clone();
+        let bridge_task = tokio::spawn(async move {
+            loop {
+                for inbox in [root_t.join("inbox"), root_t.join("adapters/eel2/inbox")] {
+                    if let Ok(rd) = std::fs::read_dir(&inbox) {
+                        for ent in rd.filter_map(|e| e.ok()) {
+                            let name = ent.file_name().to_string_lossy().to_string();
+                            if !name.ends_with(".json") || name.starts_with('.') { continue; }
+                            let p = ent.path();
+                            let raw = match std::fs::read_to_string(&p) { Ok(r) => r, Err(_) => continue };
+                            let req: crate::bridge::protocol::BridgeRequest = match serde_json::from_str(&raw) { Ok(r) => r, Err(_) => continue };
+                            if std::fs::remove_file(&p).is_err() { continue; }
+                            seen_t.lock().unwrap().push(req.clone());
+                            let outbox = inbox.parent().unwrap().join("outbox");
+                            std::fs::create_dir_all(&outbox).unwrap();
+                            let (ok, data, err) = if req.command == "transaction.begin" {
+                                (true, json!({"started": true, "undo_label": req.args["undo_label"]}), None)
+                            } else if req.command == "transaction.end" {
+                                let committed = req.args["committed"] != json!(false);
+                                (true, json!({"ended": true, "committed": committed, "rolled_back": !committed, "undone_steps": if committed { 0 } else { 2 }}), None)
+                            } else if req.command == "midi.set_note" && req.args["expected_revision_hash"].is_string() {
+                                (false, Value::Null, Some(crate::bridge::protocol::BridgeErrorBody {
+                                    code: "STALE_MIDI_REVISION".into(),
+                                    message: "stale revision".into(),
+                                    retryable: false,
+                                    details: Some(json!({"expected_hash": req.args["expected_revision_hash"], "current_hash": "999888777666"})),
+                                }))
+                            } else if req.command == "item.move" && req.args["new_position"] == json!(13.0) {
+                                (false, Value::Null, Some(crate::bridge::protocol::BridgeErrorBody {
+                                    code: "SIMULATED_FAIL".into(), message: "simulated step failure".into(), retryable: false, details: None,
+                                }))
+                            } else {
+                                (true, json!({"echo": req.command, "args": req.args, "undo_label": req.undo_label}), None)
+                            };
+                            let resp = crate::bridge::protocol::BridgeResponse {
+                                version: 4, id: req.id, ok, engine: Some("lua".into()),
+                                data: if ok { Some(data) } else { None }, error: err,
+                            };
+                            let out_path = outbox.join(format!("{}.json", req.id));
+                            let tmp = outbox.join(format!(".{}.tmp", req.id));
+                            std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                            let _ = std::fs::rename(&tmp, &out_path);
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+        });
+        let (r, w) = tokio::io::split(cs);
+        let mut pipe = Pipe {
+            reader: tokio::io::BufReader::new(r),
+            writer: w,
+            next_id: 0,
+            handle: server_task,
+        };
+        pipe.init().await;
+        FakeBridge { pipe, seen, bridge_task, _dir: dir }
+    }
+
+    impl Drop for FakeBridge {
+        fn drop(&mut self) {
+            self.bridge_task.abort();
+        }
+    }
+
+    fn seen_commands(seen: &Arc<Mutex<Vec<crate::bridge::protocol::BridgeRequest>>>) -> Vec<String> {
+        seen.lock().unwrap().iter().map(|r| r.command.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn calls_batch_prevalidation_zero_writes_and_describe_unlock() {
+        let mut fx = start_fake(SurfaceConfig::default()).await;
+
+        // Two invalid steps (unknown field + bad type) -> INVALID_PARAMETER, zero bridge calls, all errors listed.
+        let (p, is_err) = fx
+            .pipe
+            .call(
+                "reaper_tool_call",
+                json!({
+                    "calls": [
+                        {"name": "item_move", "arguments": {"item_index": 0, "new_position": 5.0}},
+                        {"name": "item_move", "arguments": {"item_index": 1, "bogus_field": true}},
+                        {"name": "item_move", "arguments": {"item_index": "not-int", "new_position": "x"}}
+                    ],
+                    "confirm": true
+                }),
+            )
+            .await;
+        assert!(is_err, "{p}");
+        assert_eq!(p["success"], false);
+        assert_eq!(p["pre_validation_failed"], true, "{p}");
+        assert_eq!(p["executed_steps"], 0);
+        assert_eq!(p["error"]["code"], "INVALID_PARAMETER");
+        assert_eq!(p["errors"].as_array().unwrap().len(), 2, "{p}");
+        assert!(seen_commands(&fx.seen).is_empty(), "bridge touched during failed pre-validation");
+
+        // Meta-tool nesting and name+calls conflict.
+        let (nest, _) = fx
+            .pipe
+            .call("reaper_tool_call", json!({"calls": [{"name": "reaper_tool_call", "arguments": {}}], "confirm": true}))
+            .await;
+        assert_eq!(nest["error"]["code"], "INVALID_PARAMETER");
+        let (both, _) = fx
+            .pipe
+            .call("reaper_tool_call", json!({"name": "item_move", "calls": [{"name": "item_move", "arguments": {"new_position": 1}}], "confirm": true}))
+            .await;
+        assert_eq!(both["error"]["code"], "INVALID_PARAMETER");
+        assert!(seen_commands(&fx.seen).is_empty());
+
+        // Unreviewed mutating calls -> DESCRIBE_REQUIRED with schemas, then immediate retry runs.
+        let batch_args = json!({
+            "calls": [
+                {"name": "item_move", "arguments": {"item_index": 0, "new_position": 5.0}},
+                {"name": "item_move", "arguments": {"item_index": 1, "new_position": 9.0}}
+            ],
+            "undo_label": "MCP: custom-group"
+        });
+        let (d1, err1) = fx.pipe.call("reaper_tool_call", batch_args.clone()).await;
+        assert!(err1, "{d1}");
+        assert_eq!(d1["error"]["code"], "DESCRIBE_REQUIRED", "{d1}");
+        assert_eq!(d1["pre_validation_failed"], true);
+        assert_eq!(d1["error"]["schemas"].as_array().unwrap().len(), 1, "{d1}");
+        assert!(seen_commands(&fx.seen).is_empty(), "describe gate must not touch bridge");
+
+        let (run, run_err) = fx.pipe.call("reaper_tool_call", batch_args).await;
+        assert!(!run_err && run["success"] == true, "{run}");
+        assert_eq!(run["completed_count"], 2);
+        assert_eq!(run["undo_label"], "MCP: custom-group");
+        let cmds = seen_commands(&fx.seen);
+        assert_eq!(cmds.first().map(String::as_str), Some("transaction.begin"), "{cmds:?}");
+        assert_eq!(cmds.last().map(String::as_str), Some("transaction.end"), "{cmds:?}");
+        // All inner bridge mutations carried shared undo_label override.
+        let seen = fx.seen.lock().unwrap();
+        for r in seen.iter().filter(|r| r.command == "item.move") {
+            assert_eq!(r.undo_label.as_deref(), Some("MCP: custom-group"), "inner undo label override: {r:?}");
+        }
+        drop(seen);
+    }
+
+    #[tokio::test]
+    async fn calls_batch_atomic_rollback_atomic_false_and_undo_label_passthrough() {
+        let mut fx = start_fake(SurfaceConfig::default()).await;
+
+        // atomic=true default: step 1 fails at new_position=13.0 -> transaction.end committed=false and rolled_back=true.
+        let (p, is_err) = fx
+            .pipe
+            .call(
+                "reaper_tool_call",
+                json!({
+                    "calls": [
+                        {"name": "item_move", "arguments": {"item_index": 0, "new_position": 3.0}},
+                        {"name": "item_move", "arguments": {"item_index": 0, "new_position": 13.0}},
+                        {"name": "item_move", "arguments": {"item_index": 0, "new_position": 8.0}}
+                    ],
+                    "confirm": true
+                }),
+            )
+            .await;
+        assert!(is_err, "{p}");
+        assert_eq!(p["success"], false);
+        assert_eq!(p["failed_index"], 1, "{p}");
+        assert_eq!(p["rolled_back"], true, "{p}");
+        assert_eq!(p["completed_count"], 1);
+        assert_eq!(p["error"]["code"], "SIMULATED_FAIL");
+        {
+            let seen = fx.seen.lock().unwrap();
+            let moves: Vec<_> = seen.iter().filter(|r| r.command == "item.move").collect();
+            assert_eq!(moves.len(), 2, "step 2 must not run after failure when atomic: {seen:?}");
+            assert!(seen.iter().any(|r| r.command == "transaction.end" && r.args["committed"] == json!(false)));
+        }
+
+        // atomic=false keeps completed step 0 and commits block.
+        fx.seen.lock().unwrap().clear();
+        let (p2, _) = fx
+            .pipe
+            .call(
+                "reaper_tool_call",
+                json!({
+                    "calls": [
+                        {"name": "item_move", "arguments": {"item_index": 0, "new_position": 3.0}},
+                        {"name": "item_move", "arguments": {"item_index": 0, "new_position": 13.0}}
+                    ],
+                    "atomic": false,
+                    "confirm": true
+                }),
+            )
+            .await;
+        assert_eq!(p2["success"], false, "{p2}");
+        assert_eq!(p2["rolled_back"], false);
+        assert!(fx
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.command == "transaction.end" && r.args["committed"] == json!(true)));
+
+        // Single reaper_tool_call undo_label passthrough overrides bridge request undo_label.
+        fx.seen.lock().unwrap().clear();
+        let (single, s_err) = fx
+            .pipe
+            .call(
+                "reaper_tool_call",
+                json!({"name": "item_move", "arguments": {"item_index": 0, "new_position": 4.0}, "undo_label": "MCP: single-custom", "confirm": true}),
+            )
+            .await;
+        assert!(!s_err, "{single}");
+        {
+            let seen = fx.seen.lock().unwrap();
+            let mv = seen.iter().find(|r| r.command == "item.move").expect("item.move seen");
+            assert_eq!(mv.undo_label.as_deref(), Some("MCP: single-custom"), "{mv:?}");
+        }
+
+        // bridge_batch_execute atomic: true forwards to batch.execute args.
+        let (be, be_err) = fx.pipe.call("bridge_batch_execute", json!({"commands": [{"command": "item.move", "args": {}}], "atomic": true})).await;
+        assert!(!be_err, "{be}");
+        {
+            let seen = fx.seen.lock().unwrap();
+            let bre = seen.iter().find(|r| r.command == "batch.execute").expect("batch.execute seen");
+            assert_eq!(bre.args["atomic"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_batch_respects_read_only_and_profile_filters_and_dry_run_bypasses_describe() {
+        // Read-only surface rejects mutating step pre-execution.
+        let mut ro = start_fake(SurfaceConfig {
+            profiles: vec![crate::surface::ProfileName::All],
+            read_only: true,
+            surface: crate::surface::ToolSurfaceMode::Compact,
+        })
+        .await;
+        let (p, _) = ro
+            .pipe
+            .call(
+                "reaper_tool_call",
+                json!({"calls": [{"name": "item_move", "arguments": {"item_index": 0, "new_position": 1.0}}], "confirm": true}),
+            )
+            .await;
+        assert_eq!(p["error"]["code"], "READ_ONLY_PROFILE", "{p}");
+        assert!(seen_commands(&ro.seen).is_empty());
+
+        // Dry-run on batch tools works without describe through reaper_tool_call (both arguments.dry_run and top-level dry_run).
+        let mut def = start_fake(SurfaceConfig::default()).await;
+        for (tool_name, required_arg) in [
+            ("item_batch_apply", json!({"entries": [{"item_index": 0}]})),
+            ("track_batch_configure", json!({"tracks": [{"track_index": 0}]})),
+        ] {
+            let mut a = required_arg.as_object().unwrap().clone();
+            a.insert("dry_run".into(), json!(true));
+            let (p, is_err) = def
+                .pipe
+                .call("reaper_tool_call", json!({"name": tool_name, "arguments": a, "confirm": false}))
+                .await;
+            assert!(!is_err && p["success"] == true, "{tool_name} dry_run via arguments failed: {p}");
+            let last = def.seen.lock().unwrap().last().cloned().unwrap();
+            assert!(last.dry_run, "{tool_name} bridge request dry_run flag");
+            assert_eq!(last.args["dry_run"], true);
+        }
+
+        // Top-level dry_run shorthand on reaper_tool_call merges into arguments.
+        def.seen.lock().unwrap().clear();
+        let (p_top, top_err) = def
+            .pipe
+            .call("reaper_tool_call", json!({"name": "item_batch_apply", "arguments": {"entries": [{"item_index": 0}]}, "dry_run": true}))
+            .await;
+        assert!(!top_err && p_top["success"] == true, "{p_top}");
+        let last = def.seen.lock().unwrap().last().cloned().unwrap();
+        assert!(last.dry_run);
+        assert_eq!(last.args["dry_run"], true);
+
+        for tname in ["item_batch_apply", "track_batch_configure", "envelope_batch_apply", "marker_batch_apply"] {
+            let t = ReaperUnifiedServer::domain_catalog().into_iter().find(|t| t.name == tname).unwrap();
+            assert!(t.input_schema["properties"].get("dry_run").is_some(), "{tname} schema declares dry_run");
+        }
+
+        // Dry-run on tool without dry_run still returns DRY_RUN_UNSUPPORTED and never touches bridge.
+        def.seen.lock().unwrap().clear();
+        let (p_uns, _) = def
+            .pipe
+            .call("reaper_tool_call", json!({"name": "item_move", "arguments": {"item_index": 0, "new_position": 1.0}, "dry_run": true}))
+            .await;
+        assert_eq!(p_uns["error"]["code"], "DRY_RUN_UNSUPPORTED");
+        assert!(def.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn midi_stale_revision_error_exposes_expected_and_current_hash() {
+        let mut fx = start_fake(SurfaceConfig::default()).await;
+        let (p, is_err) = fx
+            .pipe
+            .call("midi_set_note", json!({"item_index": 0, "note_index": 0, "pitch": 61, "expected_revision_hash": "111222333444"}))
+            .await;
+        assert!(is_err, "{p}");
+        assert_eq!(p["success"], false);
+        assert_eq!(p["error"]["code"], "STALE_MIDI_REVISION");
+        assert_eq!(p["error"]["expected_hash"], "111222333444");
+        assert_eq!(p["error"]["current_hash"], "999888777666");
+        assert_eq!(p["error"]["details"]["current_hash"], "999888777666");
+    }
+
+    #[tokio::test]
+    async fn bridge_run_script_file_expected_sha256_precheck_blocks_before_bridge() {
+        use sha2::{Digest, Sha256};
+        let mut fx = start_fake(SurfaceConfig::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("probe.lua");
+        let bytes = b"print('hello')\n";
+        std::fs::write(&script, bytes).unwrap();
+        let expected = {
+            let mut h = Sha256::new();
+            h.update(bytes);
+            h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+
+        // Invalid digest format -> INVALID_PARAMETER before bridge.
+        let (bad_fmt, _) = fx
+            .pipe
+            .call("bridge_run_script_file", json!({"script_path": script.to_string_lossy(), "expected_sha256": "abc"}))
+            .await;
+        assert_eq!(bad_fmt["success"], false, "{bad_fmt}");
+        assert!(fx.seen.lock().unwrap().is_empty(), "invalid sha format must not reach bridge");
+
+        // Wrong digest -> SCRIPT_HASH_MISMATCH before bridge.
+        let (mism, is_err) = fx
+            .pipe
+            .call(
+                "bridge_run_script_file",
+                json!({"script_path": script.to_string_lossy(), "engine": "eel2", "expected_sha256": "0".repeat(64)}),
+            )
+            .await;
+        assert!(is_err || mism["success"] == false, "{mism}");
+        assert_eq!(mism["error"]["code"], "SCRIPT_HASH_MISMATCH", "{mism}");
+        assert_eq!(mism["error"]["expected_sha256"], "0".repeat(64));
+        assert_eq!(mism["error"]["actual_sha256"], expected);
+        assert!(fx.seen.lock().unwrap().is_empty(), "hash mismatch must never reach bridge even with engine=eel2");
+
+        // Correct digest with sha256: prefix and uppercase accepted -> reaches bridge with normalized lowercase.
+        let (ok_run, _) = fx
+            .pipe
+            .call(
+                "bridge_run_script_file",
+                json!({"script_path": script.to_string_lossy(), "engine": "lua", "expected_sha256": format!("sha256:{}", expected.to_uppercase())}),
+            )
+            .await;
+        assert_eq!(ok_run["success"], true, "{ok_run}");
+        let seen = fx.seen.lock().unwrap();
+        let r = seen.iter().find(|r| r.command == "script.run_top_level").expect("script.run_top_level sent");
+        assert_eq!(r.args["expected_sha256"], expected);
     }
 }

@@ -965,7 +965,7 @@ fn default_bridge_root() -> PathBuf {
         .join("reaper_unified_bridge_data")
 }
 
-fn reaper_resource_dir() -> PathBuf {
+pub(crate) fn reaper_resource_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {

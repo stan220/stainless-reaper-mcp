@@ -87,6 +87,7 @@ pub struct TrackWriteParams {
     /// mute / solo: boolean state.
     #[serde(default)]
     pub mute: Option<bool>,
+    /// Solo state of the track (true = solo, false = unsolo; omit to leave unchanged).
     #[serde(default)]
     pub solo: Option<bool>,
     /// record_arm: arm state; also optional arm flag for monitor.
@@ -95,8 +96,10 @@ pub struct TrackWriteParams {
     /// color: RGB components 0..255.
     #[serde(default)]
     pub r: Option<i64>,
+    /// Green color channel integer 0..255 (0 = no green, 255 = full green).
     #[serde(default)]
     pub g: Option<i64>,
+    /// Blue color channel integer 0..255 (0 = no blue, 255 = full blue).
     #[serde(default)]
     pub b: Option<i64>,
     /// input: record input index.
@@ -111,10 +114,13 @@ pub struct TrackWriteParams {
     /// display: track indices (-1 allowed for master), give at least one of show_in_arrange/show_in_mixer/height.
     #[serde(default)]
     pub track_indices: Option<Vec<i64>>,
+    /// When true, track is visible in the arrange track panel; false hides it from arrange view.
     #[serde(default)]
     pub show_in_arrange: Option<bool>,
+    /// When true, track is visible in the mixer panel; false hides it from mixer view.
     #[serde(default)]
     pub show_in_mixer: Option<bool>,
+    /// Track height in arrange view (pixels, integer >= 0).
     #[serde(default)]
     pub height: Option<i64>,
     /// phase: invert polarity.
@@ -129,6 +135,7 @@ pub struct TrackWriteParams {
     /// monitor: mode 0=off, 1=normal, 2=not when playing; or give device (0..63) for MIDI input device.
     #[serde(default)]
     pub monitor: Option<i64>,
+    /// Input/MIDI device identifier or index (0-based device index or name per tool description).
     #[serde(default)]
     pub device: Option<i64>,
     /// monitor: MIDI input channel 0..16 (0 = all channels).
@@ -197,6 +204,7 @@ pub struct SelectionWriteParams {
     /// Range end in seconds (required for set_time and set_loop).
     #[serde(default)]
     pub end: Option<f64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     pub dry_run: Option<bool>,
 }
@@ -229,6 +237,7 @@ pub struct TransportControlParams {
     /// set_time_signature: numerator and denominator (both required).
     #[serde(default)]
     pub numerator: Option<i64>,
+    /// Time signature denominator (beat unit: 2, 4, 8, 16).
     #[serde(default)]
     pub denominator: Option<i64>,
     /// set_playrate: playback rate factor (e.g. 1.0 = normal).
@@ -237,6 +246,7 @@ pub struct TransportControlParams {
     /// set_metronome / set_repeat: explicit enabled state; omit to read current state without toggling.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     pub dry_run: Option<bool>,
 }
@@ -279,14 +289,19 @@ pub struct ItemTakeEditParams {
     /// set_playrate: playrate factor 0.01..100; give at least one of rate, pitch_semitones or preserve_pitch.
     #[serde(default)]
     pub rate: Option<f64>,
+    /// Pitch shift in semitones (e.g. -12 = down one octave, 0 = unchanged; fractional values allowed where supported).
     #[serde(default)]
     pub pitch_semitones: Option<f64>,
+    /// When true, time-stretch audio without changing musical pitch when playrate changes.
     #[serde(default)]
     pub preserve_pitch: Option<bool>,
+    /// When true, preserve item length when shifting pitch/playrate/source offset instead of rescaling duration.
     #[serde(default)]
     pub keep_length: Option<bool>,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     #[serde(default)]
     pub track_index: Option<i64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     pub dry_run: Option<bool>,
 }
@@ -870,19 +885,26 @@ pub fn plan_item_take_edit(params: &ItemTakeEditParams) -> Result<BridgePlan, Pl
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SendEditParams {
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     pub track_index: i64,
+    /// Zero-based send slot index on the source track (0 = first send; from send_get_all).
     pub send_index: i64,
+    /// Volume/fader gain in decibels (dB) relative to unity: 0.0 dB = unity gain, -6 dB ≈ half amplitude, positive = boost. Omit to keep unchanged in batch entries.
     #[serde(default)]
     pub volume_db: Option<f64>,
+    /// Stereo pan position from -1.0 (full left) through 0.0 (center) to 1.0 (full right).
     #[serde(default)]
     pub pan: Option<f64>,
+    /// Mute state (true = mute, false = unmute; omit in batch entries to keep unchanged).
     #[serde(default)]
     pub mute: Option<bool>,
     /// "post-fader", "pre-fx", "post-fx" or "pre-receive".
     #[serde(default)]
     pub mode: Option<String>,
+    /// When true, invert signal polarity/phase (180 degrees); false = normal polarity.
     #[serde(default)]
     pub phase_inverted: Option<bool>,
+    /// When true, render/convert or analyze in mono instead of stereo.
     #[serde(default)]
     pub mono: Option<bool>,
     /// Audio source channels: -1=none, 0=stereo pair 1-2, 2=pair 3-4, 1024+n=mono from channel n.
@@ -897,6 +919,7 @@ pub struct SendEditParams {
     /// MIDI destination channel 0=all, 1-16=specific, 31=disabled.
     #[serde(default)]
     pub midi_dest_channel: Option<i64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     #[serde(default)]
     pub dry_run: Option<bool>,
 }

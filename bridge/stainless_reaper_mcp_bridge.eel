@@ -1613,6 +1613,7 @@ local(pos, len, vol, tk, ism, pitch, rate, tr, tnum, src, fm, li, lp, allp, wpla
   kv_int("track_index", tnum);
   kv_num("position", pos);
   kv_num("length", len);
+  (tk != 0) ? ( kv_num("source_offset", GetMediaItemTakeInfo_Value(tk, "D_STARTOFFS")) ) : ( kv_num("source_offset", 0.0) );
   kv_num("volume", vol);
   kv_num("volume_db", db_from_vol_e(vol));
   kv_str("name", #it_nm_b);
@@ -28932,9 +28933,19 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     (g_arg_err == 0) ? ( arg_num(args, "length", 1, 0.0001, 1000000000.0); g_s_num1 = g_val_num );
     (g_arg_err == 0 && g_s_num1 <= 0.0) ? ( g_arg_err = 1 );
     (g_arg_err != 0) ? ( set_err("length must be > 0"); ok = 0 );
+    (ok == 1) ? (
+      arg_num(args, "start_offset", 0, 0.0, 1000000000.0);
+      (g_arg_err != 0) ? ( set_err("start_offset must be a finite number >= 0"); ok = 0 )
+      : ( g_item_soff_has = g_val_found; g_item_soff_v = g_val_found ? g_val_num : 0.0 );
+    ) : (0);
+    (ok == 1 && g_item_soff_has == 1) ? (
+      src = GetActiveTake(g_it_res);
+      (src == 0) ? ( set_err("Item has no active take for start_offset"); ok = 0 );
+    ) : (0);
   );
   (ok == 1 && g_dry == 0) ? (
     SetMediaItemInfo_Value(g_it_res, "D_LENGTH", g_s_num1); g_rb_item = g_it_res;
+    (g_item_soff_has == 1) ? ( SetMediaItemTakeInfo_Value(GetActiveTake(g_it_res), "D_STARTOFFS", g_item_soff_v) ) : (0);
         (ok == 1) ? ( apply_undo_label("MCP: item_set_length"); UpdateArrange(); );
   ) : (0);
   ok;
@@ -28946,6 +28957,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   obj_begin();
   g_dry == 1 ? (
     kv_int("item_index", g_it_idx); kv_num("length", g_s_num1);
+    g_item_soff_has == 1 ? ( kv_num("start_offset", g_item_soff_v) ) : (0);
   ) : (
     emit_item_fields(g_rb_item, g_it_idx);
   );
@@ -28961,9 +28973,19 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     resolve_item_i(args);
     (g_arg_err == 0) ? ( arg_num(args, "new_position", 1, 0.0, 1000000000.0); g_s_num1 = g_val_num );
     (g_arg_err != 0) ? ( set_err("new_position must be >= 0"); ok = 0 );
+    (ok == 1) ? (
+      arg_num(args, "start_offset", 0, 0.0, 1000000000.0);
+      (g_arg_err != 0) ? ( set_err("start_offset must be a finite number >= 0"); ok = 0 )
+      : ( g_item_soff_has = g_val_found; g_item_soff_v = g_val_found ? g_val_num : 0.0 );
+    ) : (0);
+    (ok == 1 && g_item_soff_has == 1) ? (
+      src = GetActiveTake(g_it_res);
+      (src == 0) ? ( set_err("Item has no active take for start_offset"); ok = 0 );
+    ) : (0);
   );
   (ok == 1 && g_dry == 0) ? (
     SetMediaItemInfo_Value(g_it_res, "D_POSITION", g_s_num1); g_rb_item = g_it_res; g_rb_gi = global_item_index_of(g_it_res);
+    (g_item_soff_has == 1) ? ( SetMediaItemTakeInfo_Value(GetActiveTake(g_it_res), "D_STARTOFFS", g_item_soff_v) ) : (0);
         (ok == 1) ? ( apply_undo_label("MCP: item_move"); UpdateArrange(); );
   ) : (0);
   ok;
@@ -28975,6 +28997,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   obj_begin();
   g_dry == 1 ? (
     kv_int("item_index", g_it_idx); kv_num("new_position", g_s_num1);
+    g_item_soff_has == 1 ? ( kv_num("start_offset", g_item_soff_v) ) : (0);
   ) : (
     emit_item_fields(g_rb_item, g_rb_gi);
   );
@@ -30325,6 +30348,63 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   finish_obj();
 );
 
+function midi_rev_hash_into(take_h, out_slot)
+local(i, cnt, ccn, txc, sppq, eppq, m, ch, p, v, sel, h1, h2, s_t, e_t)
+(
+  MIDI_CountEvts(take_h, cnt, ccn, txc);
+  h1 = 2166136261; h2 = 1013904223;
+  i = 0;
+  while (i < cnt) (
+    MIDI_GetNote(take_h, i, sel, m, sppq, eppq, ch, p, v);
+    m = (m != 0) ? 1 : 0;
+    s_t = floor(sppq * 1000000.0 + 0.5) % 2147483647;
+    (s_t < 0) ? ( s_t += 2147483647 ) : (0);
+    e_t = floor(eppq * 1000000.0 + 0.5) % 2147483647;
+    (e_t < 0) ? ( e_t += 2147483647 ) : (0);
+    h1 = (h1 * 65599 + m + 1) % 4294967296;
+    h2 = (h2 * 131071 + m + 17) % 4294967296;
+    h1 = (h1 * 65599 + s_t + 1) % 4294967296;
+    h2 = (h2 * 131071 + s_t + 17) % 4294967296;
+    h1 = (h1 * 65599 + e_t + 1) % 4294967296;
+    h2 = (h2 * 131071 + e_t + 17) % 4294967296;
+    h1 = (h1 * 65599 + ch + 1) % 4294967296;
+    h2 = (h2 * 131071 + ch + 17) % 4294967296;
+    h1 = (h1 * 65599 + p + 1) % 4294967296;
+    h2 = (h2 * 131071 + p + 17) % 4294967296;
+    h1 = (h1 * 65599 + v + 1) % 4294967296;
+    h2 = (h2 * 131071 + v + 17) % 4294967296;
+    i += 1;
+  );
+  h1 = (h1 * 65599 + cnt + 1) % 4294967296;
+  h2 = (h2 * 131071 + cnt + 17) % 4294967296;
+  h1 = (h1 * 65599 + ccn + 1) % 4294967296;
+  h2 = (h2 * 131071 + ccn + 17) % 4294967296;
+  sprintf(out_slot, "%010.0f%010.0f", h1, h2);
+);
+
+function check_midi_rev_guard(args)
+local(has_r, len_r)
+(
+  arg_str(args, "expected_revision_hash", 0, 0, #rev_exp_b);
+  (g_val_found == 0) ? ( arg_str(args, "if_match_revision", 0, 0, #rev_exp_b) ) : (0);
+  (g_arg_err != 0) ? (
+    set_err_code("INVALID_PARAMETER", "expected_revision_hash must be a string"); 0
+  ) : (
+    has_r = g_val_found;
+    len_r = strlen(#rev_exp_b);
+    (has_r == 1 && (len_r < 1 || len_r > 128)) ? (
+      set_err_code("INVALID_PARAMETER", "expected_revision_hash must be a string of 1..128 chars"); 0
+    ) : (
+      (has_r == 0) ? (1) : (
+        midi_rev_hash_into(g_tk_res, #rev_cur_b);
+        (strcmp(#rev_cur_b, #rev_exp_b) != 0) ? (
+          set_err_code("STALE_MIDI_REVISION", "MIDI take revision does not match expected_revision_hash; re-read midi_get_notes before editing"); 0
+        ) : (1)
+      )
+    )
+  );
+);
+
 function ext1_1082(args)
 local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 it tk tr src okk ok2 cnt_a matched returned emitted st_s en_s s_t e_t st_t en_t cu_e n_e cu_lbl st_c d_c n_v d_v s_v e_v ch_v p_v v_v has_s has_d sch_v dch_v mon_v dev_v arm_v ch_v2 has_m has_d2 has_a has_v has_m2 val_v ins_ok inst_m fxi_add api_fx_i fxi_new w_v v_nsel v_nmut v_ns v_ne v_nc v_np v_nv sppq eppq ppq msb lsb bank_msb bank_lsb)
 (
@@ -30381,6 +30461,7 @@ while (i < g_rb_notes_tot && emitted < g_s_i1) (
   i += 1;
 );
 emit_lit("]");
+midi_rev_hash_into(g_tk_res, #rev_cur_b); kv_str("revision_hash", #rev_cur_b);
 obj_end();
 );
 
@@ -30639,6 +30720,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
   ok == 1 ? (
     resolve_midi_take_i(args);
+    (g_arg_err == 0) ? ( (check_midi_rev_guard(args) == 0) ? ( g_arg_err = 1; ok = 0 ) : (0) ) : (0);
     (g_arg_err == 0) ? ( arg_int(args, "note_index", 1, 0, 100000); ni_v = g_val_int );
     (g_arg_err == 0 && ni_v >= 0) ? (
       ok_gn = MIDI_GetNote(g_tk_res, ni_v, sel_o, mut_o, sppq_o, eppq_o, ch_o, p_o, v_o);
@@ -30665,7 +30747,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
       g_s_i1 = ni_v; g_s_i2 = ch_n2; g_s_i3 = p_n2; g_s_i4 = v_n2;
       g_s_num1 = st_s2; g_s_num2 = en_s2; g_s_num3 = s_p2; g_s_num4 = e_p2;
       g_n_sel = sel_o; g_n_mut = mut_o;
-    ) : ( set_err("Invalid midi.set_note parameters or note_index"); ok = 0 );
+    ) : ( (strcmp(#err_code, "STALE_MIDI_REVISION") == 0 || strcmp(#err_code, "INVALID_PARAMETER") == 0) ? (0) : ( set_err("Invalid midi.set_note parameters or note_index") ); ok = 0 );
   );
   (ok == 1 && g_dry == 0) ? (
     MIDI_SetNote(g_tk_res, g_s_i1, g_n_sel != 0, g_n_mut != 0, g_s_num3, g_s_num4, g_s_i2, g_s_i3, g_s_i4, 1);
@@ -30684,6 +30766,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   ) : (
     kv_int("index", g_s_i1); kv_int("channel", g_s_i2); kv_int("pitch", g_s_i3); kv_int("velocity", g_s_i4); kv_num("start", g_s_num1); kv_num("end", g_s_num2);
   );
+  midi_rev_hash_into(g_tk_res, #rev_cur_b); kv_str("revision_hash", #rev_cur_b);
   finish_obj();
 );
 
@@ -30694,6 +30777,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   (node_type(args) != 7) ? ( set_err("args must be an object"); ok = 0 );
   ok == 1 ? (
     resolve_midi_take_i(args);
+    (g_arg_err == 0) ? ( (check_midi_rev_guard(args) == 0) ? ( g_arg_err = 1; ok = 0 ) : (0) ) : (0);
     (g_arg_err == 0) ? ( arg_int(args, "note_index", 1, 0, 100000); ni_v = g_val_int );
     (g_arg_err == 0 && ni_v >= 0) ? (
       ok_gn = MIDI_GetNote(g_tk_res, ni_v, sel_o, mut_o, sppq_o, eppq_o, ch_o, p_o, v_o);
@@ -30704,7 +30788,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
       g_s_num1 = MIDI_GetProjTimeFromPPQPos(g_tk_res, sppq_o);
       g_s_num2 = MIDI_GetProjTimeFromPPQPos(g_tk_res, eppq_o);
       MIDI_CountEvts(g_tk_res, g_s_i5, v2, v3);
-    ) : ( set_err("note_index out of range or invalid item"); ok = 0 );
+    ) : ( (strcmp(#err_code, "STALE_MIDI_REVISION") == 0 || strcmp(#err_code, "INVALID_PARAMETER") == 0) ? ( ok = 0 ) : ( set_err("note_index out of range or invalid item"); ok = 0 ) );
   );
   (ok == 1 && g_dry == 0) ? (
     MIDI_DeleteNote(g_tk_res, g_s_i1); MIDI_Sort(g_tk_res);
@@ -30727,6 +30811,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     kv_pre(); emit_jstr("deleted"); emit_lit(":"); obj_begin();
     kv_int("pitch", g_s_i3); kv_int("velocity", g_s_i4); kv_int("channel", g_s_i2); kv_num("start", g_s_num1); kv_num("end", g_s_num2); obj_end();
   );
+  midi_rev_hash_into(g_tk_res, #rev_cur_b); kv_str("revision_hash", #rev_cur_b);
   finish_obj();
 );
 
@@ -32417,7 +32502,12 @@ local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node 
         emit_jstr(#err_code);
         emit_lit(",\"message\":");
         emit_jstr(#err_msg);
-        emit_lit(",\"retryable\":false}}");
+        emit_lit(",\"retryable\":false");
+        (strcmp(#err_code, "STALE_MIDI_REVISION") == 0 && strlen(#rev_exp_b) > 0) ? (
+          emit_lit(",\"details\":{\"expected_hash\":"); emit_jstr(#rev_exp_b);
+          emit_lit(",\"current_hash\":"); emit_jstr(#rev_cur_b); emit_lit("}");
+        ) : (0);
+        emit_lit("}}");
       );
       fclose(out_fp);
       g_out_fp = saved_fp;

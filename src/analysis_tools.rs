@@ -75,7 +75,9 @@ pub struct VerifyChangeParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TuneParamParams {
+    /// Track selector: zero-based track index (integer >= 0), -1 for master where supported, or track name string.
     pub track: Option<String>,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
     pub track_index: Option<i64>,
     /// Substring of FX name to tune (exclusive with fx_index).
     pub fx_name_contains: Option<String>,
@@ -120,9 +122,13 @@ pub struct TranscribeDrumsParams {
     pub map: Option<Value>,
     /// Onset sensitivity (1.05..5.0, default 1.5; higher = fewer onsets).
     pub sensitivity: Option<f64>,
+    /// Start time on the project timeline in seconds (>= 0; range must end after start_time).
     pub start_time: Option<f64>,
+    /// Range end position in project timeline seconds (must be greater than start time).
     pub end_time: Option<f64>,
+    /// Time value or position in project timeline seconds (>= 0; exact role per tool).
     pub seconds: Option<f64>,
+    /// When true, validate inputs and return a planned-changes preview without mutating REAPER project state or creating undo steps.
     pub dry_run: Option<bool>,
 }
 
@@ -170,7 +176,9 @@ pub struct RenderSpectrogramParams {
     pub path: Option<String>,
     /// Track index on a REAPER track to render isolated for spectrogram. Exclusive with path.
     pub track_index: Option<i64>,
+    /// Start time on the project timeline in seconds (>= 0; range must end after start_time).
     pub start_time: Option<f64>,
+    /// Range end position in project timeline seconds (must be greater than start time).
     pub end_time: Option<f64>,
     /// Lowest frequency in Hz (default 20).
     pub f_min: Option<f64>,
@@ -1282,8 +1290,10 @@ pub struct FxTuneMultiTargetSpec {
 pub struct FxTuneMultiConstraintSpec {
     /// Metric name (same set as targets; band_correlation / min_band_correlation supported with band_name).
     pub metric: String,
+    /// Frequency in hertz (Hz, > 0, e.g. 100.0 for low band, 12000.0 for air band).
     #[serde(default)]
     pub freq_hz: Option<f64>,
+    /// Equalizer band label or target band name to select (e.g. "low_shelf", "high_mid").
     #[serde(default)]
     pub band_name: Option<String>,
     /// Minimum allowed metric value (give min and/or max).

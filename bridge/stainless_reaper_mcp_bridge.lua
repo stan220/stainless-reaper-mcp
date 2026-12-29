@@ -700,6 +700,8 @@ local function build_item_info(item, index)
       source_file = filename
     end
   end
+  local source_offset = 0
+  if take then source_offset = reaper.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS") or 0 end
   local track = reaper.GetMediaItemTrack(item)
   local lane_index, item_lane_plays = json.null, json.null
   if math.floor(lane_kit.track_val(track, "I_FREEMODE", 0) or 0) == 2 then
@@ -726,6 +728,7 @@ local function build_item_info(item, index)
     track_index = math.floor(track_number - 1),
     position = position,
     length = length,
+    source_offset = source_offset,
     volume = volume,
     volume_db = db_from_vol(volume),
     name = name,
@@ -944,6 +947,153 @@ local function item_index_map()
     indices[reaper.GetMediaItem(0, index)] = index
   end
   return indices
+end
+
+function lane_kit.validate_fixed_lane(track, lane_index)
+  local lv, le = checked_integer(lane_index, "lane_index", 0)
+  if not lv then return nil, le end
+  local freemode = math.floor(lane_kit.track_val(track, "I_FREEMODE", 0) or 0)
+  local lanes_total = math.floor(lane_kit.track_val(track, "I_NUMFIXEDLANES", 0) or 0)
+  if freemode ~= 2 then return nil, "lane_index requires a track in fixed-lane mode (I_FREEMODE=2)" end
+  if lanes_total <= 0 or lv >= lanes_total then
+    return nil, "lane_index " .. lv .. " out of range (track has " .. lanes_total .. " fixed lanes)"
+  end
+  return lv
+end
+
+function lane_kit.item_lane_info(item)
+  local track = reaper.GetMediaItemTrack(item)
+  local freemode = math.floor(lane_kit.track_val(track, "I_FREEMODE", 0) or 0)
+  if freemode ~= 2 then return nil, nil end
+  local li = lane_kit.item_val(item, "I_FIXEDLANE")
+  local lp = lane_kit.item_val(item, "C_LANEPLAYS")
+  return li and math.floor(li) or nil, lp and math.floor(lp) or nil
+end
+
+function lane_kit.item_plays_on_lane(item)
+  local track = reaper.GetMediaItemTrack(item)
+  local freemode = math.floor(lane_kit.track_val(track, "I_FREEMODE", 0) or 0)
+  if freemode ~= 2 then return true end
+  local lp = lane_kit.item_val(item, "C_LANEPLAYS")
+  local all_play = lane_kit.track_val(track, "C_ALLLANESPLAY", -1)
+  if all_play == 0 or lp == nil then return false end
+  return lp == 1 or lp == 2
+end
+
+local function item_source_offset_of(item)
+  local take = reaper.GetActiveTake(item)
+  if not take then return 0 end
+  return reaper.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS") or 0
+end
+
+function lane_kit.sha256_hex(data)
+  data = tostring(data or "")
+  local function rotr32(x, n)
+    x = x & 0xffffffff
+    return ((x >> n) | (x << (32 - n))) & 0xffffffff
+  end
+  local K = lane_kit._sha256_k
+  if not K then
+    K = {
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+    }
+    lane_kit._sha256_k = K
+  end
+  local bit_len = #data * 8
+  local msg = data .. "\128"
+  while (#msg % 64) ~= 56 do msg = msg .. "\0" end
+  msg = msg .. string.pack(">I8", bit_len)
+  local h = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19}
+  local chunk_len = #msg
+  for off = 1, chunk_len, 64 do
+    local w = {}
+    for i = 0, 15 do
+      w[i + 1] = string.unpack(">I4", msg, off + i * 4)
+    end
+    for i = 17, 64 do
+      local s0 = rotr32(w[i - 15], 7) ~ rotr32(w[i - 15], 18) ~ (w[i - 15] >> 3)
+      local s1 = rotr32(w[i - 2], 17) ~ rotr32(w[i - 2], 19) ~ (w[i - 2] >> 10)
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff
+    end
+    local a, b, c, d, e, f, g, hh = h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]
+    for i = 1, 64 do
+      local S1 = rotr32(e, 6) ~ rotr32(e, 11) ~ rotr32(e, 25)
+      local ch = (e & f) ~ ((~e & 0xffffffff) & g)
+      local t1 = (hh + S1 + ch + K[i] + w[i]) & 0xffffffff
+      local S0 = rotr32(a, 2) ~ rotr32(a, 13) ~ rotr32(a, 22)
+      local maj = (a & b) ~ (a & c) ~ (b & c)
+      local t2 = (S0 + maj) & 0xffffffff
+      hh, g, f = g, f, e
+      e = (d + t1) & 0xffffffff
+      d, c, b = c, b, a
+      a = (t1 + t2) & 0xffffffff
+    end
+    h[1] = (h[1] + a) & 0xffffffff
+    h[2] = (h[2] + b) & 0xffffffff
+    h[3] = (h[3] + c) & 0xffffffff
+    h[4] = (h[4] + d) & 0xffffffff
+    h[5] = (h[5] + e) & 0xffffffff
+    h[6] = (h[6] + f) & 0xffffffff
+    h[7] = (h[7] + g) & 0xffffffff
+    h[8] = (h[8] + hh) & 0xffffffff
+  end
+  return string.format("%08x%08x%08x%08x%08x%08x%08x%08x", h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8])
+end
+
+-- Deterministic content revision hash matching EEL2 midi_rev_hash_into: positional note list
+-- (muted, start/end PPQ in microticks, channel, pitch, velocity) plus note and CC event counts.
+function lane_kit.midi_revision_hash(take)
+  local _, note_count, cc_count = reaper.MIDI_CountEvts(take)
+  note_count = note_count or 0
+  cc_count = cc_count or 0
+  local h1, h2 = 2166136261, 1013904223
+  for i = 0, note_count - 1 do
+    local exists, _, muted, sppq, eppq, ch, pitch, vel = reaper.MIDI_GetNote(take, i)
+    if not exists then break end
+    local m = (muted == true or tonumber(muted) == 1) and 1 or 0
+    local s_t = math.floor(sppq * 1000000.0 + 0.5) % 2147483647
+    local e_t = math.floor(eppq * 1000000.0 + 0.5) % 2147483647
+    for _, t in ipairs({ m, s_t, e_t, ch, pitch, vel }) do
+      h1 = (h1 * 65599 + t + 1) % 4294967296
+      h2 = (h2 * 131071 + t + 17) % 4294967296
+    end
+  end
+  for _, t in ipairs({ note_count, cc_count }) do
+    h1 = (h1 * 65599 + t + 1) % 4294967296
+    h2 = (h2 * 131071 + t + 17) % 4294967296
+  end
+  return string.format("%010.0f%010.0f", h1, h2)
+end
+
+function lane_kit.rollback_undo_to(target_top)
+  target_top = target_top or ""
+  local undone = 0
+  for _ = 1, 100 do
+    local top = (reaper.Undo_CanUndo2 and reaper.Undo_CanUndo2(0)) or ""
+    if top == target_top then break end
+    if top == "" and target_top ~= "" then break end
+    reaper.Main_OnCommand(40029, 0)
+    local new_top = (reaper.Undo_CanUndo2 and reaper.Undo_CanUndo2(0)) or ""
+    undone = undone + 1
+    if new_top == top then break end
+  end
+  local final_top = (reaper.Undo_CanUndo2 and reaper.Undo_CanUndo2(0)) or ""
+  return undone, (final_top == target_top)
+end
+
+function lane_kit.expected_rev_arg(args)
+  local raw = args.expected_revision_hash
+  if raw == nil or raw == json.null then raw = args.if_match_revision end
+  if raw == nil or raw == json.null then return nil end
+  if type(raw) ~= "string" or #raw < 1 or #raw > 128 then return nil, "expected_revision_hash must be a hash string of 1..128 characters" end
+  return raw
 end
 
 local function selected_items_snapshot()
@@ -2177,6 +2327,74 @@ handlers["script.list"] = function(request)
   return { success = true, scripts = results, count = #results }
 end
 
+handlers["script.inspect"] = function(request)
+  local args = (request and request.args) or {}
+  local raw_path = args.path or args.script_path
+  if type(raw_path) ~= "string" or raw_path == "" then
+    return nil, { code = "INVALID_PARAMETER", message = "path must be a non-empty string" }
+  end
+  if raw_path:find("[\r\n%z]") then
+    return nil, { code = "INVALID_PARAMETER", message = "path contains control characters" }
+  end
+  local lower = raw_path:lower()
+  if lower:sub(-4) ~= ".lua" and lower:sub(-4) ~= ".eel" then
+    return nil, { code = "INVALID_PARAMETER", message = "script path must end with .lua or .eel: " .. raw_path }
+  end
+  local is_abs = raw_path:match("^%a:[/\\]") or raw_path:sub(1, 1) == "/" or raw_path:sub(1, 1) == "\\"
+  local resolved
+  if is_abs then
+    resolved = raw_path
+  else
+    if raw_path:find("..", 1, true) then
+      return nil, { code = "INVALID_PARAMETER", message = "Relative script path must not contain '..'" }
+    end
+    resolved = reaper.GetResourcePath() .. "/Scripts/" .. raw_path
+  end
+  local max_bytes = 262144
+  if lane_kit.is_present(args.max_bytes) then
+    local mb, mbe = checked_integer(args.max_bytes, "max_bytes", 1)
+    if not mb then return nil, { code = "INVALID_PARAMETER", message = mbe } end
+    if mb > 4194304 then mb = 4194304 end
+    max_bytes = mb
+  end
+  local f = io.open(resolved, "rb")
+  if not f then
+    return nil, { code = "SCRIPT_NOT_FOUND", message = "Script file not found or unreadable: " .. resolved, retryable = false }
+  end
+  local content_raw = f:read("*a") or ""
+  f:close()
+  local size_bytes = #content_raw
+  local digest = lane_kit.sha256_hex(content_raw)
+  local truncated = size_bytes > max_bytes
+  local content = content_raw
+  if truncated then
+    local n = max_bytes
+    while n > 1 do
+      local b = content_raw:byte(n)
+      if b < 0x80 or b >= 0xC0 then break end
+      n = n - 1
+    end
+    local lead = content_raw:byte(n) or 0
+    local char_len = 1
+    if lead >= 0xF0 then char_len = 4 elseif lead >= 0xE0 then char_len = 3 elseif lead >= 0xC0 then char_len = 2 end
+    if n + char_len - 1 > max_bytes then
+      content = content_raw:sub(1, n - 1)
+    else
+      content = content_raw:sub(1, max_bytes)
+    end
+  end
+  return {
+    path = resolved,
+    requested_path = raw_path,
+    content = content,
+    sha256 = digest,
+    size_bytes = size_bytes,
+    returned_bytes = #content,
+    truncated = truncated,
+    max_bytes = max_bytes,
+  }
+end
+
 handlers["selection.get_time"] = function(_request)
   local start_time, end_time = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
   local loop_start, loop_end = reaper.GetSet_LoopTimeRange(false, true, 0, 0, false)
@@ -2473,6 +2691,172 @@ handlers["project.save_as"] = mutating("MCP: project_save_as", function(request)
   local name = reaper.GetProjectName(0)
   return { name = name, path = path, saved = true }
 end, false, false)
+
+function proj_kit.dirty_flag(p)
+  if type(reaper.IsProjectDirty) ~= "function" then return false end
+  local d = reaper.IsProjectDirty(p)
+  return d == true or (type(d) == "number" and d ~= 0)
+end
+
+function proj_kit.list_open()
+  local out = {}
+  local active_p = reaper.EnumProjects(-1, "")
+  for i = 0, 255 do
+    local p, fn = reaper.EnumProjects(i, "")
+    if p == nil or p == false or (type(p) == "number" and p == 0) then break end
+    local path = (type(fn) == "string") and fn or ""
+    local name = ""
+    if type(reaper.GetProjectName) == "function" then
+      local ok_g, nm = pcall(reaper.GetProjectName, p)
+      if ok_g and type(nm) == "string" then name = nm end
+    end
+    if name == "" and path ~= "" then name = path:match("([^/\\]+)$") or path end
+    if name == "" then name = "(untitled)" end
+    out[#out + 1] = {
+      project_id = tostring(p),
+      tab_index = i,
+      name = name,
+      path = path,
+      is_active = (p == active_p),
+      is_dirty = proj_kit.dirty_flag(p),
+    }
+  end
+  return out
+end
+
+function proj_kit.find_target_tab(args)
+  local has_id = lane_kit.is_present(args.project_id)
+  local has_idx = lane_kit.is_present(args.tab_index)
+  if has_id == has_idx then
+    return nil, { code = "INVALID_PARAMETER", message = "Provide exactly one of project_id or tab_index" }
+  end
+  local list = proj_kit.list_open()
+  if has_id then
+    if type(args.project_id) ~= "string" or args.project_id == "" then
+      return nil, { code = "INVALID_PARAMETER", message = "project_id must be a non-empty string from project_list_open" }
+    end
+    for _, info in ipairs(list) do
+      if info.project_id == args.project_id then
+        local p = reaper.EnumProjects(info.tab_index, "")
+        if p ~= nil and p ~= false and p ~= 0 then return { handle = p, info = info } end
+      end
+    end
+    return nil, { code = "PROJECT_TAB_NOT_FOUND", message = "No open project tab matches project_id: " .. args.project_id }
+  end
+  local ti, tie = checked_integer(args.tab_index, "tab_index", 0)
+  if not ti then return nil, { code = "INVALID_PARAMETER", message = tie } end
+  if ti >= #list then
+    return nil, { code = "PROJECT_TAB_NOT_FOUND", message = "No open project tab at tab_index " .. ti .. " (" .. #list .. " open)" }
+  end
+  local p = reaper.EnumProjects(ti, "")
+  return { handle = p, info = list[ti + 1] }
+end
+
+handlers["project.list_open"] = function(request)
+  local list = proj_kit.list_open()
+  local active_id = json.null
+  for _, info in ipairs(list) do
+    if info.is_active then active_id = info.project_id break end
+  end
+  return { projects = list, count = #list, active_project_id = active_id }
+end
+
+handlers["project.switch"] = function(request)
+  local target, err = proj_kit.find_target_tab(request.args or {})
+  if not target then return nil, err end
+  if request.dry_run then
+    return dry_run_result(request, { would_switch = true, already_active = target.info.is_active, project = target.info })
+  end
+  if target.info.is_active then
+    return { switched = false, already_active = true, project = target.info, active = target.info, active_project_id = target.info.project_id }
+  end
+  if type(reaper.SelectProjectInstance) ~= "function" then
+    return nil, { code = "API_UNAVAILABLE", message = "SelectProjectInstance is not available in this REAPER runtime" }
+  end
+  reaper.SelectProjectInstance(target.handle)
+  local list = proj_kit.list_open()
+  for _, info in ipairs(list) do
+    if info.project_id == target.info.project_id and info.is_active then
+      return { switched = true, already_active = false, project = info, active = info, active_project_id = info.project_id, open_count = #list }
+    end
+  end
+  return nil, { code = "PROJECT_SWITCH_FAILED", message = "SelectProjectInstance did not make the requested project tab active" }
+end
+
+handlers["project.close"] = function(request)
+  local args = request.args or {}
+  local target, err = proj_kit.find_target_tab(args)
+  if not target then return nil, err end
+  local mode = lane_kit.is_present(args.on_unsaved_changes) and args.on_unsaved_changes or nil
+  if mode ~= nil and mode ~= "save" and mode ~= "discard" and mode ~= "cancel" then
+    return nil, { code = "INVALID_PARAMETER", message = "on_unsaved_changes must be 'save', 'discard' or 'cancel'" }
+  end
+  local dirty = proj_kit.dirty_flag(target.handle)
+  if request.dry_run then
+    return dry_run_result(request, {
+      would_close = target.info, dirty = dirty, on_unsaved_changes = mode,
+      unsaved_blocked = dirty and (mode == nil or mode == "cancel"),
+    })
+  end
+  if dirty and (mode == nil or mode == "cancel") then
+    return nil, { code = "UNSAVED_CHANGES", message = "Target project tab has unsaved changes; pass on_unsaved_changes='save' or 'discard' so REAPER's modal Save dialog does not block the bridge", retryable = false }
+  end
+  local prev_active_p = reaper.EnumProjects(-1, "")
+  local before_list = proj_kit.list_open()
+  local before_count = #before_list
+  if dirty and mode == "save" then
+    reaper.SelectProjectInstance(target.handle)
+    local _, cur_fn = reaper.EnumProjects(-1, "")
+    if cur_fn and cur_fn ~= "" then
+      reaper.Main_SaveProject(target.handle, false)
+    else
+      reaper.Main_SaveProjectEx(0, join(root, "safety_before_close.rpp"), 8)
+    end
+    if proj_kit.dirty_flag(target.handle) then
+      return nil, { code = "SAVE_FAILED", message = "Save failed before project.close: project tab still has unsaved changes (tab was NOT closed)" }
+    end
+  elseif dirty and mode == "discard" then
+    reaper.SelectProjectInstance(target.handle)
+    local empty_rpp = join(root, "mcp_empty_project_template.rpp")
+    local fp = io.open(empty_rpp, "w")
+    if not fp then
+      return nil, { code = "DISCARD_PREP_FAILED", message = "Could not write clean template for non-modal discard close" }
+    end
+    fp:write("<REAPER_PROJECT 0.1 6.00 0.0000000000\n>\n")
+    fp:close()
+    reaper.Main_openProject("noprompt:" .. empty_rpp)
+    target = { handle = reaper.EnumProjects(-1, ""), info = target.info }
+  else
+    reaper.SelectProjectInstance(target.handle)
+  end
+  reaper.Main_OnCommand(40860, 0)
+  local after_list = proj_kit.list_open()
+  local still_open = false
+  for _, info in ipairs(after_list) do
+    if info.project_id == target.info.project_id then still_open = true break end
+  end
+  local after_count = #after_list
+  if not still_open and prev_active_p ~= nil and prev_active_p ~= 0 and type(reaper.SelectProjectInstance) == "function" then
+    for _, info in ipairs(after_list) do
+      if info.project_id == tostring(prev_active_p) and not info.is_active then
+        reaper.SelectProjectInstance(prev_active_p)
+        break
+      end
+    end
+    after_list = proj_kit.list_open()
+  end
+  if still_open and after_count >= before_count and before_count > 1 then
+    return nil, { code = "PROJECT_CLOSE_FAILED", message = "Close project tab command did not close the requested tab (tab still open)" }
+  end
+  local active_id = json.null
+  for _, info in ipairs(after_list) do
+    if info.is_active then active_id = info.project_id break end
+  end
+  return {
+    closed = true, closed_project_id = target.info.project_id, closed_tab_index = target.info.tab_index,
+    remaining_count = after_count, projects = after_list, active_project_id = active_id, projects_list = after_list,
+  }
+end
 
 handlers["project.backup"] = mutating("MCP: project_backup", function(request)
   local path = request.args.path
@@ -5109,6 +5493,12 @@ handlers["item.duplicate"] = mutating("MCP: item_duplicate", function(request)
   local spacing, spacing_err = checked_number(request.args.spacing_sec or 0, "spacing_sec", 0)
   if not spacing then return nil, spacing_err end
   local track = reaper.GetMediaItemTrack(item)
+  local lane_arg = nil
+  if lane_kit.is_present(request.args.lane_index) then
+    local lv, le = lane_kit.validate_fixed_lane(track, request.args.lane_index)
+    if not lv then return nil, le end
+    lane_arg = lv
+  end
   local position = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
   local length = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
   if spacing == 0 then spacing = length end
@@ -5117,6 +5507,7 @@ handlers["item.duplicate"] = mutating("MCP: item_duplicate", function(request)
       source_item_index = index,
       copies_created = count,
       spacing_sec = spacing,
+      lane_index = lane_arg or json.null,
       first_position = position + spacing,
       last_position = position + count * spacing,
     })
@@ -5132,6 +5523,7 @@ handlers["item.duplicate"] = mutating("MCP: item_duplicate", function(request)
       local new_position = position + copy_index * spacing
       if reaper.SetItemStateChunk(clone, reguid_item_chunk(chunk), false) then
         reaper.SetMediaItemInfo_Value(clone, "D_POSITION", new_position)
+        if lane_arg ~= nil then reaper.SetMediaItemInfo_Value(clone, "I_FIXEDLANE", lane_arg) end
         created[#created + 1] = { item = clone, position = new_position }
       else
         reaper.DeleteTrackMediaItem(track, clone)
@@ -5141,10 +5533,13 @@ handlers["item.duplicate"] = mutating("MCP: item_duplicate", function(request)
   local indices = item_index_map()
   local clones = {}
   for _, copy in ipairs(created) do
+    local li, _ = lane_kit.item_lane_info(copy.item)
     clones[#clones + 1] = {
       item_index = indices[copy.item] or -1,
+      guid = lane_kit.item_guid_of(copy.item),
       position = copy.position,
       length = length,
+      lane_index = li or json.null,
     }
   end
   reaper.PreventUIRefresh(-1)
@@ -5154,6 +5549,7 @@ handlers["item.duplicate"] = mutating("MCP: item_duplicate", function(request)
     source_item_index = indices[item] or index,
     copies_created = #clones,
     spacing_sec = spacing,
+    lane_index = lane_arg or json.null,
     clones = clones,
   }
 end, false, false)
@@ -5190,8 +5586,22 @@ handlers["item.move"] = mutating("MCP: item_move", function(request)
   if not item then return nil, err end
   local position, position_err = checked_number(request.args.new_position, "new_position", 0)
   if not position then return nil, position_err end
-  if request.dry_run then return dry_run_result(request, { item_index = index, new_position = position }) end
+  local raw_off = lane_kit.is_present(request.args.start_offset) and request.args.start_offset or request.args.source_offset
+  local offset_arg = nil
+  if lane_kit.is_present(raw_off) then
+    local ov, oe = checked_number(raw_off, "start_offset", 0)
+    if not ov then return nil, oe end
+    offset_arg = ov
+    if not reaper.GetActiveTake(item) then return nil, "Item has no active take for start_offset" end
+  end
+  if request.dry_run then
+    return dry_run_result(request, { item_index = index, new_position = position, start_offset = offset_arg })
+  end
   reaper.SetMediaItemInfo_Value(item, "D_POSITION", position)
+  if offset_arg ~= nil then
+    reaper.SetMediaItemTakeInfo_Value(reaper.GetActiveTake(item), "D_STARTOFFS", offset_arg)
+    if reaper.UpdateItemInProject then pcall(reaper.UpdateItemInProject, item) end
+  end
   local current_index = item_index_map()[item] or index
   return build_item_info(item, current_index)
 end, true, true)
@@ -5215,8 +5625,20 @@ handlers["item.set_length"] = mutating("MCP: item_set_length", function(request)
   local length, length_err = checked_number(request.args.length, "length", 0)
   if not length then return nil, length_err end
   if length <= 0 then return nil, "Length must be > 0" end
-  if request.dry_run then return dry_run_result(request, { item_index = index, length = length }) end
+  local raw_off = lane_kit.is_present(request.args.start_offset) and request.args.start_offset or request.args.source_offset
+  local offset_arg = nil
+  if lane_kit.is_present(raw_off) then
+    local ov, oe = checked_number(raw_off, "start_offset", 0)
+    if not ov then return nil, oe end
+    offset_arg = ov
+    if not reaper.GetActiveTake(item) then return nil, "Item has no active take for start_offset" end
+  end
+  if request.dry_run then return dry_run_result(request, { item_index = index, length = length, start_offset = offset_arg }) end
   reaper.SetMediaItemInfo_Value(item, "D_LENGTH", length)
+  if offset_arg ~= nil then
+    reaper.SetMediaItemTakeInfo_Value(reaper.GetActiveTake(item), "D_STARTOFFS", offset_arg)
+    if reaper.UpdateItemInProject then pcall(reaper.UpdateItemInProject, item) end
+  end
   return build_item_info(item, index)
 end, true, true)
 
@@ -5307,8 +5729,14 @@ handlers["item.insert_media"] = mutating("MCP: item_insert_media", function(requ
   if type(path) ~= "string" or path == "" then return nil, "Missing parameter: path" end
   local position, position_err = checked_number(request.args.position or 0, "position", 0)
   if not position then return nil, position_err end
+  local lane_arg = nil
+  if lane_kit.is_present(request.args.lane_index) then
+    local lv, le = lane_kit.validate_fixed_lane(track, request.args.lane_index)
+    if not lv then return nil, le end
+    lane_arg = lv
+  end
   if request.dry_run then
-    return dry_run_result(request, { track_index = track_index, path = path, position = position })
+    return dry_run_result(request, { track_index = track_index, path = path, position = position, lane_index = lane_arg or json.null })
   end
   local source = reaper.PCM_Source_CreateFromFile(path)
   if not source then return nil, "Could not open media file: " .. path end
@@ -5337,6 +5765,7 @@ handlers["item.insert_media"] = mutating("MCP: item_insert_media", function(requ
   reaper.GetSetMediaItemTakeInfo_String(take, "P_NAME", basename(path), true)
   reaper.SetMediaItemInfo_Value(item, "D_POSITION", position)
   reaper.SetMediaItemInfo_Value(item, "D_LENGTH", length)
+  if lane_arg ~= nil then reaper.SetMediaItemInfo_Value(item, "I_FIXEDLANE", lane_arg) end
   local index = item_index_map()[item] or -1
   return build_item_info(item, index)
 end, true, true)
@@ -5347,6 +5776,7 @@ handlers["item.apply_batch"] = function(request)
   if not entries then return nil, decode_err end
   if #entries == 0 or #entries > 200 then return nil, "entries must contain 1-200 entries" end
   local allow_partial = args.allow_partial == true
+  local is_dry = request.dry_run == true or args.dry_run == true
   local non_deletes, deletes, duplicates, errors = {}, {}, {}, {}
   local delete_indices = {}
   local function finite_field(v, field, min_val, strict_min)
@@ -5367,11 +5797,16 @@ handlers["item.apply_batch"] = function(request)
       for _, spec in ipairs({
         { "position", 0, false }, { "length", 0, true }, { "volume_db", nil, false },
         { "fade_in", 0, false }, { "fade_out", 0, false }, { "spacing_sec", 0, false },
+        { "start_offset", 0, false },
       }) do
         local val = entry[spec[1]]
         if val ~= nil and val ~= json.null and not field_err then
           field_err = finite_field(val, spec[1], spec[2], spec[3])
         end
+      end
+      if lane_kit.is_present(entry.lane_index) then
+        local lv, le = checked_integer(entry.lane_index, "lane_index", 0)
+        if not lv then field_err = field_err or le end
       end
       if entry.mute ~= nil and entry.mute ~= json.null and type(entry.mute) ~= "boolean" then
         field_err = field_err or "mute must be a boolean"
@@ -5397,7 +5832,7 @@ handlers["item.apply_batch"] = function(request)
         local target_track = nil
         if entry.move_to_track ~= nil and entry.move_to_track ~= json.null then
           local mt = checked_integer(entry.move_to_track, "move_to_track", 0)
-          if mt then target_track = reaper.GetTrack(0, mt) end
+          if mt then target_track = reaper.GetTrack(0, mt) else target_track = nil end
           if not target_track then
             entry_valid = false
             errors[#errors + 1] = { index = error_index, item_index = item_index, error = "Invalid or missing move_to_track track: " .. tostring(entry.move_to_track) }
@@ -5407,8 +5842,9 @@ handlers["item.apply_batch"] = function(request)
           entry_valid = false
           errors[#errors + 1] = { index = error_index, item_index = item_index, error = "duplicate must be a boolean" }
         end
+        local is_dup = entry_valid and entry.duplicate == true
         local dup_info = nil
-        if entry_valid and entry.duplicate == true then
+        if entry_valid and is_dup then
           local dup_track = target_track or reaper.GetMediaItemTrack(item)
           if entry.duplicate_track ~= nil and entry.duplicate_track ~= json.null then
             local dt = checked_integer(entry.duplicate_track, "duplicate_track", 0)
@@ -5416,6 +5852,7 @@ handlers["item.apply_batch"] = function(request)
             if not dup_track then
               entry_valid = false
               errors[#errors + 1] = { index = error_index, item_index = item_index, error = "Invalid or missing duplicate_track: " .. tostring(entry.duplicate_track) }
+            else
             end
           end
           local spacing = entry.spacing_sec
@@ -5425,32 +5862,143 @@ handlers["item.apply_batch"] = function(request)
             entry_valid = false
             errors[#errors + 1] = { index = error_index, item_index = item_index, error = "spacing_sec must be >= 0" }
           end
+          if entry_valid and lane_kit.is_present(entry.lane_index) then
+            local lv, le = lane_kit.validate_fixed_lane(dup_track, entry.lane_index)
+            if not lv then
+              entry_valid = false
+              errors[#errors + 1] = { index = error_index, item_index = item_index, error = le }
+            end
+          end
+          if entry_valid and lane_kit.is_present(entry.start_offset) and not reaper.GetActiveTake(item) then
+            entry_valid = false
+            errors[#errors + 1] = { index = error_index, item_index = item_index, error = "Item has no active take for start_offset" }
+          end
           if entry_valid and dup_track then
-            dup_info = { item = item, track = dup_track, spacing = spacing }
+            dup_info = {
+              item = item, track = dup_track, track_index = math.floor(reaper.GetMediaTrackInfo_Value(dup_track, "IP_TRACKNUMBER") - 1),
+              spacing = spacing,
+              lane_index = lane_kit.is_present(entry.lane_index) and math.floor(entry.lane_index) or nil,
+              start_offset = lane_kit.is_present(entry.start_offset) and entry.start_offset or nil,
+            }
+          end
+        elseif entry_valid then
+          if lane_kit.is_present(entry.lane_index) then
+            local dest_track = target_track or reaper.GetMediaItemTrack(item)
+            local lv, le = lane_kit.validate_fixed_lane(dest_track, entry.lane_index)
+            if not lv then
+              entry_valid = false
+              errors[#errors + 1] = { index = error_index, item_index = item_index, error = le }
+            end
+          end
+          if entry_valid and lane_kit.is_present(entry.start_offset) and not reaper.GetActiveTake(item) then
+            entry_valid = false
+            errors[#errors + 1] = { index = error_index, item_index = item_index, error = "Item has no active take for start_offset" }
           end
         end
         if entry_valid then
-          non_deletes[#non_deletes + 1] = { entry = entry, item = item, item_index = item_index }
+          non_deletes[#non_deletes + 1] = { entry = entry, item = item, item_index = item_index, is_dup = is_dup }
           if dup_info then duplicates[#duplicates + 1] = dup_info end
         end
       end
     end
   end
   table.sort(deletes, function(left, right) return left.item_index > right.item_index end)
-  if request.dry_run or request.args.dry_run == true then
-    return dry_run_result(request, {
-      success = #errors == 0,
+  if is_dry then
+    local edits_prev, moves_prev, dups_prev, dels_prev = {}, {}, {}, {}
+    for _, operation in ipairs(non_deletes) do
+      local entry, item = operation.entry, operation.item
+      local cur_pos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
+      local cur_len = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+      local cur_vol = reaper.GetMediaItemInfo_Value(item, "D_VOL")
+      local cur_track = reaper.GetMediaItemTrack(item)
+      local cur_ti = math.floor(reaper.GetMediaTrackInfo_Value(cur_track, "IP_TRACKNUMBER") - 1)
+      local li, _ = lane_kit.item_lane_info(item)
+      local guid = lane_kit.item_guid_of(item)
+      local is_dup = operation.is_dup
+      if not is_dup then
+        local before = {
+          position = cur_pos, length = cur_len, start_offset = item_source_offset_of(item),
+          volume_db = db_from_vol(cur_vol), mute = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1,
+          fade_in = reaper.GetMediaItemInfo_Value(item, "D_FADEINLEN"), fade_out = reaper.GetMediaItemInfo_Value(item, "D_FADEOUTLEN"),
+          lane_index = li or json.null, track_index = cur_ti,
+        }
+        local after = {}
+        for k, v in pairs(before) do after[k] = v end
+        if lane_kit.is_present(entry.position) then after.position = entry.position end
+        if lane_kit.is_present(entry.length) then after.length = entry.length end
+        if lane_kit.is_present(entry.start_offset) then after.start_offset = entry.start_offset end
+        if lane_kit.is_present(entry.volume_db) then after.volume_db = entry.volume_db end
+        if lane_kit.is_present(entry.mute) then after.mute = entry.mute end
+        if lane_kit.is_present(entry.fade_in) then after.fade_in = entry.fade_in end
+        if lane_kit.is_present(entry.fade_out) then after.fade_out = entry.fade_out end
+        if lane_kit.is_present(entry.lane_index) then after.lane_index = entry.lane_index end
+        if entry.move_to_track ~= nil and entry.move_to_track ~= json.null then after.track_index = entry.move_to_track end
+        local has_prop = entry.position ~= nil or entry.length ~= nil or entry.volume_db ~= nil
+          or entry.mute ~= nil or entry.fade_in ~= nil or entry.fade_out ~= nil
+          or lane_kit.is_present(entry.start_offset) or lane_kit.is_present(entry.lane_index)
+        if has_prop then
+          edits_prev[#edits_prev + 1] = { item_index = operation.item_index, item_guid = guid, guid = guid, before = before, after = after }
+        end
+        if entry.move_to_track ~= nil and entry.move_to_track ~= json.null then
+          moves_prev[#moves_prev + 1] = {
+            item_index = operation.item_index, item_guid = guid, guid = guid,
+            from_track_index = cur_ti, to_track_index = entry.move_to_track,
+            position = lane_kit.is_present(entry.position) and entry.position or cur_pos,
+          }
+        end
+      end
+    end
+    for _, dup in ipairs(duplicates) do
+      local src_pos = reaper.GetMediaItemInfo_Value(dup.item, "D_POSITION")
+      local src_li, _ = lane_kit.item_lane_info(dup.item)
+      dups_prev[#dups_prev + 1] = {
+        source_item_index = (function()
+          local found = -1
+          for gi = 0, reaper.CountMediaItems(0) - 1 do if reaper.GetMediaItem(0, gi) == dup.item then found = gi break end end
+          return found
+        end)(),
+        source_item_guid = lane_kit.item_guid_of(dup.item),
+        track_index = dup.track_index, position = src_pos + dup.spacing, spacing_sec = dup.spacing,
+        lane_index = dup.lane_index or src_li or json.null,
+        start_offset = dup.start_offset or item_source_offset_of(dup.item),
+      }
+    end
+    for _, operation in ipairs(deletes) do
+      local item = operation.item
+      local li, _ = lane_kit.item_lane_info(item)
+      local guid = lane_kit.item_guid_of(item)
+      dels_prev[#dels_prev + 1] = {
+        item_index = operation.item_index, item_guid = guid, guid = guid,
+        position = reaper.GetMediaItemInfo_Value(item, "D_POSITION"),
+        length = reaper.GetMediaItemInfo_Value(item, "D_LENGTH"),
+        track_index = math.floor(reaper.GetMediaTrackInfo_Value(reaper.GetMediaItemTrack(item), "IP_TRACKNUMBER") - 1),
+        lane_index = li or json.null,
+      }
+    end
+    local move_count = #moves_prev
+    local dry_payload = dry_run_result(request, {
+      success = (#errors == 0 or allow_partial),
+      partial = (#errors > 0),
+      allow_partial = allow_partial,
+      would_apply_count = #non_deletes + #deletes,
       would_apply = #non_deletes + #deletes,
+      applied = (#errors == 0 or allow_partial) and (#non_deletes + #deletes) or 0,
       edit_count = #non_deletes,
-      move_count = (function()
-        local n = 0
-        for _, op in ipairs(non_deletes) do if op.entry.move_to_track ~= nil and op.entry.move_to_track ~= json.null then n = n + 1 end end
-        return n
-      end)(),
+      move_count = move_count,
       duplicate_count = #duplicates,
       delete_count = #deletes,
+      edits = edits_prev, moves = moves_prev, duplicates = dups_prev, deletes = dels_prev,
       errors = errors,
     })
+    if #errors > 0 and not allow_partial then
+      return nil, {
+        code = "BATCH_VALIDATION_FAILED",
+        message = "item.apply_batch rejected all changes before writing: " .. #errors .. " invalid entries (pass allow_partial=true to apply only valid entries)",
+        retryable = false,
+        details = dry_payload,
+      }
+    end
+    return dry_payload
   end
   if #errors > 0 and not allow_partial then
     return nil, {
@@ -5470,6 +6018,13 @@ handlers["item.apply_batch"] = function(request)
     if entry.mute ~= nil and entry.mute ~= json.null then reaper.SetMediaItemInfo_Value(item, "B_MUTE", entry.mute and 1 or 0) end
     if entry.fade_in ~= nil and entry.fade_in ~= json.null then reaper.SetMediaItemInfo_Value(item, "D_FADEINLEN", entry.fade_in) end
     if entry.fade_out ~= nil and entry.fade_out ~= json.null then reaper.SetMediaItemInfo_Value(item, "D_FADEOUTLEN", entry.fade_out) end
+    if not operation.is_dup and lane_kit.is_present(entry.start_offset) then
+      local take = reaper.GetActiveTake(item)
+      if take then
+        reaper.SetMediaItemTakeInfo_Value(take, "D_STARTOFFS", entry.start_offset)
+        if reaper.UpdateItemInProject then pcall(reaper.UpdateItemInProject, item) end
+      end
+    end
     applied = applied + 1
   end
   local total_ops = #non_deletes + #deletes + #duplicates
@@ -5485,6 +6040,9 @@ handlers["item.apply_batch"] = function(request)
           moved = moved + 1
         end
       end
+      if not operation.is_dup and lane_kit.is_present(operation.entry.lane_index) then
+        reaper.SetMediaItemInfo_Value(operation.item, "I_FIXEDLANE", operation.entry.lane_index)
+      end
     end
     for _, dup in ipairs(duplicates) do
       if reaper.GetItemStateChunk and reaper.AddMediaItemToTrack and reaper.SetItemStateChunk then
@@ -5495,6 +6053,15 @@ handlers["item.apply_batch"] = function(request)
             if reaper.SetItemStateChunk(clone, reguid_item_chunk(chunk), false) then
               local pos = reaper.GetMediaItemInfo_Value(dup.item, "D_POSITION") + dup.spacing
               reaper.SetMediaItemInfo_Value(clone, "D_POSITION", pos)
+              if dup.lane_index ~= nil then
+                reaper.SetMediaItemInfo_Value(clone, "I_FIXEDLANE", dup.lane_index)
+              end
+              if dup.start_offset ~= nil then
+                local ctake = reaper.GetActiveTake(clone)
+                if ctake then
+                  reaper.SetMediaItemTakeInfo_Value(ctake, "D_STARTOFFS", dup.start_offset)
+                end
+              end
               duplicated = duplicated + 1
               created_items[#created_items + 1] = clone
             else
@@ -5526,10 +6093,13 @@ handlers["item.apply_batch"] = function(request)
   if #created_items > 0 then
     local indices = item_index_map()
     for _, clone in ipairs(created_items) do
+      local li, _ = lane_kit.item_lane_info(clone)
       clones[#clones + 1] = {
         item_index = indices[clone] or -1,
+        guid = lane_kit.item_guid_of(clone),
         track_index = math.floor(reaper.GetMediaTrackInfo_Value(reaper.GetMediaItemTrack(clone), "IP_TRACKNUMBER") - 1),
         position = reaper.GetMediaItemInfo_Value(clone, "D_POSITION"),
+        lane_index = li or json.null,
       }
     end
   end
@@ -5703,6 +6273,14 @@ end, true, false)
 handlers["midi.set_note"] = mutating("MCP: midi_set_note", function(request)
   local _, take, _, err = resolve_midi_take(request.args)
   if not take then return nil, err end
+  local exp_rev, rev_err = lane_kit.expected_rev_arg(request.args)
+  if rev_err then return nil, rev_err end
+  if exp_rev then
+    local cur_rev = lane_kit.midi_revision_hash(take)
+    if cur_rev ~= exp_rev then
+      return nil, { code = "STALE_MIDI_REVISION", message = "MIDI take revision does not match expected_revision_hash; re-read midi_get_notes before editing", retryable = false, details = { expected_hash = exp_rev, current_hash = cur_rev } }
+    end
+  end
   local note_index, index_err = checked_integer(request.args.note_index, "note_index", 0)
   if not note_index then return nil, index_err end
   local exists, selected, muted, start_ppq, end_ppq, channel, pitch, velocity = reaper.MIDI_GetNote(take, note_index)
@@ -5736,17 +6314,29 @@ handlers["midi.set_note"] = mutating("MCP: midi_set_note", function(request)
   local end_time = reaper.MIDI_GetProjTimeFromPPQPos(take, end_ppq)
   if end_time <= start_time then return nil, "end_position must be greater than start_position" end
   local result = { index = note_index, channel = channel, pitch = pitch, velocity = velocity, start = start_time, ["end"] = end_time }
-  if request.dry_run then return dry_run_result(request, result) end
+  if request.dry_run then
+    result.revision_hash = lane_kit.midi_revision_hash(take)
+    return dry_run_result(request, result)
+  end
   if reaper.MIDI_SetNote(take, note_index, selected, muted, start_ppq, end_ppq, channel, pitch, velocity, true) == false then
     return nil, "Failed to update MIDI note"
   end
   reaper.MIDI_Sort(take)
+  result.revision_hash = lane_kit.midi_revision_hash(take)
   return result
 end, true, false)
 
 handlers["midi.delete_note"] = mutating("MCP: midi_delete_note", function(request)
   local _, take, _, err = resolve_midi_take(request.args)
   if not take then return nil, err end
+  local exp_rev, rev_err = lane_kit.expected_rev_arg(request.args)
+  if rev_err then return nil, rev_err end
+  if exp_rev then
+    local cur_rev = lane_kit.midi_revision_hash(take)
+    if cur_rev ~= exp_rev then
+      return nil, { code = "STALE_MIDI_REVISION", message = "MIDI take revision does not match expected_revision_hash; re-read midi_get_notes before editing", retryable = false, details = { expected_hash = exp_rev, current_hash = cur_rev } }
+    end
+  end
   local note_index, index_err = checked_integer(request.args.note_index, "note_index", 0)
   if not note_index then return nil, index_err end
   local exists, _, _, start_ppq, end_ppq, channel, pitch, velocity = reaper.MIDI_GetNote(take, note_index)
@@ -5761,11 +6351,15 @@ handlers["midi.delete_note"] = mutating("MCP: midi_delete_note", function(reques
       ["end"] = reaper.MIDI_GetProjTimeFromPPQPos(take, end_ppq),
     },
   }
-  if request.dry_run then return dry_run_result(request, result) end
+  if request.dry_run then
+    result.revision_hash = lane_kit.midi_revision_hash(take)
+    return dry_run_result(request, result)
+  end
   if reaper.MIDI_DeleteNote(take, note_index) == false then return nil, "Failed to delete MIDI note" end
   reaper.MIDI_Sort(take)
   local _, notes = reaper.MIDI_CountEvts(take)
   result.remaining_notes = notes
+  result.revision_hash = lane_kit.midi_revision_hash(take)
   return result
 end, true, false)
 
@@ -6511,8 +7105,47 @@ handlers["markers.apply"] = mutating("MCP: markers_apply", function(request)
     if op.op == "add" then add_count = add_count + 1 else edit_count = edit_count + 1 end
   end
   if request.dry_run then
+    local resolved_entries = {}
+    for _, op in ipairs(non_deletes) do
+      if op.op == "add" then
+        resolved_entries[#resolved_entries + 1] = {
+          entry_index = op.entry_index, action = "add", is_region = op.is_region,
+          before = json.null,
+          after = {
+            position = op.is_region and op.start or op.position,
+            ["end"] = op.is_region and op["end"] or json.null,
+            name = op.name, color = op.color, is_region = op.is_region,
+          },
+          position = op.is_region and op.start or op.position,
+          name = op.name,
+        }
+      else
+        local idx = find_marker_index_by_number(op.number, op.is_region)
+        local before = idx and build_marker_info(idx) or json.null
+        resolved_entries[#resolved_entries + 1] = {
+          entry_index = op.entry_index, action = "edit", number = op.number, is_region = op.is_region,
+          before = before,
+          after = {
+            position = op.spec.pos, ["end"] = op.is_region and op.spec.rgnend or json.null,
+            name = op.spec.name, color = op.spec.color, is_region = op.is_region,
+          },
+          position = op.spec.pos, name = op.spec.name,
+        }
+      end
+    end
+    for _, op in ipairs(deletes) do
+      local idx = find_marker_index_by_number(op.number, op.is_region)
+      local before = idx and build_marker_info(idx) or json.null
+      resolved_entries[#resolved_entries + 1] = {
+        entry_index = op.entry_index, action = "delete", number = op.number, is_region = op.is_region,
+        before = before, after = json.null,
+        position = type(before) == "table" and (before.position or before.pos) or nil,
+        name = type(before) == "table" and before.name or nil,
+      }
+    end
     return dry_run_result(request, {
       planned = #plan, add_count = add_count, edit_count = edit_count, delete_count = #deletes,
+      entries = resolved_entries, resolved_entries = resolved_entries,
     })
   end
   for _, op in ipairs(non_deletes) do
@@ -8050,6 +8683,7 @@ handlers["midi.get_notes"] = function(request)
     selected_only = selected_only,
     notes_returned = returned,
     truncated = matched_count > max_results,
+    revision_hash = lane_kit.midi_revision_hash(take),
     notes = notes,
   }
 end
@@ -8167,12 +8801,22 @@ handlers["midi.replace_range"] = mutating("MCP: midi_replace_range", function(re
     if o.pos <= s_sec + 1e-6 and o.iend >= e_sec - 1e-6 then dest_item = o.item break end
   end
   local will_create_item = dest_item == nil and #prepared > 0
+  local primary_item = dest_item or (#overlapping > 0 and overlapping[1].item or nil)
+  local primary_take = primary_item and reaper.GetActiveTake(primary_item) or nil
+  local target_rev_hash = primary_take and lane_kit.midi_revision_hash(primary_take) or nil
+  local exp_rev, rev_err = lane_kit.expected_rev_arg(args)
+  if rev_err then return nil, rev_err end
+  if exp_rev and exp_rev ~= target_rev_hash then
+    return nil, { code = "STALE_MIDI_REVISION", message = "Primary target MIDI take revision does not match expected_revision_hash; re-read midi_get_notes before midi_replace_range", retryable = false, details = { expected_hash = exp_rev, current_hash = target_rev_hash or json.null } }
+  end
   if request.dry_run then
     return dry_run_result(request, {
       track_index = track_index, start_beats = sb, end_beats = eb, time_unit = time_unit,
       start_sec = s_sec, end_sec = e_sec,
       deleted_notes_planned = planned_delete, inserted_notes_planned = #prepared,
       create_item = will_create_item,
+      target_item_index = primary_item and item_index_map()[primary_item] or nil,
+      target_revision_hash = target_rev_hash,
     })
   end
 
@@ -8211,6 +8855,7 @@ handlers["midi.replace_range"] = mutating("MCP: midi_replace_range", function(re
     deleted_notes = planned_delete, inserted_notes = #prepared,
     created_item = created_item, item_index = target_item_index,
     items_touched = #overlapping,
+    revision_hash = (target_take and lane_kit.midi_revision_hash(target_take)) or (primary_take and lane_kit.midi_revision_hash(primary_take)) or nil,
   }
 end, true, false)
 
@@ -8887,13 +9532,30 @@ handlers["automation.apply"] = mutating("MCP: automation_apply", function(reques
   if request.dry_run then
     local plans = {}
     for i, p in ipairs(prepared) do
+      local replaced_n = 0
+      if p.replace_mode then
+        for _, rp in ipairs(p.preimage) do
+          if p.in_ranges(rp.time) then replaced_n = replaced_n + 1 end
+        end
+      end
+      local pts_prev = {}
+      for pi = 1, math.min(#p.points, 100) do
+        local pt = p.points[pi]
+        pts_prev[pi] = { time = pt.time, value = pt.value, shape = pt.shape, tension = pt.tension }
+      end
       plans[i] = {
         selector = envkit.meta_json(p.meta),
         points_count = #p.points, replace_mode = p.replace_mode, ranges = p.ranges,
-        would_create_envelope = p.meta.would_create,
+        would_create_envelope = p.meta.would_create and true or false,
+        existing_point_count = #p.preimage,
+        replaced_point_count = replaced_n,
+        appended_point_count = #p.points,
+        total_points_after = (#p.preimage - replaced_n + #p.points),
+        points_preview = pts_prev,
+        points_preview_truncated = #p.points > 100,
       }
     end
-    return dry_run_result(request, { write_count = #prepared, writes = plans })
+    return dry_run_result(request, { write_count = #prepared, writes = plans, would_apply_count = #prepared })
   end
 
   local function restore_one(p)
@@ -12974,6 +13636,7 @@ end, true, true)
 handlers["item.delete_in_range"] = mutating("MCP: item_delete_in_range", function(request)
   local args = request.args
   local range_spec = args.range or args.position
+  if (range_spec == nil or range_spec == json.null) and is_present(args.start_time) then range_spec = args.start_time end
   local ok_r, start_time, range_end = pcall(itemkit.resolve_position, range_spec, "time_selection")
   if not ok_r then return nil, start_time end
   local end_time = range_end
@@ -12997,6 +13660,32 @@ handlers["item.delete_in_range"] = mutating("MCP: item_delete_in_range", functio
   if not itemkit.fin(end_time) or end_time <= start_time then
     return nil, "end_time must be greater than start_time"
   end
+  local lane_set = nil
+  if is_present(args.lanes) then
+    local llist, lerr = fxkit.decode_value(args.lanes, "lanes")
+    if type(llist) ~= "table" or not is_array(llist) then return nil, "lanes must be an array of non-negative integer lane indices" end
+    lane_set = {}
+    for i, v in ipairs(llist) do
+      local iv, ie = checked_integer(v, "lanes[" .. (i - 1) .. "]", 0)
+      if not iv then return nil, ie end
+      lane_set[iv] = true
+    end
+  end
+  local only_playing = args.only_playing == true
+  if is_present(args.only_playing) and type(args.only_playing) ~= "boolean" then return nil, "only_playing must be a boolean" end
+  local mode = args.mode
+  if is_present(mode) then
+    if mode ~= "delete" and mode ~= "trim_to_range" then return nil, "mode must be 'delete' or 'trim_to_range'" end
+  else
+    mode = nil
+  end
+  if mode == "delete" and args.trim_boundary_items == true then
+    return nil, "Conflicting options: mode='delete' with trim_boundary_items=true"
+  end
+  local trim = (mode == "trim_to_range") or (args.trim_boundary_items == true)
+  if is_present(args.trim_boundary_items) and type(args.trim_boundary_items) ~= "boolean" then
+    return nil, "trim_boundary_items must be a boolean"
+  end
   local targets = {}
   if args.all_tracks == true then
     for i = 0, reaper.CountTracks(0) - 1 do
@@ -13008,32 +13697,144 @@ handlers["item.delete_in_range"] = mutating("MCP: item_delete_in_range", functio
     if not t then return nil, terr end
     targets[1] = { track = t, index = ti }
   end
+  local indices = item_index_map()
   local victims = {}
+  local boundary_count = 0
   for _, tg in ipairs(targets) do
     for i = reaper.CountTrackMediaItems(tg.track) - 1, 0, -1 do
       local it = reaper.GetTrackMediaItem(tg.track, i)
-      local p = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
-      local l = reaper.GetMediaItemInfo_Value(it, "D_LENGTH")
-      if p < end_time and (p + l) > start_time then
-        victims[#victims + 1] = { track = tg.track, item = it, pos = p }
+      if it then
+        local p = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
+        local l = reaper.GetMediaItemInfo_Value(it, "D_LENGTH")
+        if p < end_time and (p + l) > start_time then
+          local keep_item = true
+          local raw_lane = lane_kit.item_val(it, "I_FIXEDLANE")
+          if lane_set then
+            keep_item = (raw_lane ~= nil) and lane_set[math.floor(raw_lane)] == true
+          end
+          if keep_item and only_playing then
+            local muted = reaper.GetMediaItemInfo_Value(it, "B_MUTE") == 1
+            if muted or not lane_kit.item_plays_on_lane(it) then keep_item = false end
+          end
+          if keep_item then
+            local is_b = (p < start_time) or ((p + l) > end_time)
+            if is_b then boundary_count = boundary_count + 1 end
+            local li, _ = lane_kit.item_lane_info(it)
+            local take = reaper.GetActiveTake(it)
+            local tname = take and (reaper.GetTakeName(take) or "") or ""
+            local kept = {}
+            if trim and is_b then
+              if p < start_time then kept[#kept + 1] = { start = p, ["end"] = math.min(p + l, start_time) } end
+              if (p + l) > end_time then kept[#kept + 1] = { start = math.max(p, end_time), ["end"] = p + l } end
+            end
+            victims[#victims + 1] = {
+              track = tg.track, track_index = tg.index, item = it, pos = p, len = l,
+              item_index = indices[it] or i, per_track_index = i,
+              guid = lane_kit.item_guid_of(it), lane_index = li, take_name = tname,
+              is_boundary = is_b, kept = kept,
+            }
+          end
+        end
       end
     end
   end
+  table.sort(victims, function(a, b)
+    if a.track_index ~= b.track_index then return a.track_index < b.track_index end
+    if a.pos ~= b.pos then return a.pos < b.pos end
+    return a.item_index < b.item_index
+  end)
   if request.dry_run then
+    local items_prev = {}
+    for _, v in ipairs(victims) do
+      items_prev[#items_prev + 1] = {
+        item_index = v.item_index,
+        track_item_index = v.per_track_index,
+        guid = v.guid,
+        track_index = v.track_index,
+        position = v.pos,
+        length = v.len,
+        lane_index = v.lane_index or json.null,
+        take_name = v.take_name,
+        is_boundary = v.is_boundary,
+        action = (trim and v.is_boundary) and "trim" or "delete",
+        kept_intervals = trim and v.kept or nil,
+      }
+    end
     return dry_run_result(request, {
-      range = { start = start_time, ["end"] = end_time }, would_remove_count = #victims, all_tracks = args.all_tracks == true,
+      range = { start = start_time, ["end"] = end_time },
+      would_remove_count = #victims,
+      boundary_items_count = boundary_count,
+      all_tracks = args.all_tracks == true,
+      trim_boundary_items = trim,
+      only_playing = only_playing,
+      lanes = lane_set and args.lanes or nil,
+      items = items_prev,
     })
   end
-  local removed = 0
+  local function item_valid_ptr(it)
+    if type(reaper.ValidatePtr2) == "function" then
+      return reaper.ValidatePtr2(0, it, "MediaItem*") and true or false
+    end
+    return true
+  end
+  local removed, trimmed, deleted_items = 0, 0, {}
+  local trim_errors = {}
+  if reaper.PreventUIRefresh then reaper.PreventUIRefresh(1) end
   for _, v in ipairs(victims) do
-    if reaper.ValidatePtr2(0, v.item, "MediaItem*") and reaper.DeleteTrackMediaItem(v.track, v.item) then
-      removed = removed + 1
+    if not trim or not v.is_boundary then
+      if item_valid_ptr(v.item) and reaper.DeleteTrackMediaItem(v.track, v.item) then
+        removed = removed + 1
+        deleted_items[#deleted_items + 1] = { item_index = v.item_index, guid = v.guid, track_index = v.track_index, position = v.pos, length = v.len, lane_index = v.lane_index or json.null, action = "deleted" }
+      end
+    else
+      local it = v.item
+      local ok_item = item_valid_ptr(it)
+      local p = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
+      local l = reaper.GetMediaItemInfo_Value(it, "D_LENGTH")
+      local split_ok = ok_item
+      if ok_item and p < start_time and (p + l) > end_time then
+        local right = reaper.SplitMediaItem(it, end_time)
+        if right then
+          local mid = reaper.SplitMediaItem(it, start_time)
+          if mid then
+            split_ok = reaper.DeleteTrackMediaItem(v.track, mid) and true or false
+          else
+            split_ok = false
+          end
+        else
+          split_ok = false
+        end
+      elseif ok_item and p < start_time then
+        local right = reaper.SplitMediaItem(it, start_time)
+        if right then
+          split_ok = reaper.DeleteTrackMediaItem(v.track, right) and true or false
+        else
+          split_ok = false
+        end
+      elseif ok_item and (p + l) > end_time then
+        local right = reaper.SplitMediaItem(it, end_time)
+        if right then
+          split_ok = reaper.DeleteTrackMediaItem(v.track, it) and true or false
+        else
+          split_ok = false
+        end
+      end
+      if split_ok then
+        removed = removed + 1
+        trimmed = trimmed + 1
+        deleted_items[#deleted_items + 1] = { item_index = v.item_index, guid = v.guid, track_index = v.track_index, action = "trimmed", kept_intervals = v.kept }
+      else
+        trim_errors[#trim_errors + 1] = { item_index = v.item_index, guid = v.guid, error = "Boundary trim failed (item split or removal refused); left untouched where possible" }
+      end
     end
   end
-  reaper.UpdateArrange()
+  if reaper.PreventUIRefresh then reaper.PreventUIRefresh(-1) end
+  if reaper.UpdateArrange then reaper.UpdateArrange() end
   return {
     removed_count = removed, range = { start = start_time, ["end"] = end_time },
     item_count = reaper.CountMediaItems(0),
+    trim_boundary_items = trim, trimmed_boundary_count = trimmed,
+    deleted = deleted_items, errors = trim_errors, partial = (#trim_errors > 0),
   }
 end, true, true)
 
@@ -14202,7 +15003,30 @@ handlers["tracks.configure"] = mutating("MCP: tracks_configure", function(reques
     parsed[i] = spec
   end
   if request.dry_run then
-    return dry_run_result(request, { tracks_count = #parsed, create_missing = create_missing, max_track_index = max_ti })
+    local plans = {}
+    local will_create = 0
+    for i, spec in ipairs(parsed) do
+      local exists = spec.ti < current_count
+      if not exists then will_create = will_create + 1 end
+      local tr = exists and reaper.GetTrack(0, spec.ti) or nil
+      local before = tr and build_track_info(tr, spec.ti) or json.null
+      local after = {}
+      if type(before) == "table" then for k, v in pairs(before) do after[k] = v end end
+      after.index = spec.ti
+      if spec.name ~= nil then after.name = spec.name end
+      if spec.vol_db ~= nil then after.volume_db = spec.vol_db; after.volume = 10 ^ (spec.vol_db / 20) end
+      if spec.pan ~= nil then after.pan = spec.pan end
+      if spec.mute ~= nil then after.mute = spec.mute end
+      if spec.solo ~= nil then after.solo = spec.solo end
+      if spec.color_native ~= nil then after.color_native = spec.color_native end
+      if spec.folder_depth ~= nil then after.folder_depth = spec.folder_depth end
+      if spec.master_send ~= nil then after.master_send = spec.master_send end
+      plans[i] = { track_index = spec.ti, exists = exists, will_create = not exists, before = before, after = after }
+    end
+    return dry_run_result(request, {
+      tracks_count = #parsed, would_configure_count = #parsed, create_missing = create_missing,
+      max_track_index = max_ti, will_create_count = will_create, tracks = plans,
+    })
   end
   if max_ti >= current_count then
     for i = current_count, max_ti do reaper.InsertTrackAtIndex(i, true) end
@@ -16524,7 +17348,7 @@ end)()
     end
     local is_abs = script_path:match("^%a:[/\\]") or script_path:match("^[/\\]")
     if not is_abs then
-      if script_path:find("%.%.", 1, true) then
+      if script_path:find("..", 1, true) then
         return nil, { code = "INVALID_PARAMETER", message = "Relative script_path must not contain '..'" }
       end
       script_path = reaper.GetResourcePath() .. "/" .. script_path
@@ -16539,6 +17363,22 @@ end)()
       return nil, { code = "SCRIPT_NOT_FOUND", message = "Script file not found or unreadable: " .. script_path }
     end
     fh:close()
+    if args.expected_sha256 ~= nil and args.expected_sha256 ~= json.null then
+      local exp = tostring(args.expected_sha256):gsub("^sha256:", ""):lower()
+      if #exp ~= 64 or not exp:match("^%x+$") then
+        return nil, { code = "INVALID_PARAMETER", message = "expected_sha256 must be a 64-character hex SHA-256 digest" }
+      end
+      local f2 = io.open(script_path, "rb")
+      if not f2 then
+        return nil, { code = "SCRIPT_NOT_FOUND", message = "Script file not found or unreadable: " .. script_path }
+      end
+      local raw_bytes = f2:read("*a") or ""
+      f2:close()
+      local actual = lane_kit.sha256_hex(raw_bytes)
+      if actual ~= exp then
+        return nil, { code = "SCRIPT_HASH_MISMATCH", message = "Script SHA-256 does not match expected_sha256; refusing to execute", retryable = false, details = { expected_sha256 = exp, actual_sha256 = actual, script_path = script_path } }
+      end
+    end
     if request.dry_run or args.dry_run == true then
       return dry_run_result(request, { would_run = true, script_path = script_path, persist = persist, runner = "lua" })
     end
@@ -16570,7 +17410,7 @@ end)()
       end
       if script_path:find("[\r\n%z]") then return nil, "script path contains control characters" end
       if script_path:sub(-4):lower() ~= ".lua" then return nil, "script path must end with .lua: " .. script_path end
-      if not script_path:match("^%a:[/\\]") and not script_path:match("^[/\\]") and script_path:find("%.%.", 1, true) then
+      if not script_path:match("^%a:[/\\]") and not script_path:match("^[/\\]") and script_path:find("..", 1, true) then
         return nil, "Relative script path must not contain '..' path traversal"
       end
       local is_abs = script_path:match("^%a:[/\\]") or script_path:match("^[/\\]")
@@ -16818,7 +17658,8 @@ end)()
     end
     if #list > 100 then return nil, "commands must contain at most 100 items" end
     local is_dry = request.dry_run or args.dry_run == true
-    local stop_on_error = args.stop_on_error ~= false
+    local atomic = args.atomic == true
+    local stop_on_error = atomic or args.stop_on_error ~= false
 
     -- Pre-validate ALL entries before executing anything.
     local plan = {}
@@ -16858,13 +17699,14 @@ end)()
           data = step_ok and data or json.null, error = (not step_ok) and tostring(ok and herr or data) or nil,
         }
       end
-      local out = dry_run_result(request, { results = results, total_steps = #plan, completed = ok_count })
+      local out = dry_run_result(request, { results = results, total_steps = #plan, completed = ok_count, atomic = atomic })
       out.success = ok_count == #plan
       return out
     end
 
     local results, failed_at, failed_error, errors = {}, nil, nil, {}
     local completed = 0
+    local undo_before = (reaper.Undo_CanUndo2 and reaper.Undo_CanUndo2(0)) or ""
     reaper.Undo_BeginBlock()
     local loop_ok, loop_err = pcall(function()
       for i, step in ipairs(plan) do
@@ -16895,13 +17737,64 @@ end)()
     end)
     reaper.Undo_EndBlock(request.undo_label or "MCP: batch_execute", -1)
     if not loop_ok then return nil, "Batch execution aborted: " .. tostring(loop_err) end
+    local rolled_back, undone_steps = false, 0
+    if failed_at ~= nil and atomic then
+      undone_steps, rolled_back = lane_kit.rollback_undo_to(undo_before)
+    end
     return {
       success = failed_at == nil, completed = completed,
       total_steps = #plan, failed_index = failed_at, error = failed_error, errors = errors,
-      dry_run = false, results = results,
+      dry_run = false, results = results, atomic = atomic, rolled_back = rolled_back, undone_steps = undone_steps,
     }
   end, false, true)
 end)()
+
+do
+  local active_tool_tx = nil
+
+  handlers["transaction.begin"] = function(request)
+    local args = type(request.args) == "table" and request.args or {}
+    local label = (type(args.undo_label) == "string" and args.undo_label ~= "") and args.undo_label
+      or (request.undo_label or "MCP: batch_call")
+    local now = reaper.time_precise and reaper.time_precise() or 0
+    if active_tool_tx ~= nil then
+      if now - active_tool_tx.started < 300 then
+        return nil, { code = "TRANSACTION_BUSY", message = "A bridge transaction undo block is already open; finish or roll it back first" }
+      end
+      if reaper.Undo_EndBlock then pcall(reaper.Undo_EndBlock, active_tool_tx.label, -1) end
+      active_tool_tx = nil
+    end
+    if type(reaper.Undo_BeginBlock) ~= "function" then
+      return nil, { code = "UNDO_UNAVAILABLE", message = "reaper.Undo_BeginBlock is not available in this runtime" }
+    end
+    local before_undo = (reaper.Undo_CanUndo2 and reaper.Undo_CanUndo2(0)) or ""
+    reaper.Undo_BeginBlock()
+    active_tool_tx = { label = label, before_undo = before_undo, started = now }
+    return { started = true, undo_label = label, label = label, before_undo = before_undo }
+  end
+
+  handlers["transaction.end"] = function(request)
+    local args = type(request.args) == "table" and request.args or {}
+    if active_tool_tx == nil then
+      return nil, { code = "NO_ACTIVE_TRANSACTION", message = "No bridge transaction undo block is open on this adapter" }
+    end
+    local tx = active_tool_tx
+    active_tool_tx = nil
+    local label = (type(args.undo_label) == "string" and args.undo_label ~= "") and args.undo_label or tx.label
+    if reaper.Undo_EndBlock then reaper.Undo_EndBlock(label, -1) end
+    local committed = args.committed ~= false
+    if committed then
+      local top = (reaper.Undo_CanUndo2 and reaper.Undo_CanUndo2(0)) or ""
+      return { ended = true, committed = true, undo_label = label, undo_created = (top ~= tx.before_undo), top_undo = top }
+    end
+    local undone, restored = lane_kit.rollback_undo_to(tx.before_undo)
+    return {
+      ended = true, committed = false, rolled_back = restored, undone_steps = undone,
+      undo_label = label, top_undo = (reaper.Undo_CanUndo2 and reaper.Undo_CanUndo2(0)) or "",
+    }
+  end
+end
+
 
 -- ===========================================================================
 -- Canonical composition, loops, chops and instrument library (block 09 native port).

@@ -422,6 +422,8 @@ pub fn operation_kind(tool: &str) -> &'static str {
         | "reaper_tool_search"
         | "render_get_metadata"
         | "script_list"
+        | "script_inspect"
+        | "project_list_open"
         | "selection_read"
         | "send_get_all"
         | "send_get_routing_diagram"
