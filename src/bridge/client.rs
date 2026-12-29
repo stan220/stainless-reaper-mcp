@@ -198,6 +198,19 @@ pub enum BridgeError {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CachedProjectSnapshot {
+    pub project_name: Option<String>,
+    pub project_file_path: Option<String>,
+    pub project_path: Option<String>,
+    pub project_change_count: Option<u64>,
+    pub track_count: Option<u64>,
+    pub item_count: Option<u64>,
+    pub play_state: Option<i64>,
+    pub edit_cursor_seconds: Option<f64>,
+    pub project_length_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct BridgeStatus {
     pub server: String,
     pub server_version: String,
@@ -226,6 +239,9 @@ pub struct BridgeStatus {
     pub eel2_bridge_identity: String,
     pub bridge_identity: String,
     pub bridge_protocol_version: Option<u16>,
+    pub snapshot_stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_project: Option<CachedProjectSnapshot>,
     pub project_name: Option<String>,
     pub project_file_path: Option<String>,
     pub project_path: Option<String>,
@@ -488,6 +504,8 @@ impl BridgeClient {
             play_state: None,
             edit_cursor_seconds: None,
             project_length_seconds: None,
+            snapshot_stale: true,
+            cached_project: None,
             heartbeat_error: None,
         };
 
@@ -524,6 +542,31 @@ impl BridgeClient {
                 ));
             }
             Err(error) => status.heartbeat_error = Some(error.to_string()),
+        }
+        status.snapshot_stale = !status.alive;
+        if status.snapshot_stale {
+            let has_project_snapshot = status.project_name.is_some()
+                || status.project_file_path.is_some()
+                || status.project_path.is_some()
+                || status.project_change_count.is_some()
+                || status.track_count.is_some()
+                || status.item_count.is_some()
+                || status.play_state.is_some()
+                || status.edit_cursor_seconds.is_some()
+                || status.project_length_seconds.is_some();
+            if has_project_snapshot {
+                status.cached_project = Some(CachedProjectSnapshot {
+                    project_name: status.project_name.take(),
+                    project_file_path: status.project_file_path.take(),
+                    project_path: status.project_path.take(),
+                    project_change_count: status.project_change_count.take(),
+                    track_count: status.track_count.take(),
+                    item_count: status.item_count.take(),
+                    play_state: status.play_state.take(),
+                    edit_cursor_seconds: status.edit_cursor_seconds.take(),
+                    project_length_seconds: status.project_length_seconds.take(),
+                });
+            }
         }
         apply_bridge_build_identity(
             &mut status,
@@ -1048,6 +1091,80 @@ mod tests {
         );
         let strict = client.with_eel2_fallback(false);
         assert_eq!(strict.route_root("project.set_notes"), strict.eel2_root());
+    }
+
+    #[tokio::test]
+    async fn status_moves_stale_project_snapshot_out_of_top_level_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let hb = json!({
+            "alive_at_unix_ms": unix_time_ms() - 3_672_050,
+            "bridge_version": "1.4.6",
+            "project_name": "old-project.rpp",
+            "track_count": 30,
+            "item_count": 120,
+            "play_state": 0,
+            "edit_cursor_seconds": 42.5,
+            "project_length_seconds": 240.0
+        });
+        tokio::fs::write(
+            root.join(HEARTBEAT_FILE),
+            serde_json::to_vec(&hb).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let client = BridgeClient::with_root(root);
+        let status = client.status().await;
+        assert!(!status.alive);
+        assert!(status.snapshot_stale);
+        assert!(status.heartbeat_age_ms.unwrap_or(0) >= 3_672_050);
+        assert_eq!(status.track_count, None);
+        assert_eq!(status.item_count, None);
+        assert_eq!(status.edit_cursor_seconds, None);
+        assert_eq!(status.project_name, None);
+        assert_eq!(status.project_length_seconds, None);
+        let cached = status.cached_project.as_ref().expect("cached_project");
+        assert_eq!(cached.track_count, Some(30));
+        assert_eq!(cached.item_count, Some(120));
+        assert_eq!(cached.project_name.as_deref(), Some("old-project.rpp"));
+        assert_eq!(cached.edit_cursor_seconds, Some(42.5));
+
+        let v = serde_json::to_value(&status).unwrap();
+        assert!(v["track_count"].is_null() && v["project_name"].is_null());
+        assert_eq!(v["snapshot_stale"], true);
+        assert_eq!(v["cached_project"]["track_count"], 30);
+    }
+
+    #[tokio::test]
+    async fn status_fresh_heartbeat_keeps_live_project_fields_and_no_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let hb = json!({
+            "alive_at_unix_ms": unix_time_ms(),
+            "project_name": "live.rpp",
+            "track_count": 8,
+            "edit_cursor_seconds": 12.0
+        });
+        tokio::fs::write(
+            root.join(HEARTBEAT_FILE),
+            serde_json::to_vec(&hb).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let client = BridgeClient::with_root(root);
+        let status = client.status().await;
+        assert!(status.alive);
+        assert!(!status.snapshot_stale);
+        assert_eq!(status.track_count, Some(8));
+        assert_eq!(status.project_name.as_deref(), Some("live.rpp"));
+        assert!(status.cached_project.is_none());
+        let v = serde_json::to_value(&status).unwrap();
+        assert!(v.get("cached_project").is_none());
+        assert_eq!(v["track_count"], 8);
     }
 
     #[tokio::test]

@@ -92,6 +92,26 @@ Minimal generic stdio entry:
 
 Make sure the Lua and EEL2 bridge scripts are running in REAPER before issuing project commands (automatic setup handles this by default — see [installation.md](installation.md#zero-touch-automatic-reaper-and-bridge-setup)).
 
+## Kimi native plugin manifest (`kimi.plugin.json`)
+
+The rules below apply specifically to an MCP server packaged **inside a Kimi plugin** (`kimi.plugin.json`), not to standalone `mcpServers` client config files:
+
+- **Relative or bare command only.** Kimi's plugin loader drops `mcpServers` entries whose `command` contains `/` or is an absolute path. Bundle the binary inside the plugin and use a relative path starting with `./` (or a bare PATH command):
+  ```json
+  {
+    "mcpServers": {
+      "srm": {
+        "transport": "stdio",
+        "command": "./bin/stainless-reaper-mcp.exe",
+        "args": []
+      }
+    }
+  }
+  ```
+  Keep the matching key in `interface.mcpOverrides` in sync with the `mcpServers` key.
+- **Keep the `mcpServers` key short so native tool names stay readable.** Kimi builds tool names as `mcp__plugin-<plugin_name>_<mcpServers key>__<tool_name>` and hashes names longer than ~64 characters. With `plugin.name = "stainless-reaper-mcp"` (20 chars), a key of `"stainless-reaper-mcp"` leaves only ~9 characters before hashing (23 of 24 compact tools become hashes, including `reaper_tool_search`). Using the key `"srm"` gives a 38-character prefix so every compact tool (even `midi_insert_events_batch` at 62 chars) stays readable.
+- **Bump `version` when updating the package.** Kimi's daemon skips re-copying source files into its managed plugin directory when the version string is unchanged (`versionUnchanged: true`). Bump `version` (e.g. to the release version) and update `SKILL.md` references to the entry key.
+
 ## ChatGPT web limitation
 
 **ChatGPT on the web** only connects to remote Streamable HTTP plugins/connectors. This server is intentionally **local stdio-only** (no network listeners). Use **ChatGPT desktop app**, **Codex CLI / IDE**, Claude Code or Kimi Code on the same machine as REAPER.

@@ -10172,7 +10172,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Read unified Rust server and bridge health status (adapter, alive flags, heartbeat ages, server/bridge versions, bridge build identity: lua/eel2 build_version, running script_sha256_prefix vs expected hashes, stale_lua_bridge/stale_eel2_bridge flags and bridge_identity, REAPER process count and operation log summary). Does not change the REAPER project. Use bridge_ping for a minimal round-trip check. Read-only."#
+        description = r#"Read unified Rust server and bridge health status (adapter, alive flags, heartbeat ages, server/bridge versions, bridge build identity: lua/eel2 build_version, running script_sha256_prefix vs expected hashes, stale_lua_bridge/stale_eel2_bridge flags and bridge_identity, REAPER process count and operation log summary). Top-level project fields (project_name, track_count, item_count, edit_cursor_seconds, etc.) reflect the live heartbeat ONLY when alive=true: when alive=false they are null, snapshot_stale is true, and the last persisted on-disk values are grouped under cached_project. Does not change the REAPER project. Use bridge_ping for a minimal round-trip check. Read-only."#
     )]
     async fn bridge_get_status(&self) -> String {
         let mut status = match serde_json::to_value(self.bridge.status().await) {
