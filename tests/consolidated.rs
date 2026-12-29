@@ -330,6 +330,8 @@ fn item_take_edit_validations() {
     let it = |action| ItemTakeEditParams {
         action,
         item_index: 1,
+        item_guid: None,
+        guid: None,
         take_index: None,
         name: None,
         semitones: None,

@@ -38,6 +38,9 @@ pub struct ToolCallParams {
     /// Arguments object matching the tool input_schema from reaper_tool_describe (object or JSON object string). For non-read-only tools describe the tool first, or pass dry_run: true on tools whose input_schema declares dry_run (other tools return DRY_RUN_UNSUPPORTED).
     #[serde(default, alias = "args")]
     pub arguments: Option<Value>,
+    /// Explicit caller confirmation for mutating targets that skips the in-process describe-first guard (for short-lived stdio scripts). Cannot bypass --read-only or --profile restrictions. Read-only targets never require describe.
+    #[serde(default)]
+    pub confirm: Option<bool>,
 }
 
 pub fn is_meta_tool(name: &str) -> bool {
@@ -510,6 +513,85 @@ pub fn visible_tools(config: &SurfaceConfig, domain: &[Tool], meta: &[Tool]) -> 
     out
 }
 
+/// Inline local JSON Schema `$ref`s (`#/$defs/...` or `#/definitions/...`) recursively so compact `describe` callers get self-contained schemas.
+/// Keeps `$defs` if any `$ref` remains (e.g. recursive cycle).
+pub fn inline_local_schema_refs(schema: &Value) -> Value {
+    let mut combined = serde_json::Map::new();
+    if let Some(Value::Object(m)) = schema.get("definitions") {
+        for (k, v) in m {
+            combined.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(Value::Object(m)) = schema.get("$defs") {
+        for (k, v) in m {
+            combined.insert(k.clone(), v.clone());
+        }
+    }
+    let defs = if combined.is_empty() {
+        None
+    } else {
+        Some(Value::Object(combined))
+    };
+    let mut visiting = Vec::new();
+    let mut out = inline_refs_inner(schema, defs.as_ref(), &mut visiting, 0);
+    let no_refs_left = serde_json::to_string(&out)
+        .map(|s| !s.contains("\"$ref\""))
+        .unwrap_or(false);
+    if no_refs_left
+        && let Value::Object(map) = &mut out
+    {
+        map.remove("$defs");
+        map.remove("definitions");
+    }
+    out
+}
+
+fn inline_refs_inner(
+    node: &Value,
+    defs: Option<&Value>,
+    visiting: &mut Vec<String>,
+    depth: usize,
+) -> Value {
+    if depth > 24 {
+        return node.clone();
+    }
+    if let Value::Object(map) = node
+        && let Some(Value::String(r)) = map.get("$ref")
+        && let Some(name) = r
+            .strip_prefix("#/$defs/")
+            .or_else(|| r.strip_prefix("#/definitions/"))
+        && let Some(defs) = defs
+        && let Some(target) = defs.get(name)
+        && !visiting.iter().any(|v| v == name)
+    {
+        visiting.push(name.to_string());
+        let mut merged = inline_refs_inner(target, Some(defs), visiting, depth + 1);
+        visiting.pop();
+        if let Value::Object(m) = &mut merged {
+            for (k, v) in map {
+                if k != "$ref" {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            return merged;
+        }
+    }
+    match node {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), inline_refs_inner(v, defs, visiting, depth + 1)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| inline_refs_inner(v, defs, visiting, depth + 1))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 const STOPWORDS: &[&str] = &[
     "a", "an", "the", "to", "and", "or", "for", "of", "in", "on", "with", "please", "me", "my",
     "it", "at", "by", "is", "can", "you", "which", "see", "what", "do", "does",
@@ -836,4 +918,57 @@ pub fn did_you_mean(query: &str, candidates: &[&str], limit: usize) -> Vec<Strin
         .take(limit)
         .map(|(_, _, name)| name.to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inline_local_schema_refs_resolves_nested_refs_and_sibling_overrides() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "action": { "$ref": "#/$defs/Action", "description": "override desc" },
+                "nested": { "$ref": "#/definitions/Outer" }
+            },
+            "$defs": {
+                "Action": { "type": "string", "enum": ["a", "b"] }
+            },
+            "definitions": {
+                "Outer": {
+                    "type": "object",
+                    "properties": { "inner": { "$ref": "#/$defs/Inner" } }
+                },
+                "Inner": { "type": "integer" }
+            }
+        });
+        let out = inline_local_schema_refs(&schema);
+        let s = serde_json::to_string(&out).unwrap();
+        assert!(!s.contains("\"$ref\""), "{s}");
+        assert!(out.get("$defs").is_none() && out.get("definitions").is_none());
+        assert_eq!(out["properties"]["action"]["description"], "override desc");
+        assert_eq!(out["properties"]["action"]["enum"], json!(["a", "b"]));
+        assert_eq!(
+            out["properties"]["nested"]["properties"]["inner"]["type"],
+            "integer"
+        );
+    }
+
+    #[test]
+    fn inline_local_schema_refs_handles_cycles_without_dropping_defs() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "node": { "$ref": "#/$defs/Node" } },
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": { "next": { "$ref": "#/$defs/Node" } }
+                }
+            }
+        });
+        let out = inline_local_schema_refs(&schema);
+        assert!(out.get("$defs").is_some(), "recursive $ref keeps $defs");
+    }
 }

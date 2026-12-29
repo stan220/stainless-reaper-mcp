@@ -527,6 +527,20 @@ async fn compute_window(
     end: Option<f64>,
     max_len: Option<f64>,
 ) -> Result<Window, String> {
+    compute_window_inner(bridge, track_filter, item_index, start, end, max_len, false).await
+}
+
+/// `allow_no_items`: allow measuring bus/folder/FX-return tracks without direct media items
+/// (routed audio via children/receives). Explicit start/end windows do not require item overlap.
+async fn compute_window_inner(
+    bridge: &BridgeClient,
+    track_filter: i64,
+    item_index: Option<i64>,
+    start: Option<f64>,
+    end: Option<f64>,
+    max_len: Option<f64>,
+    allow_no_items: bool,
+) -> Result<Window, String> {
     finite_opt(start, "start_time")?;
     finite_opt(end, "end_time")?;
     if start.is_some() != end.is_some() {
@@ -537,7 +551,25 @@ async fn compute_window(
     {
         return Err("end_time must be later than start_time and both >= 0".into());
     }
+    if allow_no_items
+        && item_index.is_none()
+        && let (Some(s), Some(e0)) = (start, end)
+    {
+        let e = match max_len {
+            Some(ml) if e0 - s > ml => s + ml,
+            _ => e0,
+        };
+        if e <= s {
+            return Err("Effective window after max_len cap is empty".into());
+        }
+        return Ok(Window { start: s, end: e });
+    }
     let (items, truncated) = all_items_with_trunc(bridge, track_filter).await?;
+    if allow_no_items && item_index.is_none() && items.is_empty() {
+        let (g_items, g_trunc) = all_items_with_trunc(bridge, -1).await?;
+        return choose_window_from_items(&g_items, None, None, None, max_len, g_trunc)
+            .map_err(|_| "Bus/return target has no media items of its own and project item span is unavailable; pass explicit start_time and end_time".to_string());
+    }
     choose_window_from_items(&items, item_index, start, end, max_len, truncated)
 }
 
@@ -768,7 +800,16 @@ pub async fn measure_tracks(
     let win = if global_truncated && p.start_time.is_none() {
         compute_window_from_slices(&items_all)?
     } else {
-        compute_window(bridge, -1, None, p.start_time, p.end_time, None).await?
+        compute_window_inner(
+            bridge,
+            -1,
+            None,
+            p.start_time,
+            p.end_time,
+            None,
+            p.track_indices.is_some(),
+        )
+        .await?
     };
     let mut active = Vec::new();
     let mut silent_entries = Vec::new();
@@ -779,7 +820,7 @@ pub async fn measure_tracks(
                     .map(|(a, b)| b > win.start && a < win.end)
                     .unwrap_or(false)
         });
-        if has_overlap {
+        if has_overlap || p.track_indices.is_some() {
             active.push(ti);
         } else {
             silent_entries.push(json!({
@@ -4710,7 +4751,16 @@ async fn load_mastering_source(
             return Err("track_index must be >= -1".into());
         }
     };
-    let win = compute_window(bridge, ti, s.item_index, s.start_time, s.end_time, None).await?;
+    let win = compute_window_inner(
+        bridge,
+        ti,
+        s.item_index,
+        s.start_time,
+        s.end_time,
+        None,
+        true,
+    )
+    .await?;
     let wav = render_target_seconds(
         bridge,
         ti,

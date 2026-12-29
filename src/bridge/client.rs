@@ -717,12 +717,12 @@ impl BridgeClient {
                         outcome_unknown,
                     });
                 }
-                let outcome_unknown = match remove_json_with_retry(&request_path).await {
-                    true => false,
-                    false => match tokio::fs::try_exists(&request_path).await {
-                        Ok(true) => true,
-                        _ => true,
-                    },
+                // Lua bridge moves inbox/<id>.json into processing/ when it claims it.
+                // Already-gone inbox file => claimed by bridge (outcome unknown); only a file
+                // still in inbox that we delete ourselves was provably never claimed.
+                let outcome_unknown = match remove_json_strict(&request_path).await {
+                    StrictRemoveResult::Removed => false,
+                    StrictRemoveResult::NotFound | StrictRemoveResult::Failed => true,
                 };
                 let _ = tokio::fs::remove_file(&done_marker_path).await;
                 return Err(BridgeError::Timeout {
@@ -745,6 +745,29 @@ fn unsafe_eel2_override_enabled() -> bool {
         Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
         Err(_) => false,
     }
+}
+
+enum StrictRemoveResult {
+    Removed,
+    NotFound,
+    Failed,
+}
+
+async fn remove_json_strict(request_path: &Path) -> StrictRemoveResult {
+    for attempt in 0..3 {
+        match tokio::fs::remove_file(request_path).await {
+            Ok(()) => return StrictRemoveResult::Removed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return StrictRemoveResult::NotFound;
+            }
+            Err(_) => {
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+    StrictRemoveResult::Failed
 }
 
 async fn remove_json_with_retry(request_path: &Path) -> bool {
@@ -1167,6 +1190,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lua_timeout_outcome_unknown_depends_on_inbox_claim() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let client = BridgeClient::with_root(root.clone());
+
+        let unclaimed = BridgeRequest::new("fx.add", json!({}));
+        let unclaimed_id = unclaimed.id;
+        let err = client
+            .execute_on_root(&unclaimed, &root, Duration::from_millis(150))
+            .await
+            .expect_err("unclaimed lua request must time out");
+        assert!(
+            matches!(
+                err,
+                BridgeError::Timeout {
+                    outcome_unknown: false,
+                    ..
+                }
+            ),
+            "still-in-inbox request removed by us must have outcome_unknown=false: {err:?}"
+        );
+        assert!(!root.join(format!("inbox/{unclaimed_id}.json")).exists());
+
+        let claimed = BridgeRequest::new("fx.add", json!({}));
+        let claimed_id = claimed.id;
+        let sim_root = root.clone();
+        let sim = tokio::spawn(async move {
+            let inbox = sim_root.join("inbox");
+            let processing = sim_root.join("processing");
+            tokio::fs::create_dir_all(&processing).await.unwrap();
+            loop {
+                let src = inbox.join(format!("{claimed_id}.json"));
+                let dst = processing.join(format!("{claimed_id}.json"));
+                if tokio::fs::try_exists(&src).await.unwrap_or(false)
+                    && tokio::fs::rename(&src, &dst).await.is_ok()
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let err2 = client
+            .execute_on_root(&claimed, &root, Duration::from_millis(250))
+            .await
+            .expect_err("claimed slow lua request must time out");
+        assert!(
+            matches!(
+                err2,
+                BridgeError::Timeout {
+                    outcome_unknown: true,
+                    ..
+                }
+            ),
+            "bridge-claimed inbox file must have outcome_unknown=true: {err2:?}"
+        );
+        assert!(sim.await.unwrap(), "simulated bridge claimed request");
+        assert!(root.join(format!("processing/{claimed_id}.json")).exists());
+    }
+
+    #[tokio::test]
+    async fn remove_json_strict_distinguishes_missing_from_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("req.json");
+        assert!(matches!(
+            remove_json_strict(&path).await,
+            StrictRemoveResult::NotFound
+        ));
+        tokio::fs::write(&path, b"{}").await.unwrap();
+        assert!(matches!(
+            remove_json_strict(&path).await,
+            StrictRemoveResult::Removed
+        ));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
     async fn eel2_timeout_disarms_unclaimed_request_and_janitor_cleans_old_markers() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
@@ -1524,5 +1624,111 @@ mod bridge_identity_status_tests {
     }
     fn expected_eel_for_test() -> String {
         crate::bridge_identity::expected_eel2_sha256_prefix().to_string()
+    }
+}
+
+#[cfg(test)]
+mod issue8_eel2_tests {
+    #[test]
+    fn issue8_eel2_selection_guid_api_list_fixes_present() {
+        let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
+        let s = eel.find("function ext2_1030()").unwrap();
+        let sub = &eel[s..s + 1200];
+        assert!(
+            sub.contains("kv_num(\"start\", z_v)"),
+            "EEL2 start must be out-param z_v: {sub}"
+        );
+        assert!(
+            !sub.contains("st_t = GetSet_LoopTimeRange"),
+            "EEL2 must not use GetSet_LoopTimeRange return value"
+        );
+        assert!(sub.contains("loop_selection"));
+
+        assert!(eel.contains("function item_guid_eel("));
+        assert!(eel.contains("function norm_guid_eel("));
+        assert!(eel.contains("item_guid_eel(it, #it_guid_out); kv_str(\"guid\", #it_guid_out);"));
+        assert!(eel.contains("kv_int(\"total_count\", cand_c)"));
+        assert!(eel.contains("function contains_ci("));
+        assert!(eel.contains("contains_ci(\"GetSet_LoopTimeRange\", #ap_qsearch)"));
+        assert!(eel.contains("arg_str(args, \"query\", 0, 0, #ap_qsearch)"));
+    }
+}
+
+#[cfg(test)]
+mod audit_eel_fix_tests {
+    fn eel_paren_balance(body: &str) -> i32 {
+        let mut bal = 0i32;
+        let mut in_str = false;
+        let mut in_comment = false;
+        let mut esc = false;
+        let chars: Vec<char> = body.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = if i + 1 < chars.len() { chars[i + 1] } else { '\0' };
+            if in_comment {
+                if c == '\n' { in_comment = false; }
+                i += 1;
+                continue;
+            }
+            if in_str {
+                if esc { esc = false; i += 1; continue; }
+                if c == char::from(92) { esc = true; i += 1; continue; }
+                if c == '"' { in_str = false; }
+                i += 1;
+                continue;
+            }
+            if c == '/' && next == '/' { in_comment = true; i += 2; continue; }
+            if c == '"' { in_str = true; }
+            if c == '(' { bal += 1; }
+            if c == ')' { bal -= 1; }
+            i += 1;
+        }
+        bal
+    }
+
+    #[test]
+    fn audit_eel_fx_get_params_and_midi_notes_parity() {
+        let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
+        let lua = include_str!("../../bridge/stainless_reaper_mcp_bridge.lua");
+
+        let s1 = eel.find("function ext1_1069(args)").unwrap();
+        let sub1 = &eel[s1..s1 + 6000];
+        for k in ["param_indices", "name_contains", "offset", "min_index", "max_index"] {
+            assert!(sub1.contains(&format!("\"{k}\"")), "ext1_1069 missing {k}");
+        }
+        assert!(eel.contains("emit_fx_params_filtered_obj(g_tr_res, g_fx_res, g_mr_params);"));
+
+        let ef = eel.find("function emit_param_value_fields(").unwrap();
+        let sub_ef = &eel[ef..ef + 1500];
+        for tok in ["emit_display_value_roundtrip", "raw_param_value", "param_min", "param_max", "TrackFX_GetParam(tr, fx, p, pmin, pmax)"] {
+            assert!(sub_ef.contains(tok), "emit_param_value_fields missing {tok}");
+        }
+
+        let m2 = eel.find("function ext2_1082()").unwrap();
+        let sub_m2 = &eel[m2..m2 + 3000];
+        for tok in ["start_project_beats", "end_project_beats", "round6_eel", "proj_qn0"] {
+            assert!(sub_m2.contains(tok), "ext2_1082 missing {tok}");
+        }
+
+        let gs = eel.find("function api_getset_should_undo(").unwrap();
+        let sub_gs = &eel[gs..gs + 1200];
+        assert!(sub_gs.contains("mid == 256"));
+        assert!(sub_gs.contains("mid == 518"));
+
+        assert_eq!(eel_paren_balance(eel), 0, "whole EEL2 paren balance mismatch");
+
+        // mutating=true counts must match across Lua catalog, EEL2 api_is_mutating and Rust meta JSON.
+        let lua_mut_count = lua.lines()
+            .filter(|l| l.starts_with("{[\"name\"] = ") && l.contains("[\"mutating\"] = true"))
+            .count();
+        let am_start = eel.find("function api_is_mutating(").unwrap();
+        let am_end = am_start + 20 + eel[am_start + 20..].find("\nfunction ").unwrap();
+        let eel_mut_count = eel[am_start..am_end].matches("? ( r = 1 );").count();
+        let meta_rows: Vec<(String, bool, i64, i64)> = serde_json::from_str(include_str!("../api_catalog_meta.json")).unwrap();
+        let meta_mut_count = meta_rows.iter().filter(|r| r.1).count();
+        assert_eq!(lua_mut_count, 275, "unexpected Lua mutating=true count");
+        assert_eq!(eel_mut_count, lua_mut_count, "EEL2 vs Lua mutating count mismatch");
+        assert_eq!(meta_mut_count, lua_mut_count, "meta json vs Lua mutating count mismatch");
     }
 }

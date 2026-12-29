@@ -6,6 +6,8 @@ pub struct ModalDialogInfo {
     pub class_name: String,
     pub buttons: Vec<String>,
     pub pid: u32,
+    #[serde(default)]
+    pub message_text: String,
 }
 
 #[cfg(target_os = "windows")]
@@ -139,6 +141,43 @@ mod imp {
         1
     }
 
+    struct ChildStatics {
+        texts: Vec<String>,
+    }
+
+    extern "system" fn static_cb(hwnd: Hwnd, lparam: isize) -> i32 {
+        if hwnd.is_null() || lparam == 0 {
+            return 1;
+        }
+        let ctx = unsafe { &mut *(lparam as *mut ChildStatics) };
+        if ctx.texts.len() >= 32 {
+            return 0;
+        }
+        let mut cls = [0u16; 64];
+        let ncls = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
+        if ncls <= 0 || !wide_to_string(&cls[..ncls as usize]).eq_ignore_ascii_case("Static") {
+            return 1;
+        }
+        let mut txt = [0u16; 2048];
+        let ntxt = unsafe { GetWindowTextW(hwnd, txt.as_mut_ptr(), txt.len() as i32) };
+        if ntxt > 0 {
+            let s = wide_to_string(&txt[..ntxt as usize]).trim().to_string();
+            if !s.is_empty() {
+                ctx.texts.push(s);
+            }
+        }
+        1
+    }
+
+    fn join_message_text(parts: &[String]) -> String {
+        let joined = parts.join("\n");
+        let mut out: String = joined.chars().take(4000).collect();
+        if joined.chars().count() > 4000 {
+            out.push_str("...");
+        }
+        out
+    }
+
     struct TopDialogs<'a> {
         pids: &'a [u32],
         dialogs: Vec<ModalDialogInfo>,
@@ -221,11 +260,21 @@ mod imp {
         {
             return 1;
         }
+        let mut statics = ChildStatics { texts: Vec::new() };
+        unsafe {
+            EnumChildWindows(
+                hwnd,
+                Some(static_cb),
+                (&mut statics as *mut ChildStatics) as isize,
+            );
+        }
+        let message_text = join_message_text(&statics.texts);
         ctx.dialogs.push(ModalDialogInfo {
             title,
             class_name,
             buttons: buttons.labels,
             pid,
+            message_text,
         });
         1
     }
@@ -253,6 +302,7 @@ mod imp {
         pids: Vec<u32>,
         needles: Vec<String>,
         closed: usize,
+        closed_info: Vec<ModalDialogInfo>,
     }
 
     extern "system" fn close_cb(hwnd: Hwnd, lparam: isize) -> i32 {
@@ -279,8 +329,24 @@ mod imp {
         }
         let mut txt = [0u16; 512];
         let ntxt = unsafe { GetWindowTextW(hwnd, txt.as_mut_ptr(), txt.len() as i32) };
-        let title = wide_to_string(&txt[..ntxt.max(0) as usize]).to_ascii_lowercase();
+        let title_raw = wide_to_string(&txt[..ntxt.max(0) as usize]);
+        let title = title_raw.to_ascii_lowercase();
         if ctx.needles.iter().any(|n| title.contains(n.as_str())) {
+            let mut statics = ChildStatics { texts: Vec::new() };
+            unsafe {
+                EnumChildWindows(
+                    hwnd,
+                    Some(static_cb),
+                    (&mut statics as *mut ChildStatics) as isize,
+                );
+            }
+            ctx.closed_info.push(ModalDialogInfo {
+                title: if title_raw.is_empty() { "(untitled dialog)".into() } else { title_raw },
+                class_name: wide_to_string(&cls[..ncls as usize]),
+                buttons: Vec::new(),
+                pid,
+                message_text: join_message_text(&statics.texts),
+            });
             unsafe {
                 PostMessageW(hwnd, 0x0010, 0, 0);
             }
@@ -290,19 +356,24 @@ mod imp {
     }
 
     pub fn close_dialogs_matching(exe_name: &str, needles: &[&str]) -> usize {
+        close_dialogs_matching_with_info(exe_name, needles).len()
+    }
+
+    pub fn close_dialogs_matching_with_info(exe_name: &str, needles: &[&str]) -> Vec<ModalDialogInfo> {
         let pids = process_ids_by_name(exe_name);
         if pids.is_empty() || needles.is_empty() {
-            return 0;
+            return Vec::new();
         }
         let mut ctx = CloseCtx {
             pids,
             needles: needles.iter().map(|s| s.to_ascii_lowercase()).collect(),
             closed: 0,
+            closed_info: Vec::new(),
         };
         unsafe {
             EnumWindows(Some(close_cb), (&mut ctx as *mut CloseCtx) as isize);
         }
-        ctx.closed
+        ctx.closed_info
     }
 }
 
@@ -335,6 +406,10 @@ mod imp {
     pub fn close_dialogs_matching(_exe_name: &str, _needles: &[&str]) -> usize {
         0
     }
+
+    pub fn close_dialogs_matching_with_info(_exe_name: &str, _needles: &[&str]) -> Vec<ModalDialogInfo> {
+        Vec::new()
+    }
 }
 
 pub fn process_ids_for_reaper() -> Vec<u32> {
@@ -358,12 +433,39 @@ pub fn close_modal_dialogs_matching(needles: &[&str]) -> usize {
     imp::close_dialogs_matching("reaper.exe", needles)
 }
 
+/// Send WM_CLOSE to matching modal REAPER dialogs and return captured details (title + message_text) before closing.
+pub fn close_modal_dialogs_matching_with_info(needles: &[&str]) -> Vec<ModalDialogInfo> {
+    imp::close_dialogs_matching_with_info("reaper.exe", needles)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn close_modal_matching_is_noop_for_unmatched_titles() {
         let closed = super::close_modal_dialogs_matching(&["definitely-no-such-modal-title-xyz-123"]);
         assert_eq!(closed, 0);
+    }
+
+    #[test]
+    fn modal_dialog_info_serializes_message_text_and_close_info_matches_helper() {
+        let info = super::ModalDialogInfo {
+            title: "REAPER".into(),
+            class_name: "#32770".into(),
+            buttons: vec!["OK".into()],
+            pid: 1234,
+            message_text: "Serious error while instantiating VST3 plugin".into(),
+        };
+        let v = serde_json::to_value(&info).unwrap();
+        assert_eq!(
+            v["message_text"],
+            "Serious error while instantiating VST3 plugin"
+        );
+        let arr = super::modal_dialogs_json(std::slice::from_ref(&info));
+        assert_eq!(arr[0]["message_text"], v["message_text"]);
+        let closed = super::close_modal_dialogs_matching_with_info(&[
+            "definitely-no-such-modal-title-xyz-456"
+        ]);
+        assert!(closed.is_empty());
     }
 
     #[test]

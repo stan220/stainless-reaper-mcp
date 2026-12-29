@@ -172,7 +172,7 @@ pub enum SelectionReadAction {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SelectionReadParams {
-    /// tracks = selected tracks; items = selected items with full properties; time = time selection range. Read-only.
+    /// tracks = selected tracks; items = selected items with full properties and guid; time = time selection (start/end/length and time_selection) plus loop_selection range fields. Read-only.
     pub action: SelectionReadAction,
 }
 
@@ -259,7 +259,14 @@ pub struct ItemTakeEditParams {
     /// add/crop/delete/explode/rename/set_active/set_pitch/set_playrate. Use item_take_list to read takes first.
     pub action: ItemTakeEditAction,
     /// Global item index >= 0.
+    #[serde(default = "crate::default_missing_item_index")]
     pub item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    pub item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    pub guid: Option<String>,
     /// Zero-based take index; omit (or -1 where supported) for active take.
     #[serde(default)]
     pub take_index: Option<i64>,
@@ -700,7 +707,14 @@ pub fn plan_transport_control(params: &TransportControlParams) -> Result<BridgeP
             })
         }
         A::SetPosition => {
-            let s = req_f64(params.seconds, "seconds", "set_position")?;
+            let s = params.seconds.ok_or_else(|| {
+                PlanError::invalid(
+                    "action set_position requires field 'seconds' (number, project time in seconds); unknown key 'position' is not accepted — pass seconds=<seconds>",
+                )
+            })?;
+            if !s.is_finite() {
+                return Err(PlanError::range("seconds must be a finite number"));
+            }
             Ok(BridgePlan {
                 command: "transport.set_position",
                 args: with_dry_run(json!({"seconds": s}), params.dry_run),
@@ -757,9 +771,11 @@ fn with_dry_run(mut args: Value, dry_run: Option<bool>) -> Value {
 
 pub fn plan_item_take_edit(params: &ItemTakeEditParams) -> Result<BridgePlan, PlanError> {
     use ItemTakeEditAction as A;
-    if params.item_index < 0 || params.take_index.is_some_and(|t| t < -1) {
+    if (params.item_index < 0 && params.item_guid.is_none() && params.guid.is_none())
+        || params.take_index.is_some_and(|t| t < -1)
+    {
         return Err(PlanError::range(
-            "item_index >= 0 and take_index >= -1 required",
+            "item_index >= 0 (or item_guid) and take_index >= -1 required",
         ));
     }
     let ii = params.item_index;
@@ -840,9 +856,13 @@ pub fn plan_item_take_edit(params: &ItemTakeEditParams) -> Result<BridgePlan, Pl
             )
         }
     };
+    let mut args = with_dry_run(args, params.dry_run);
+    if let Some(g) = params.item_guid.as_ref().or(params.guid.as_ref()) {
+        args["item_guid"] = json!(g);
+    }
     Ok(BridgePlan {
         command,
-        args: with_dry_run(args, params.dry_run),
+        args,
         undo_label: Some(format!("MCP: {undo}")),
         read_only: false,
     })

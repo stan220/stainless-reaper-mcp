@@ -650,6 +650,39 @@ local function build_fx_info(track, fx_index)
   }
 end
 
+do
+  local function norm_g(value)
+    if type(value) ~= "string" then return nil end
+    local s = value:gsub("[%s{}]", ""):upper()
+    if s == "" then return nil end
+    return s
+  end
+  lane_kit.is_present = function(v) return v ~= nil and v ~= json.null end
+  lane_kit.item_guid_of = function(item)
+    if not item or type(reaper.GetItemStateChunk) ~= "function" then return "" end
+    local pok, a, b = pcall(reaper.GetItemStateChunk, item, "", false)
+    if not pok then return "" end
+    local chunk = (type(a) == "string") and a or ((type(b) == "string") and b or nil)
+    if not chunk then return "" end
+    local raw = chunk:match("IGUID%s+(%b{})") or chunk:match("\n%s*GUID%s+(%b{})")
+    if not raw then return "" end
+    return (raw:gsub("[{}]", "")):upper()
+  end
+  lane_kit.item_guid_arg = function(args)
+    if type(args) ~= "table" then return nil end
+    local v = args.item_guid
+    if v == nil or v == json.null then v = args.guid end
+    if v == nil or v == json.null then return nil end
+    return norm_g(v)
+  end
+  lane_kit.has_item_target = function(args)
+    if type(args) ~= "table" then return false end
+    if lane_kit.item_guid_arg(args) ~= nil then return true end
+    local idx = args.item_index
+    return idx ~= nil and idx ~= json.null and type(idx) == "number" and idx >= 0
+  end
+end
+
 local function build_item_info(item, index)
   local position = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
   local length = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
@@ -677,8 +710,19 @@ local function build_item_info(item, index)
   end
   local track_number = reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER")
   if track_number < 1 then track_number = 1 end
+  local item_muted = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1
+  local track_muted = lane_kit.track_val(track, "B_MUTE", 0) >= 1
+  local will_play = (not item_muted) and (not track_muted)
+  if math.floor(lane_kit.track_val(track, "I_FREEMODE", 0) or 0) == 2 then
+    local all_play = lane_kit.track_val(track, "C_ALLLANESPLAY", -1)
+    local lp_eff = (item_lane_plays ~= json.null) and item_lane_plays or nil
+    if all_play == 0 or lp_eff == nil or (lp_eff ~= 1 and lp_eff ~= 2) then
+      will_play = false
+    end
+  end
   return {
     index = index,
+    guid = lane_kit.item_guid_of(item),
     track_index = math.floor(track_number - 1),
     position = position,
     length = length,
@@ -688,7 +732,8 @@ local function build_item_info(item, index)
     source_file = source_file,
     source_filename = basename(source_file),
     selected = reaper.IsMediaItemSelected(item),
-    mute = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1,
+    mute = item_muted,
+    will_play = will_play,
     is_midi = is_midi,
     pitch = pitch,
     playrate = playrate,
@@ -848,8 +893,23 @@ local function resolve_fx(track, args)
 end
 
 local function resolve_item(args)
+  args = args or {}
+  if lane_kit.is_present(args.item_guid) or lane_kit.is_present(args.guid) then
+    local target = lane_kit.item_guid_arg(args)
+    if not target then return nil, nil, "item_guid (guid) must be a non-empty GUID string" end
+    for index = 0, reaper.CountMediaItems(0) - 1 do
+      local it = reaper.GetMediaItem(0, index)
+      if it and lane_kit.item_guid_of(it) == target then return it, index end
+    end
+    return nil, nil, "Item not found for item_guid " .. tostring(lane_kit.is_present(args.item_guid) and args.item_guid or args.guid)
+  end
   local index, err = checked_integer(args.item_index, "item_index", 0)
-  if not index then return nil, nil, err end
+  if not index then
+    if args.item_index == nil or args.item_index == json.null then
+      return nil, nil, "Provide item_index (integer >= 0) or item_guid (guid)"
+    end
+    return nil, nil, err
+  end
   local item = reaper.GetMediaItem(0, index)
   if not item then return nil, nil, "Item not found" end
   return item, index
@@ -2119,7 +2179,14 @@ end
 
 handlers["selection.get_time"] = function(_request)
   local start_time, end_time = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
-  return { start = start_time, ["end"] = end_time, length = end_time - start_time }
+  local loop_start, loop_end = reaper.GetSet_LoopTimeRange(false, true, 0, 0, false)
+  return {
+    start = start_time, ["end"] = end_time, length = end_time - start_time,
+    range = "time_selection",
+    time_selection = { start = start_time, ["end"] = end_time, length = end_time - start_time },
+    loop_selection = { start = loop_start, ["end"] = loop_end, length = loop_end - loop_start },
+    loop_start = loop_start, loop_end = loop_end, loop_length = loop_end - loop_start,
+  }
 end
 
 handlers["selection.get_selected_items"] = function(_request)
@@ -2664,6 +2731,10 @@ local function render_restore_state(saved)
     local valid = not reaper.ValidatePtr2 or reaper.ValidatePtr2(0, m.track, "MediaTrack*")
     if valid then reaper.SetMediaTrackInfo_Value(m.track, "B_MUTE", m.muted and 1 or 0) end
   end
+  for _, so in ipairs(saved.solos or {}) do
+    local valid = not reaper.ValidatePtr2 or reaper.ValidatePtr2(0, so.track, "MediaTrack*")
+    if valid then reaper.SetMediaTrackInfo_Value(so.track, "I_SOLO", so.solo or 0) end
+  end
   for _, e in ipairs(saved.tracks) do
     local valid = not reaper.ValidatePtr2 or reaper.ValidatePtr2(0, e.track, "MediaTrack*")
     if valid then reaper.SetTrackSelected(e.track, e.selected) end
@@ -2868,40 +2939,84 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
       processing = processing,
       track_indices = args.track_indices,
       exclude_track_indices = args.exclude_track_indices,
+      solo_tracks = args.solo_tracks,
+      mute_tracks = args.mute_tracks,
     })
   end
 
   local saved = render_save_state()
   saved.mutes = {}
+  saved.solos = {}
   local expected_targets = { path }
   local backups = nil
   local run_ok, run_err = pcall(function()
-    if has_val(args.track_indices) or has_val(args.exclude_track_indices) then
-      local inc_set, exc_set = nil, {}
-      if has_val(args.track_indices) then
-        inc_set = {}
-        for _, ti in ipairs(args.track_indices) do inc_set[ti] = true end
-      else
-        for _, ti in ipairs(args.exclude_track_indices or {}) do exc_set[ti] = true end
-      end
-      local mute_changes = {}
+    local has_inc = has_val(args.track_indices)
+    local has_exc = has_val(args.exclude_track_indices)
+    local has_solo_list = has_val(args.solo_tracks)
+    local has_mute_list = has_val(args.mute_tracks)
+    if has_inc or has_exc or has_solo_list or has_mute_list then
+      local orig_mute = {}
       for i = 0, reaper.CountTracks(0) - 1 do
         local tr = reaper.GetTrack(0, i)
-        local was_muted = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5
-        local target_muted
-        if inc_set then
-          target_muted = (inc_set[i] ~= true)
-        else
-          -- Exclusion mode only mutes excluded tracks; never unmute tracks the user already muted.
-          target_muted = was_muted or (exc_set[i] == true)
-        end
-        if target_muted ~= was_muted then
-          mute_changes[#mute_changes + 1] = { track = tr, was_muted = was_muted, target_muted = target_muted }
-        end
+        orig_mute[i] = tr and (reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5) or false
       end
-      for _, mc in ipairs(mute_changes) do
-        reaper.SetMediaTrackInfo_Value(mc.track, "B_MUTE", mc.target_muted and 1 or 0)
-        saved.mutes[#saved.mutes + 1] = { track = mc.track, muted = mc.was_muted }
+      local muted_saved, solo_saved = {}, {}
+      local function apply_mute(i, want_muted)
+        local tr = reaper.GetTrack(0, i)
+        if not tr then return end
+        if not muted_saved[i] then
+          muted_saved[i] = true
+          if orig_mute[i] ~= want_muted then
+            saved.mutes[#saved.mutes + 1] = { track = tr, muted = orig_mute[i] }
+          end
+        end
+        local cur = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5
+        if cur ~= want_muted then reaper.SetMediaTrackInfo_Value(tr, "B_MUTE", want_muted and 1 or 0) end
+      end
+      local function apply_solo(i, want_solo_raw)
+        local tr = reaper.GetTrack(0, i)
+        if not tr then return end
+        local cur_solo = math.floor(reaper.GetMediaTrackInfo_Value(tr, "I_SOLO") or 0)
+        if not solo_saved[i] then
+          solo_saved[i] = true
+          if cur_solo ~= want_solo_raw then
+            saved.solos[#saved.solos + 1] = { track = tr, solo = cur_solo }
+          end
+        end
+        if cur_solo ~= want_solo_raw then reaper.SetMediaTrackInfo_Value(tr, "I_SOLO", want_solo_raw) end
+      end
+
+      if has_inc then
+        -- Keep included tracks AND their folder ancestors unmuted: muting a folder parent
+        -- would silence its included child tracks routed through it.
+        local inc_keep = {}
+        for _, ti in ipairs(args.track_indices) do inc_keep[ti] = true end
+        local stack = {}
+        for ti = 0, reaper.CountTracks(0) - 1 do
+          local tr = reaper.GetTrack(0, ti)
+          local fd = tr and math.floor(reaper.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH") or 0) or 0
+          if inc_keep[ti] and #stack > 0 then
+            for _, anc in ipairs(stack) do inc_keep[anc] = true end
+          end
+          if fd > 0 then stack[#stack + 1] = ti
+          elseif fd < 0 then for _ = 1, -fd do table.remove(stack) end end
+        end
+        -- Clear existing solos so soloed excluded tracks/folders cannot silence the selection.
+        for i = 0, reaper.CountTracks(0) - 1 do apply_solo(i, 0) end
+        for i = 0, reaper.CountTracks(0) - 1 do apply_mute(i, inc_keep[i] ~= true) end
+      elseif has_exc then
+        local exc_set = {}
+        for _, ti in ipairs(args.exclude_track_indices) do exc_set[ti] = true end
+        for i = 0, reaper.CountTracks(0) - 1 do apply_mute(i, orig_mute[i] or (exc_set[i] == true)) end
+      end
+
+      if has_solo_list then
+        local solo_set = {}
+        for _, ti in ipairs(args.solo_tracks) do solo_set[ti] = true end
+        for i = 0, reaper.CountTracks(0) - 1 do apply_solo(i, solo_set[i] and 1 or 0) end
+      end
+      if has_mute_list then
+        for _, ti in ipairs(args.mute_tracks) do apply_mute(ti, true) end
       end
     end
     render_apply_prepare(saved, dir, base, 0, bounds_s, planned_bounds_end, format_code, skip_post)
@@ -2944,7 +3059,10 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
     delay_seconds = tonumber(args.delay_seconds) or 0,
     track_indices = args.track_indices,
     exclude_track_indices = args.exclude_track_indices,
+    solo_tracks = args.solo_tracks,
+    mute_tracks = args.mute_tracks,
     track_mute_states_changed = muted_during_render,
+    track_solo_states_changed = #(saved.solos or {}),
   }
   if files[1].peak_dbfs ~= nil then result.peak_dbfs = files[1].peak_dbfs end
   if files[1].silent ~= nil then result.silent = files[1].silent end
@@ -2993,6 +3111,17 @@ handlers["render.project"] = mutating("MCP: render_project", function(request)
         return nil, "exclude_track_indices contains invalid track index " .. tostring(idx)
       end
     end
+  end
+  if has_val(args.solo_tracks) and (has_val(args.track_indices) or has_val(args.exclude_track_indices)) then
+    return nil, "Give solo_tracks without track_indices or exclude_track_indices"
+  end
+  if has_val(args.solo_tracks) then
+    local ok_s, err_s = check_idx_array(args.solo_tracks, "solo_tracks")
+    if not ok_s then return nil, err_s end
+  end
+  if has_val(args.mute_tracks) then
+    local ok_m, err_m = check_idx_array(args.mute_tracks, "mute_tracks")
+    if not ok_m then return nil, err_m end
   end
   local rbounds = has_val(args.render_bounds) and args.render_bounds or "project"
   if rbounds ~= "project" and rbounds ~= "time_selection" then
@@ -3844,8 +3973,55 @@ end
     local is_dry = request.dry_run or args.dry_run == true
     if is_dry then
       local rows = {}
+      local folder_parents = {}
+      do
+        local stack = {}
+        for ti = 0, reaper.CountTracks(0) - 1 do
+          local tr_t = reaper.GetTrack(0, ti)
+          local fd = tr_t and math.floor(reaper.GetMediaTrackInfo_Value(tr_t, "I_FOLDERDEPTH") or 0) or 0
+          folder_parents[ti + 1] = stack[#stack]
+          if fd > 0 then stack[#stack + 1] = ti
+          elseif fd < 0 then for _ = 1, -fd do table.remove(stack) end end
+        end
+      end
+      local function lane_dry_extras(track_obj, t_idx)
+        local w = {}
+        local fd = math.floor(reaper.GetMediaTrackInfo_Value(track_obj, "I_FOLDERDEPTH") or 0)
+        local p_idx = folder_parents[t_idx + 1]
+        local out = { warnings = w }
+        if fd > 0 then
+          w[#w + 1] = "folder_parent_track: this track is a folder parent (I_FOLDERDEPTH=" .. fd .. "); freezing renders the folder bus or merges child routing expectations"
+          out.is_folder_parent = true
+        end
+        if p_idx ~= nil then
+          local ptr = reaper.GetTrack(0, p_idx)
+          local _ = ptr
+          out.folder_parent_index = p_idx
+          w[#w + 1] = "track_is_inside_folder: track has folder parent index " .. p_idx .. "; freezing a child track while folder buses/solo states change can alter rendered balance"
+        end
+        local nsend = reaper.GetTrackNumSends and reaper.GetTrackNumSends(track_obj, 0) or 0
+        if nsend and nsend > 0 then
+          out.outgoing_sends = nsend
+          w[#w + 1] = "outgoing_sends: track has " .. nsend .. " outgoing send(s); freezing changes live FX/chorus outputs and may affect downstream routing or sidechains"
+        end
+        local solo_here = math.floor(reaper.GetMediaTrackInfo_Value(track_obj, "I_SOLO") or 0) ~= 0
+        local folder_solo = false
+        local anc = p_idx
+        while anc ~= nil do
+          local atr = reaper.GetTrack(0, anc)
+          if atr and math.floor(reaper.GetMediaTrackInfo_Value(atr, "I_SOLO") or 0) ~= 0 then folder_solo = true; break end
+          anc = folder_parents[anc + 1]
+        end
+        if solo_here or folder_solo then
+          w[#w + 1] = "solo_state_present: solo is active on this track or a folder ancestor; verify frozen output matches solo-in-place expectations"
+          out.solo_on_chain = true
+        end
+        return out
+      end
       for _, p in ipairs(to_run) do
-        rows[#rows + 1] = { track_index = p.index, name = p.name, ok = true, would_freeze = true, skipped = false }
+        local row = { track_index = p.index, name = p.name, ok = true, would_freeze = true, skipped = false }
+        for k, v in pairs(lane_dry_extras(p.track, p.index)) do row[k] = v end
+        rows[#rows + 1] = row
       end
       for _, a in ipairs(already_list) do
         rows[#rows + 1] = { track_index = a.track_index, name = a.name, ok = true, would_freeze = false, already_frozen = true, freeze_count_before = a.freeze_count }
@@ -3853,10 +4029,20 @@ end
       for _, s in ipairs(skipped_plan) do
         rows[#rows + 1] = { track_index = s.track_index, name = s.name, ok = false, would_freeze = false, skipped = true, reason = s.skip_reason }
       end
+      for _, a in ipairs(already_list) do
+        for _, r in ipairs(rows) do
+          if r.track_index == a.track_index then
+            for k, v in pairs(lane_dry_extras(reaper.GetTrack(0, a.track_index), a.track_index)) do r[k] = v end
+          end
+        end
+      end
+      local warn_rows = 0
+      for _, r in ipairs(rows) do if r.warnings and #r.warnings > 0 then warn_rows = warn_rows + 1 end end
       table.sort(rows, function(a, b) return a.track_index < b.track_index end)
       return dry_run_result(request, {
         track_count = #plan, would_freeze = #to_run, skip_count = #skipped_plan,
         already_frozen_count = #already_list, allow_disk_write = allow_disk_write, results = rows,
+        warning_track_count = warn_rows,
       })
     end
 
@@ -3909,6 +4095,128 @@ end
       continue_on_error = continue_on_error, aborted = aborted, results = results,
     }
   end, false, false)
+
+  handlers["track.freeze_batch_start"] = function(request)
+    local args = request.args or {}
+    local job_id = args.job_id
+    if type(job_id) ~= "string" or #job_id < 1 or #job_id > 64 or not job_id:match("^[A-Za-z0-9_-]+$") then
+      return nil, "job_id must be 1-64 characters of [A-Za-z0-9_-]"
+    end
+    local plan, err = parse_track_index_list(args.track_indices, 200)
+    if not plan then return nil, err end
+    local continue_on_error = args.continue_on_error ~= false
+    local allow_disk_write = args.allow_disk_write == true
+    local stack = args.stack == true
+
+    local to_run, already_list, skipped_plan = {}, {}, {}
+    for _, item in ipairs(plan) do
+      local fc = freeze_count_of(item.track)
+      local can_render, why = freeze_precheck(item.track)
+      if fc > 0 and not stack then
+        already_list[#already_list + 1] = { track_index = item.index, name = item.name, ok = true, skipped = false, already_frozen = true, freeze_count_before = fc, freeze_count_after = fc }
+      elseif not can_render then
+        skipped_plan[#skipped_plan + 1] = { track_index = item.index, name = item.name, ok = false, skipped = true, reason = why }
+      else
+        to_run[#to_run + 1] = item
+      end
+    end
+    if #to_run > 0 and not allow_disk_write then
+      return nil, "track.freeze_batch_start writes audio files to disk; pass allow_disk_write=true to confirm"
+    end
+
+    local jobs_dir = join(root, "jobs")
+    reaper.RecursiveCreateDirectory(jobs_dir, 0)
+    local job_path = join(jobs_dir, job_id .. ".json")
+    local saved_tracks = snapshot_selected_tracks()
+    local results = {}
+    for _, r in ipairs(already_list) do results[#results + 1] = r end
+    for _, r in ipairs(skipped_plan) do results[#results + 1] = r end
+
+    local job = {
+      job_id = job_id, state = "queued", action = "freeze_batch",
+      stack = stack, continue_on_error = continue_on_error,
+      total = #to_run, track_count = #plan, completed = 0,
+      current_track_index = json.null,
+      newly_frozen = 0, already_frozen_count = #already_list,
+      succeeded = #already_list, failed = 0, skipped = #skipped_plan, skipped_count = #skipped_plan,
+      results = results, verified = false, selection_restored = false,
+      project_dir = (reaper.GetProjectPath and reaper.GetProjectPath("")) or "",
+      created_at = reaper.time_precise(),
+    }
+    atomic_write_json(job_path, job)
+
+    local function check_selection_restored()
+      if reaper.CountSelectedTracks(0) ~= #saved_tracks then return false end
+      for _, tr in ipairs(saved_tracks) do if not reaper.IsTrackSelected(tr) then return false end end
+      return true
+    end
+
+    local aborted = false
+    local function finalize_batch()
+      pcall(restore_selected_tracks, saved_tracks)
+      job.selection_restored = check_selection_restored()
+      job.aborted = aborted
+      job.verified = (job.failed == 0 and not aborted)
+      job.state = job.verified and "finished" or "failed"
+      if not job.verified and not job.error then
+        job.error = "batch freeze finished with " .. tostring(job.failed) .. " failed track(s)" .. (aborted and " (aborted)" or "")
+      end
+      table.sort(job.results, function(a, b) return a.track_index < b.track_index end)
+      job.current_track_index = json.null
+      job.finished_at = reaper.time_precise()
+      atomic_write_json(job_path, job)
+    end
+
+    local function step()
+      local s_ok, s_err = pcall(function()
+        if aborted then finalize_batch(); return end
+        local i = job.completed + 1
+        local item = to_run[i]
+        if not item then finalize_batch(); return end
+        job.state = "rendering"
+        job.current_track_index = item.index
+        job.current_track_name = item.name
+        job.started_at = job.started_at or reaper.time_precise()
+        atomic_write_json(job_path, job)
+
+        reaper.SetOnlyTrackSelected(item.track)
+        local fok, res = run_freeze(item.track, item.index,
+          { allow_disk_write = allow_disk_write, stack = stack }, false, true)
+        job.completed = i
+        if fok and res then
+          res.ok = true; res.skipped = false
+          job.results[#job.results + 1] = res
+          job.newly_frozen = job.newly_frozen + 1
+          job.succeeded = job.succeeded + 1
+        else
+          job.failed = job.failed + 1
+          job.results[#job.results + 1] = { track_index = item.index, name = item.name, ok = false, skipped = false, error = tostring(res) }
+          if not continue_on_error then aborted = true end
+        end
+        job.attempted = job.newly_frozen + job.failed + job.already_frozen_count
+        atomic_write_json(job_path, job)
+        if aborted or job.completed >= #to_run then finalize_batch() else reaper.defer(step) end
+      end)
+      if not s_ok then
+        job.state = "failed"; job.verified = false; job.error = tostring(s_err)
+        pcall(restore_selected_tracks, saved_tracks)
+        job.selection_restored = check_selection_restored()
+        job.finished_at = reaper.time_precise()
+        pcall(atomic_write_json, job_path, job)
+      end
+    end
+
+    if #to_run == 0 then
+      finalize_batch()
+      return { started = true, job_id = job_id, state = "finished", job_file = job_path, already_done = true, track_count = #plan, newly_frozen = 0 }
+    end
+    reaper.defer(step)
+    return {
+      started = true, job_id = job_id, state = "queued", job_file = job_path,
+      action = "freeze_batch", total = #to_run, track_count = #plan,
+      already_frozen_count = #already_list, skipped = #skipped_plan,
+    }
+  end
 
   handlers["track.unfreeze_batch"] = mutating("MCP: track_unfreeze_batch", function(request)
     local args = request.args or {}
@@ -4622,7 +4930,7 @@ handlers["item.get_all"] = function(request)
       returned = returned + 1
     end
   end
-  return { items = items, total_items = total, returned = returned, truncated = candidates > returned }
+  return { items = items, total_items = total, total_count = candidates, returned = returned, truncated = candidates > returned }
 end
 
 handlers["item.get_info"] = function(request)
@@ -4956,18 +5264,40 @@ end, true, true)
 handlers["item.create_midi"] = mutating("MCP: item_create_midi", function(request)
   local track, track_index, err = resolve_numbered_track(request.args, "track_index")
   if not track then return nil, err end
-  local position, position_err = checked_number(request.args.position or 0, "position", 0)
+  local raw_pos = request.args.position
+  if lane_kit.is_present(request.args.start_seconds) then
+    if raw_pos ~= nil and raw_pos ~= json.null and raw_pos ~= request.args.start_seconds then
+      return nil, "position and start_seconds must not conflict (pass one)"
+    end
+    raw_pos = request.args.start_seconds
+  end
+  local position, position_err = checked_number(raw_pos or 0, "position", 0)
   if not position then return nil, position_err end
   local length, length_err = checked_number(request.args.length or 4, "length", 0)
   if not length then return nil, length_err end
   if length <= 0 then return nil, "length must be > 0" end
+  local lane_arg = nil
+  if lane_kit.is_present(request.args.lane_index) then
+    local lv, le = checked_integer(request.args.lane_index, "lane_index", 0)
+    if not lv then return nil, le end
+    lane_arg = lv
+    local freemode = math.floor(lane_kit.track_val(track, "I_FREEMODE", 0) or 0)
+    local lanes_total = math.floor(lane_kit.track_val(track, "I_NUMFIXEDLANES", 0) or 0)
+    if freemode ~= 2 then return nil, "lane_index requires a track in fixed-lane mode (I_FREEMODE=2)" end
+    if lanes_total <= 0 or lane_arg >= lanes_total then
+      return nil, "lane_index " .. lane_arg .. " out of range (track has " .. lanes_total .. " fixed lanes)"
+    end
+  end
   if request.dry_run then
-    return dry_run_result(request, { track_index = track_index, position = position, length = length })
+    return dry_run_result(request, { track_index = track_index, position = position, length = length, lane_index = lane_arg or json.null })
   end
   local item = reaper.CreateNewMIDIItemInProj(track, position, position + length, false)
   if not item then return nil, "Failed to create MIDI item" end
+  if lane_arg ~= nil then reaper.SetMediaItemInfo_Value(item, "I_FIXEDLANE", lane_arg) end
   local index = item_index_map()[item] or -1
-  return build_item_info(item, index)
+  local info = build_item_info(item, index)
+  info.item_position = info.position
+  return info
 end, true, true)
 
 handlers["item.insert_media"] = mutating("MCP: item_insert_media", function(request)
@@ -5049,8 +5379,8 @@ handlers["item.apply_batch"] = function(request)
       if entry.delete ~= nil and entry.delete ~= json.null and type(entry.delete) ~= "boolean" then
         field_err = field_err or "delete must be a boolean"
       end
-      local item_index = entry.item_index
-      local item, _, item_err = resolve_item(entry)
+      local item, resolved_gi, item_err = resolve_item(entry)
+      local item_index = resolved_gi or entry.item_index
       if field_err then
         errors[#errors + 1] = { index = error_index, item_index = item_index or json.null, error = field_err }
       elseif not item then
@@ -7629,11 +7959,17 @@ handlers["send.get_routing_diagram"] = function(_request)
         destination_name = dest_name or ""
       end
       local volume = reaper.GetTrackSendInfo_Value(track, 0, send_index, "D_VOL")
+      local sm_raw = math.floor(reaper.GetTrackSendInfo_Value(track, 0, send_index, "I_SENDMODE") or 0)
       sends[#sends + 1] = {
         dest_track_index = destination_index,
         dest_track_name = destination_name,
         volume_db = db_from_vol(volume),
         mute = reaper.GetTrackSendInfo_Value(track, 0, send_index, "B_MUTE") == 1,
+        pan = reaper.GetTrackSendInfo_Value(track, 0, send_index, "D_PAN"),
+        send_mode = SEND_MODE_NAMES[sm_raw] or "unknown",
+        send_mode_raw = sm_raw,
+        src_chan = math.floor(reaper.GetTrackSendInfo_Value(track, 0, send_index, "I_SRCCHAN") or 0),
+        dest_chan = math.floor(reaper.GetTrackSendInfo_Value(track, 0, send_index, "I_DSTCHAN") or 0),
       }
     end
     for receive_index = 0, receive_count - 1 do
@@ -9732,13 +10068,14 @@ end
 handlers["fx.set_param"] = mutating("MCP: fx_set_param", function(request)
   local args = request.args
   local kind = "track"
-  local owner, track_index, fx_index, fx_err
-  if is_present(args.item_index) then
-    local take, _, _, tidx, _, terr = fxkit.take_target(args, true)
+  local owner, track_index, fx_index, fx_err, resolved_item_index
+  if lane_kit.has_item_target(args) then
+    local take, _, _, tidx, tii, terr = fxkit.take_target(args, true)
     if not take then return nil, terr end
     kind = "take"
     owner = take
     track_index = tidx
+    resolved_item_index = tii
   else
     local track, tidx, terr = fxkit.track(args.track_index, true)
     if not track then return nil, terr end
@@ -9756,7 +10093,7 @@ handlers["fx.set_param"] = mutating("MCP: fx_set_param", function(request)
     plan.undo_label = request.undo_label or json.null
     plan.track_index = track_index
     plan.fx_index = fx_index
-    if kind == "take" then plan.item_index = args.item_index end
+    if kind == "take" then plan.item_index = resolved_item_index end
     return plan
   end
   local out, aerr = apply()
@@ -9764,7 +10101,7 @@ handlers["fx.set_param"] = mutating("MCP: fx_set_param", function(request)
   out.track_index = track_index
   out.fx_index = fx_index
   out.scope = kind
-  if kind == "take" then out.item_index = args.item_index end
+  if kind == "take" then out.item_index = resolved_item_index end
   return out
 end, true, false)
 
@@ -9832,14 +10169,16 @@ handlers["fx.set_oversampling"] = mutating("MCP: fx_set_oversampling", function(
 end, true, false)
 
 local function fx_owner_for_chain(args)
-  local track, track_index, terr = fxkit.track(args.track_index, true)
-  if not track then return nil, terr end
-  if is_present(args.item_index) then
-    local item_index, ierr = checked_integer(args.item_index, "item_index", 0)
-    if not item_index then return nil, ierr end
-    local item = reaper.GetMediaItem(0, item_index)
-    if not item or reaper.GetMediaItemTrack(item) ~= track then
-      return nil, "item_index " .. item_index .. " is not an item on track " .. track_index
+  if lane_kit.has_item_target(args) then
+    local item, item_index, ierr = resolve_item(args)
+    if not item then return nil, ierr end
+    local track = reaper.GetMediaItemTrack(item)
+    local track_index = math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER") - 1)
+    if is_present(args.track_index) then
+      local req_t, _, terr = fxkit.track(args.track_index, true)
+      if not req_t or req_t ~= track then
+        return nil, "Item " .. item_index .. " belongs to track " .. track_index .. ", not track_index " .. tostring(args.track_index)
+      end
     end
     local take
     if is_present(args.take_index) and args.take_index ~= -1 then
@@ -9851,9 +10190,11 @@ local function fx_owner_for_chain(args)
     end
     if not take then return nil, "Take not found for item " .. item_index end
     local take_num = math.floor(reaper.GetMediaItemTakeInfo_Value(take, "IP_TAKENUMBER"))
-    return { track = track, take = take, item = item, take_num = take_num, is_take = true }, nil
+    return { track = track, track_index = track_index, item_index = item_index, take = take, item = item, take_num = take_num, is_take = true }, nil
   end
-  return { track = track, is_take = false }, nil
+  local track, track_index, terr = fxkit.track(args.track_index, true)
+  if not track then return nil, terr end
+  return { track = track, track_index = track_index, item_index = args.item_index, is_take = false }, nil
 end
 
 local function owner_fx_count(o)
@@ -9950,7 +10291,7 @@ handlers["fx.load_chain"] = mutating("MCP: fx_load_chain", function(request)
   if position > before then return nil, "position must be -1 or between 0 and " .. before end
   if request.dry_run then
     return dry_run_result(request, {
-      name = name, position = position, fx_count_before = before, item_index = args.item_index,
+      name = name, position = position, fx_count_before = before, item_index = o.item_index or json.null,
     })
   end
   local instantiate = position >= 0 and (-1000 - position) or -1
@@ -11506,8 +11847,8 @@ function itemkit.resolve_item_targets(args, min_count)
       if not it then error("Item not found at global item_index " .. gi) end
       add_ptr(it, gi)
     end
-  elseif is_present(args.item_index) then
-    local it, gi, ierr = resolve_item({ item_index = args.item_index })
+  elseif is_present(args.item_index) or lane_kit.is_present(args.item_guid) or lane_kit.is_present(args.guid) then
+    local it, gi, ierr = resolve_item({ item_index = args.item_index, item_guid = args.item_guid, guid = args.guid })
     if not it then error(ierr) end
     if is_present(args.track_index) and args.track_index ~= -1 then
       local t, ti, terr = fxkit.track(args.track_index, false)
@@ -11693,8 +12034,8 @@ function itemkit.find_silence(args)
     if not t then error(terr) end
     tindex = ti
   end
-  if is_present(args.item_index) then
-    local it, gi, ierr = resolve_item({ item_index = args.item_index })
+  if is_present(args.item_index) or lane_kit.is_present(args.item_guid) or lane_kit.is_present(args.guid) then
+    local it, gi, ierr = resolve_item({ item_index = args.item_index, item_guid = args.item_guid, guid = args.guid })
     if not it then error(ierr) end
     if tindex >= 0 and reaper.GetMediaItemTrack(it) ~= reaper.GetTrack(0, tindex) then
       error("Item item_index is not on track_index")
@@ -15033,42 +15374,59 @@ handlers["midi.insert_events_batch"] = mutating("MCP: midi_insert_events_batch",
   end
   if time_unit ~= "seconds" and time_unit ~= "beats" then return nil, "time_unit must be 'seconds' or 'beats'" end
 
-  local creating = not is_present(args.item_index)
+  local creating = not is_present(args.item_index) and lane_kit.item_guid_arg(args) == nil
   local item, take, gi, ctx, oerr
   if creating then
     if not is_present(args.track_index) then return nil, "track_index is required when item_index is omitted (creating a new MIDI item)" end
     local tr, ti, terr = fxkit.track(args.track_index, false)
     if not tr then return nil, terr end
     local s_sec, l_sec
-    if time_unit == "beats" then
-      if is_present(args.start_bar) then
-        s_sec = marker_time_of_bar(args.start_bar, 1)
-        local _, meas = reaper.TimeMap2_timeToBeats(0, s_sec)
-        local sqn = reaper.TimeMap_timeToQN_abs(0, s_sec)
-        local l_beats = args.length_beats
-        if l_beats == nil and args.length_seconds == nil then return nil, "length_beats (or length_seconds) is required for new item with beats start" end
-        l_sec = l_beats and (reaper.TimeMap2_QNToTime(0, sqn + l_beats) - s_sec) or args.length_seconds
-      else
-        local sb = args.start_beats or 0
-        local sbf, sfe = checked_number(sb, "start_beats", 0)
-        if not sbf then return nil, sfe end
-        s_sec = reaper.TimeMap2_QNToTime(0, sb)
-        local l_beats = args.length_beats
-        l_sec = l_beats and (reaper.TimeMap2_QNToTime(0, sb + l_beats) - s_sec) or args.length_seconds
-      end
+    if is_present(args.start_seconds) then
+      s_sec = args.start_seconds
+    elseif is_present(args.position) then
+      s_sec = args.position
+    elseif time_unit == "beats" and is_present(args.start_bar) then
+      s_sec = marker_time_of_bar(args.start_bar, 1)
+    elseif time_unit == "beats" and is_present(args.start_beats) then
+      local sbf, sfe = checked_number(args.start_beats, "start_beats", 0)
+      if not sbf then return nil, sfe end
+      s_sec = reaper.TimeMap2_QNToTime(0, sbf)
     else
-      s_sec = args.start_seconds or args.position or 0
-      l_sec = args.length_seconds or args.length
+      s_sec = 0
+    end
+    if is_present(args.length_seconds) then
+      l_sec = args.length_seconds
+    elseif is_present(args.length_beats) then
+      local lbf, lfe = checked_number(args.length_beats, "length_beats", 0)
+      if not lbf or lbf <= 0 then return nil, "length_beats must be > 0" end
+      local sqn = reaper.TimeMap_timeToQN_abs(0, tonumber(s_sec) or 0)
+      l_sec = reaper.TimeMap2_QNToTime(0, sqn + lbf) - (tonumber(s_sec) or 0)
+    else
+      l_sec = args.length
     end
     s_sec, l_sec = tonumber(s_sec), tonumber(l_sec)
     if not s_sec or not l_sec or not itemkit.fin(s_sec) or not itemkit.fin(l_sec) or s_sec < 0 or l_sec <= 0 then
-      return nil, "For new MIDI item provide a finite start (start_seconds or start_beats/start_bar) and positive length_seconds/length_beats"
+      return nil, "For new MIDI item provide a finite start (start_seconds/position in project seconds, or start_beats/start_bar) and positive length_seconds/length_beats"
     end
     item, take, gi = nil, nil, nil
     ctx = { new_track = tr, new_track_index = ti, new_start = s_sec, new_length = l_sec, time_unit = time_unit }
   else
     take, item, gi, ctx, oerr = open_midi(args)
     if not take then return nil, oerr end
+  end
+
+  local lane_arg = nil
+  if is_present(args.lane_index) then
+    local lv, le = checked_integer(args.lane_index, "lane_index", 0)
+    if not lv then return nil, le end
+    lane_arg = lv
+    local lane_track = creating and ctx.new_track or reaper.GetMediaItemTrack(item)
+    local freemode = math.floor(lane_kit.track_val(lane_track, "I_FREEMODE", 0) or 0)
+    local lanes_total = math.floor(lane_kit.track_val(lane_track, "I_NUMFIXEDLANES", 0) or 0)
+    if freemode ~= 2 then return nil, "lane_index requires a track in fixed-lane mode (I_FREEMODE=2)" end
+    if lanes_total <= 0 or lane_arg >= lanes_total then
+      return nil, "lane_index " .. lane_arg .. " out of range (track has " .. lanes_total .. " fixed lanes)"
+    end
   end
 
   local base_time = creating and ctx.new_start or ctx.item_pos
@@ -15131,11 +15489,18 @@ handlers["midi.insert_events_batch"] = mutating("MCP: midi_insert_events_batch",
     end
   end
 
+  local lane_preview = lane_arg
+  if lane_preview == nil and not creating and math.floor(lane_kit.track_val(reaper.GetMediaItemTrack(item), "I_FREEMODE", 0) or 0) == 2 then
+    local li_prev = lane_kit.item_val(item, "I_FIXEDLANE")
+    lane_preview = li_prev and math.floor(li_prev) or json.null
+  end
   if request.dry_run then
     return dry_run_result(request, {
       create_item = creating, track_index = args.track_index, item_index = gi,
       notes_count = #note_targets, control_events_count = #wire_targets,
       start = creating and ctx.new_start or ctx.item_pos, length = creating and ctx.new_length or ctx.item_len,
+      item_position = creating and ctx.new_start or ctx.item_pos,
+      lane_index = lane_preview ~= nil and lane_preview or json.null,
     })
   end
 
@@ -15146,6 +15511,7 @@ handlers["midi.insert_events_batch"] = mutating("MCP: midi_insert_events_batch",
       local new_item = reaper.CreateNewMIDIItemInProj(ctx.new_track, ctx.new_start, ctx.new_start + ctx.new_length, false)
       if not new_item then error("CreateNewMIDIItemInProj failed") end
       new_item_ptr = new_item
+      if lane_arg ~= nil then reaper.SetMediaItemInfo_Value(new_item, "I_FIXEDLANE", lane_arg) end
       local nt = reaper.GetActiveTake(new_item)
       if not nt then error("New MIDI item has no active take") end
       target_take = nt
@@ -15183,16 +15549,26 @@ handlers["midi.insert_events_batch"] = mutating("MCP: midi_insert_events_batch",
       if not r then error(aerr) end
       ev_res = r
     end
+    if lane_arg ~= nil and item and not creating then reaper.SetMediaItemInfo_Value(item, "I_FIXEDLANE", lane_arg) end
     local _, n_cnt, cc_cnt = reaper.MIDI_CountEvts(target_take)
     local item_obj = reaper.GetMediaItemTake_Item and reaper.GetMediaItemTake_Item(target_take) or item
     local global_idx = item_obj and itemkit.global_item_index(item_obj) or (gi or -1)
+    local pos_rb = item_obj and reaper.GetMediaItemInfo_Value(item_obj, "D_POSITION") or nil
+    local lane_rb = lane_arg
+    if item_obj and math.floor(lane_kit.track_val(reaper.GetMediaItemTrack(item_obj), "I_FREEMODE", 0) or 0) == 2 then
+      lane_rb = math.floor(lane_kit.item_val(item_obj, "I_FIXEDLANE") or 0)
+    elseif lane_arg == nil then
+      lane_rb = json.null
+    end
     return {
       item_index = global_idx, created_item = creating,
+      guid = item_obj and lane_kit.item_guid_of(item_obj) or "",
       notes_inserted = notes_inserted, note_count = n_cnt, cc_count = cc_cnt,
       control_events_added = ev_res.events_added, events_added = ev_res.events_added + notes_inserted,
       replaced = ev_res.replaced or 0, past_item_end = ev_res.past_item_end or 0,
-      start = item_obj and reaper.GetMediaItemInfo_Value(item_obj, "D_POSITION") or nil,
+      start = pos_rb, item_position = pos_rb, position = pos_rb,
       length = item_obj and reaper.GetMediaItemInfo_Value(item_obj, "D_LENGTH") or nil,
+      lane_index = lane_rb,
     }
   end)
   if not ok_run then
@@ -15573,8 +15949,8 @@ handlers["midi.summarize_by_bar"] = function(request)
   if sb and eb and eb < sb then return nil, "end_bar must be >= start_bar" end
 
   local items = {}
-  if is_present(args.item_index) then
-    local it, gi, ierr = resolve_item({ item_index = args.item_index })
+  if is_present(args.item_index) or lane_kit.is_present(args.item_guid) or lane_kit.is_present(args.guid) then
+    local it, gi, ierr = resolve_item({ item_index = args.item_index, item_guid = args.item_guid, guid = args.guid })
     if not it then return nil, ierr end
     local take = reaper.GetActiveTake(it)
     if not take or not reaper.TakeIsMIDI(take) then return nil, "Item " .. gi .. " is not a MIDI item" end
@@ -16338,27 +16714,48 @@ end)()
     if not chunk then return nil, "Lua syntax error in script: " .. tostring(load_err) end
 
     started = reaper.time_precise()
-    local undo_label = request.undo_label or "MCP: script_run"
-    if reaper.Undo_BeginBlock then reaper.Undo_BeginBlock() end
+    local undo_label = (type(args.undo_label) == "string" and args.undo_label ~= "") and args.undo_label
+      or (request.undo_label or "MCP: script_run")
+    local suppress_undo = args.suppress_undo == true
+    if not suppress_undo and reaper.Undo_BeginBlock then reaper.Undo_BeginBlock() end
     if can_hook then sethook(hook_fn, "", 10000) end
     local results = table.pack(xpcall(chunk, function(err)
-      return { message = tostring(err), traceback = tracebk and tracebk(tostring(err), 2) or nil }
+      return { message = tostring(err), traceback = tracebk and tracebk(nil, 2) or nil }
     end, args.args))
     if can_hook then
       pcall(sethook)
       for _, co in ipairs(created_coros) do pcall(sethook, co) end
     end
-    if reaper.Undo_EndBlock then reaper.Undo_EndBlock(undo_label, -1) end
+    if not suppress_undo and reaper.Undo_EndBlock then reaper.Undo_EndBlock(undo_label, -1) end
     local elapsed_ms = (reaper.time_precise() - started) * 1000
 
     if timed_out then
+      if suppress_undo then
+        return nil, "SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds (suppress_undo=true: changes were not grouped in an undo block; verify project state and undo manually if needed)"
+      end
       return nil, "SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds (any partial changes are in undo block '" .. undo_label .. "' and can be reverted via project_undo)"
     end
     if not results[1] then
       local failure = results[2]
       local msg = type(failure) == "table" and failure.message or tostring(failure)
+      if msg:find("string expected, got nil", 1, true) then
+        msg = msg .. " (hint: a string argument evaluated to nil in the sandbox — verify string quotes survived outer JSON escaping, or use Lua long-bracket literals like [[I_FREEZECOUNT]] which need no inner double quotes)"
+      end
+      if msg:find("number has no integer representation", 1, true) then
+        if source:find("SetEditCurPos(", 1, true) then
+          msg = msg .. " (hint: SetEditCurPos(time, moveview, seekplay) takes 3 args and NO proj — SetEditCurPos(0, t, ...) puts 0 in time and fractional t in boolean moveview (checked as integer 0/1 in REAPER Lua). Use SetEditCurPos(t, false, false) or SetEditCurPos2(0, t, false, false))"
+        else
+          msg = msg .. " (hint: parameter expects an integer — in REAPER Lua boolean flags are also checked via integer 0/1, so passing a fractional number into a shifted boolean slot raises this. Check argument positions and extra leading proj args with reaper_api_list)"
+        end
+      elseif msg:find("number expected, got boolean", 1, true) then
+        if source:find("TrackFX_GetPinMappings", 1, true) then
+          msg = msg .. " (hint: TrackFX_GetPinMappings(tr, fx, isoutput, pin) returns (low32, high32) — arg 3 is isoutput and arg 4 is integer pin index; high32 is an output return value, NOT a boolean input. Use local low, high = reaper.TrackFX_GetPinMappings(tr, fx, false, pin))"
+        else
+          msg = msg .. " (hint: integer/number parameter received boolean — check positional argument order via reaper_api_list so values land in their matching parameters)"
+        end
+      end
       local detail = msg
-      if type(failure) == "table" and failure.traceback and not msg:find("^SCRIPT_TIMEOUT:") then
+      if type(failure) == "table" and failure.traceback and failure.traceback ~= "" and not msg:find("^SCRIPT_TIMEOUT:") then
         detail = msg .. "\n" .. failure.traceback
       end
       return nil, "Script execution failed: " .. detail
@@ -17593,12 +17990,9 @@ end)()
   end, true, true)
 
   local function create_or_resolve_midi_item(args, pos_sec, len_sec)
-    local raw_item_idx = args.item_index
-    if is_present(raw_item_idx) and tonumber(raw_item_idx) >= 0 then
-      local gi, ge = checked_integer(raw_item_idx, "item_index", 0)
-      if not gi then return nil, ge end
-      local it = reaper.GetMediaItem(0, gi)
-      if not it then return nil, "Item not found at global item_index " .. gi end
+    if lane_kit.has_item_target(args) then
+      local it, gi, ierr = resolve_item(args)
+      if not it then return nil, ierr end
       local tk = reaper.GetActiveTake(it)
       if not tk or not reaper.TakeIsMIDI(tk) then return nil, "Item " .. gi .. " is not a MIDI item" end
       return it, gi, false, nil
@@ -17612,8 +18006,12 @@ end)()
 
   handlers["compose.chords"] = mutating("MCP: compose_chords", function(request)
     local args = request.args
-    local track_i, tie = checked_integer(args.track_index, "track_index", 0)
-    if not track_i then return nil, tie end
+    local track_i = nil
+    if not lane_kit.has_item_target(args) then
+      local tie
+      track_i, tie = checked_integer(args.track_index, "track_index", 0)
+      if not track_i then return nil, tie end
+    end
     if type(args.chords) ~= "string" or compkit.trim(args.chords) == "" then return nil, "chords must be a non-empty string" end
     local start_qn = args.start_qn or 0
     local sq, sqe = checked_number(start_qn, "start_qn", 0)
@@ -17657,7 +18055,7 @@ end)()
 
     if request.dry_run then
       return dry_run_result(request, {
-        item_created = not (is_present(args.item_index) and tonumber(args.item_index) >= 0),
+        item_created = not lane_kit.has_item_target(args),
         chords_count = #parsed, notes_planned = #notes, failed_chords = failed, bpm = bpm,
       })
     end
@@ -19913,14 +20311,13 @@ end)()
     end
 
     local it, take, gi, tidx, tname
-    if is_present(args.item_index) then
-      local g, ge = checked_integer(args.item_index, "item_index", 0)
-      if not g then return nil, ge end
-      it = reaper.GetMediaItem(0, g)
-      if not it then return nil, "Item not found at global item_index " .. g end
+    if lane_kit.has_item_target(args) then
+      local it_res, gi_res, gi_err = resolve_item(args)
+      if not it_res then return nil, gi_err end
+      it = it_res
+      gi = gi_res
       take = reaper.GetActiveTake(it)
       if not take or not reaper.TakeIsMIDI(take) then return nil, "Target item is not a MIDI item" end
-      gi = g
       local tr = reaper.GetMediaItemTrack(it)
       tidx = math.floor(reaper.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER") - 1)
       _, tname = reaper.GetTrackName(tr, "")
@@ -20742,14 +21139,13 @@ end)()
     local tr, ti, tname
     local tr_created_flag = false
     local target_item, target_gi = nil, nil
-    if is_present(args.item_index) then
-      local gi, ge = checked_integer(args.item_index, "item_index", 0)
-      if not gi then return nil, ge end
-      target_item = reaper.GetMediaItem(0, gi)
-      if not target_item then return nil, "Item not found at global item_index " .. gi end
+    if lane_kit.has_item_target(args) then
+      local it_res, gi_res, gi_err = resolve_item(args)
+      if not it_res then return nil, gi_err end
+      target_item = it_res
       local tk = reaper.GetActiveTake(target_item)
       if not tk or not reaper.TakeIsMIDI(tk) then return nil, "item_index target is not a MIDI item" end
-      target_gi = gi
+      target_gi = gi_res
       tr = reaper.GetMediaItemTrack(target_item)
       ti = math.floor(reaper.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER") - 1)
       _, tname = reaper.GetTrackName(tr, "")
@@ -22312,7 +22708,7 @@ local API_CATALOG = {
 {["name"] = "CSurf_GetTouchState", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "", ["eel"] = "bool CSurf_GetTouchState(MediaTrack trackid, int isPan)", ["lua"] = "boolean reaper.CSurf_GetTouchState(MediaTrack trackid, integer isPan)", ["inputs"] = {{["name"] = "trackid", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "isPan", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "CSurf_GoEnd", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "CSurf_GoEnd()", ["lua"] = "reaper.CSurf_GoEnd()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "CSurf_GoStart", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "CSurf_GoStart()", ["lua"] = "reaper.CSurf_GoStart()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "CSurf_NumTracks", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "", ["eel"] = "int CSurf_NumTracks(bool mcpView)", ["lua"] = "integer reaper.CSurf_NumTracks(boolean mcpView)", ["inputs"] = {{["name"] = "mcpView", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "CSurf_NumTracks", ["category"] = "track", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "", ["eel"] = "int CSurf_NumTracks(bool mcpView)", ["lua"] = "integer reaper.CSurf_NumTracks(boolean mcpView)", ["inputs"] = {{["name"] = "mcpView", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "CSurf_OnArrow", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "CSurf_OnArrow(int whichdir, bool wantzoom)", ["lua"] = "reaper.CSurf_OnArrow(integer whichdir, boolean wantzoom)", ["inputs"] = {{["name"] = "whichdir", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "wantzoom", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"int", "bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "CSurf_OnFXChange", ["category"] = "fx_chain", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "", ["eel"] = "bool CSurf_OnFXChange(MediaTrack trackid, int en)", ["lua"] = "boolean reaper.CSurf_OnFXChange(MediaTrack trackid, integer en)", ["inputs"] = {{["name"] = "trackid", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "en", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "CSurf_OnFwd", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "CSurf_OnFwd(int seekplay)", ["lua"] = "reaper.CSurf_OnFwd(integer seekplay)", ["inputs"] = {{["name"] = "seekplay", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
@@ -22349,13 +22745,13 @@ local API_CATALOG = {
 {["name"] = "CSurf_ResetAllCachedVolPanStates", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "CSurf_ResetAllCachedVolPanStates()", ["lua"] = "reaper.CSurf_ResetAllCachedVolPanStates()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "CSurf_ScrubAmt", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "CSurf_ScrubAmt(amt)", ["lua"] = "reaper.CSurf_ScrubAmt(number amt)", ["inputs"] = {{["name"] = "amt", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "CSurf_SetTrackListChange", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "CSurf_SetTrackListChange()", ["lua"] = "reaper.CSurf_SetTrackListChange()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "CSurf_TrackFromID", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "ptr_MediaTrack", ["ret_type"] = "MediaTrack", ["desc"] = "", ["eel"] = "MediaTrack CSurf_TrackFromID(int idx, bool mcpView)", ["lua"] = "MediaTrack reaper.CSurf_TrackFromID(integer idx, boolean mcpView)", ["inputs"] = {{["name"] = "idx", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "mcpView", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"int", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "CSurf_TrackToID", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "", ["eel"] = "int CSurf_TrackToID(MediaTrack track, bool mcpView)", ["lua"] = "integer reaper.CSurf_TrackToID(MediaTrack track, boolean mcpView)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "mcpView", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "CSurf_TrackFromID", ["category"] = "track", ["mutating"] = false, ["ret_kind"] = "ptr_MediaTrack", ["ret_type"] = "MediaTrack", ["desc"] = "", ["eel"] = "MediaTrack CSurf_TrackFromID(int idx, bool mcpView)", ["lua"] = "MediaTrack reaper.CSurf_TrackFromID(integer idx, boolean mcpView)", ["inputs"] = {{["name"] = "idx", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "mcpView", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"int", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "CSurf_TrackToID", ["category"] = "track", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "", ["eel"] = "int CSurf_TrackToID(MediaTrack track, bool mcpView)", ["lua"] = "integer reaper.CSurf_TrackToID(MediaTrack track, boolean mcpView)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "mcpView", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "ClearAllRecArmed", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "ClearAllRecArmed()", ["lua"] = "reaper.ClearAllRecArmed()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "ClearConsole", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Clear the ReaScript console. See ShowConsoleMsg", ["eel"] = "ClearConsole()", ["lua"] = "reaper.ClearConsole()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "ClearPeakCache", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "resets the global peak caches", ["eel"] = "ClearPeakCache()", ["lua"] = "reaper.ClearPeakCache()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "ColorFromNative", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Extract RGB values from an OS dependent color. See ColorToNative.", ["eel"] = "ColorFromNative(int col, int &r, int &g, int &b)", ["lua"] = "integer r, integer g, integer b = reaper.ColorFromNative(integer col)", ["inputs"] = {{["name"] = "col", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"r", "g", "b"}, ["out_kinds"] = {"out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "ColorToNative", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Make an OS dependent color from RGB values (e.g. RGB() macro on Windows). r,g and b are in [0..255]. See ColorFromNative.", ["eel"] = "int ColorToNative(int r, int g, int b)", ["lua"] = "integer reaper.ColorToNative(integer r, integer g, integer b)", ["inputs"] = {{["name"] = "r", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "g", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "b", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"int", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "ColorFromNative", ["category"] = "view_ui", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Extract RGB values from an OS dependent color. See ColorToNative.", ["eel"] = "ColorFromNative(int col, int &r, int &g, int &b)", ["lua"] = "integer r, integer g, integer b = reaper.ColorFromNative(integer col)", ["inputs"] = {{["name"] = "col", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"r", "g", "b"}, ["out_kinds"] = {"out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "ColorToNative", ["category"] = "view_ui", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Make an OS dependent color from RGB values (e.g. RGB() macro on Windows). r,g and b are in [0..255]. See ColorFromNative.", ["eel"] = "int ColorToNative(int r, int g, int b)", ["lua"] = "integer reaper.ColorToNative(integer r, integer g, integer b)", ["inputs"] = {{["name"] = "r", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "g", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "b", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"int", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "CountMediaItems", ["category"] = "item", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "count the number of items in the project (proj=0 for active project)", ["eel"] = "int CountMediaItems(ReaProject proj)", ["lua"] = "integer reaper.CountMediaItems(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "CountProjectMarkers", ["category"] = "markers_regions", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "discouraged. see GetNumRegionsOrMarkers, GetRegionOrMarker. num_markersOut and num_regionsOut may be NULL.", ["eel"] = "int CountProjectMarkers(ReaProject proj, int &num_markers, int &num_regions)", ["lua"] = "integer retval, integer num_markers, integer num_regions = reaper.CountProjectMarkers(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {"num_markers", "num_regions"}, ["out_kinds"] = {"out_num", "out_num"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "CountSelectedMediaItems", ["category"] = "item", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Discouraged, because GetSelectedMediaItem can be inefficient if media items are added, rearranged, or deleted in between calls. Instead see CountMediaItems, GetMediaItem, IsMediaItemSelected.", ["eel"] = "int CountSelectedMediaItems(ReaProject proj)", ["lua"] = "integer reaper.CountSelectedMediaItems(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -22372,7 +22768,7 @@ local API_CATALOG = {
 {["name"] = "CreateTrackSend", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Create a send/receive (desttrInOptional!=NULL), or a hardware output (desttrInOptional==NULL) with default properties, return >=0 on success (== new send/receive index). See RemoveTrackSend, GetSetTrackSendInfo, GetTrackSendInfo_Value, SetT", ["eel"] = "int CreateTrackSend(MediaTrack tr, MediaTrack desttrIn)", ["lua"] = "integer reaper.CreateTrackSend(MediaTrack tr, MediaTrack desttrIn)", ["inputs"] = {{["name"] = "tr", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "desttrIn", ["kind"] = "track", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "track"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "CrossfadeEditor_OnCommand", ["category"] = "transport_action", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Run a command from the Crossfade Editor section of the actions list.", ["eel"] = "CrossfadeEditor_OnCommand(int command)", ["lua"] = "reaper.CrossfadeEditor_OnCommand(integer command)", ["inputs"] = {{["name"] = "command", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "CrossfadeEditor_Show", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Show or hide the Crossfade Editor window", ["eel"] = "CrossfadeEditor_Show(bool show)", ["lua"] = "reaper.CrossfadeEditor_Show(boolean show)", ["inputs"] = {{["name"] = "show", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "DB2SLIDER", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double DB2SLIDER(x)", ["lua"] = "number reaper.DB2SLIDER(number x)", ["inputs"] = {{["name"] = "x", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "DB2SLIDER", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double DB2SLIDER(x)", ["lua"] = "number reaper.DB2SLIDER(number x)", ["inputs"] = {{["name"] = "x", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "DeleteExtState", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Delete the extended state value for a specific section and key. persist=true means the value should remain deleted the next time REAPER is opened. See SetExtState, GetExtState, HasExtState.", ["eel"] = "DeleteExtState(\"section\", \"key\", bool persist)", ["lua"] = "reaper.DeleteExtState(string section, string key, boolean persist)", ["inputs"] = {{["name"] = "section", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "key", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "persist", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "in_string", "bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "DeleteProjectMarker", ["category"] = "markers_regions", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Delete a marker. proj==NULL for the active project.", ["eel"] = "bool DeleteProjectMarker(ReaProject proj, int markrgnindexnumber, bool isrgn)", ["lua"] = "boolean reaper.DeleteProjectMarker(ReaProject proj, integer markrgnindexnumber, boolean isrgn)", ["inputs"] = {{["name"] = "markrgnindexnumber", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "isrgn", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"project", "int", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "DeleteProjectMarkerByIndex", ["category"] = "markers_regions", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Differs from DeleteProjectMarker only in that markrgnidx is 0 for the first marker/region, 1 for the next, etc (see EnumProjectMarkers3), rather than representing the displayed marker/region ID number (see SetProjectMarker4).", ["eel"] = "bool DeleteProjectMarkerByIndex(ReaProject proj, int markrgnidx)", ["lua"] = "boolean reaper.DeleteProjectMarkerByIndex(ReaProject proj, integer markrgnidx)", ["inputs"] = {{["name"] = "markrgnidx", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -22400,7 +22796,7 @@ local API_CATALOG = {
 {["name"] = "EnumerateSubdirectories", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "List the subdirectories in the \"path\" directory. Use subdirindex = -1 to force re-read of directory (invalidate cache). Returns NULL/nil when all subdirectories have been listed. See EnumerateFiles", ["eel"] = "bool EnumerateSubdirectories(#retval, \"path\", int subdirindex)", ["lua"] = "string reaper.EnumerateSubdirectories(string path, integer subdirindex)", ["inputs"] = {{["name"] = "path", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "subdirindex", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1, 2}, ["param_kinds"] = {"out_string", "in_string", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "ExecProcess", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "Executes command line, returns NULL on total failure, otherwise the return value, a newline, and then the output of the command. If timeoutmsec is 0, command will be allowed to run indefinitely (recommended for large amounts of returned out", ["eel"] = "bool ExecProcess(#retval, \"cmdline\", int timeoutmsec)", ["lua"] = "string reaper.ExecProcess(string cmdline, integer timeoutmsec)", ["inputs"] = {{["name"] = "cmdline", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "timeoutmsec", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1, 2}, ["param_kinds"] = {"out_string", "in_string", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "FindTempoTimeSigMarker", ["category"] = "markers_regions", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Find the tempo/time signature marker that falls at or before this time position (the marker that is in effect as of this time position).", ["eel"] = "int FindTempoTimeSigMarker(ReaProject project, time)", ["lua"] = "integer reaper.FindTempoTimeSigMarker(ReaProject project, number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "GSC_mainwnd", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "this is just like win32 GetSysColor() but can have overrides.", ["eel"] = "int GSC_mainwnd(int t)", ["lua"] = "integer reaper.GSC_mainwnd(integer t)", ["inputs"] = {{["name"] = "t", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "GSC_mainwnd", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "this is just like win32 GetSysColor() but can have overrides.", ["eel"] = "int GSC_mainwnd(int t)", ["lua"] = "integer reaper.GSC_mainwnd(integer t)", ["inputs"] = {{["name"] = "t", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "GetActiveTake", ["category"] = "take", ["mutating"] = false, ["ret_kind"] = "ptr_MediaItem_Take", ["ret_type"] = "MediaItem_Take", ["desc"] = "get the active take in this item", ["eel"] = "MediaItem_Take GetActiveTake(MediaItem item)", ["lua"] = "MediaItem_Take reaper.GetActiveTake(MediaItem item)", ["inputs"] = {{["name"] = "item", ["kind"] = "item", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"item"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "GetAllProjectPlayStates", ["category"] = "project", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "returns the bitwise OR of all project play states (1=playing, 2=pause, 4=recording)", ["eel"] = "int GetAllProjectPlayStates(ReaProject ignoreProject)", ["lua"] = "integer reaper.GetAllProjectPlayStates(ReaProject ignoreProject)", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "GetAppVersion", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "Returns app version which may include an OS/arch signifier, such as: \"6.17\" (windows 32-bit), \"6.17/x64\" (windows 64-bit), \"6.17/OSX64\" (macOS 64-bit Intel), \"6.17/OSX\" (macOS 32-bit), \"6.17/macOS-arm64\", \"6.17/linux-x86_64\", \"6.17/linux-i6", ["eel"] = "bool GetAppVersion(#retval)", ["lua"] = "string reaper.GetAppVersion()", ["inputs"] = {}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {}, ["param_kinds"] = {"out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
@@ -22549,7 +22945,7 @@ local API_CATALOG = {
 {["name"] = "IsProjectDirty", ["category"] = "project", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Is the project dirty (needing save)? Always returns 0 if 'undo/prompt to save' is disabled in preferences.", ["eel"] = "int IsProjectDirty(ReaProject proj)", ["lua"] = "integer reaper.IsProjectDirty(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "IsTrackSelected", ["category"] = "track", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "", ["eel"] = "bool IsTrackSelected(MediaTrack track)", ["lua"] = "boolean reaper.IsTrackSelected(MediaTrack track)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"track"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "IsTrackVisible", ["category"] = "track", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "If mixer==true, returns true if the track is visible in the mixer. If mixer==false, returns true if the track is visible in the track control panel.", ["eel"] = "bool IsTrackVisible(MediaTrack track, bool mixer)", ["lua"] = "boolean reaper.IsTrackVisible(MediaTrack track, boolean mixer)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "mixer", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "LocalizeString", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "Returns a localized version of src_string, in section section. flags can have 1 set to only localize if sprintf-style formatting matches the original.", ["eel"] = "bool LocalizeString(#retval, \"src_string\", \"section\", int flags)", ["lua"] = "string reaper.LocalizeString(string src_string, string section, integer flags)", ["inputs"] = {{["name"] = "src_string", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "section", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 2}, {["name"] = "flags", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1, 2, 3}, ["param_kinds"] = {"out_string", "in_string", "in_string", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "LocalizeString", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "Returns a localized version of src_string, in section section. flags can have 1 set to only localize if sprintf-style formatting matches the original.", ["eel"] = "bool LocalizeString(#retval, \"src_string\", \"section\", int flags)", ["lua"] = "string reaper.LocalizeString(string src_string, string section, integer flags)", ["inputs"] = {{["name"] = "src_string", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "section", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 2}, {["name"] = "flags", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1, 2, 3}, ["param_kinds"] = {"out_string", "in_string", "in_string", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "Loop_OnArrow", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Move the loop selection left or right. Returns true if snap is enabled.", ["eel"] = "bool Loop_OnArrow(ReaProject project, int direction)", ["lua"] = "boolean reaper.Loop_OnArrow(ReaProject project, integer direction)", ["inputs"] = {{["name"] = "direction", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "MB", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "type 0=OK,1=OKCANCEL,2=ABORTRETRYIGNORE,3=YESNOCANCEL,4=YESNO,5=RETRYCANCEL : ret 1=OK,2=CANCEL,3=ABORT,4=RETRY,5=IGNORE,6=YES,7=NO", ["eel"] = "int MB(\"msg\", \"title\", int type)", ["lua"] = "integer reaper.MB(string msg, string title, integer type)", ["inputs"] = {{["name"] = "msg", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "title", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "type", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "in_string", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "MIDIEditorFlagsForTrack", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Get or set MIDI editor settings for this track. pitchwheelrange: semitones up or down. flags &1: snap pitch lane edits to semitones if pitchwheel range is defined.", ["eel"] = "MIDIEditorFlagsForTrack(MediaTrack track, int &pitchwheelrange, int &flags, bool is_set)", ["lua"] = "integer pitchwheelrange, integer flags = reaper.MIDIEditorFlagsForTrack(MediaTrack track, integer pitchwheelrange, integer flags, boolean is_set)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "is_set", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"pitchwheelrange", "flags"}, ["out_kinds"] = {"out_num", "out_num"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"track", "out_num", "out_num", "bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
@@ -22599,14 +22995,14 @@ local API_CATALOG = {
 {["name"] = "Main_openProject", ["category"] = "project", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "opens a project. will prompt the user to save unless name is prefixed with 'noprompt:'. If name is prefixed with 'template:', project file will be loaded as a template. If name is prefixed with 'fxoffline:', it will be loaded with all FX of", ["eel"] = "Main_openProject(\"name\")", ["lua"] = "reaper.Main_openProject(string name)", ["inputs"] = {{["name"] = "name", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "MarkProjectDirty", ["category"] = "project", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Marks project as dirty (needing save) if 'undo/prompt to save' is enabled in preferences.", ["eel"] = "MarkProjectDirty(ReaProject proj)", ["lua"] = "reaper.MarkProjectDirty(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "MarkTrackItemsDirty", ["category"] = "item", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "If track is supplied, item is ignored", ["eel"] = "MarkTrackItemsDirty(MediaTrack track, MediaItem item)", ["lua"] = "reaper.MarkTrackItemsDirty(MediaTrack track, MediaItem item)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "item", ["kind"] = "item", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "item"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "Master_GetPlayRate", ["category"] = "transport_action", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double Master_GetPlayRate(ReaProject project)", ["lua"] = "number reaper.Master_GetPlayRate(ReaProject project)", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "Master_GetPlayRateAtTime", ["category"] = "transport_action", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double Master_GetPlayRateAtTime(time_s, ReaProject proj)", ["lua"] = "number reaper.Master_GetPlayRateAtTime(number time_s, ReaProject proj)", ["inputs"] = {{["name"] = "time_s", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"num", "project"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "Master_GetTempo", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double Master_GetTempo()", ["lua"] = "number reaper.Master_GetTempo()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "Master_NormalizePlayRate", ["category"] = "transport_action", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Convert play rate to/from a value between 0 and 1, representing the position on the project playrate slider.", ["eel"] = "double Master_NormalizePlayRate(playrate, bool isnormalized)", ["lua"] = "number reaper.Master_NormalizePlayRate(number playrate, boolean isnormalized)", ["inputs"] = {{["name"] = "playrate", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "isnormalized", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"num", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "Master_NormalizeTempo", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Convert the tempo to/from a value between 0 and 1, representing bpm in the range of 40-296 bpm.", ["eel"] = "double Master_NormalizeTempo(bpm, bool isnormalized)", ["lua"] = "number reaper.Master_NormalizeTempo(number bpm, boolean isnormalized)", ["inputs"] = {{["name"] = "bpm", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "isnormalized", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"num", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "Master_GetPlayRate", ["category"] = "transport_action", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double Master_GetPlayRate(ReaProject project)", ["lua"] = "number reaper.Master_GetPlayRate(ReaProject project)", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "Master_GetPlayRateAtTime", ["category"] = "transport_action", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double Master_GetPlayRateAtTime(time_s, ReaProject proj)", ["lua"] = "number reaper.Master_GetPlayRateAtTime(number time_s, ReaProject proj)", ["inputs"] = {{["name"] = "time_s", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"num", "project"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "Master_GetTempo", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double Master_GetTempo()", ["lua"] = "number reaper.Master_GetTempo()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "Master_NormalizePlayRate", ["category"] = "transport_action", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Convert play rate to/from a value between 0 and 1, representing the position on the project playrate slider.", ["eel"] = "double Master_NormalizePlayRate(playrate, bool isnormalized)", ["lua"] = "number reaper.Master_NormalizePlayRate(number playrate, boolean isnormalized)", ["inputs"] = {{["name"] = "playrate", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "isnormalized", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"num", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "Master_NormalizeTempo", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Convert the tempo to/from a value between 0 and 1, representing bpm in the range of 40-296 bpm.", ["eel"] = "double Master_NormalizeTempo(bpm, bool isnormalized)", ["lua"] = "number reaper.Master_NormalizeTempo(number bpm, boolean isnormalized)", ["inputs"] = {{["name"] = "bpm", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "isnormalized", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"num", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "MediaExplorerGetLastPlayedFileInfo", ["category"] = "transport_action", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Get information about the most recently previewed Media Explorer file. filename: last played file name. filemode: &1:insert on new track, &2:insert into sampler, &8:tempo sync 1x, &16:tempo sync 0.5x, &32:tempo sync 2x, &64:do not preserve ", ["eel"] = "bool MediaExplorerGetLastPlayedFileInfo(#filename, int &filemode, &selstart, &selend, &pitchshift, &voladj, &rateadj, &sourcebpm, #extrainfo)", ["lua"] = "boolean retval, string filename, integer filemode, number selstart, number selend, number pitchshift, number voladj, number rateadj, number sourcebpm, string extrainfo = reaper.MediaExplorerGetLastPlayedFileInfo()", ["inputs"] = {}, ["out_names"] = {"filename", "filemode", "selstart", "selend", "pitchshift", "voladj", "rateadj", "sourcebpm", "extrainfo"}, ["out_kinds"] = {"out_string", "out_num", "out_num", "out_num", "out_num", "out_num", "out_num", "out_num", "out_string"}, ["lua_arg_pis"] = {}, ["param_kinds"] = {"out_string", "out_num", "out_num", "out_num", "out_num", "out_num", "out_num", "out_num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "MediaItemDescendsFromTrack", ["category"] = "item", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Returns 1 if the track holds the item, 2 if the track is a folder containing the track that holds the item, etc.", ["eel"] = "int MediaItemDescendsFromTrack(MediaItem item, MediaTrack track)", ["lua"] = "integer reaper.MediaItemDescendsFromTrack(MediaItem item, MediaTrack track)", ["inputs"] = {{["name"] = "item", ["kind"] = "item", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "track", ["kind"] = "track", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"item", "track"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "Menu_GetHash", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Get a string that only changes when menu/toolbar entries are added or removed (not re-ordered). Can be used to determine if a customized menu/toolbar differs from the default, or if the default changed after a menu/toolbar was customized. f", ["eel"] = "bool Menu_GetHash(\"menuname\", int flag, #hash)", ["lua"] = "boolean retval, string hash = reaper.Menu_GetHash(string menuname, integer flag)", ["inputs"] = {{["name"] = "menuname", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "flag", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"hash"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "int", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "MediaItemDescendsFromTrack", ["category"] = "item", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Returns 1 if the track holds the item, 2 if the track is a folder containing the track that holds the item, etc.", ["eel"] = "int MediaItemDescendsFromTrack(MediaItem item, MediaTrack track)", ["lua"] = "integer reaper.MediaItemDescendsFromTrack(MediaItem item, MediaTrack track)", ["inputs"] = {{["name"] = "item", ["kind"] = "item", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "track", ["kind"] = "track", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"item", "track"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "Menu_GetHash", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Get a string that only changes when menu/toolbar entries are added or removed (not re-ordered). Can be used to determine if a customized menu/toolbar differs from the default, or if the default changed after a menu/toolbar was customized. f", ["eel"] = "bool Menu_GetHash(\"menuname\", int flag, #hash)", ["lua"] = "boolean retval, string hash = reaper.Menu_GetHash(string menuname, integer flag)", ["inputs"] = {{["name"] = "menuname", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "flag", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"hash"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "int", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "MoveEditCursor", ["category"] = "transport_action", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "MoveEditCursor(adjamt, bool dosel)", ["lua"] = "reaper.MoveEditCursor(number adjamt, boolean dosel)", ["inputs"] = {{["name"] = "adjamt", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "dosel", ["kind"] = "bool", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"num", "bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "MoveMediaItemToTrack", ["category"] = "item", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "returns TRUE if move succeeded", ["eel"] = "bool MoveMediaItemToTrack(MediaItem item, MediaTrack desttr)", ["lua"] = "boolean reaper.MoveMediaItemToTrack(MediaItem item, MediaTrack desttr)", ["inputs"] = {{["name"] = "item", ["kind"] = "item", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "desttr", ["kind"] = "track", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"item", "track"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "MuteAllTracks", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "MuteAllTracks(bool mute)", ["lua"] = "reaper.MuteAllTracks(boolean mute)", ["inputs"] = {{["name"] = "mute", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
@@ -22619,8 +23015,8 @@ local API_CATALOG = {
 {["name"] = "OnStopButtonEx", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "direct way to simulate stop button hit", ["eel"] = "OnStopButtonEx(ReaProject proj)", ["lua"] = "reaper.OnStopButtonEx(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "OpenColorThemeFile", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "", ["eel"] = "bool OpenColorThemeFile(\"fn\")", ["lua"] = "boolean reaper.OpenColorThemeFile(string fn)", ["inputs"] = {{["name"] = "fn", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "OscLocalMessageToHost", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Send an OSC message directly to REAPER. The value argument may be NULL. The message will be matched against the default OSC patterns.", ["eel"] = "OscLocalMessageToHost(\"message\", optional valueIn)", ["lua"] = "reaper.OscLocalMessageToHost(string message, optional number valueIn)", ["inputs"] = {{["name"] = "message", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "valueIn", ["kind"] = "num", ["position"] = 1, ["optional"] = true, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "PCM_Sink_Enum", ["category"] = "file_source", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "uint", ["desc"] = "", ["eel"] = "uint PCM_Sink_Enum(int idx, #descstr)", ["lua"] = "integer retval, string descstr = reaper.PCM_Sink_Enum(integer idx)", ["inputs"] = {{["name"] = "idx", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"descstr"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "PCM_Sink_GetExtension", ["category"] = "file_source", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "", ["eel"] = "bool PCM_Sink_GetExtension(#retval, \"data\")", ["lua"] = "string reaper.PCM_Sink_GetExtension(string data)", ["inputs"] = {{["name"] = "data", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "in_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "PCM_Sink_Enum", ["category"] = "file_source", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "uint", ["desc"] = "", ["eel"] = "uint PCM_Sink_Enum(int idx, #descstr)", ["lua"] = "integer retval, string descstr = reaper.PCM_Sink_Enum(integer idx)", ["inputs"] = {{["name"] = "idx", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"descstr"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "PCM_Sink_GetExtension", ["category"] = "file_source", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "", ["eel"] = "bool PCM_Sink_GetExtension(#retval, \"data\")", ["lua"] = "string reaper.PCM_Sink_GetExtension(string data)", ["inputs"] = {{["name"] = "data", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "in_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "PluginWantsAlwaysRunFx", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "PluginWantsAlwaysRunFx(int amt)", ["lua"] = "reaper.PluginWantsAlwaysRunFx(integer amt)", ["inputs"] = {{["name"] = "amt", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "PreventUIRefresh", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "adds prevent_count to the UI refresh prevention state; always add then remove the same amount, or major disfunction will occur", ["eel"] = "PreventUIRefresh(int prevent_count)", ["lua"] = "reaper.PreventUIRefresh(integer prevent_count)", ["inputs"] = {{["name"] = "prevent_count", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "PromptForAction", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Uses the action list to choose an action. Call with session_mode=1 to create a session (init_id will be the initial action to select, or 0), then poll with session_mode=0, checking return value for user-selected action (will return 0 if no ", ["eel"] = "int PromptForAction(int session_mode, int init_id, int section_id)", ["lua"] = "integer reaper.PromptForAction(integer session_mode, integer init_id, integer section_id)", ["inputs"] = {{["name"] = "session_mode", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "init_id", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "section_id", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"int", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -22630,10 +23026,10 @@ local API_CATALOG = {
 {["name"] = "RemoveTrackSend", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Remove a send/receive/hardware output, return true on success. category is <0 for receives, 0=sends, 0x10000000 for UI-ordering of sends, or >0 for hardware outputs. See CreateTrackSend, GetSetTrackSendInfo, GetTrackSendInfo_Value, SetTrack", ["eel"] = "bool RemoveTrackSend(MediaTrack tr, int category, int sendidx)", ["lua"] = "boolean reaper.RemoveTrackSend(MediaTrack tr, integer category, integer sendidx)", ["inputs"] = {{["name"] = "tr", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "category", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "sendidx", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"track", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "RenderFileSection", ["category"] = "render", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Not available while playing back.", ["eel"] = "bool RenderFileSection(\"source_filename\", \"target_filename\", start_percent, end_percent, playrate)", ["lua"] = "boolean reaper.RenderFileSection(string source_filename, string target_filename, number start_percent, number end_percent, number playrate)", ["inputs"] = {{["name"] = "source_filename", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "target_filename", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "start_percent", ["kind"] = "num", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "end_percent", ["kind"] = "num", ["position"] = 3, ["optional"] = false, ["pi"] = 3}, {["name"] = "playrate", ["kind"] = "num", ["position"] = 4, ["optional"] = false, ["pi"] = 4}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3, 4}, ["param_kinds"] = {"in_string", "in_string", "num", "num", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "ReorderSelectedTracks", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Moves all selected tracks to immediately above track specified by index beforeTrackIdx, returns false if no tracks were selected. makePrevFolder=0 for normal, 1 = as child of track preceding track specified by beforeTrackIdx, 2 = if track p", ["eel"] = "bool ReorderSelectedTracks(int beforeTrackIdx, int makePrevFolder)", ["lua"] = "boolean reaper.ReorderSelectedTracks(integer beforeTrackIdx, integer makePrevFolder)", ["inputs"] = {{["name"] = "beforeTrackIdx", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "makePrevFolder", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "Resample_EnumModes", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "", ["eel"] = "bool Resample_EnumModes(#retval, int mode)", ["lua"] = "string reaper.Resample_EnumModes(integer mode)", ["inputs"] = {{["name"] = "mode", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "ResolveWildcards", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Resolve a wildcard string. Any wildcards that are valid in the Big Clock can be resolved using this function. Pass in timePosition=-1 to use the current project playback position.", ["eel"] = "ResolveWildcards(ReaProject project, timePosition, \"wildcards\", #resolvedString)", ["lua"] = "string resolvedString = reaper.ResolveWildcards(ReaProject project, number timePosition, string wildcards, string resolvedString)", ["inputs"] = {{["name"] = "timePosition", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "wildcards", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {"resolvedString"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"project", "num", "in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "Resample_EnumModes", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "", ["eel"] = "bool Resample_EnumModes(#retval, int mode)", ["lua"] = "string reaper.Resample_EnumModes(integer mode)", ["inputs"] = {{["name"] = "mode", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "ResolveWildcards", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Resolve a wildcard string. Any wildcards that are valid in the Big Clock can be resolved using this function. Pass in timePosition=-1 to use the current project playback position.", ["eel"] = "ResolveWildcards(ReaProject project, timePosition, \"wildcards\", #resolvedString)", ["lua"] = "string resolvedString = reaper.ResolveWildcards(ReaProject project, number timePosition, string wildcards, string resolvedString)", ["inputs"] = {{["name"] = "timePosition", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "wildcards", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {"resolvedString"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"project", "num", "in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "ReverseNamedCommandLookup", ["category"] = "transport_action", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "Get the named command for the given command ID. The returned string will not start with '_' (e.g. it will return \"SWS_ABOUT\"), it will be NULL if command_id is a native action.", ["eel"] = "bool ReverseNamedCommandLookup(#retval, int command_id)", ["lua"] = "string reaper.ReverseNamedCommandLookup(integer command_id)", ["inputs"] = {{["name"] = "command_id", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "SLIDER2DB", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double SLIDER2DB(y)", ["lua"] = "number reaper.SLIDER2DB(number y)", ["inputs"] = {{["name"] = "y", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "SLIDER2DB", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double SLIDER2DB(y)", ["lua"] = "number reaper.SLIDER2DB(number y)", ["inputs"] = {{["name"] = "y", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "ScaleFromEnvelopeMode", ["category"] = "envelope", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "See GetEnvelopeScalingMode.", ["eel"] = "double ScaleFromEnvelopeMode(int scaling_mode, val)", ["lua"] = "number reaper.ScaleFromEnvelopeMode(integer scaling_mode, number val)", ["inputs"] = {{["name"] = "scaling_mode", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "val", ["kind"] = "num", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"int", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "ScaleToEnvelopeMode", ["category"] = "envelope", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "See GetEnvelopeScalingMode.", ["eel"] = "double ScaleToEnvelopeMode(int scaling_mode, val)", ["lua"] = "number reaper.ScaleToEnvelopeMode(integer scaling_mode, number val)", ["inputs"] = {{["name"] = "scaling_mode", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "val", ["kind"] = "num", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"int", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "SelectAllMediaItems", ["category"] = "item", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "SelectAllMediaItems(ReaProject proj, bool selected)", ["lua"] = "reaper.SelectAllMediaItems(ReaProject proj, boolean selected)", ["inputs"] = {{["name"] = "selected", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
@@ -22703,8 +23099,8 @@ local API_CATALOG = {
 {["name"] = "TakeFX_CopyToTrack", ["category"] = "take_fx", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Copies (or moves) FX from src_take to dest_track. dest_fx can have 0x1000000 set to reference input FX. dest_fx can also have 0x800000 set to specify an unused FX slot. FX indices for tracks can have 0x1000000 added to them in order to refe", ["eel"] = "TakeFX_CopyToTrack(MediaItem_Take src_take, int src_fx, MediaTrack dest_track, int dest_fx, bool is_move)", ["lua"] = "reaper.TakeFX_CopyToTrack(MediaItem_Take src_take, integer src_fx, MediaTrack dest_track, integer dest_fx, boolean is_move)", ["inputs"] = {{["name"] = "src_take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "src_fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "dest_track", ["kind"] = "track", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "dest_fx", ["kind"] = "int", ["position"] = 3, ["optional"] = false, ["pi"] = 3}, {["name"] = "is_move", ["kind"] = "bool", ["position"] = 4, ["optional"] = false, ["pi"] = 4}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3, 4}, ["param_kinds"] = {"take", "int", "track", "int", "bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "TakeFX_Delete", ["category"] = "take_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Remove a FX from take chain (returns true on success) FX indices can have 0x2000000 added to them, in which case they will be used to address FX in containers. To address a container, the 1-based subitem is multiplied by one plus the count ", ["eel"] = "bool TakeFX_Delete(MediaItem_Take take, int fx)", ["lua"] = "boolean reaper.TakeFX_Delete(MediaItem_Take take, integer fx)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"take", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TakeFX_EndParamEdit", ["category"] = "take_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "FX indices can have 0x2000000 added to them, in which case they will be used to address FX in containers. To address a container, the 1-based subitem is multiplied by one plus the count of the FX chain and added to the 1-based container ite", ["eel"] = "bool TakeFX_EndParamEdit(MediaItem_Take take, int fx, int param)", ["lua"] = "boolean reaper.TakeFX_EndParamEdit(MediaItem_Take take, integer fx, integer param)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"take", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TakeFX_FormatParamValue", ["category"] = "take_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Note: only works with FX that support Cockos VST extensions. FX indices can have 0x2000000 added to them, in which case they will be used to address FX in containers. To address a container, the 1-based subitem is multiplied by one plus the", ["eel"] = "bool TakeFX_FormatParamValue(MediaItem_Take take, int fx, int param, val, #buf)", ["lua"] = "boolean retval, string buf = reaper.TakeFX_FormatParamValue(MediaItem_Take take, integer fx, integer param, number val)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "val", ["kind"] = "num", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"take", "int", "int", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TakeFX_FormatParamValueNormalized", ["category"] = "take_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Note: only works with FX that support Cockos VST extensions. FX indices can have 0x2000000 added to them, in which case they will be used to address FX in containers. To address a container, the 1-based subitem is multiplied by one plus the", ["eel"] = "bool TakeFX_FormatParamValueNormalized(MediaItem_Take take, int fx, int param, value, #buf)", ["lua"] = "boolean retval, string buf = reaper.TakeFX_FormatParamValueNormalized(MediaItem_Take take, integer fx, integer param, number value)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "value", ["kind"] = "num", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"take", "int", "int", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TakeFX_FormatParamValue", ["category"] = "take_fx", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Note: only works with FX that support Cockos VST extensions. FX indices can have 0x2000000 added to them, in which case they will be used to address FX in containers. To address a container, the 1-based subitem is multiplied by one plus the", ["eel"] = "bool TakeFX_FormatParamValue(MediaItem_Take take, int fx, int param, val, #buf)", ["lua"] = "boolean retval, string buf = reaper.TakeFX_FormatParamValue(MediaItem_Take take, integer fx, integer param, number val)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "val", ["kind"] = "num", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"take", "int", "int", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TakeFX_FormatParamValueNormalized", ["category"] = "take_fx", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Note: only works with FX that support Cockos VST extensions. FX indices can have 0x2000000 added to them, in which case they will be used to address FX in containers. To address a container, the 1-based subitem is multiplied by one plus the", ["eel"] = "bool TakeFX_FormatParamValueNormalized(MediaItem_Take take, int fx, int param, value, #buf)", ["lua"] = "boolean retval, string buf = reaper.TakeFX_FormatParamValueNormalized(MediaItem_Take take, integer fx, integer param, number value)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "value", ["kind"] = "num", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"take", "int", "int", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TakeFX_GetChainVisible", ["category"] = "take_fx", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "returns index of effect visible in chain, or -1 for chain hidden, or -2 for chain visible but no effect selected", ["eel"] = "int TakeFX_GetChainVisible(MediaItem_Take take)", ["lua"] = "integer reaper.TakeFX_GetChainVisible(MediaItem_Take take)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"take"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TakeFX_GetCount", ["category"] = "take_fx", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "", ["eel"] = "int TakeFX_GetCount(MediaItem_Take take)", ["lua"] = "integer reaper.TakeFX_GetCount(MediaItem_Take take)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"take"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TakeFX_GetEnabled", ["category"] = "take_fx", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "See TakeFX_SetEnabled FX indices can have 0x2000000 added to them, in which case they will be used to address FX in containers. To address a container, the 1-based subitem is multiplied by one plus the count of the FX chain and added to the", ["eel"] = "bool TakeFX_GetEnabled(MediaItem_Take take, int fx)", ["lua"] = "boolean reaper.TakeFX_GetEnabled(MediaItem_Take take, integer fx)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"take", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -22739,17 +23135,17 @@ local API_CATALOG = {
 {["name"] = "TakeFX_SetPreset", ["category"] = "take_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Activate a preset with the name shown in the REAPER dropdown. Full paths to .vstpreset files are also supported for VST3 plug-ins. See TakeFX_GetPreset. FX indices can have 0x2000000 added to them, in which case they will be used to address", ["eel"] = "bool TakeFX_SetPreset(MediaItem_Take take, int fx, \"presetname\")", ["lua"] = "boolean reaper.TakeFX_SetPreset(MediaItem_Take take, integer fx, string presetname)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "presetname", ["kind"] = "in_string", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"take", "int", "in_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TakeFX_SetPresetByIndex", ["category"] = "take_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Sets the preset idx, or the factory preset (idx==-2), or the default user preset (idx==-1). Returns true on success. See TakeFX_GetPresetIndex. FX indices can have 0x2000000 added to them, in which case they will be used to address FX in co", ["eel"] = "bool TakeFX_SetPresetByIndex(MediaItem_Take take, int fx, int idx)", ["lua"] = "boolean reaper.TakeFX_SetPresetByIndex(MediaItem_Take take, integer fx, integer idx)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "idx", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"take", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TakeFX_Show", ["category"] = "take_fx", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "showflag=0 for hidechain, =1 for show chain(index valid), =2 for hide floating window(index valid), =3 for show floating window (index valid) FX indices can have 0x2000000 added to them, in which case they will be used to address FX in cont", ["eel"] = "TakeFX_Show(MediaItem_Take take, int index, int showFlag)", ["lua"] = "reaper.TakeFX_Show(MediaItem_Take take, integer index, integer showFlag)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "index", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "showFlag", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"take", "int", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "TakeIsMIDI", ["category"] = "take", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Returns true if the active take contains MIDI.", ["eel"] = "bool TakeIsMIDI(MediaItem_Take take)", ["lua"] = "boolean reaper.TakeIsMIDI(MediaItem_Take take)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"take"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "ThemeLayout_GetLayout", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Gets theme layout information. section can be 'global' for global layout override, 'seclist' to enumerate a list of layout sections, otherwise a layout section such as 'mcp', 'tcp', 'trans', etc. idx can be -1 to query the current value, -2", ["eel"] = "bool ThemeLayout_GetLayout(\"section\", int idx, #name)", ["lua"] = "boolean retval, string name = reaper.ThemeLayout_GetLayout(string section, integer idx)", ["inputs"] = {{["name"] = "section", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "idx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"name"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "int", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "ThemeLayout_GetParameter", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "returns theme layout parameter. return value is cfg-name, or nil/empty if out of range.", ["eel"] = "bool ThemeLayout_GetParameter(#retval, int wp, optional #desc, optional int &value, optional int &defValue, optional int &minValue, optional int &maxValue)", ["lua"] = "string retval, optional string desc, optional integer value, optional integer defValue, optional integer minValue, optional integer maxValue = reaper.ThemeLayout_GetParameter(integer wp)", ["inputs"] = {{["name"] = "wp", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval", "desc", "value", "defValue", "minValue", "maxValue"}, ["out_kinds"] = {"out_string", "out_string", "out_num", "out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "int", "out_string", "out_num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "TakeIsMIDI", ["category"] = "take", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Returns true if the active take contains MIDI.", ["eel"] = "bool TakeIsMIDI(MediaItem_Take take)", ["lua"] = "boolean reaper.TakeIsMIDI(MediaItem_Take take)", ["inputs"] = {{["name"] = "take", ["kind"] = "take", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"take"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "ThemeLayout_GetLayout", ["category"] = "view_ui", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Gets theme layout information. section can be 'global' for global layout override, 'seclist' to enumerate a list of layout sections, otherwise a layout section such as 'mcp', 'tcp', 'trans', etc. idx can be -1 to query the current value, -2", ["eel"] = "bool ThemeLayout_GetLayout(\"section\", int idx, #name)", ["lua"] = "boolean retval, string name = reaper.ThemeLayout_GetLayout(string section, integer idx)", ["inputs"] = {{["name"] = "section", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "idx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"name"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "int", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "ThemeLayout_GetParameter", ["category"] = "view_ui", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "returns theme layout parameter. return value is cfg-name, or nil/empty if out of range.", ["eel"] = "bool ThemeLayout_GetParameter(#retval, int wp, optional #desc, optional int &value, optional int &defValue, optional int &minValue, optional int &maxValue)", ["lua"] = "string retval, optional string desc, optional integer value, optional integer defValue, optional integer minValue, optional integer maxValue = reaper.ThemeLayout_GetParameter(integer wp)", ["inputs"] = {{["name"] = "wp", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval", "desc", "value", "defValue", "minValue", "maxValue"}, ["out_kinds"] = {"out_string", "out_string", "out_num", "out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "int", "out_string", "out_num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "ThemeLayout_RefreshAll", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Refreshes all layouts", ["eel"] = "ThemeLayout_RefreshAll()", ["lua"] = "reaper.ThemeLayout_RefreshAll()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "ThemeLayout_SetParameter", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "sets theme layout parameter to value. persist=true in order to have change loaded on next theme load. note that the caller should update layouts via ??? to make changes visible.", ["eel"] = "bool ThemeLayout_SetParameter(int wp, int value, bool persist)", ["lua"] = "boolean reaper.ThemeLayout_SetParameter(integer wp, integer value, boolean persist)", ["inputs"] = {{["name"] = "wp", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "value", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "persist", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"int", "int", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap2_GetDividedBpmAtTime", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "get the effective BPM at the time (seconds) position (i.e. 2x in /8 signatures)", ["eel"] = "double TimeMap2_GetDividedBpmAtTime(ReaProject proj, time)", ["lua"] = "number reaper.TimeMap2_GetDividedBpmAtTime(ReaProject proj, number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap2_GetNextChangeTime", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "when does the next time map (tempo or time sig) change occur", ["eel"] = "double TimeMap2_GetNextChangeTime(ReaProject proj, time)", ["lua"] = "number reaper.TimeMap2_GetNextChangeTime(ReaProject proj, number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap2_QNToTime", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "converts project QN position to time.", ["eel"] = "double TimeMap2_QNToTime(ReaProject proj, qn)", ["lua"] = "number reaper.TimeMap2_QNToTime(ReaProject proj, number qn)", ["inputs"] = {{["name"] = "qn", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap2_beatsToTime", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "convert a beat position (or optionally a beats+measures if measures is non-NULL) to time.", ["eel"] = "double TimeMap2_beatsToTime(ReaProject proj, tpos, optional int measuresIn)", ["lua"] = "number reaper.TimeMap2_beatsToTime(ReaProject proj, number tpos, optional integer measuresIn)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "measuresIn", ["kind"] = "int", ["position"] = 1, ["optional"] = true, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"project", "num", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap2_timeToBeats", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "convert a time into beats. if measures is non-NULL, measures will be set to the measure count, return value will be beats since measure. if cml is non-NULL, will be set to current measure length in beats (i.e. time signature numerator) if f", ["eel"] = "double TimeMap2_timeToBeats(ReaProject proj, tpos, optional int &measures, optional int &cml, optional &fullbeats, optional int &cdenom)", ["lua"] = "number retval, optional integer measures, optional integer cml, optional number fullbeats, optional integer cdenom = reaper.TimeMap2_timeToBeats(ReaProject proj, number tpos)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"measures", "cml", "fullbeats", "cdenom"}, ["out_kinds"] = {"out_num", "out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num", "out_num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap2_timeToQN", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "converts project time position to QN position.", ["eel"] = "double TimeMap2_timeToQN(ReaProject proj, tpos)", ["lua"] = "number reaper.TimeMap2_timeToQN(ReaProject proj, number tpos)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap2_GetDividedBpmAtTime", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "get the effective BPM at the time (seconds) position (i.e. 2x in /8 signatures)", ["eel"] = "double TimeMap2_GetDividedBpmAtTime(ReaProject proj, time)", ["lua"] = "number reaper.TimeMap2_GetDividedBpmAtTime(ReaProject proj, number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap2_GetNextChangeTime", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "when does the next time map (tempo or time sig) change occur", ["eel"] = "double TimeMap2_GetNextChangeTime(ReaProject proj, time)", ["lua"] = "number reaper.TimeMap2_GetNextChangeTime(ReaProject proj, number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap2_QNToTime", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "converts project QN position to time.", ["eel"] = "double TimeMap2_QNToTime(ReaProject proj, qn)", ["lua"] = "number reaper.TimeMap2_QNToTime(ReaProject proj, number qn)", ["inputs"] = {{["name"] = "qn", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap2_beatsToTime", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "convert a beat position (or optionally a beats+measures if measures is non-NULL) to time.", ["eel"] = "double TimeMap2_beatsToTime(ReaProject proj, tpos, optional int measuresIn)", ["lua"] = "number reaper.TimeMap2_beatsToTime(ReaProject proj, number tpos, optional integer measuresIn)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "measuresIn", ["kind"] = "int", ["position"] = 1, ["optional"] = true, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"project", "num", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap2_timeToBeats", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "convert a time into beats. if measures is non-NULL, measures will be set to the measure count, return value will be beats since measure. if cml is non-NULL, will be set to current measure length in beats (i.e. time signature numerator) if f", ["eel"] = "double TimeMap2_timeToBeats(ReaProject proj, tpos, optional int &measures, optional int &cml, optional &fullbeats, optional int &cdenom)", ["lua"] = "number retval, optional integer measures, optional integer cml, optional number fullbeats, optional integer cdenom = reaper.TimeMap2_timeToBeats(ReaProject proj, number tpos)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"measures", "cml", "fullbeats", "cdenom"}, ["out_kinds"] = {"out_num", "out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num", "out_num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap2_timeToQN", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "converts project time position to QN position.", ["eel"] = "double TimeMap2_timeToQN(ReaProject proj, tpos)", ["lua"] = "number reaper.TimeMap2_timeToQN(ReaProject proj, number tpos)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap_GetDividedBpmAtTime", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "get the effective BPM at the time (seconds) position (i.e. 2x in /8 signatures)", ["eel"] = "double TimeMap_GetDividedBpmAtTime(time)", ["lua"] = "number reaper.TimeMap_GetDividedBpmAtTime(number time)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap_GetMeasureInfo", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Get the QN position and time signature information for the start of a measure. Return the time in seconds of the measure start.", ["eel"] = "double TimeMap_GetMeasureInfo(ReaProject proj, int measure, &qn_start, &qn_end, int &timesig_num, int &timesig_denom, &tempo)", ["lua"] = "number retval, number qn_start, number qn_end, integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetMeasureInfo(ReaProject proj, integer measure)", ["inputs"] = {{["name"] = "measure", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"qn_start", "qn_end", "timesig_num", "timesig_denom", "tempo"}, ["out_kinds"] = {"out_num", "out_num", "out_num", "out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "int", "out_num", "out_num", "out_num", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap_GetMetronomePattern", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Fills in a string representing the active metronome pattern. For example, in a 7/8 measure divided 3+4, the pattern might be \"ABCABCD\". For backwards compatibility, by default the function will return 1 for each primary beat and 2 for each ", ["eel"] = "int TimeMap_GetMetronomePattern(ReaProject proj, time, #pattern)", ["lua"] = "integer retval, string pattern = reaper.TimeMap_GetMetronomePattern(ReaProject proj, number time, string pattern)", ["inputs"] = {{["name"] = "time", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"pattern"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"project", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -22757,7 +23153,7 @@ local API_CATALOG = {
 {["name"] = "TimeMap_QNToMeasures", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Find which measure the given QN position falls in.", ["eel"] = "int TimeMap_QNToMeasures(ReaProject proj, qn, optional &qnMeasureStart, optional &qnMeasureEnd)", ["lua"] = "integer retval, optional number qnMeasureStart, optional number qnMeasureEnd = reaper.TimeMap_QNToMeasures(ReaProject proj, number qn)", ["inputs"] = {{["name"] = "qn", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"qnMeasureStart", "qnMeasureEnd"}, ["out_kinds"] = {"out_num", "out_num"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num", "out_num", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap_QNToTime", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "converts project QN position to time.", ["eel"] = "double TimeMap_QNToTime(qn)", ["lua"] = "number reaper.TimeMap_QNToTime(number qn)", ["inputs"] = {{["name"] = "qn", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap_QNToTime_abs", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Converts project quarter note count (QN) to time. QN is counted from the start of the project, regardless of any partial measures. See TimeMap2_QNToTime", ["eel"] = "double TimeMap_QNToTime_abs(ReaProject proj, qn)", ["lua"] = "number reaper.TimeMap_QNToTime_abs(ReaProject proj, number qn)", ["inputs"] = {{["name"] = "qn", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TimeMap_curFrameRate", ["category"] = "tempo_time", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Gets project framerate, and optionally whether it is drop-frame timecode", ["eel"] = "double TimeMap_curFrameRate(ReaProject proj, bool &dropFrame)", ["lua"] = "number retval, boolean dropFrame = reaper.TimeMap_curFrameRate(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {"dropFrame"}, ["out_kinds"] = {"out_num"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TimeMap_curFrameRate", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Gets project framerate, and optionally whether it is drop-frame timecode", ["eel"] = "double TimeMap_curFrameRate(ReaProject proj, bool &dropFrame)", ["lua"] = "number retval, boolean dropFrame = reaper.TimeMap_curFrameRate(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {"dropFrame"}, ["out_kinds"] = {"out_num"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project", "out_num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap_timeToQN", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "converts project QN position to time.", ["eel"] = "double TimeMap_timeToQN(tpos)", ["lua"] = "number reaper.TimeMap_timeToQN(number tpos)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TimeMap_timeToQN_abs", ["category"] = "tempo_time", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Converts project time position to quarter note count (QN). QN is counted from the start of the project, regardless of any partial measures. See TimeMap2_timeToQN", ["eel"] = "double TimeMap_timeToQN_abs(ReaProject proj, tpos)", ["lua"] = "number reaper.TimeMap_timeToQN_abs(ReaProject proj, number tpos)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"project", "num"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "ToggleTrackSendUIMute", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "send_idx<0 for receives, >=0 for hw ouputs, >=nb_of_hw_outputs for sends. Add 0x10000000 to the send index in order to access the ordering of the sends/hardware outputs in the mixer, which may be sparsely populated.", ["eel"] = "bool ToggleTrackSendUIMute(MediaTrack track, int send_idx)", ["lua"] = "boolean reaper.ToggleTrackSendUIMute(MediaTrack track, integer send_idx)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "send_idx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -22767,8 +23163,8 @@ local API_CATALOG = {
 {["name"] = "TrackFX_CopyToTrack", ["category"] = "track_fx", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Copies (or moves) FX from src_track to dest_track. Can be used with src_track=dest_track to reorder, FX indices have 0x1000000 set to reference input FX. dest_fx can also have 0x800000 set to specify an unused FX slot. FX indices for tracks", ["eel"] = "TrackFX_CopyToTrack(MediaTrack src_track, int src_fx, MediaTrack dest_track, int dest_fx, bool is_move)", ["lua"] = "reaper.TrackFX_CopyToTrack(MediaTrack src_track, integer src_fx, MediaTrack dest_track, integer dest_fx, boolean is_move)", ["inputs"] = {{["name"] = "src_track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "src_fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "dest_track", ["kind"] = "track", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "dest_fx", ["kind"] = "int", ["position"] = 3, ["optional"] = false, ["pi"] = 3}, {["name"] = "is_move", ["kind"] = "bool", ["position"] = 4, ["optional"] = false, ["pi"] = 4}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3, 4}, ["param_kinds"] = {"track", "int", "track", "int", "bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "TrackFX_Delete", ["category"] = "track_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Remove a FX from track chain (returns true on success) FX indices for tracks can have 0x1000000 added to them in order to reference record input FX (normal tracks) or hardware output FX (master track). FX indices can have 0x2000000 added to", ["eel"] = "bool TrackFX_Delete(MediaTrack track, int fx)", ["lua"] = "boolean reaper.TrackFX_Delete(MediaTrack track, integer fx)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TrackFX_EndParamEdit", ["category"] = "track_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "FX indices for tracks can have 0x1000000 added to them in order to reference record input FX (normal tracks) or hardware output FX (master track). FX indices can have 0x2000000 added to them, in which case they will be used to address FX in", ["eel"] = "bool TrackFX_EndParamEdit(MediaTrack track, int fx, int param)", ["lua"] = "boolean reaper.TrackFX_EndParamEdit(MediaTrack track, integer fx, integer param)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"track", "int", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TrackFX_FormatParamValue", ["category"] = "track_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Note: only works with FX that support Cockos VST extensions. FX indices for tracks can have 0x1000000 added to them in order to reference record input FX (normal tracks) or hardware output FX (master track). FX indices can have 0x2000000 ad", ["eel"] = "bool TrackFX_FormatParamValue(MediaTrack track, int fx, int param, val, #buf)", ["lua"] = "boolean retval, string buf = reaper.TrackFX_FormatParamValue(MediaTrack track, integer fx, integer param, number val)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "val", ["kind"] = "num", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"track", "int", "int", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "TrackFX_FormatParamValueNormalized", ["category"] = "track_fx", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Note: only works with FX that support Cockos VST extensions. FX indices for tracks can have 0x1000000 added to them in order to reference record input FX (normal tracks) or hardware output FX (master track). FX indices can have 0x2000000 ad", ["eel"] = "bool TrackFX_FormatParamValueNormalized(MediaTrack track, int fx, int param, value, #buf)", ["lua"] = "boolean retval, string buf = reaper.TrackFX_FormatParamValueNormalized(MediaTrack track, integer fx, integer param, number value)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "value", ["kind"] = "num", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"track", "int", "int", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TrackFX_FormatParamValue", ["category"] = "track_fx", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Note: only works with FX that support Cockos VST extensions. FX indices for tracks can have 0x1000000 added to them in order to reference record input FX (normal tracks) or hardware output FX (master track). FX indices can have 0x2000000 ad", ["eel"] = "bool TrackFX_FormatParamValue(MediaTrack track, int fx, int param, val, #buf)", ["lua"] = "boolean retval, string buf = reaper.TrackFX_FormatParamValue(MediaTrack track, integer fx, integer param, number val)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "val", ["kind"] = "num", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"track", "int", "int", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "TrackFX_FormatParamValueNormalized", ["category"] = "track_fx", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "Note: only works with FX that support Cockos VST extensions. FX indices for tracks can have 0x1000000 added to them in order to reference record input FX (normal tracks) or hardware output FX (master track). FX indices can have 0x2000000 ad", ["eel"] = "bool TrackFX_FormatParamValueNormalized(MediaTrack track, int fx, int param, value, #buf)", ["lua"] = "boolean retval, string buf = reaper.TrackFX_FormatParamValueNormalized(MediaTrack track, integer fx, integer param, number value)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fx", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "param", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "value", ["kind"] = "num", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"track", "int", "int", "num", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TrackFX_GetByName", ["category"] = "track_fx", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "Get the index of the first track FX insert that matches fxname. If the FX is not in the chain and instantiate is true, it will be inserted. See TrackFX_GetInstrument, TrackFX_GetEQ. Deprecated in favor of TrackFX_AddByName.", ["eel"] = "int TrackFX_GetByName(MediaTrack track, \"fxname\", bool instantiate)", ["lua"] = "integer reaper.TrackFX_GetByName(MediaTrack track, string fxname, boolean instantiate)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "fxname", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "instantiate", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"track", "in_string", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TrackFX_GetChainVisible", ["category"] = "track_fx", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "returns index of effect visible in chain, or -1 for chain hidden, or -2 for chain visible but no effect selected", ["eel"] = "int TrackFX_GetChainVisible(MediaTrack track)", ["lua"] = "integer reaper.TrackFX_GetChainVisible(MediaTrack track)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"track"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "TrackFX_GetCount", ["category"] = "track_fx", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "", ["eel"] = "int TrackFX_GetCount(MediaTrack track)", ["lua"] = "integer reaper.TrackFX_GetCount(MediaTrack track)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"track"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -22815,7 +23211,7 @@ local API_CATALOG = {
 {["name"] = "TrackList_AdjustWindows", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "TrackList_AdjustWindows(bool isMinor)", ["lua"] = "reaper.TrackList_AdjustWindows(boolean isMinor)", ["inputs"] = {{["name"] = "isMinor", ["kind"] = "bool", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"bool"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "TrackList_UpdateAllExternalSurfaces", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "TrackList_UpdateAllExternalSurfaces()", ["lua"] = "reaper.TrackList_UpdateAllExternalSurfaces()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "Track_GetPeakHoldDB", ["category"] = "track", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Returns meter hold state, in dB*0.01 (0 = +0dB, -0.01 = -1dB, 0.02 = +2dB, etc). If clear is set, clears the meter hold. If channel==1024 or channel==1025, returns loudness values if this is the master track or this track's VU meters are se", ["eel"] = "double Track_GetPeakHoldDB(MediaTrack track, int channel, bool clear)", ["lua"] = "number reaper.Track_GetPeakHoldDB(MediaTrack track, integer channel, boolean clear)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "channel", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "clear", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"track", "int", "bool"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "Track_GetPeakInfo", ["category"] = "render", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Returns peak meter value (1.0=+0dB, 0.0=-inf) for channel. If channel==1024 or channel==1025, returns loudness values if this is the master track or this track's VU meters are set to display loudness.", ["eel"] = "double Track_GetPeakInfo(MediaTrack track, int channel)", ["lua"] = "number reaper.Track_GetPeakInfo(MediaTrack track, integer channel)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "channel", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "Track_GetPeakInfo", ["category"] = "render", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Returns peak meter value (1.0=+0dB, 0.0=-inf) for channel. If channel==1024 or channel==1025, returns loudness values if this is the master track or this track's VU meters are set to display loudness.", ["eel"] = "double Track_GetPeakInfo(MediaTrack track, int channel)", ["lua"] = "number reaper.Track_GetPeakInfo(MediaTrack track, integer channel)", ["inputs"] = {{["name"] = "track", ["kind"] = "track", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "channel", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"track", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "Undo_BeginBlock", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "call to start a new block", ["eel"] = "Undo_BeginBlock()", ["lua"] = "reaper.Undo_BeginBlock()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "Undo_BeginBlock2", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "call to start a new block", ["eel"] = "Undo_BeginBlock2(ReaProject proj)", ["lua"] = "reaper.Undo_BeginBlock2(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"project"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "Undo_CanRedo2", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "returns string of next action,if able,NULL if not", ["eel"] = "bool Undo_CanRedo2(#retval, ReaProject proj)", ["lua"] = "string reaper.Undo_CanRedo2(ReaProject proj)", ["inputs"] = {}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "project"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
@@ -22841,27 +23237,27 @@ local API_CATALOG = {
 {["name"] = "UpdateTimeline", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Redraw the arrange view and ruler", ["eel"] = "UpdateTimeline()", ["lua"] = "reaper.UpdateTimeline()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "ViewPrefs", ["category"] = "view_ui", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Opens the prefs to a page, use pageByName if page is 0. ReaScript/EEL2 Built-in Function List", ["eel"] = "ViewPrefs(int page, \"pageByName\")", ["lua"] = "reaper.ViewPrefs(integer page, string pageByName)", ["inputs"] = {{["name"] = "page", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "pageByName", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"int", "in_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "adjustZoom", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "forceset=0,doupd=true,centermode=-1 for default", ["eel"] = "adjustZoom(amt, int forceset, bool doupd, int centermode)", ["lua"] = "reaper.adjustZoom(number amt, integer forceset, boolean doupd, integer centermode)", ["inputs"] = {{["name"] = "amt", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "forceset", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "doupd", ["kind"] = "bool", ["position"] = 2, ["optional"] = false, ["pi"] = 2}, {["name"] = "centermode", ["kind"] = "int", ["position"] = 3, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"num", "int", "bool", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "file_exists", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "returns true if path points to a valid, readable file", ["eel"] = "bool file_exists(\"path\")", ["lua"] = "boolean reaper.file_exists(string path)", ["inputs"] = {{["name"] = "path", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "file_exists", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "returns true if path points to a valid, readable file", ["eel"] = "bool file_exists(\"path\")", ["lua"] = "boolean reaper.file_exists(string path)", ["inputs"] = {{["name"] = "path", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "format_timestr", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Format tpos (which is time in seconds) as hh:mm:ss.sss. See format_timestr_pos, format_timestr_len.", ["eel"] = "format_timestr(tpos, #buf)", ["lua"] = "string buf = reaper.format_timestr(number tpos, string buf)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"num", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "format_timestr_len", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "time formatting mode overrides: -1=proj default. 0=time 1=measures.beats + time 2=measures.beats 3=seconds 4=samples 5=h:m:s:f offset is start of where the length will be calculated from", ["eel"] = "format_timestr_len(tpos, #buf, offset, int modeoverride)", ["lua"] = "string buf = reaper.format_timestr_len(number tpos, string buf, number offset, integer modeoverride)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "offset", ["kind"] = "num", ["position"] = 1, ["optional"] = false, ["pi"] = 2}, {["name"] = "modeoverride", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 3}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2, 3}, ["param_kinds"] = {"num", "out_string", "num", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "format_timestr_pos", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "time formatting mode overrides: -1=proj default. 0=time 1=measures.beats + time 2=measures.beats 3=seconds 4=samples 5=h:m:s:f", ["eel"] = "format_timestr_pos(tpos, #buf, int modeoverride)", ["lua"] = "string buf = reaper.format_timestr_pos(number tpos, string buf, integer modeoverride)", ["inputs"] = {{["name"] = "tpos", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "modeoverride", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"num", "out_string", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "genGuid", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "genGuid(#gGUID)", ["lua"] = "string gGUID = reaper.genGuid(string gGUID)", ["inputs"] = {}, ["out_names"] = {"gGUID"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "genGuid", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "genGuid(#gGUID)", ["lua"] = "string gGUID = reaper.genGuid(string gGUID)", ["inputs"] = {}, ["out_names"] = {"gGUID"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "get_config_var_string", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "bool", ["ret_type"] = "bool", ["desc"] = "gets ini configuration variable value as string. For most keys, this will get the in-memory copy of it, but for others it will actually read the .ini file directly.", ["eel"] = "bool get_config_var_string(\"name\", #buf)", ["lua"] = "boolean retval, string buf = reaper.get_config_var_string(string name)", ["inputs"] = {{["name"] = "name", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"buf"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "get_ini_file", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "Get reaper.ini full filename.", ["eel"] = "bool get_ini_file(#retval)", ["lua"] = "string reaper.get_ini_file()", ["inputs"] = {}, ["out_names"] = {"retval"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {}, ["param_kinds"] = {"out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "guidToString", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "dest should be at least 64 chars long to be safe", ["eel"] = "guidToString(\"gGUID\", #destNeed64)", ["lua"] = "string destNeed64 = reaper.guidToString(string gGUID, string destNeed64)", ["inputs"] = {{["name"] = "gGUID", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"destNeed64"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "image_resolve_fn", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "image_resolve_fn(\"in\", #out)", ["lua"] = "string out = reaper.image_resolve_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "joystick_enum", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "enumerates installed devices, returns GUID as a string", ["eel"] = "bool joystick_enum(#retval, int index, optional #namestr)", ["lua"] = "string retval, optional string namestr = reaper.joystick_enum(integer index)", ["inputs"] = {{["name"] = "index", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval", "namestr"}, ["out_kinds"] = {"out_string", "out_string"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "int", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "guidToString", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "dest should be at least 64 chars long to be safe", ["eel"] = "guidToString(\"gGUID\", #destNeed64)", ["lua"] = "string destNeed64 = reaper.guidToString(string gGUID, string destNeed64)", ["inputs"] = {{["name"] = "gGUID", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"destNeed64"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "image_resolve_fn", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "image_resolve_fn(\"in\", #out)", ["lua"] = "string out = reaper.image_resolve_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "joystick_enum", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "bool", ["desc"] = "enumerates installed devices, returns GUID as a string", ["eel"] = "bool joystick_enum(#retval, int index, optional #namestr)", ["lua"] = "string retval, optional string namestr = reaper.joystick_enum(integer index)", ["inputs"] = {{["name"] = "index", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"retval", "namestr"}, ["out_kinds"] = {"out_string", "out_string"}, ["lua_arg_pis"] = {1}, ["param_kinds"] = {"out_string", "int", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "midi_init", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Opens MIDI devices as configured in preferences. force_reinit_input and force_reinit_output force a particular device index to close/re-open (pass -1 to not force any devices to reopen).", ["eel"] = "midi_init(int force_reinit_input, int force_reinit_output)", ["lua"] = "reaper.midi_init(integer force_reinit_input, integer force_reinit_output)", ["inputs"] = {{["name"] = "force_reinit_input", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "force_reinit_output", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"int", "int"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "midi_reinit", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Reset (close and re-open) all MIDI devices", ["eel"] = "midi_reinit()", ["lua"] = "reaper.midi_reinit()", ["inputs"] = {}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {}, ["param_kinds"] = {}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "mkpanstr", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "mkpanstr(#strNeed64, pan)", ["lua"] = "string strNeed64 = reaper.mkpanstr(string strNeed64, number pan)", ["inputs"] = {{["name"] = "pan", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"strNeed64"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"out_string", "num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "mkvolpanstr", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "mkvolpanstr(#strNeed64, vol, pan)", ["lua"] = "string strNeed64 = reaper.mkvolpanstr(string strNeed64, number vol, number pan)", ["inputs"] = {{["name"] = "vol", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "pan", ["kind"] = "num", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {"strNeed64"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"out_string", "num", "num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
-{["name"] = "mkvolstr", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "mkvolstr(#strNeed64, vol)", ["lua"] = "string strNeed64 = reaper.mkvolstr(string strNeed64, number vol)", ["inputs"] = {{["name"] = "vol", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"strNeed64"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"out_string", "num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "mkpanstr", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "mkpanstr(#strNeed64, pan)", ["lua"] = "string strNeed64 = reaper.mkpanstr(string strNeed64, number pan)", ["inputs"] = {{["name"] = "pan", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"strNeed64"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"out_string", "num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "mkvolpanstr", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "mkvolpanstr(#strNeed64, vol, pan)", ["lua"] = "string strNeed64 = reaper.mkvolpanstr(string strNeed64, number vol, number pan)", ["inputs"] = {{["name"] = "vol", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}, {["name"] = "pan", ["kind"] = "num", ["position"] = 1, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {"strNeed64"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"out_string", "num", "num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "mkvolstr", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "", ["eel"] = "mkvolstr(#strNeed64, vol)", ["lua"] = "string strNeed64 = reaper.mkvolstr(string strNeed64, number vol)", ["inputs"] = {{["name"] = "vol", ["kind"] = "num", ["position"] = 0, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {"strNeed64"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"out_string", "num"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "parse_timestr", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Parse hh:mm:ss.sss time string, return time in seconds (or 0.0 on error). See parse_timestr_pos, parse_timestr_len.", ["eel"] = "double parse_timestr(\"buf\")", ["lua"] = "number reaper.parse_timestr(string buf)", ["inputs"] = {{["name"] = "buf", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "parse_timestr_len", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "time formatting mode overrides: -1=proj default. 0=time 1=measures.beats + time 2=measures.beats 3=seconds 4=samples 5=h:m:s:f", ["eel"] = "double parse_timestr_len(\"buf\", offset, int modeoverride)", ["lua"] = "number reaper.parse_timestr_len(string buf, number offset, integer modeoverride)", ["inputs"] = {{["name"] = "buf", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "offset", ["kind"] = "num", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "modeoverride", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "num", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "parse_timestr_pos", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "Parse time string, time formatting mode overrides: -1=proj default. 0=time 1=measures.beats + time 2=measures.beats 3=seconds 4=samples 5=h:m:s:f", ["eel"] = "double parse_timestr_pos(\"buf\", int modeoverride)", ["lua"] = "number reaper.parse_timestr_pos(string buf, integer modeoverride)", ["inputs"] = {{["name"] = "buf", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "modeoverride", ["kind"] = "int", ["position"] = 1, ["optional"] = false, ["pi"] = 1}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "parsepanstr", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double parsepanstr(\"str\")", ["lua"] = "number reaper.parsepanstr(string str)", ["inputs"] = {{["name"] = "str", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
+{["name"] = "parsepanstr", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "num", ["ret_type"] = "double", ["desc"] = "", ["eel"] = "double parsepanstr(\"str\")", ["lua"] = "number reaper.parsepanstr(string str)", ["inputs"] = {{["name"] = "str", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"in_string"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
 {["name"] = "reduce_open_files", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "garbage-collects extra open files and closes them. if flags has 1 set, this is done incrementally (call this from a regular timer, if desired). if flags has 2 set, files are aggressively closed (they may need to be re-opened very soon). ret", ["eel"] = "int reduce_open_files(int flags)", ["lua"] = "integer reaper.reduce_open_files(integer flags)", ["inputs"] = {{["name"] = "flags", ["kind"] = "int", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0}, ["param_kinds"] = {"int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
-{["name"] = "relative_fn", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Makes a filename \"in\" relative to the current project, if any.", ["eel"] = "relative_fn(\"in\", #out)", ["lua"] = "string out = reaper.relative_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
+{["name"] = "relative_fn", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Makes a filename \"in\" relative to the current project, if any.", ["eel"] = "relative_fn(\"in\", #out)", ["lua"] = "string out = reaper.relative_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "resolve_fn", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "See resolve_fn2.", ["eel"] = "resolve_fn(\"in\", #out)", ["lua"] = "string out = reaper.resolve_fn(string in, string out)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1}, ["param_kinds"] = {"in_string", "out_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "resolve_fn2", ["category"] = "misc", ["mutating"] = false, ["ret_kind"] = "null", ["ret_type"] = "void", ["desc"] = "Resolves a filename \"in\" by using project settings etc. If no file found, out will be a copy of in.", ["eel"] = "resolve_fn2(\"in\", #out, optional \"checkSubDir\")", ["lua"] = "string out = reaper.resolve_fn2(string in, string out, optional string checkSubDir)", ["inputs"] = {{["name"] = "in", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "checkSubDir", ["kind"] = "in_string", ["position"] = 1, ["optional"] = true, ["pi"] = 2}}, ["out_names"] = {"out"}, ["out_kinds"] = {"out_string"}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "out_string", "in_string"}, ["lua_out_start"] = 2, ["lua_has_ret"] = false},
 {["name"] = "set_config_var_string", ["category"] = "misc", ["mutating"] = true, ["ret_kind"] = "num", ["ret_type"] = "int", ["desc"] = "sets ini configuration variable value as string (converted to the appropriate type), in memory. Return value is 0 if failed, 1 if global preference, 2 if project setting. If persist is set to the correct type (1=global preference, 2=project", ["eel"] = "int set_config_var_string(\"name\", \"value\", int persist)", ["lua"] = "integer reaper.set_config_var_string(string name, string value, integer persist)", ["inputs"] = {{["name"] = "name", ["kind"] = "in_string", ["position"] = 0, ["optional"] = false, ["pi"] = 0}, {["name"] = "value", ["kind"] = "in_string", ["position"] = 1, ["optional"] = false, ["pi"] = 1}, {["name"] = "persist", ["kind"] = "int", ["position"] = 2, ["optional"] = false, ["pi"] = 2}}, ["out_names"] = {}, ["out_kinds"] = {}, ["lua_arg_pis"] = {0, 1, 2}, ["param_kinds"] = {"in_string", "in_string", "int"}, ["lua_out_start"] = 3, ["lua_has_ret"] = true},
@@ -22992,6 +23388,10 @@ end
 
 handlers["reaper.api_list"] = function(request)
   local a = (request and request.args) or {}
+  local allowed_keys = { category = true, mutating = true, method = true, search = true, query = true, offset = true, limit = true }
+  local unknown = {}
+  for k in pairs(a) do if not allowed_keys[k] then unknown[#unknown + 1] = tostring(k) end end
+  if #unknown > 0 then table.sort(unknown) return nil, "reaper_api_list: unknown parameter(s): " .. table.concat(unknown, ", ") .. " (allowed: category, mutating, method, search, query, offset, limit)" end
   local category = a.category
   if category ~= nil and category ~= json.null then
     if type(category) ~= "string" or not API_CATEGORY_SET[category] then
@@ -23011,9 +23411,11 @@ handlers["reaper.api_list"] = function(request)
     method_filter = a.method
   end
   local search = nil
-  if a.search ~= nil and a.search ~= json.null then
-    if type(a.search) ~= "string" then return nil, "search must be a string" end
-    search = a.search
+  local raw_search = a.search
+  if raw_search == nil or raw_search == json.null then raw_search = a.query end
+  if raw_search ~= nil and raw_search ~= json.null then
+    if type(raw_search) ~= "string" then return nil, "search/query must be a string" end
+    if raw_search ~= "" then search = raw_search:lower() end
   end
   local offset = 0
   if a.offset ~= nil and a.offset ~= json.null then
@@ -23033,7 +23435,7 @@ handlers["reaper.api_list"] = function(request)
     local ok = (not category or e.category == category)
       and (mut_filter == nil or e.mutating == mut_filter)
       and (not method_filter or e.name == method_filter)
-      and (not search or e.name:find(search, 1, true) ~= nil or e.desc:find(search, 1, true) ~= nil)
+      and (not search or e.name:lower():find(search, 1, true) ~= nil or e.desc:lower():find(search, 1, true) ~= nil)
     if ok then
       matched = matched + 1
       if matched > offset and #items < limit then
@@ -23046,28 +23448,32 @@ end
 
 local function api_effective_mutating(entry, raw_args)
   if not entry.mutating then return false end
-  if type(entry.name) == "string" and entry.name:sub(1, 6) == "GetSet" then
-    local a = raw_args
-    if type(a) == "string" then
-      local ok, dec = pcall(json.decode, a)
-      a = ok and dec or nil
-    end
-    if entry.name == "GetSetRepeat" or entry.name == "GetSetRepeatEx" then
-      for _, in_spec in ipairs(entry.inputs or {}) do
-        if in_spec.name == "val" then
-          local v = type(a) == "table" and a[in_spec.position + 1] or nil
-          if v == nil or v == json.null then return true end
-          return tonumber(v) ~= -1
-        end
-      end
-    end
+  local name = entry.name
+  local is_cond = type(name) == "string"
+    and (name:sub(1, 6) == "GetSet" or name == "MIDIEditorFlagsForTrack" or name == "Track_GetPeakHoldDB")
+  if not is_cond then return entry.mutating == true end
+  local a = raw_args
+  if type(a) == "string" then
+    local ok, dec = pcall(json.decode, a)
+    a = ok and dec or nil
+  end
+  if name == "GetSetRepeat" or name == "GetSetRepeatEx" then
     for _, in_spec in ipairs(entry.inputs or {}) do
-      local nm = in_spec.name
-      if in_spec.kind == "bool" and (nm == "set" or nm == "isSet" or nm == "is_set") then
+      if in_spec.name == "val" then
         local v = type(a) == "table" and a[in_spec.position + 1] or nil
-        if type(v) == "number" then v = v ~= 0 end
-        return v == true
+        if v == nil or v == json.null then return true end
+        return tonumber(v) ~= -1
       end
+    end
+  end
+  local flag_names = name == "Track_GetPeakHoldDB"
+    and { clear = true } or { set = true, isSet = true, is_set = true }
+  for _, in_spec in ipairs(entry.inputs or {}) do
+    local nm = in_spec.name
+    if in_spec.kind == "bool" and flag_names[nm] then
+      local v = type(a) == "table" and a[in_spec.position + 1] or nil
+      if type(v) == "number" then v = v ~= 0 end
+      return v == true
     end
   end
   return entry.mutating == true

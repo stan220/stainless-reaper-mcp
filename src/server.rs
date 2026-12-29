@@ -104,6 +104,9 @@ struct TrackFreezeBatchParams {
     /// Preview plan and skipped tracks without writing files (default false).
     #[serde(default)]
     dry_run: bool,
+    /// Start batch freeze asynchronously and return immediately with job_id. Job JSON on disk updates completed/total/current_track_index and per-track results between tracks; query track_job_status(job_id) or track_job_status(job_id, wait=true). Ignored when dry_run=true.
+    #[serde(default, rename = "async")]
+    run_async: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -340,7 +343,14 @@ struct ScriptListParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiNotesParams {
     /// Zero-based global MIDI item index.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Maximum notes to return, from 1 to 10000.
     #[serde(default = "default_midi_note_limit")]
     max_results: i64,
@@ -518,12 +528,26 @@ struct ItemListParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemInfoParams {
     /// Zero-based global item index.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemSelectParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default = "default_true")]
     selected: bool,
     #[serde(default)]
@@ -532,20 +556,41 @@ struct ItemSelectParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemSplitParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     position: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemSplitPositionsParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// JSON array of absolute project-time positions in seconds.
     positions: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemDuplicateParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     count: i64,
     #[serde(default)]
     spacing_sec: f64,
@@ -553,25 +598,53 @@ struct ItemDuplicateParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemMoveParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     new_position: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemLengthParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     length: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemVolumeParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     volume_db: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemMuteParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     mute: bool,
 }
 
@@ -581,7 +654,14 @@ fn default_unchanged() -> f64 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemFadeParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default = "default_unchanged")]
     fade_in: f64,
     #[serde(default = "default_unchanged")]
@@ -604,22 +684,43 @@ fn default_midi_item_length() -> f64 {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemCreateMidiParams {
     track_index: i64,
+    /// Item position in project seconds (default 0). Alias start_seconds also accepted.
     #[serde(default)]
-    position: f64,
+    position: Option<f64>,
+    /// Alias for position in project seconds; conflicts with a different position value are rejected.
+    #[serde(default)]
+    start_seconds: Option<f64>,
     #[serde(default = "default_midi_item_length")]
     length: f64,
+    /// Optional 0-based fixed lane index on tracks in fixed-lane mode (I_FREEMODE=2).
+    #[serde(default)]
+    lane_index: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ItemMoveToTrackParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     dest_track_index: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct ItemBatchEntrySpec {
     /// Project-global zero-based item index (from item_get_all).
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Set true to delete this item (deletes run last in descending index order).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delete: Option<bool>,
@@ -679,11 +780,16 @@ struct ItemsApplyParams {
     allow_partial: Option<bool>,
 }
 
-
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertNoteParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     channel: i64,
     pitch: i64,
     velocity: i64,
@@ -729,8 +835,16 @@ fn midi_notes_batch_schema(generator: &mut schemars::SchemaGenerator) -> schemar
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertNotesBatchParams {
-    track_index: i64,
+    #[serde(default)]
+    track_index: Option<i64>,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Native array (preferred, or JSON-encoded string) of {pitch, velocity, start, end, channel} note objects.
     #[schemars(schema_with = "midi_notes_batch_schema")]
     notes: Value,
@@ -741,7 +855,14 @@ struct MidiInsertNotesBatchParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiSetNoteParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     note_index: i64,
     #[serde(default = "default_unchanged_i64")]
     pitch: i64,
@@ -761,13 +882,27 @@ fn default_unchanged_i64() -> i64 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiNoteIndexParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     note_index: i64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiSelectNotesParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default = "default_true")]
     select_all: bool,
 }
@@ -775,7 +910,14 @@ struct MidiSelectNotesParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiProgramChangeParams {
     track_index: i64,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     channel: i64,
     program: i64,
     position: f64,
@@ -794,7 +936,14 @@ fn nullable_integer_schema(_generator: &mut schemars::SchemaGenerator) -> schema
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiInsertCcParams {
     track_index: i64,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     channel: i64,
     cc_number: i64,
     cc_value: i64,
@@ -803,14 +952,28 @@ struct MidiInsertCcParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiExtentsParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     start_qn: f64,
     end_qn: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiQuantizeParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     grid_seconds: f64,
     #[serde(default = "default_one")]
     strength: f64,
@@ -830,7 +993,14 @@ fn default_midi_velocity_amount() -> i64 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiHumanizeParams {
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default = "default_midi_timing_ms")]
     timing_ms: f64,
     #[serde(default = "default_midi_velocity_amount")]
@@ -1347,7 +1517,8 @@ fn default_reaeq_name() -> String {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxSetParamParams {
     /// Track index (0-based) or -1 for master.
-    track_index: i64,
+    #[serde(default)]
+    track_index: Option<i64>,
     /// FX chain index (0-based).
     fx_index: i64,
     /// Parameter index (integer) or parameter name / substring (string).
@@ -1373,6 +1544,12 @@ struct FxSetParamParams {
     /// Optional global item index (from item_get_all) to address a take's FX chain instead of track FX.
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional take index on the item (default -1 = active take) when item_index is given.
     #[serde(default)]
     take_index: Option<i64>,
@@ -1422,7 +1599,8 @@ struct FxOversamplingParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxSaveChainParams {
     /// Track index (0-based) or -1 for master.
-    track_index: i64,
+    #[serde(default)]
+    track_index: Option<i64>,
     /// Chain name (without .RfxChain extension).
     name: String,
     /// Optional subset of FX indices to save (all FX when omitted).
@@ -1431,6 +1609,12 @@ struct FxSaveChainParams {
     /// Optional global item index to save take FX chain instead of track FX chain.
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional take index when item_index is given (default -1 = active take).
     #[serde(default)]
     take_index: Option<i64>,
@@ -1442,7 +1626,8 @@ struct FxSaveChainParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxLoadChainParams {
     /// Track index (0-based) or -1 for master.
-    track_index: i64,
+    #[serde(default)]
+    track_index: Option<i64>,
     /// Saved FX chain name (top-level chain in REAPER's FXChains folder).
     name: String,
     /// Insert position (0-based) or -1 to append.
@@ -1451,6 +1636,12 @@ struct FxLoadChainParams {
     /// Optional global item index to load onto a take's FX chain instead.
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional take index when item_index is given (default -1 = active take).
     #[serde(default)]
     take_index: Option<i64>,
@@ -1759,12 +1950,19 @@ struct FxSetPreferencesParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxGetChunkParams {
     /// Track index (0-based) or -1 for master.
-    track_index: i64,
+    #[serde(default)]
+    track_index: Option<i64>,
     /// FX index (0-based).
     fx_index: i64,
     /// Optional global item index to read take FX chunk instead.
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default)]
     take_index: Option<i64>,
 }
@@ -1772,7 +1970,14 @@ struct FxGetChunkParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TakeFxTargetParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check; item must belong to this track.
     #[serde(default)]
     track_index: Option<i64>,
@@ -1843,6 +2048,12 @@ struct TrackCompLaneParams {
 struct ItemReverseParams {
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default)]
     item_indices: Option<Vec<i64>>,
     #[serde(default)]
@@ -1862,6 +2073,12 @@ struct ItemReverseParams {
 struct ItemNormalizeParams {
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default)]
     item_indices: Option<Vec<i64>>,
     #[serde(default)]
@@ -1885,6 +2102,12 @@ fn default_norm_target() -> String {
 struct ItemGlueParams {
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Global item indices to glue (at least 2 items).
     #[serde(default)]
     item_indices: Option<Vec<i64>>,
@@ -1909,6 +2132,12 @@ struct ItemFindSilenceParams {
     /// Global item index; omit to scan all audio items on track_index.
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default)]
     threshold_db: Option<f64>,
     #[serde(default)]
@@ -1921,6 +2150,12 @@ struct ItemRemoveSilenceParams {
     track_index: Option<i64>,
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default)]
     threshold_db: Option<f64>,
     #[serde(default)]
@@ -2112,7 +2347,14 @@ struct TracksConfigureParams {
 struct MidiInsertCcRampParams {
     #[serde(default)]
     track_index: Option<i64>,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     cc: i64,
     start_value: i64,
     end_value: i64,
@@ -2133,7 +2375,14 @@ struct MidiInsertCcRampParams {
 struct MidiInsertPitchBendParams {
     #[serde(default)]
     track_index: Option<i64>,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Bend amount in semitones (within bend_range).
     semitones: f64,
     /// Position in beats from item start.
@@ -2152,7 +2401,14 @@ struct MidiInsertPitchBendParams {
 struct MidiInsertPitchBendRampParams {
     #[serde(default)]
     track_index: Option<i64>,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     start_semitones: f64,
     end_semitones: f64,
     start_beat: f64,
@@ -2173,7 +2429,14 @@ struct MidiInsertPitchBendRampParams {
 struct MidiInsertAftertouchParams {
     #[serde(default)]
     track_index: Option<i64>,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Aftertouch pressure 0..127.
     pressure: i64,
     beat: f64,
@@ -2239,6 +2502,12 @@ struct MidiInsertEventsBatchParams {
     /// Global item index of an existing MIDI item to insert into. Omit to create a new MIDI item on track_index.
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Target track index (required when creating a new item; optional cross-check for existing item).
     #[serde(default)]
     track_index: Option<i64>,
@@ -2263,13 +2532,26 @@ struct MidiInsertEventsBatchParams {
     length_beats: Option<f64>,
     #[serde(default)]
     position: Option<f64>,
+    /// Optional 0-based fixed lane index (on fixed-lane tracks I_FREEMODE=2) for the created item.
+    #[serde(default)]
+    lane_index: Option<i64>,
+    /// Alias for length_seconds.
+    #[serde(default)]
+    length: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiGetEventsParams {
     #[serde(default)]
     track_index: Option<i64>,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Event type filter: all (default), cc, pitch_bend, program_change or aftertouch.
     #[serde(rename = "type", default)]
     event_type: Option<String>,
@@ -2292,7 +2574,14 @@ struct MidiGetEventsParams {
 struct MidiSetEventParams {
     #[serde(default)]
     track_index: Option<i64>,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Event index from midi_get_events.
     event_index: i64,
     #[serde(default)]
@@ -2315,7 +2604,14 @@ struct MidiSetEventParams {
 struct MidiDeleteEventsParams {
     #[serde(default)]
     track_index: Option<i64>,
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// all (default), cc, pitch_bend, program_change or aftertouch. Notes are never deleted.
     #[serde(rename = "type", default)]
     event_type: Option<String>,
@@ -2336,7 +2632,14 @@ struct MidiDeleteEventsParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiTransposeParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2359,7 +2662,14 @@ struct MidiTransposeParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiNudgeParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2382,7 +2692,14 @@ struct MidiNudgeParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiRampVelocityParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2405,7 +2722,14 @@ struct MidiRampVelocityParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiScaleVelocityParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2435,7 +2759,14 @@ struct MidiScaleVelocityParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiStrumParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2462,7 +2793,14 @@ struct MidiStrumParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiSnapToScaleParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2491,7 +2829,14 @@ struct MidiSnapToScaleParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiStretchParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2516,7 +2861,14 @@ struct MidiStretchParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiLegatoParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2547,7 +2899,14 @@ struct MidiLegatoParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MidiRemoveOverlapsParams {
     /// Global item index as returned by item_get_all.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Optional track index cross-check.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2578,6 +2937,12 @@ struct MidiSummarizeByBarParams {
     /// Optional global item index to summarize a single MIDI item.
     #[serde(default)]
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     #[serde(default)]
     start_bar: Option<i64>,
     #[serde(default)]
@@ -2680,6 +3045,7 @@ struct BatchCommandSpec {
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ReaperApiListParams {
     /// Exact ReaScript API method name to look up (returns single entry in methods).
     #[serde(default)]
@@ -2690,9 +3056,12 @@ struct ReaperApiListParams {
     /// Filter by mutating flag.
     #[serde(default)]
     mutating: Option<bool>,
-    /// Case-sensitive substring filter on method name or description.
+    /// Case-insensitive substring filter on method name or description. `query` is accepted as an alias.
     #[serde(default)]
     search: Option<String>,
+    /// Alias for search (case-insensitive substring filter on method name or description).
+    #[serde(default)]
+    query: Option<String>,
     /// Pagination offset, integer >= 0 (default 0).
     #[serde(default)]
     offset: Option<i64>,
@@ -2959,12 +3328,25 @@ struct ScriptRunParams {
     /// Explicitly opt out of timeout enforcement if debug.sethook is unavailable (risk of hanging REAPER).
     #[serde(default)]
     allow_no_timeout: Option<bool>,
+    /// Custom undo block label for this script (default "MCP: script_run"). Use one label for related edits or batch_execute for one combined undo entry.
+    #[serde(default)]
+    undo_label: Option<String>,
+    /// Skip wrapping execution in an undo block (for self-restoring diagnostic scripts that must not pollute Undo history). Default false; if the script errors/times out without undo grouping, verify/restore state manually.
+    #[serde(default)]
+    suppress_undo: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ChopPipelineParams {
     /// Global source audio item index.
+    #[serde(default = "crate::default_missing_item_index")]
     item_index: i64,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Chop style: future_bass, chillstep, porter, trap, mura_masa, odesza.
     style: Option<String>,
     /// slice-preserve or melody.
@@ -3044,11 +3426,18 @@ struct ComposeEditSectionParams {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ComposeChordsParams {
     /// Destination track index used when creating a new MIDI item.
-    track_index: i64,
+    #[serde(default)]
+    track_index: Option<i64>,
     /// Chord list string separated by commas or " - ", e.g. "Cmaj7, Fmaj7, G7, C".
     chords: String,
     /// Optional global item index of an existing MIDI item to write into.
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     start_qn: Option<f64>,
     chord_duration_qn: Option<f64>,
     velocity: Option<i64>,
@@ -3065,6 +3454,12 @@ struct ComposeDrumPatternParams {
     pattern: String,
     /// Optional global item index of an existing MIDI item.
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     steps_per_bar: Option<i64>,
     bar_count: Option<i64>,
     velocity: Option<i64>,
@@ -3281,6 +3676,12 @@ struct DrumHumanizeTakeParams {
     track_index: Option<i64>,
     /// Optional global item index of a MIDI item (overrides track lookup).
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Humanize strength 0..100 (default 25).
     amount: Option<f64>,
     /// Deterministic seed (default 20260827).
@@ -3304,6 +3705,12 @@ struct RiffInsertParams {
     track_index: Option<i64>,
     /// Optional global item index of an existing MIDI item to write into.
     item_index: Option<i64>,
+    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    #[serde(default)]
+    item_guid: Option<String>,
+    /// Alias for item_guid.
+    #[serde(default)]
+    guid: Option<String>,
     /// Instrument part: guitar (default), bass, or keys.
     part: Option<String>,
     /// Built-in riff preset: demo (default) or dropcs.
@@ -3496,6 +3903,12 @@ struct RenderProjectParams {
     /// Exclude these tracks (e.g. reference tracks) from the master render while keeping them unmuted in the project. Mutually exclusive with track_indices.
     #[serde(default)]
     exclude_track_indices: Option<Vec<i64>>,
+    /// Temporarily solo these tracks for master render (I_SOLO=1 on them, 0 on others) and restore prior solo flags afterwards. Mutually exclusive with track_indices and exclude_track_indices.
+    #[serde(default)]
+    solo_tracks: Option<Vec<i64>>,
+    /// Temporarily mute these tracks on top of the other selection settings and restore prior mute flags afterwards (wins on overlaps).
+    #[serde(default)]
+    mute_tracks: Option<Vec<i64>>,
     /// Render bounds mode: "project" (default) or "time_selection" (uses REAPER time selection when start_time/end_time are omitted).
     #[serde(default)]
     render_bounds: Option<String>,
@@ -3616,6 +4029,261 @@ struct TrackTemplateApplyParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TrackTemplateDeleteParams {
     name: String,
+}
+
+fn api_catalog_meta() -> &'static std::collections::HashMap<String, (bool, i64, i64)> {
+    static CATALOG: std::sync::OnceLock<std::collections::HashMap<String, (bool, i64, i64)>> =
+        std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let rows: Vec<(String, bool, i64, i64)> =
+            serde_json::from_str(include_str!("api_catalog_meta.json"))
+                .expect("valid embedded API catalog metadata");
+        rows.into_iter()
+            .map(|(name, m, sp, vp)| (name, (m, sp, vp)))
+            .collect()
+    })
+}
+
+fn reaper_api_call_is_read_only(map: &serde_json::Map<String, Value>) -> bool {
+    let Some(method) = map.get("method").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(&(mutating, set_pos, val_pos)) = api_catalog_meta().get(method) else {
+        return false;
+    };
+    if !mutating {
+        return true;
+    }
+    let arr: Vec<Value> = match map.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.clone(),
+        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_default(),
+        _ => return false,
+    };
+    let bool_at = |idx: usize| -> Option<bool> {
+        arr.get(idx).and_then(|v| {
+            v.as_bool().or_else(|| v.as_f64().map(|n| n != 0.0))
+        })
+    };
+    if method == "Track_GetPeakHoldDB" {
+        // Signature track, channel, clear: clear at compact position 2 (true only when clear=true).
+        return bool_at(2) != Some(true);
+    }
+    if method == "MIDIEditorFlagsForTrack" {
+        return set_pos >= 0 && bool_at(set_pos as usize) == Some(false);
+    }
+    if !method.starts_with("GetSet") {
+        return false;
+    }
+    if val_pos >= 0 {
+        return arr.get(val_pos as usize).and_then(Value::as_f64) == Some(-1.0);
+    }
+    if set_pos >= 0 {
+        return bool_at(set_pos as usize) == Some(false);
+    }
+    false
+}
+
+fn inlined_tool_schema(tool: &Tool) -> Value {
+    crate::surface::inline_local_schema_refs(&Value::Object(
+        tool.input_schema.as_ref().clone(),
+    ))
+}
+
+fn json_schema_type_names(ty: Option<&Value>) -> Option<Vec<&str>> {
+    match ty {
+        Some(Value::String(s)) => Some(vec![s.as_str()]),
+        Some(Value::Array(items)) => {
+            let names: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            if names.is_empty() { None } else { Some(names) }
+        }
+        _ => None,
+    }
+}
+
+fn value_matches_json_type(v: &Value, ty: &str) -> bool {
+    match ty {
+        "integer" => {
+            v.as_i64().is_some()
+                || v.as_u64().is_some()
+                || v.as_f64().is_some_and(|f| f.fract() == 0.0)
+        }
+        "number" => v.is_number(),
+        "string" => v.is_string(),
+        "boolean" => v.is_boolean(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        "null" => v.is_null(),
+        _ => true,
+    }
+}
+
+fn json_type_label(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn validate_reaper_tool_call_args(
+    tool_name: &str,
+    map: &serde_json::Map<String, Value>,
+    tool: &Tool,
+) -> Option<CallToolResponse> {
+    let schema: &serde_json::Map<String, Value> = tool.input_schema.as_ref();
+    let props = schema.get("properties")?.as_object()?;
+    if props.is_empty() {
+        return None;
+    }
+    let additional_ok = matches!(
+        schema.get("additionalProperties"),
+        Some(Value::Bool(true)) | Some(Value::Object(_))
+    ) || schema.get("allOf").is_some();
+
+    let mut unknown: Vec<String> = Vec::new();
+    if !additional_ok {
+        for k in map.keys() {
+            if !props.contains_key(k.as_str()) {
+                unknown.push(k.clone());
+            }
+        }
+        unknown.sort();
+    }
+    let mut missing: Vec<String> = Vec::new();
+    if let Some(req) = schema.get("required").and_then(Value::as_array) {
+        for r in req.iter().filter_map(Value::as_str) {
+            if map.get(r).map(|v| v.is_null()).unwrap_or(true) {
+                missing.push(r.to_string());
+            }
+        }
+    }
+    let mut type_errors: Vec<String> = Vec::new();
+    for (k, v) in map.iter() {
+        if v.is_null() {
+            continue;
+        }
+        let Some(ps) = props.get(k.as_str()).and_then(Value::as_object) else {
+            continue;
+        };
+        if ps.get("anyOf").is_some() || ps.get("oneOf").is_some() {
+            continue;
+        }
+        let Some(types) = json_schema_type_names(ps.get("type")) else {
+            continue;
+        };
+        if !types.iter().any(|t| value_matches_json_type(v, t)) {
+            type_errors.push(format!(
+                "field '{k}' expected {}, got {}",
+                types.join("/"),
+                json_type_label(v)
+            ));
+        }
+    }
+
+    let mut action_hint: Option<String> = None;
+    if tool_name == "transport_control"
+        && let Some(action) = map.get("action").and_then(Value::as_str)
+    {
+        let expected_fields: &[&str] = match action {
+            "set_position" => &["seconds"],
+            "set_bpm" => &["bpm"],
+            "set_playrate" => &["rate"],
+            "set_time_signature" => &["numerator", "denominator"],
+            _ => &[],
+        };
+        if !expected_fields.is_empty() {
+            let absent: Vec<&str> = expected_fields
+                .iter()
+                .copied()
+                .filter(|f| map.get(*f).map(|v| v.is_null()).unwrap_or(true))
+                .collect();
+            if !absent.is_empty() {
+                let quoted: Vec<String> = absent.iter().map(|f| format!("'{f}'")).collect();
+                action_hint = Some(format!(
+                    "action '{action}' requires field(s) {} (number)",
+                    quoted.join(", ")
+                ));
+            }
+        }
+        if action == "set_position" && map.get("position").is_some() {
+            action_hint = Some(match action_hint {
+                Some(h) => format!("{h}; 'position' is not used — pass 'seconds' (number)"),
+                None => "action 'set_position' uses 'seconds' (number), not 'position'".into(),
+            });
+        }
+    }
+
+    if unknown.is_empty()
+        && missing.is_empty()
+        && type_errors.is_empty()
+        && action_hint.is_none()
+    {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if !unknown.is_empty() {
+        let quoted: Vec<String> = unknown.iter().map(|u| format!("'{u}'")).collect();
+        let mut u = format!("unknown field(s) {}", quoted.join(", "));
+        if unknown.len() <= 3 {
+            let names: Vec<&str> = props.keys().map(String::as_str).collect();
+            let mut hints: Vec<String> = Vec::new();
+            for u0 in &unknown {
+                for h in crate::surface::did_you_mean(u0, &names, 2) {
+                    if !hints.contains(&h) {
+                        hints.push(h);
+                    }
+                }
+            }
+            if !hints.is_empty() {
+                u.push_str(&format!(
+                    " (closest fields by name similarity: {}; check input_schema)",
+                    hints.join(", ")
+                ));
+            }
+        }
+        parts.push(u);
+    }
+    if !missing.is_empty() {
+        parts.push(format!("missing required field(s): {}", missing.join(", ")));
+    }
+    if !type_errors.is_empty() {
+        parts.push(type_errors.join("; "));
+    }
+    if let Some(h) = action_hint {
+        parts.push(h);
+    }
+    let msg = format!("Tool '{tool_name}' invalid arguments — {}", parts.join("; "));
+    Some(tool_error_json(
+        "INVALID_PARAMETER",
+        &msg,
+        Some(json!({
+            "input_schema": inlined_tool_schema(tool),
+            "unknown_fields": unknown,
+            "missing_required": missing,
+            "type_errors": type_errors,
+            "valid_properties": props.keys().cloned().collect::<Vec<_>>(),
+        })),
+    ))
+}
+
+fn bridge_request_timeout(command: &str, timeout: Option<Duration>) -> Option<Duration> {
+    match timeout {
+        Some(t) => Some(t),
+        None
+            if matches!(
+                command,
+                "fx.add" | "fx.copy_to_track" | "fx.load_chain" | "fx.batch_add"
+            ) =>
+        {
+            Some(Duration::from_secs(45))
+        }
+        None => None,
+    }
 }
 
 fn strip_nulls(value: Value) -> Value {
@@ -3815,7 +4483,8 @@ impl ReaperUnifiedServer {
         let mut request = self.bridge.new_request(command, cleaned_args);
         request.dry_run = is_dry_run;
         request.undo_label = undo_label;
-        let result = match timeout {
+        let effective_timeout = bridge_request_timeout(command, timeout);
+        let result = match effective_timeout {
             Some(timeout) => self.bridge.execute_with_timeout(request, timeout).await,
             None => self.bridge.execute(request).await,
         };
@@ -4051,7 +4720,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "item_get_all",
-        description = r#"List media items across the whole project (track_index=-1 default) or on one track (track_index>=0) with position, length, gain, take name, source path and fades, capped by max_results. Adds lane_index (0-based fixed lane on I_FREEMODE=2 tracks, null otherwise). For full detail on one known item use item_get_info; for only selected items use selection_read with action="items". Read-only."#
+        description = r#"List media items across the whole project (track_index=-1 default) or on one track (track_index>=0) with position, length, gain, take name, source path, fades and stable guid (pass as item_guid or guid to item_*/midi_* tools to avoid positional index shifts), capped by max_results. Top-level total_count = matching item count before cap, total_items = project-wide item count, truncated = whether cap cut results. Adds lane_index (0-based fixed lane on I_FREEMODE=2 tracks, null otherwise), lane_plays and will_play. lane_plays (C_LANEPLAYS): 0=lane does not play, 1=plays exclusively, 2=plays with other lanes, -1/unknown when not fixed-lane (null); track fixed_lanes.all_lanes_play (C_ALLLANESPLAY): 0=no lanes play, 1=all lanes play, 2=some lanes play. will_play = item not muted AND track not muted AND (non-fixed-lane track OR item lane_plays in {1,2} AND all_lanes_play != 0) — global/folder solo of other tracks not included. For full detail on one known item use item_get_info; for only selected items use selection_read with action="items". Read-only."#
     )]
     async fn item_get_all(&self, Parameters(params): Parameters<ItemListParams>) -> String {
         self.execute_read_only(
@@ -4066,13 +4735,13 @@ impl ReaperUnifiedServer {
         description = r#"Get full detail (including lane_index on fixed-lane tracks) and audio source path for ONE media item by global item_index. Use item_get_all to list and discover item indices, or selection_read (action="items") for currently selected items. Read-only."#
     )]
     async fn item_get_info(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
-        self.execute_read_only("item.get_info", json!({"item_index": params.item_index}))
+        self.execute_read_only("item.get_info", json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref())}))
             .await
     }
 
     #[tool(description = "List all takes on an item with active and MIDI status. Read-only.")]
     async fn item_take_list(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
-        self.execute_read_only("item.take_list", json!({"item_index": params.item_index}))
+        self.execute_read_only("item.take_list", json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref())}))
             .await
     }
 
@@ -4595,7 +5264,7 @@ impl ReaperUnifiedServer {
     async fn midi_get_notes(&self, Parameters(params): Parameters<MidiNotesParams>) -> String {
         self.execute_read_only(
             "midi.get_notes",
-            json!({"item_index": params.item_index, "max_results": params.max_results, "selected_only": params.selected_only}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "max_results": params.max_results, "selected_only": params.selected_only}),
         )
         .await
     }
@@ -4604,7 +5273,7 @@ impl ReaperUnifiedServer {
     async fn midi_count_events(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
         self.execute_read_only(
             "midi.count_events",
-            json!({"item_index": params.item_index}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref())}),
         )
         .await
     }
@@ -4632,7 +5301,7 @@ impl ReaperUnifiedServer {
             .await
     }
 
-    #[tool(description = "Get the project-wide send and receive routing diagram. Read-only.")]
+    #[tool(description = "Get the project-wide send and receive routing diagram. Each send entry includes volume_db, mute, pan, send_mode (post_fader / pre_fader_post_fx / pre_fader_pre_fx / post_fx_only), send_mode_raw, src_chan (I_SRCCHAN) and dest_chan (I_DSTCHAN) for direct round-trip into send_edit. Read-only.")]
     async fn send_get_routing_diagram(&self) -> String {
         self.execute_read_only("send.get_routing_diagram", json!({}))
             .await
@@ -4933,7 +5602,7 @@ impl ReaperUnifiedServer {
     async fn item_select(&self, Parameters(params): Parameters<ItemSelectParams>) -> String {
         self.execute_mutation(
             "item.select",
-            json!({"item_index": params.item_index, "selected": params.selected, "exclusive": params.exclusive}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "selected": params.selected, "exclusive": params.exclusive}),
             "item_select",
         )
         .await
@@ -4943,7 +5612,7 @@ impl ReaperUnifiedServer {
     async fn item_split(&self, Parameters(params): Parameters<ItemSplitParams>) -> String {
         self.execute_mutation(
             "item.split",
-            json!({"item_index": params.item_index, "position": params.position}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "position": params.position}),
             "item_split",
         )
         .await
@@ -4958,7 +5627,7 @@ impl ReaperUnifiedServer {
     ) -> String {
         self.execute_mutation(
             "item.split_at_transients",
-            json!({"item_index": params.item_index}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref())}),
             "item_split_at_transients",
         )
         .await
@@ -4973,7 +5642,7 @@ impl ReaperUnifiedServer {
     ) -> String {
         self.execute_mutation(
             "item.split_at_positions",
-            json!({"item_index": params.item_index, "positions": params.positions}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "positions": params.positions}),
             "item_split_at_positions",
         )
         .await
@@ -4985,7 +5654,7 @@ impl ReaperUnifiedServer {
     async fn item_duplicate(&self, Parameters(params): Parameters<ItemDuplicateParams>) -> String {
         self.execute_mutation(
             "item.duplicate",
-            json!({"item_index": params.item_index, "count": params.count, "spacing_sec": params.spacing_sec}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "count": params.count, "spacing_sec": params.spacing_sec}),
             "item_duplicate",
         )
         .await
@@ -4999,7 +5668,7 @@ impl ReaperUnifiedServer {
         let result = self
             .execute_mutation(
                 "item.delete",
-                json!({"item_index": params.item_index}),
+                json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref())}),
                 "item_delete",
             )
             .await;
@@ -5017,7 +5686,7 @@ impl ReaperUnifiedServer {
     async fn item_move(&self, Parameters(params): Parameters<ItemMoveParams>) -> String {
         self.execute_mutation(
             "item.move",
-            json!({"item_index": params.item_index, "new_position": params.new_position}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "new_position": params.new_position}),
             "item_move",
         )
         .await
@@ -5032,7 +5701,7 @@ impl ReaperUnifiedServer {
     ) -> String {
         self.execute_mutation(
             "item.move_to_track",
-            json!({"item_index": params.item_index, "dest_track_index": params.dest_track_index}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "dest_track_index": params.dest_track_index}),
             "item_move_to_track",
         )
         .await
@@ -5042,7 +5711,7 @@ impl ReaperUnifiedServer {
     async fn item_set_length(&self, Parameters(params): Parameters<ItemLengthParams>) -> String {
         self.execute_mutation(
             "item.set_length",
-            json!({"item_index": params.item_index, "length": params.length}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "length": params.length}),
             "item_set_length",
         )
         .await
@@ -5052,7 +5721,7 @@ impl ReaperUnifiedServer {
     async fn item_set_volume(&self, Parameters(params): Parameters<ItemVolumeParams>) -> String {
         self.execute_mutation(
             "item.set_volume",
-            json!({"item_index": params.item_index, "volume_db": params.volume_db}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "volume_db": params.volume_db}),
             "item_set_volume",
         )
         .await
@@ -5062,7 +5731,7 @@ impl ReaperUnifiedServer {
     async fn item_set_mute(&self, Parameters(params): Parameters<ItemMuteParams>) -> String {
         self.execute_mutation(
             "item.set_mute",
-            json!({"item_index": params.item_index, "mute": params.mute}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "mute": params.mute}),
             "item_set_mute",
         )
         .await
@@ -5072,7 +5741,7 @@ impl ReaperUnifiedServer {
     async fn item_set_fade(&self, Parameters(params): Parameters<ItemFadeParams>) -> String {
         self.execute_mutation(
             "item.set_fade",
-            json!({"item_index": params.item_index, "fade_in": params.fade_in, "fade_out": params.fade_out}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "fade_in": params.fade_in, "fade_out": params.fade_out}),
             "item_set_fade",
         )
         .await
@@ -5104,9 +5773,15 @@ impl ReaperUnifiedServer {
         &self,
         Parameters(params): Parameters<ItemCreateMidiParams>,
     ) -> String {
+        if let (Some(p), Some(s)) = (params.position, params.start_seconds)
+            && (p - s).abs() > 1e-9
+        {
+            return command_error("INVALID_PARAMETER", "position and start_seconds must not conflict");
+        }
+        let pos = params.position.or(params.start_seconds).unwrap_or(0.0);
         self.execute_mutation(
             "item.create_midi",
-            json!({"track_index": params.track_index, "position": params.position, "length": params.length}),
+            json!({"track_index": params.track_index, "position": pos, "length": params.length, "lane_index": params.lane_index}),
             "item_create_midi",
         )
         .await
@@ -5145,7 +5820,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.insert_note",
             json!({
-                "item_index": params.item_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "channel": params.channel,
                 "pitch": params.pitch,
                 "velocity": params.velocity,
@@ -5178,7 +5853,7 @@ impl ReaperUnifiedServer {
         };
         self.execute_mutation(
             "midi.insert_notes_batch",
-            json!({"track_index": params.track_index, "item_index": params.item_index, "notes": notes, "time_unit": params.time_unit}),
+            json!({"track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "notes": notes, "time_unit": params.time_unit}),
             "midi_insert_notes_batch",
         )
         .await
@@ -5191,7 +5866,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.set_note",
             json!({
-                "item_index": params.item_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "note_index": params.note_index,
                 "pitch": params.pitch,
                 "velocity": params.velocity,
@@ -5211,7 +5886,7 @@ impl ReaperUnifiedServer {
     ) -> String {
         self.execute_mutation(
             "midi.delete_note",
-            json!({"item_index": params.item_index, "note_index": params.note_index}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "note_index": params.note_index}),
             "midi_delete_note",
         )
         .await
@@ -5224,7 +5899,7 @@ impl ReaperUnifiedServer {
     ) -> String {
         self.execute_mutation(
             "midi.select_notes",
-            json!({"item_index": params.item_index, "select_all": params.select_all}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "select_all": params.select_all}),
             "midi_select_notes",
         )
         .await
@@ -5237,7 +5912,7 @@ impl ReaperUnifiedServer {
     ) -> String {
         self.execute_mutation(
             "midi.delete_all_notes",
-            json!({"item_index": params.item_index}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref())}),
             "midi_delete_all_notes",
         )
         .await
@@ -5252,7 +5927,7 @@ impl ReaperUnifiedServer {
             "midi.insert_program_change",
             json!({
                 "track_index": params.track_index,
-                "item_index": params.item_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "channel": params.channel,
                 "program": params.program,
                 "position": params.position,
@@ -5270,7 +5945,7 @@ impl ReaperUnifiedServer {
             "midi.insert_cc",
             json!({
                 "track_index": params.track_index,
-                "item_index": params.item_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "channel": params.channel,
                 "cc_number": params.cc_number,
                 "cc_value": params.cc_value,
@@ -5285,7 +5960,7 @@ impl ReaperUnifiedServer {
     async fn midi_sort(&self, Parameters(params): Parameters<ItemInfoParams>) -> String {
         self.execute_mutation(
             "midi.sort",
-            json!({"item_index": params.item_index}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref())}),
             "midi_sort",
         )
         .await
@@ -5298,7 +5973,7 @@ impl ReaperUnifiedServer {
     ) -> String {
         self.execute_mutation(
             "midi.set_item_extents",
-            json!({"item_index": params.item_index, "start_qn": params.start_qn, "end_qn": params.end_qn}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "start_qn": params.start_qn, "end_qn": params.end_qn}),
             "midi_set_item_extents",
         )
         .await
@@ -5310,7 +5985,7 @@ impl ReaperUnifiedServer {
     async fn midi_quantize(&self, Parameters(params): Parameters<MidiQuantizeParams>) -> String {
         self.execute_mutation(
             "midi.quantize",
-            json!({"item_index": params.item_index, "grid_seconds": params.grid_seconds, "strength": params.strength}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "grid_seconds": params.grid_seconds, "strength": params.strength}),
             "midi_quantize",
         )
         .await
@@ -5320,7 +5995,7 @@ impl ReaperUnifiedServer {
     async fn midi_humanize(&self, Parameters(params): Parameters<MidiHumanizeParams>) -> String {
         self.execute_mutation(
             "midi.humanize",
-            json!({"item_index": params.item_index, "timing_ms": params.timing_ms, "velocity_amount": params.velocity_amount}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "timing_ms": params.timing_ms, "velocity_amount": params.velocity_amount}),
             "midi_humanize",
         )
         .await
@@ -5408,7 +6083,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Render the master mix to an audio file (wav, mp3, ogg, flac or aiff), over the project, a time range, or time_selection, with optional track_indices / exclude_track_indices (render chosen tracks through master without reference contamination). Temporarily adjusts mute states during render and restores render/mute settings afterwards."
+        description = "Render the master mix to an audio file (wav, mp3, ogg, flac or aiff), over the project, a time range, or time_selection, with optional track_indices / exclude_track_indices (render chosen tracks through master without reference contamination). For track_indices: temporarily mutes non-selected tracks (never their folder ancestors) and clears solos during render, restoring all prior mute/solo flags afterwards; or pass solo_tracks (temporary solo isolation) / mute_tracks (explicit extra mutes). Fixed-lane lane_plays are left untouched."
     )]
     async fn render_project(&self, Parameters(params): Parameters<RenderProjectParams>) -> String {
         let path = match host::safe_path(&params.output_path) {
@@ -5453,9 +6128,19 @@ impl ReaperUnifiedServer {
                 "Give either track_indices or exclude_track_indices, not both",
             );
         }
+        if params.solo_tracks.is_some()
+            && (params.track_indices.is_some() || params.exclude_track_indices.is_some())
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give solo_tracks without track_indices or exclude_track_indices",
+            );
+        }
         for list in [
             params.track_indices.as_ref(),
             params.exclude_track_indices.as_ref(),
+            params.solo_tracks.as_ref(),
+            params.mute_tracks.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -5490,6 +6175,8 @@ impl ReaperUnifiedServer {
                 "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
                 "track_indices": params.track_indices,
                 "exclude_track_indices": params.exclude_track_indices,
+                "solo_tracks": params.solo_tracks,
+                "mute_tracks": params.mute_tracks,
                 "render_bounds": params.render_bounds,
             }),
             Some("MCP: render_project".into()),
@@ -5721,7 +6408,9 @@ impl ReaperUnifiedServer {
         result
     }
 
-    #[tool(description = "Freeze a track to stereo audio using REAPER action 41223 with I_FREEZECOUNT readback. Idempotent by default: if I_FREEZECOUNT > 0 and stack=false (default), returns already_frozen=true without re-running freeze or stacking I_FREEZECOUNT. For a new freeze: requires allow_disk_write=true (writes audio files), refuses tracks with no renderable non-muted items to avoid modal 'Nothing to render!', restores previous track selection after Main_OnCommand returns (render modal closed on main thread) and verifies freeze_count_after > freeze_count_before (never fakes success from selection/chunk diffs). While render modal is open, other bridge tools are unavailable — never blind-retry with stack=true. For many tracks use track_freeze_batch.")]
+    #[tool(
+        description = "Freeze a track to stereo audio using REAPER action 41223 with I_FREEZECOUNT readback. Idempotent by default: if I_FREEZECOUNT > 0 and stack=false (default), returns already_frozen=true without re-running freeze or stacking I_FREEZECOUNT. For a new freeze: requires allow_disk_write=true (writes audio files), refuses tracks with no renderable non-muted items to avoid modal 'Nothing to render!', restores previous track selection after Main_OnCommand returns (render modal closed on main thread) and verifies freeze_count_after > freeze_count_before (never fakes success from selection/chunk diffs). While render modal is open, other bridge tools are unavailable — never blind-retry with stack=true. For many tracks use track_freeze_batch."
+    )]
     async fn track_freeze(&self, Parameters(params): Parameters<TrackFreezeParams>) -> String {
         if params.run_async {
             if params.track_index < 0 {
@@ -5851,19 +6540,22 @@ impl ReaperUnifiedServer {
                     t.contains("render error") || t.contains("nothing to render")
                 });
                 if let Some(ed) = err_dlg {
-                    let mut closed = 0usize;
-                    if params.close_modal_on_error {
-                        closed = crate::win32::close_modal_dialogs_matching(&[
+                    let closed_info: Vec<crate::win32::ModalDialogInfo> = if params.close_modal_on_error {
+                        crate::win32::close_modal_dialogs_matching_with_info(&[
                             "render error",
                             "nothing to render",
-                        ]);
-                    }
+                        ])
+                    } else {
+                        Vec::new()
+                    };
+                    let closed = closed_info.len();
                     return serde_json::to_string_pretty(&json!({
                         "success": false,
                         "error": {
                             "code": "RENDER_MODAL_ERROR", "retryable": false,
                             "message": format!("REAPER opened a render error modal dialog: '{}' (never blind-retrying freeze)", ed.title),
                             "modal_dialog": ed, "closed_modal_dialogs": closed,
+                            "closed_modal_dialog_details": crate::win32::modal_dialogs_json(&closed_info),
                             "job": j,
                         },
                     }))
@@ -5955,10 +6647,54 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = "Freeze a list of tracks sequentially in ONE bridge call (up to 200 unique track_indices) with I_FREEZECOUNT verification and idempotency. Tracks with I_FREEZECOUNT > 0 (and stack=false default) return already_frozen=true without re-rendering or stacking. Other non-renderable tracks go to skipped instead of opening modal 'Nothing to render'. Verifies freeze_count_after > freeze_count_before per newly frozen track (no chunk-string false positives), restores track selection once for the batch, per-step native freeze undo. Requires allow_disk_write=true for real runs when any track still needs a new freeze. Returns freeze_count_before/after per track and succeeded/newly_frozen/already_frozen_count/failed/skipped counts. Use dry_run=true to preview.")]
-    async fn track_freeze_batch(&self, Parameters(params): Parameters<TrackFreezeBatchParams>) -> String {
+    #[tool(
+        description = "Freeze a list of tracks sequentially in ONE bridge call (up to 200 unique track_indices) with I_FREEZECOUNT verification and idempotency. Tracks with I_FREEZECOUNT > 0 (and stack=false default) return already_frozen=true without re-rendering or stacking. Other non-renderable tracks go to skipped instead of opening modal 'Nothing to render'. Verifies freeze_count_after > freeze_count_before per newly frozen track (no chunk-string false positives), restores track selection once for the batch, per-step native freeze undo. Requires allow_disk_write=true for real runs when any track still needs a new freeze. Returns freeze_count_before/after per track and succeeded/newly_frozen/already_frozen_count/failed/skipped counts. Use dry_run=true to preview (includes non-blocking warnings for folder parents, tracks inside folders, outgoing sends and solo states on track/folder chain). Pass async=true to run as a background batch job with disk job JSON progress (completed, total, current_track_index, per-track results) readable via track_job_status during render modals."
+    )]
+    async fn track_freeze_batch(
+        &self,
+        Parameters(params): Parameters<TrackFreezeBatchParams>,
+    ) -> String {
         if params.track_indices.is_empty() || params.track_indices.len() > 200 {
-            return command_error("INVALID_PARAMETER", "track_indices must contain 1-200 indices");
+            return command_error(
+                "INVALID_PARAMETER",
+                "track_indices must contain 1-200 indices",
+            );
+        }
+        if params.run_async && !params.dry_run {
+            let job_id = uuid::Uuid::new_v4().to_string();
+            let raw = self
+                .execute_bridge_with_timeout(
+                    "track.freeze_batch_start",
+                    json!({
+                        "job_id": job_id,
+                        "track_indices": params.track_indices,
+                        "allow_disk_write": params.allow_disk_write,
+                        "stack": params.stack,
+                        "continue_on_error": params.continue_on_error,
+                    }),
+                    Some("MCP: track_freeze_batch".into()),
+                    Duration::from_secs(30),
+                )
+                .await;
+            if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+                && payload.get("success").and_then(Value::as_bool) == Some(true)
+            {
+                let job_file = self
+                    .bridge
+                    .lua_root()
+                    .join("jobs")
+                    .join(format!("{job_id}.json"));
+                if let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) {
+                    data.insert("job_file".into(), json!(job_file.to_string_lossy()));
+                    data.insert("status_tool".into(), json!("track_job_status"));
+                    data.insert(
+                        "note".into(),
+                        json!("Async batch freeze started. Poll track_job_status(job_id) for completed/total/current_track_index/results (reads job JSON from disk even during render modal), or call track_job_status(job_id, wait=true)."),
+                    );
+                }
+                return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+            }
+            return raw;
         }
         self.execute_bridge_with_timeout(
             "track.freeze_batch",
@@ -6243,8 +6979,18 @@ impl ReaperUnifiedServer {
         description = r#"Set an FX parameter with host readback verification (and optional verify_audio audible-effect renders). UNITS: numeric `value` (and string numbers like '8.7' or '-16 dB') is in DISPLAY units (dB/Hz) unless normalized=true or raw=true; for a 0..1 position pass normalized_value (NOT value). Round-trip: fx_get_params `value` is now display units and round-trips directly into `value`; `normalized_value` goes to `normalized_value`; `raw_param_value` goes to `value` ONLY with raw=true. Bounded post-write refinement retries up to 3 extra writes. `success`/`verified` are true ONLY when host readback matches (`PARAM_READBACK_MISMATCH` otherwise). `verified` alone proves ONLY host readback — modular plugins (Ozone etc.) can report verified=true for unloaded modules/bands. Pass verify_audio=true to render an isolated window before and after the write and measure audible_effect + metric_delta (LUFS >=0.05 LU or >=0.1 dB in any of 5 zones/rms/side-to-mid counts as audible); revert_if_silent=true restores normalized_before when silent. Window via verify_start_time/end_time or verify_seconds (default 8s). Targets track insert FX (track_index + fx_index, -1 = master) or take FX with item_index."#
     )]
     async fn fx_set_param(&self, Parameters(params): Parameters<FxSetParamParams>) -> String {
-        if params.track_index < -1 {
+        if params.track_index.is_some_and(|t| t < -1) {
             return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1");
+        }
+        if params.track_index.is_none()
+            && params.item_index.is_none()
+            && params.item_guid.is_none()
+            && params.guid.is_none()
+        {
+            return command_error(
+                "INVALID_PARAMETER",
+                "track_index (or item_index/item_guid for take FX) is required",
+            );
         }
         if params.fx_index < 0 {
             return command_error("VALUE_OUT_OF_RANGE", "fx_index must be >= 0");
@@ -6280,7 +7026,7 @@ impl ReaperUnifiedServer {
         let mut args = json!({
             "track_index": params.track_index, "fx_index": params.fx_index, "param": params.param,
             "normalized": params.normalized, "raw": params.raw,
-            "item_index": params.item_index, "take_index": params.take_index,
+            "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "take_index": params.take_index,
         });
         if let Some(v) = &params.value {
             args["value"] = match v {
@@ -6314,8 +7060,14 @@ impl ReaperUnifiedServer {
             args["relative"] = json!(rv);
         }
         if params.verify_audio {
+            let Some(verify_track_index) = params.track_index else {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    "verify_audio requires explicit track_index",
+                );
+            };
             let verify_req = crate::analysis_tools::FxAudioVerifyRequest {
-                track_index: params.track_index,
+                track_index: verify_track_index,
                 fx_index: params.fx_index,
                 args,
                 item_index: params.item_index,
@@ -6396,7 +7148,7 @@ impl ReaperUnifiedServer {
         description = "Save all or selected FX (track or take chain) to a named .RfxChain file in REAPER's FXChains folder. Refuses to overwrite unless overwrite=true. Native fx_indices array."
     )]
     async fn fx_save_chain(&self, Parameters(params): Parameters<FxSaveChainParams>) -> String {
-        if params.track_index < -1 {
+        if params.track_index.is_some_and(|t| t < -1) {
             return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1");
         }
         if params.name.trim().is_empty() {
@@ -6412,7 +7164,7 @@ impl ReaperUnifiedServer {
             "fx.save_chain",
             json!({
                 "track_index": params.track_index, "name": params.name,
-                "fx_indices": params.fx_indices, "item_index": params.item_index,
+                "fx_indices": params.fx_indices, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "take_index": params.take_index, "overwrite": params.overwrite,
             }),
             "fx_save_chain",
@@ -6424,7 +7176,7 @@ impl ReaperUnifiedServer {
         description = "Load a saved .RfxChain into a track/master or an item's take FX chain at position (or append) and verify added FX names and indices."
     )]
     async fn fx_load_chain(&self, Parameters(params): Parameters<FxLoadChainParams>) -> String {
-        if params.track_index < -1 || params.name.trim().is_empty() {
+        if params.track_index.is_some_and(|t| t < -1) || params.name.trim().is_empty() {
             return command_error(
                 "INVALID_PARAMETER",
                 "track_index >= -1 and non-empty name required",
@@ -6437,7 +7189,7 @@ impl ReaperUnifiedServer {
             "fx.load_chain",
             json!({
                 "track_index": params.track_index, "name": params.name,
-                "position": params.position, "item_index": params.item_index,
+                "position": params.position, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "take_index": params.take_index,
             }),
             "fx_load_chain",
@@ -6776,7 +7528,7 @@ impl ReaperUnifiedServer {
         description = "Read raw RPP FX state chunk block (BYPASS..WAK, including plugin state/preset data) for a track FX or take FX. Read-only."
     )]
     async fn fx_get_chunk(&self, Parameters(params): Parameters<FxGetChunkParams>) -> String {
-        if params.track_index < -1
+        if params.track_index.is_some_and(|t| t < -1)
             || params.fx_index < 0
             || params.item_index.is_some_and(|i| i < 0)
         {
@@ -6787,7 +7539,7 @@ impl ReaperUnifiedServer {
         }
         self.execute_read_only(
             "fx.get_chunk",
-            json!({"track_index": params.track_index, "fx_index": params.fx_index, "item_index": params.item_index, "take_index": params.take_index}),
+            json!({"track_index": params.track_index, "fx_index": params.fx_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "take_index": params.take_index}),
         )
         .await
     }
@@ -6796,7 +7548,12 @@ impl ReaperUnifiedServer {
         description = "Add an FX plugin to an item's take by name and return its verified fx_index and take FX count. item_index is global as in item_get_all."
     )]
     async fn take_fx_add(&self, Parameters(params): Parameters<TakeFxAddParams>) -> String {
-        if params.target.item_index < 0 || params.target.take_index < -1 || params.position < -1 {
+        if (params.target.item_index < 0
+            && params.target.item_guid.is_none()
+            && params.target.guid.is_none())
+            || params.target.take_index < -1
+            || params.position < -1
+        {
             return command_error(
                 "VALUE_OUT_OF_RANGE",
                 "item_index >= 0, take_index >= -1, position >= -1 required",
@@ -6805,7 +7562,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "take_fx.add",
             json!({
-                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "item_index": params.target.item_index, "item_guid": params.target.item_guid.as_ref().or(params.target.guid.as_ref()), "track_index": params.target.track_index,
                 "take_index": params.target.take_index, "fx_name": params.fx_name, "position": params.position,
             }),
             "take_fx_add",
@@ -6817,7 +7574,12 @@ impl ReaperUnifiedServer {
         description = "Remove one FX from an item's take by fx_index with take FX count readback. item_index is global as in item_get_all."
     )]
     async fn take_fx_remove(&self, Parameters(params): Parameters<TakeFxRemoveParams>) -> String {
-        if params.target.item_index < 0 || params.target.take_index < -1 || params.fx_index < 0 {
+        if (params.target.item_index < 0
+            && params.target.item_guid.is_none()
+            && params.target.guid.is_none())
+            || params.target.take_index < -1
+            || params.fx_index < 0
+        {
             return command_error(
                 "VALUE_OUT_OF_RANGE",
                 "item_index, take_index (-1 allowed) and fx_index must be >= -1 with fx_index >= 0",
@@ -6826,7 +7588,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "take_fx.remove",
             json!({
-                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "item_index": params.target.item_index, "item_guid": params.target.item_guid.as_ref().or(params.target.guid.as_ref()), "track_index": params.target.track_index,
                 "take_index": params.target.take_index, "fx_index": params.fx_index,
             }),
             "take_fx_remove",
@@ -6847,7 +7609,7 @@ impl ReaperUnifiedServer {
         }
         self.execute_read_only(
             "take_fx.get_list",
-            json!({"item_index": params.item_index, "track_index": params.track_index, "take_index": params.take_index}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index, "take_index": params.take_index}),
         )
         .await
     }
@@ -6857,7 +7619,12 @@ impl ReaperUnifiedServer {
         &self,
         Parameters(params): Parameters<TakeFxSetEnabledParams>,
     ) -> String {
-        if params.target.item_index < 0 || params.target.take_index < -1 || params.fx_index < 0 {
+        if (params.target.item_index < 0
+            && params.target.item_guid.is_none()
+            && params.target.guid.is_none())
+            || params.target.take_index < -1
+            || params.fx_index < 0
+        {
             return command_error(
                 "VALUE_OUT_OF_RANGE",
                 "item_index >= 0, take_index >= -1 and fx_index >= 0 required",
@@ -6866,7 +7633,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "take_fx.set_enabled",
             json!({
-                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "item_index": params.target.item_index, "item_guid": params.target.item_guid.as_ref().or(params.target.guid.as_ref()), "track_index": params.target.track_index,
                 "take_index": params.target.take_index, "fx_index": params.fx_index, "enabled": params.enabled,
             }),
             "take_fx_set_enabled",
@@ -6882,7 +7649,9 @@ impl ReaperUnifiedServer {
         &self,
         Parameters(params): Parameters<TakeFxGetParamsParams>,
     ) -> String {
-        if params.target.item_index < 0
+        if (params.target.item_index < 0
+            && params.target.item_guid.is_none()
+            && params.target.guid.is_none())
             || params.target.take_index < -1
             || params.fx_index < 0
             || params.param_index.is_some_and(|p| p < 0)
@@ -6896,7 +7665,7 @@ impl ReaperUnifiedServer {
         self.execute_read_only(
             "take_fx.get_params",
             json!({
-                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "item_index": params.target.item_index, "item_guid": params.target.item_guid.as_ref().or(params.target.guid.as_ref()), "track_index": params.target.track_index,
                 "take_index": params.target.take_index, "fx_index": params.fx_index,
                 "param_index": params.param_index, "max_results": params.max_results,
             }),
@@ -6912,7 +7681,9 @@ impl ReaperUnifiedServer {
         &self,
         Parameters(params): Parameters<TakeFxSetParamParams>,
     ) -> String {
-        if params.target.item_index < 0
+        if (params.target.item_index < 0
+            && params.target.item_guid.is_none()
+            && params.target.guid.is_none())
             || params.target.take_index < -1
             || params.fx_index < 0
             || params.param_index < 0
@@ -6928,7 +7699,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "take_fx.set_param",
             json!({
-                "item_index": params.target.item_index, "track_index": params.target.track_index,
+                "item_index": params.target.item_index, "item_guid": params.target.item_guid.as_ref().or(params.target.guid.as_ref()), "track_index": params.target.track_index,
                 "take_index": params.target.take_index, "fx_index": params.fx_index,
                 "param_index": params.param_index, "value": params.value,
             }),
@@ -6963,6 +7734,8 @@ impl ReaperUnifiedServer {
     )]
     async fn item_reverse(&self, Parameters(params): Parameters<ItemReverseParams>) -> String {
         if params.item_index.is_none()
+            && params.item_guid.is_none()
+            && params.guid.is_none()
             && params.item_indices.is_none()
             && params.track_index.is_none()
         {
@@ -6974,7 +7747,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "item.reverse",
             json!({
-                "item_index": params.item_index, "item_indices": params.item_indices,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "item_indices": params.item_indices,
                 "track_index": params.track_index, "reversed": params.reversed,
                 "toggle": params.toggle, "as_new_take": params.as_new_take,
             }),
@@ -6988,6 +7761,8 @@ impl ReaperUnifiedServer {
     )]
     async fn item_normalize(&self, Parameters(params): Parameters<ItemNormalizeParams>) -> String {
         if params.item_index.is_none()
+            && params.item_guid.is_none()
+            && params.guid.is_none()
             && params.item_indices.is_none()
             && params.track_index.is_none()
         {
@@ -7011,7 +7786,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "item.normalize",
             json!({
-                "item_index": params.item_index, "item_indices": params.item_indices,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "item_indices": params.item_indices,
                 "track_index": params.track_index, "target": params.target,
                 "level_db": params.level_db, "together": params.together,
             }),
@@ -7025,6 +7800,8 @@ impl ReaperUnifiedServer {
     )]
     async fn item_glue(&self, Parameters(params): Parameters<ItemGlueParams>) -> String {
         if params.item_index.is_none()
+            && params.item_guid.is_none()
+            && params.guid.is_none()
             && params.item_indices.is_none()
             && params.track_index.is_none()
         {
@@ -7035,7 +7812,7 @@ impl ReaperUnifiedServer {
         }
         self.execute_mutation(
             "item.glue",
-            json!({"item_index": params.item_index, "item_indices": params.item_indices, "track_index": params.track_index}),
+            json!({"item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "item_indices": params.item_indices, "track_index": params.track_index}),
             "item_glue",
         )
         .await
@@ -7066,7 +7843,11 @@ impl ReaperUnifiedServer {
         &self,
         Parameters(params): Parameters<ItemFindSilenceParams>,
     ) -> String {
-        if params.track_index.is_none() && params.item_index.is_none() {
+        if params.track_index.is_none()
+            && params.item_index.is_none()
+            && params.item_guid.is_none()
+            && params.guid.is_none()
+        {
             return command_error("INVALID_PARAMETER", "Give track_index or item_index");
         }
         if params
@@ -7081,7 +7862,7 @@ impl ReaperUnifiedServer {
         self.execute_read_only(
             "item.find_silence",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "threshold_db": params.threshold_db, "min_length_s": params.min_length_s,
             }),
         )
@@ -7095,7 +7876,11 @@ impl ReaperUnifiedServer {
         &self,
         Parameters(params): Parameters<ItemRemoveSilenceParams>,
     ) -> String {
-        if params.track_index.is_none() && params.item_index.is_none() {
+        if params.track_index.is_none()
+            && params.item_index.is_none()
+            && params.item_guid.is_none()
+            && params.guid.is_none()
+        {
             return command_error("INVALID_PARAMETER", "Give track_index or item_index");
         }
         if let Some(r) = &params.ripple
@@ -7117,7 +7902,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "item.remove_silence",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "threshold_db": params.threshold_db, "min_length_s": params.min_length_s,
                 "padding_s": params.padding_s, "fade_s": params.fade_s, "ripple": params.ripple,
             }),
@@ -7287,7 +8072,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Read track state in one read-only tool. action="list" = all tracks (with fixed_lanes summary on I_FREEMODE=2 tracks); "get" = one track by track_index (with fixed_lanes); "mixer_state" = mixer snapshot; "peak" = peak levels for track_index (-1 = master track meter); "instruments" = tracks with instrument plugins. Replaces track_get_* tools."#
+        description = r#"Read track state in one read-only tool. action="list" = all tracks (with fixed_lanes summary on I_FREEMODE=2 tracks: lane_plays per lane where 0=lane off, 1=plays exclusively, 2=plays with others, -1=unknown, and all_lanes_play 0=none, 1=all, 2=some play); "get" = one track by track_index (with fixed_lanes); "mixer_state" = mixer snapshot; "peak" = peak levels for track_index (-1 = master track meter); "instruments" = tracks with instrument plugins. Replaces track_get_* tools."#
     )]
     async fn track_read(
         &self,
@@ -7326,7 +8111,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Read current selection in one read-only tool: action = tracks (selected tracks) | items (selected items with full properties) | time (time selection start/end)."#
+        description = r#"Read current selection in one read-only tool: action = tracks (selected tracks) | items (selected items with full properties, incl. guid) | time (time selection range in start/end/length and time_selection; loop bracket also returned in loop_selection/loop_start/loop_end/loop_length)."#
     )]
     async fn selection_read(
         &self,
@@ -7473,7 +8258,7 @@ impl ReaperUnifiedServer {
                         "name": t.name,
                         "description": t.description,
                         "read_only": crate::surface::tool_is_read_only(t),
-                        "input_schema": t.input_schema,
+                        "input_schema": inlined_tool_schema(t),
                         "annotations": t.annotations,
                     }));
                 } else {
@@ -7530,7 +8315,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "reaper_tool_call",
-        description = r#"Execute a domain tool by exact name discovered via reaper_tool_search. Pass name and arguments (object matching input_schema from reaper_tool_describe). Non-read-only target tools must first be passed to reaper_tool_describe (or given dry_run: true on tools whose schema supports dry_run; dry_run on a tool without dry_run in its schema returns DRY_RUN_UNSUPPORTED without executing). An unreviewed mutation returns DESCRIBE_REQUIRED with its input_schema without executing. Respects the active profile and read-only restrictions (never bypasses them). Legacy 1.4.0 tool names (e.g. track_set_volume, send_set_volume) are also accepted and translated automatically with a deprecation_warning field in the returned JSON (send_set_* aliases call their original native bridge command directly to preserve range semantics). Unknown names return TOOL_NOT_FOUND with did_you_mean suggestions. Logs journal entries and undo labels under the real target tool name. Annotations refer to potential mutating targets."#
+        description = r#"Execute a domain tool by exact name discovered via reaper_tool_search. Pass name and arguments (object matching input_schema from reaper_tool_describe). Non-read-only target tools must first be passed to reaper_tool_describe (or given dry_run: true on tools whose schema supports dry_run; dry_run on a tool without dry_run in its schema returns DRY_RUN_UNSUPPORTED without executing). An unreviewed mutation returns DESCRIBE_REQUIRED with its input_schema without executing (or pass top-level confirm: true on reaper_tool_call to skip the describe round-trip explicitly for short-lived stdio scripts; read-only targets and read-only reaper_api_call calls never require describe). Arguments are pre-checked against input_schema: unknown field names, missing required fields and primitive type mismatches return INVALID_PARAMETER with field-level details and inlined $ref schema (local $defs are inlined in reaper_tool_describe too). Respects the active profile and read-only restrictions (never bypasses them). Legacy 1.4.0 tool names (e.g. track_set_volume, send_set_volume) are also accepted and translated automatically with a deprecation_warning field in the returned JSON (send_set_* aliases call their original native bridge command directly to preserve range semantics). Unknown names return TOOL_NOT_FOUND with did_you_mean suggestions. Logs journal entries and undo labels under the real target tool name. Annotations refer to potential mutating targets."#
     )]
     async fn reaper_tool_call(
         &self,
@@ -7700,7 +8485,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.insert_cc_ramp",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "cc": params.cc, "start_value": params.start_value, "end_value": params.end_value,
                 "start_beat": params.start_beat, "end_beat": params.end_beat,
                 "channel": params.channel, "shape": params.shape, "tension": params.tension,
@@ -7733,7 +8518,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.insert_pitch_bend",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "semitones": params.semitones, "beat": params.beat, "bend_range": params.bend_range,
                 "channel": params.channel, "shape": params.shape, "replace": params.replace,
             }),
@@ -7761,7 +8546,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.insert_pitch_bend_ramp",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "start_semitones": params.start_semitones, "end_semitones": params.end_semitones,
                 "start_beat": params.start_beat, "end_beat": params.end_beat, "bend_range": params.bend_range,
                 "channel": params.channel, "shape": params.shape, "tension": params.tension,
@@ -7791,7 +8576,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.insert_aftertouch",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "pressure": params.pressure, "beat": params.beat, "pitch": params.pitch,
                 "channel": params.channel, "shape": params.shape, "replace": params.replace,
             }),
@@ -7810,7 +8595,11 @@ impl ReaperUnifiedServer {
         if params.events.is_empty() {
             return command_error("INVALID_PARAMETER", "events must be non-empty");
         }
-        if params.item_index.is_none() && params.track_index.is_none() {
+        if params.item_index.is_none()
+            && params.item_guid.is_none()
+            && params.guid.is_none()
+            && params.track_index.is_none()
+        {
             return command_error(
                 "INVALID_PARAMETER",
                 "track_index is required when item_index is omitted",
@@ -7831,7 +8620,7 @@ impl ReaperUnifiedServer {
         self.execute_read_only(
             "midi.get_events",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "type": params.event_type, "cc": params.cc, "channel": params.channel,
                 "start_beat": params.start_beat, "end_beat": params.end_beat,
                 "bend_range": params.bend_range, "fields": params.fields,
@@ -7858,7 +8647,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.set_event",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "event_index": params.event_index, "value": params.value, "beat": params.beat,
                 "channel": params.channel, "shape": params.shape, "tension": params.tension,
                 "bend_range": params.bend_range, "replace": params.replace,
@@ -7887,7 +8676,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.delete_events",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "type": params.event_type, "cc": params.cc, "channel": params.channel,
                 "start_beat": params.start_beat, "end_beat": params.end_beat,
                 "event_index": params.event_index,
@@ -7906,7 +8695,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.transpose",
             json!({
-                "item_index": params.item_index, "track_index": params.track_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index,
                 "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
                 "semitones": params.semitones,
             }),
@@ -7925,7 +8714,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.nudge",
             json!({
-                "item_index": params.item_index, "track_index": params.track_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index,
                 "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
                 "amount_beats": params.amount_beats,
             }),
@@ -7948,7 +8737,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.ramp_velocity",
             json!({
-                "item_index": params.item_index, "track_index": params.track_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index,
                 "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
                 "start_velocity": params.start_velocity, "end_velocity": params.end_velocity,
             }),
@@ -7967,7 +8756,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.scale_velocity",
             json!({
-                "item_index": params.item_index, "track_index": params.track_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index,
                 "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
                 "mode": params.mode, "ratio": params.ratio, "value": params.value, "pivot": params.pivot,
             }),
@@ -7986,7 +8775,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.strum",
             json!({
-                "item_index": params.item_index, "track_index": params.track_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index,
                 "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
                 "spread_beats": params.spread_beats, "direction": params.direction, "chord_window_beats": params.chord_window_beats,
             }),
@@ -8008,7 +8797,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.snap_to_scale",
             json!({
-                "item_index": params.item_index, "track_index": params.track_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index,
                 "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
                 "root": params.root, "mode": params.mode, "direction": params.direction,
             }),
@@ -8027,7 +8816,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.stretch",
             json!({
-                "item_index": params.item_index, "track_index": params.track_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index,
                 "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
                 "factor": params.factor, "pivot_beat": params.pivot_beat,
             }),
@@ -8043,7 +8832,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.legato",
             json!({
-                "item_index": params.item_index, "track_index": params.track_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index,
                 "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
                 "mode": params.mode, "voice": params.voice, "max_gap_beats": params.max_gap_beats, "length_beats": params.length_beats,
             }),
@@ -8062,7 +8851,7 @@ impl ReaperUnifiedServer {
         self.execute_mutation(
             "midi.remove_overlaps",
             json!({
-                "item_index": params.item_index, "track_index": params.track_index,
+                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "track_index": params.track_index,
                 "pitch_low": params.pitch_low, "pitch_high": params.pitch_high, "start_beat": params.start_beat, "end_beat": params.end_beat, "channel": params.channel, "return_notes": params.return_notes,
                 "mode": params.mode, "min_length_beats": params.min_length_beats,
             }),
@@ -8078,7 +8867,11 @@ impl ReaperUnifiedServer {
         &self,
         Parameters(params): Parameters<MidiSummarizeByBarParams>,
     ) -> String {
-        if params.track_index.is_none() && params.item_index.is_none() {
+        if params.track_index.is_none()
+            && params.item_index.is_none()
+            && params.item_guid.is_none()
+            && params.guid.is_none()
+        {
             return command_error("INVALID_PARAMETER", "Give track_index or item_index");
         }
         if params
@@ -8091,7 +8884,7 @@ impl ReaperUnifiedServer {
         self.execute_read_only(
             "midi.summarize_by_bar",
             json!({
-                "track_index": params.track_index, "item_index": params.item_index,
+                "track_index": params.track_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
                 "start_bar": params.start_bar, "end_bar": params.end_bar,
                 "drum_names": params.drum_names,
             }),
@@ -8433,16 +9226,20 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "reaper_api_list",
-        description = r#"List the built-in catalog of verified ReaScript API methods (names, categories, mutating flags, positional input kinds, EEL2 and Lua signatures). Use to find a method for reaper_api_call only when no dedicated domain tool exists. Read-only."#
+        description = r#"List the built-in catalog of verified ReaScript API methods (names, categories, mutating flags, positional input kinds, EEL2 and Lua signatures). Filter by exact method, category, mutating, or case-insensitive search (alias query) over method name/description; unknown argument names are rejected. Use to find a method for reaper_api_call only when no dedicated domain tool exists. Read-only."#
     )]
     async fn reaper_api_list(&self, Parameters(params): Parameters<ReaperApiListParams>) -> String {
+        let mut params = params;
+        if params.search.is_none() && params.query.is_some() {
+            params.search = params.query.clone();
+        }
         let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
         self.execute_read_only("reaper.api_list", args).await
     }
 
     #[tool(
         name = "reaper_api_call",
-        description = r#"Escape hatch: call a single ReaScript API method from the verified catalog by name with positional args matching reaper_api_list `inputs` positions (note `inputs` omits implicit project/out_num/out_string slots — pass values at the compacted `position` indices listed in `inputs`; missing out_num pointer inputs are initialized to 0 and returned in `out`). Use ONLY when no dedicated domain tool covers the operation. Validates all inputs before execution; read-only methods and GetSet* calls with their set/isSet flag false never create undo steps; mutating methods support dry_run. Result shape: {method, ret, out}. Discover methods via reaper_api_list."#
+        description = r#"Escape hatch: call a single ReaScript API method from the verified catalog by name with positional args matching reaper_api_list `inputs` positions (note `inputs` omits implicit project/out_num/out_string slots — pass values at the compacted `position` indices listed in `inputs`; missing out_num pointer inputs are initialized to 0 and returned in `out`). Use ONLY when no dedicated domain tool covers the operation. Validates all inputs before execution; read-only methods and GetSet* calls with their set/isSet flag false never create undo steps; mutating methods support dry_run. Result shape: {method, ret, out}. Discover methods via reaper_api_list. In compact reaper_tool_call, pure methods with mutating=false (plus GetSet* with set/isSet flag false, GetSetRepeat* val=-1, Track_GetPeakHoldDB with clear=false and MIDIEditorFlagsForTrack with is_set=false) skip the describe-first guard because they are read-only."#
     )]
     async fn reaper_api_call(&self, Parameters(params): Parameters<ReaperApiCallParams>) -> String {
         if params.method.trim().is_empty() {
@@ -8572,7 +9369,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "script_run",
-        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with ReaScript API. NEVER use script_run to start, restart or reload bridge scripts — its sandbox blocks reaper.defer, so a bridge launched or removed here dies and cannot restart (use reaper_setup(reload_stale_bridges=true) or bridge_run_script_file with engine="lua"/"eel2" on the surviving bridge instead). Exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute) plus pure json.encode/json.decode. Enforces timeout via instruction hooks on main and script-created coroutines, groups changes into one undo block (partial edits on timeout/error reverted via project_undo). dry_run checks file readability and Lua syntax without running. OUTPUT SHAPE: read data.return_value (FIRST Lua return value; return one value/table — data.return_count shows how many were returned) and data.output (captured print and ShowConsoleMsg), plus data.ran, data.return_count. TABLES IN return_value: contiguous Lua arrays (keys 1..n) become real JSON arrays; other tables become JSON objects with string keys. Lua multi-return trap: reaper.GetTrackName, TrackFX_GetFXName, GetSetMediaTrackInfo_String return (boolean_ok, string) — always write `local _, name = reaper.GetTrackName(tr)`, never `local name = ...` (which is boolean true). Global `args` and vararg carry `args` input. Prefer dedicated tools or reaper_api_call for single calls."#
+        description = r#"Escape hatch: run trusted Lua script source (code) or a .lua file (absolute path, or relative path under REAPER Scripts without '..') synchronously with ReaScript API. NEVER use script_run to start, restart or reload bridge scripts — its sandbox blocks reaper.defer, so a bridge launched or removed here dies and cannot restart (use reaper_setup(reload_stale_bridges=true) or bridge_run_script_file with engine="lua"/"eel2" on the surviving bridge instead). Exposes a whitelisted sandbox environment (reaper proxy blocking defer/atexit/runloop, no raw _G/package/debug.sethook access, no os.exit/os.execute) plus pure json.encode/json.decode. Enforces timeout via instruction hooks on main and script-created coroutines, groups changes into one undo block (partial edits on timeout/error reverted via project_undo). dry_run checks file readability and Lua syntax without running. OUTPUT SHAPE: read data.return_value (FIRST Lua return value; return one value/table — data.return_count shows how many were returned) and data.output (captured print and ShowConsoleMsg), plus data.ran, data.return_count. TABLES IN return_value: contiguous Lua arrays (keys 1..n) become real JSON arrays; other tables become JSON objects with string keys. Lua multi-return trap: reaper.GetTrackName, TrackFX_GetFXName, GetSetMediaTrackInfo_String return (boolean_ok, string) — always write `local _, name = reaper.GetTrackName(tr)`, never `local name = ...` (which is boolean true). Global `args` and vararg carry `args` input. String literals: standard double-quoted Lua strings pass through verbatim; if an outer client mangles inner double quotes, use Lua long-bracket literals like [[I_FREEZECOUNT]] (no inner double quotes needed). Sandbox uses RAW REAPER Lua bindings (same calling convention as ReaScript Lua): (a) multi-return (boolean_ok, string) getters return boolean first — ALWAYS `local _, name = reaper.TrackFX_GetPreset(tr, fx)`, `local _, name = reaper.GetTrackName(tr)` (never single-var capture which gets boolean true); (b) `TrackFX_GetPinMappings(tr, fx, isoutput, pin)` returns `(low32, high32)` — arg 3 is isoutput, arg 4 is integer pin index (`high32` is a return value, NOT a boolean input); (c) `SetEditCurPos(time, moveview, seekplay)` takes 3 args and NO proj (passing 4 args like `(0, t, ...)` puts fractional `t` in boolean `moveview` and raises "number has no integer representation"; use `SetEditCurPos(t, false, false)` or `SetEditCurPos2(0, t, false, false)`); (d) `reaper.GetTrack(0, idx)` needs explicit proj=0 and `reaper.GetMasterTrack(0)` needs `0` (`GetMasterTrack()` with no args fails). Undo: undo_label sets block name; suppress_undo=true skips Undo_BeginBlock/EndBlock for self-restoring diagnostic scripts. Prefer dedicated tools or reaper_api_call for single calls."#
     )]
     async fn script_run(&self, Parameters(params): Parameters<ScriptRunParams>) -> String {
         let path = params.path.or(params.script_path);
@@ -8599,6 +9396,7 @@ impl ReaperUnifiedServer {
                 "code": params.code, "path": path, "args": params.args,
                 "timeout_seconds": params.timeout_seconds, "dry_run": params.dry_run,
                 "allow_no_timeout": params.allow_no_timeout,
+                "undo_label": params.undo_label, "suppress_undo": params.suppress_undo,
             }),
             Some("MCP: script_run".into()),
             Duration::from_secs(650),
@@ -9439,6 +10237,7 @@ impl ServerHandler for ReaperUnifiedServer {
                     ));
                 }
                 Ok(p) => {
+                    let caller_confirmed = p.confirm.unwrap_or(false);
                     let requested_name = p.name.trim().to_string();
                     let alias = if domain.iter().any(|t| t.name == requested_name) {
                         None
@@ -9525,7 +10324,7 @@ impl ServerHandler for ReaperUnifiedServer {
                                                 "Tool '{target_name}' does not declare dry_run support in its input_schema; the dry_run flag would be ignored. Call reaper_tool_describe first to review and execute it explicitly."
                                             ),
                                             Some(json!({
-                                                "input_schema": target.input_schema,
+                                                "input_schema": inlined_tool_schema(target),
                                                 "read_only": target_ro,
                                             })),
                                         ));
@@ -9533,7 +10332,13 @@ impl ServerHandler for ReaperUnifiedServer {
                                         crate::legacy_aliases::validate_direct_args(a, &map)
                                     }) {
                                         pre_blocked = Some(tool_error_json(code, &msg, None));
-                                    } else if !target_ro && !already_described && !is_dry_run {
+                                    } else if !target_ro
+                                        && !already_described
+                                        && !is_dry_run
+                                        && !caller_confirmed
+                                        && !(target_name == "reaper_api_call"
+                                            && reaper_api_call_is_read_only(&map))
+                                    {
                                         if let Ok(mut set) = self.described_tools.lock() {
                                             set.insert(target_name.clone());
                                         }
@@ -9560,6 +10365,12 @@ impl ServerHandler for ReaperUnifiedServer {
                                             Value::Object(map),
                                             a.old_name.to_string(),
                                         ));
+                                    } else if let Some(blocked) = validate_reaper_tool_call_args(
+                                        &target_name,
+                                        &map,
+                                        target,
+                                    ) {
+                                        pre_blocked = Some(blocked);
                                     } else {
                                         let mut inner_req = request.clone();
                                         inner_req.name = target_name.into();
@@ -10690,6 +11501,80 @@ mod surface_handler_tests {
         }
     }
 
+    #[test]
+    fn fx_commands_get_longer_default_timeout_without_overriding_explicit_timeout() {
+        for cmd in ["fx.add", "fx.copy_to_track", "fx.load_chain", "fx.batch_add"] {
+            assert_eq!(
+                bridge_request_timeout(cmd, None),
+                Some(Duration::from_secs(45))
+            );
+        }
+        assert_eq!(bridge_request_timeout("item.get_info", None), None);
+        assert_eq!(
+            bridge_request_timeout("fx.add", Some(Duration::from_secs(2))),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn reaper_tool_call_confirm_and_inlined_schema_and_validation_over_wire() {
+        let mut pipe = McpPipe::start(SurfaceConfig::default()).await;
+
+        let (dp, is_err) = pipe
+            .call("reaper_tool_describe", json!({"name": "transport_control"}))
+            .await;
+        assert!(!is_err, "{dp}");
+        let schema_str = serde_json::to_string(&dp["tools"][0]["input_schema"]).unwrap();
+        assert!(!schema_str.contains("\"$ref\""), "schema still has $ref: {schema_str}");
+        let action_enum = dp["tools"][0]["input_schema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum inlined");
+        assert!(action_enum.iter().any(|v| v == "set_position"));
+
+        let (guarded, is_err) = pipe
+            .call(
+                "reaper_tool_call",
+                json!({
+                    "name": "item_take_edit",
+                    "arguments": {"action": "set_pitch", "item_index": 0, "semitones": 200}
+                }),
+            )
+            .await;
+        assert!(is_err);
+        assert_eq!(guarded["error"]["code"], "DESCRIBE_REQUIRED");
+
+        let (confirmed, is_err) = pipe
+            .call(
+                "reaper_tool_call",
+                json!({
+                    "name": "item_take_edit",
+                    "confirm": true,
+                    "arguments": {"action": "set_pitch", "item_index": 0, "semitones": 200}
+                }),
+            )
+            .await;
+        assert!(is_err);
+        assert_eq!(confirmed["error"]["code"], "VALUE_OUT_OF_RANGE", "{confirmed}");
+
+        let (tp, is_err) = pipe
+            .call(
+                "reaper_tool_call",
+                json!({
+                    "name": "transport_control",
+                    "confirm": true,
+                    "arguments": {"action": "set_position", "position": 150.6}
+                }),
+            )
+            .await;
+        assert!(is_err);
+        assert_eq!(tp["error"]["code"], "INVALID_PARAMETER", "{tp}");
+        let msg = tp["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("seconds"), "{tp}");
+        let unknown = tp["error"]["unknown_fields"].as_array().expect("unknown_fields");
+        assert!(unknown.iter().any(|v| v == "position"), "{tp}");
+        assert!(tp["error"]["input_schema"]["properties"]["seconds"].is_object());
+    }
+
     #[tokio::test]
     async fn compact_default_wire_list_and_instructions() {
         let mut pipe = McpPipe::start(SurfaceConfig::default()).await;
@@ -11279,5 +12164,207 @@ mod wave1_safety_tests {
         assert_eq!(seen[0].args["pan"], 1.5);
         assert_eq!(seen[0].undo_label.as_deref(), Some("MCP: send_set_pan"));
         fx.bridge_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod issue8_server_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn issue8_reaper_api_call_read_only_classifier() {
+        let m = |method: &str, args: Value| -> serde_json::Map<String, Value> {
+            let mut map = serde_json::Map::new();
+            map.insert("method".into(), json!(method));
+            map.insert("args".into(), args);
+            map
+        };
+        assert!(reaper_api_call_is_read_only(&m(
+            "GetMediaTrackInfo_Value",
+            json!([0, "I_FREEZECOUNT"])
+        )));
+        assert!(reaper_api_call_is_read_only(&m(
+            "GetSet_LoopTimeRange",
+            json!([false, true, false])
+        )));
+        assert!(reaper_api_call_is_read_only(&m(
+            "GetSet_LoopTimeRange",
+            json!([0, true, false])
+        )));
+        assert!(!reaper_api_call_is_read_only(&m(
+            "GetSet_LoopTimeRange",
+            json!([true, true, false])
+        )));
+        assert!(!reaper_api_call_is_read_only(&m(
+            "GetSet_LoopTimeRange",
+            json!([])
+        )));
+        assert!(reaper_api_call_is_read_only(&m(
+            "GetSet_LoopTimeRange2",
+            json!([false, true, false])
+        )));
+        assert!(!reaper_api_call_is_read_only(&m(
+            "GetSet_LoopTimeRange2",
+            json!([true, true, false])
+        )));
+        assert!(reaper_api_call_is_read_only(&m(
+            "GetSetRepeat",
+            json!([-1])
+        )));
+        assert!(!reaper_api_call_is_read_only(&m(
+            "GetSetRepeat",
+            json!([1])
+        )));
+        assert!(reaper_api_call_is_read_only(&m(
+            "GetSetRepeatEx",
+            json!([-1])
+        )));
+        assert!(!reaper_api_call_is_read_only(&m(
+            "AddMediaItemToTrack",
+            json!([0])
+        )));
+        assert!(!reaper_api_call_is_read_only(&m(
+            "NonExistentMethod",
+            json!([])
+        )));
+        let mut str_args = m("GetSet_LoopTimeRange", json!("[false, false, false]"));
+        assert!(reaper_api_call_is_read_only(&str_args));
+        str_args.insert("method".into(), json!("GetMediaTrackInfo_Value"));
+        assert!(reaper_api_call_is_read_only(&str_args));
+        str_args.insert("args".into(), json!([0, "X"]));
+        assert!(reaper_api_call_is_read_only(&str_args));
+    }
+
+    #[test]
+    fn issue8_api_list_schema_query_and_unknown_field_rejection() {
+        let router = ReaperUnifiedServer::tool_router();
+        let list = router.get("reaper_api_list").unwrap();
+        assert!(list.input_schema["properties"].get("query").is_some());
+        assert_eq!(list.input_schema["additionalProperties"], json!(false));
+
+        let ok: Result<ReaperApiListParams, _> =
+            serde_json::from_value(json!({"query": "GetMedia"}));
+        assert!(ok.is_ok());
+        let bad: Result<ReaperApiListParams, _> =
+            serde_json::from_value(json!({"queyr": "GetMedia"}));
+        assert!(bad.is_err(), "unknown key must be rejected by serde");
+    }
+
+    #[test]
+    fn issue8_item_and_midi_params_accept_guid_without_item_index() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in [
+            "item_get_info",
+            "item_move",
+            "item_set_volume",
+            "item_set_mute",
+            "item_set_length",
+            "item_set_fade",
+            "item_split",
+            "item_delete",
+            "item_select",
+            "item_take_list",
+            "item_take_edit",
+            "midi_get_notes",
+            "midi_set_note",
+            "midi_insert_note",
+            "midi_delete_note",
+            "midi_sort",
+            "midi_insert_events_batch",
+        ] {
+            let t = router.get(name).unwrap_or_else(|| panic!("missing {name}"));
+            let props = t.input_schema["properties"].as_object().unwrap();
+            assert!(props.contains_key("item_guid"), "{name} lacks item_guid");
+            assert!(props.contains_key("guid"), "{name} lacks guid");
+            let req = t.input_schema.get("required").and_then(Value::as_array);
+            let has_req_idx = req.is_some_and(|a| a.iter().any(|v| v == "item_index"));
+            assert!(
+                !has_req_idx,
+                "{name} still requires item_index in schema: {name}"
+            );
+        }
+        assert!(
+            router.get("item_create_midi").unwrap().input_schema["properties"]
+                .get("lane_index")
+                .is_some()
+        );
+        assert!(
+            router.get("midi_insert_events_batch").unwrap().input_schema["properties"]
+                .get("lane_index")
+                .is_some()
+        );
+        assert!(
+            router.get("track_freeze_batch").unwrap().input_schema["properties"]
+                .get("async")
+                .is_some()
+        );
+
+        let mv: ItemMoveParams =
+            serde_json::from_value(json!({"guid": "{ABC}", "new_position": 12.5})).unwrap();
+        assert_eq!(mv.item_index, -1);
+        assert_eq!(mv.guid.as_deref(), Some("{ABC}"));
+
+        let batch_async: TrackFreezeBatchParams =
+            serde_json::from_value(json!({"track_indices": [1, 2], "async": true})).unwrap();
+        assert!(batch_async.run_async);
+    }
+
+    #[test]
+    fn issue8_item_take_edit_plan_forwards_guid() {
+        let p: crate::consolidated::ItemTakeEditParams = serde_json::from_value(
+            json!({"action": "rename", "item_guid": "GUID-1", "name": "Lead"}),
+        )
+        .unwrap();
+        let plan = crate::consolidated::plan_item_take_edit(&p).unwrap();
+        assert_eq!(plan.args["item_guid"], json!("GUID-1"));
+    }
+}
+
+
+
+#[cfg(test)]
+mod audit_fix_server_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn audit_reaper_api_call_read_only_extended_flags() {
+        let m = |method: &str, args: Value| -> serde_json::Map<String, Value> {
+            let mut map = serde_json::Map::new();
+            map.insert("method".into(), json!(method));
+            map.insert("args".into(), args);
+            map
+        };
+        assert!(reaper_api_call_is_read_only(&m("Master_GetTempo", json!([]))));
+        assert!(reaper_api_call_is_read_only(&m("TakeIsMIDI", json!([0]))));
+        assert!(reaper_api_call_is_read_only(&m("DB2SLIDER", json!([0.5]))));
+        assert!(reaper_api_call_is_read_only(&m("TimeMap2_QNToTime", json!([1.0]))));
+        assert!(reaper_api_call_is_read_only(&m("Track_GetPeakHoldDB", json!([0, 0, false]))));
+        assert!(reaper_api_call_is_read_only(&m("Track_GetPeakHoldDB", json!([0, 0, 0]))));
+        assert!(!reaper_api_call_is_read_only(&m("Track_GetPeakHoldDB", json!([0, 0, true]))));
+        assert!(reaper_api_call_is_read_only(&m("MIDIEditorFlagsForTrack", json!([0, false]))));
+        assert!(!reaper_api_call_is_read_only(&m("MIDIEditorFlagsForTrack", json!([0, true]))));
+        assert!(reaper_api_call_is_read_only(&m("MIDIEditorFlagsForTrack", json!([0, 0]))));
+        assert!(reaper_api_call_is_read_only(&m("Track_GetPeakHoldDB", json!([0, 0])))); // clear omitted (nil) != true -> non-mutating, same as Lua api_effective_mutating
+    }
+
+    #[test]
+    fn audit_relaxed_schemas_and_params() {
+        let router = ReaperUnifiedServer::tool_router();
+        for name in ["midi_insert_notes_batch", "fx_set_param", "fx_save_chain", "fx_load_chain", "fx_get_chunk"] {
+            let t = router.get(name).unwrap();
+            let req = t.input_schema.get("required").and_then(Value::as_array);
+            assert!(!req.is_some_and(|a| a.iter().any(|v| v == "track_index")), "{name} still requires track_index");
+        }
+        let icm = router.get("item_create_midi").unwrap();
+        assert!(icm.input_schema["properties"].get("start_seconds").is_some());
+        let p: ItemCreateMidiParams = serde_json::from_value(json!({"track_index": 2, "start_seconds": 4.0})).unwrap();
+        assert_eq!(p.position, None);
+        assert_eq!(p.start_seconds, Some(4.0));
+
+        let cc: ComposeChordsParams = serde_json::from_value(json!({"item_guid": "G-1", "chords": "Am"})).unwrap();
+        assert_eq!(cc.track_index, None);
+        assert_eq!(cc.item_guid.as_deref(), Some("G-1"));
     }
 }

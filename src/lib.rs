@@ -19,6 +19,10 @@ pub mod setup;
 pub mod surface;
 pub mod win32;
 
+pub fn default_missing_item_index() -> i64 {
+    -1
+}
+
 pub fn any_json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::Schema::from(serde_json::Map::new())
 }
