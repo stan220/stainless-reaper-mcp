@@ -1545,7 +1545,8 @@ mod tests {
         let br_sim = bridge_root.clone();
         let eel_sim = eel_root.clone();
         let simulator = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
+            // Outlive run_inner's wait budgets even on loaded CI runners; returns immediately once both loops stop.
+            let deadline = Instant::now() + Duration::from_secs(30);
             while Instant::now() < deadline {
                 let stop_p = br_sim.join("stop.flag");
                 if stop_p.exists() {
