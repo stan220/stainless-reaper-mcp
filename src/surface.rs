@@ -61,7 +61,7 @@ pub struct ToolCallParams {
     /// Exact domain tool name. Omit when using `calls`.
     #[serde(default)]
     pub name: String,
-    /// Arguments object matching target input_schema. Non-read-only tools need prior describe, dry_run: true, or confirm: true.
+    /// Arguments matching target input_schema: native JSON object PREFERRED (no double-encoding of nested code/args), or JSON object string. Non-read-only tools need prior describe, dry_run: true, or confirm: true.
     #[serde(default, alias = "args")]
     pub arguments: Option<Value>,
     /// Skip describe-first guard for mutating targets (never bypasses profile/read-only gates).
@@ -101,6 +101,7 @@ pub enum ProfileName {
     Core,
     Midi,
     Mix,
+    Mixing,
     Analysis,
 }
 
@@ -111,9 +112,10 @@ impl ProfileName {
             "core" => Ok(Self::Core),
             "midi" => Ok(Self::Midi),
             "mix" => Ok(Self::Mix),
+            "mixing" => Ok(Self::Mixing),
             "analysis" => Ok(Self::Analysis),
             other => Err(format!(
-                "Unknown profile '{other}'. Expected one of: all, core, midi, mix, analysis (comma-separated list allowed)"
+                "Unknown profile '{other}'. Expected one of: all, core, midi, mix (alias mixing), analysis (comma-separated list allowed)"
             )),
         }
     }
@@ -208,7 +210,7 @@ pub fn apply_cli_args(config: &mut SurfaceConfig, args: &[String]) -> Result<Vec
         if a == "--profile" {
             let v = args
                 .get(i + 1)
-                .ok_or_else(|| "--profile requires a value (all, core, midi, mix, analysis or comma-separated list)".to_string())?;
+                .ok_or_else(|| "--profile requires a value (all, core, midi, mix (mixing), analysis or comma-separated list)".to_string())?;
             config.profiles = parse_profiles(v)?;
             i += 2;
         } else if let Some(v) = a.strip_prefix("--profile=") {
@@ -352,6 +354,7 @@ const MIX_BASE: &[&str] = &[
     "config_set",
     "config_list_keys",
     "reaper_api_call",
+    "script_run",
 ];
 
 const ANALYSIS_EXTRA: &[&str] = &[
@@ -400,7 +403,7 @@ pub fn profile_matches(profile: ProfileName, name: &str, is_read_only: bool) -> 
                 || name.starts_with("tempo_")
                 || name.starts_with("marker_")
         }
-        ProfileName::Mix => {
+        ProfileName::Mix | ProfileName::Mixing => {
             MIX_BASE.contains(&name)
                 || name.starts_with("fx_")
                 || name.starts_with("take_fx_")
@@ -542,9 +545,13 @@ pub fn visible_tools(config: &SurfaceConfig, domain: &[Tool], meta: &[Tool]) -> 
     let mut out = match config.surface {
         ToolSurfaceMode::Typed => allowed_domain,
         ToolSurfaceMode::Compact => {
+            let profile_extra_anchors = config.profiles.iter().any(|p| matches!(p, ProfileName::Mix | ProfileName::Mixing));
             let mut anchors: Vec<Tool> = allowed_domain
                 .into_iter()
-                .filter(|t| COMPACT_ANCHORS.contains(&t.name.as_ref()))
+                .filter(|t| {
+                    COMPACT_ANCHORS.contains(&t.name.as_ref())
+                        || (profile_extra_anchors && matches!(t.name.as_ref(), "script_run" | "fx_batch_set_params"))
+                })
                 .collect();
             anchors.extend(meta.iter().cloned());
             anchors
@@ -853,6 +860,7 @@ pub fn config_json(config: &SurfaceConfig) -> Value {
             ProfileName::Core => "core",
             ProfileName::Midi => "midi",
             ProfileName::Mix => "mix",
+            ProfileName::Mixing => "mixing",
             ProfileName::Analysis => "analysis",
         })
         .collect();
@@ -905,6 +913,7 @@ pub fn cli_surface_args(base: &SurfaceConfig, current: &SurfaceConfig) -> Vec<St
                 ProfileName::Core => "core",
                 ProfileName::Midi => "midi",
                 ProfileName::Mix => "mix",
+                ProfileName::Mixing => "mixing",
                 ProfileName::Analysis => "analysis",
             })
             .collect();

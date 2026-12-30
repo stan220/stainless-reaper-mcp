@@ -152,8 +152,8 @@ fn visible_tools_compact_and_typed_shapes_and_read_only_filtering() {
     let meta = ReaperUnifiedServer::meta_catalog();
     assert_eq!(
         domain.len(),
-        257,
-        "expected 257 domain tools (256 plus fx_envelope_set_points), got {}",
+        261,
+        "expected 261 domain tools (257 plus fx_batch_set_params, fx_envelope_delete, fx_envelope_evaluate, render_fx_chain_to_file), got {}",
         domain.len()
     );
     assert_eq!(meta.len(), 3);
@@ -164,7 +164,7 @@ fn visible_tools_compact_and_typed_shapes_and_read_only_filtering() {
         surface: ToolSurfaceMode::Typed,
     };
     let typed_list = visible_tools(&typed_all, &domain, &meta);
-    assert_eq!(typed_list.len(), 257);
+    assert_eq!(typed_list.len(), 261);
 
     let compact_all = SurfaceConfig::default();
     let compact_list = visible_tools(&compact_all, &domain, &meta);

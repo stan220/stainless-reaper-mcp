@@ -2131,11 +2131,15 @@ pub(crate) async fn run_fx_param_settle(
         {
             polls += 1;
             let exact = poll.get("exact").and_then(Value::as_bool) == Some(true);
-            if exact {
+            let verified = poll.get("verified").and_then(Value::as_bool) == Some(true);
+            if exact || verified {
                 if let Some(dobj) = data.as_object_mut() {
                     dobj.insert("verified".into(), json!(true));
                     dobj.insert("success".into(), json!(true));
-                    dobj.insert("exact".into(), json!(true));
+                    dobj.insert("exact".into(), json!(exact));
+                    if poll.get("quantized").and_then(Value::as_bool) == Some(true) {
+                        dobj.insert("quantized".into(), json!(true));
+                    }
                     dobj.insert("pending_settle".into(), json!(false));
                     dobj.insert("settled_after_ms".into(), json!((elapsed_ms * 10.0).round() / 10.0));
                     dobj.insert("settle_polls".into(), json!(polls));

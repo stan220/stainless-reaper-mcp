@@ -17122,3 +17122,443 @@ fn lua_render_stems_bounds_files_alias_and_async_render_jobs() {
     assert_eq!(j_bad["ok"], false, "{j_bad}");
     assert!(!temp.path().join("jobs").join("renderjob-bad.json").exists());
 }
+
+#[test]
+fn lua_21_fx_envelope_warped_pt_active_verify_evaluate_and_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, undo_log, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        __param_db_21 = -2.0
+        local knots = {
+          {db = -24.0, raw = 0.0}, {db = -15.0, raw = 0.0884036},
+          {db = -4.0, raw = 0.156834}, {db = 0.0, raw = 0.25}, {db = 24.0, raw = 0.5},
+        }
+        local function db_to_raw(db)
+          if db <= knots[1].db then return knots[1].raw end
+          for i = 1, #knots - 1 do
+            local a, b = knots[i], knots[i + 1]
+            if db <= b.db then return a.raw + (db - a.db) / (b.db - a.db) * (b.raw - a.raw) end
+          end
+          return knots[#knots].raw
+        end
+        local function raw_to_db(r)
+          if r <= knots[1].raw then return knots[1].db end
+          for i = 1, #knots - 1 do
+            local a, b = knots[i], knots[i + 1]
+            if r <= b.raw then return a.db + (r - a.raw) / (b.raw - a.raw) * (b.db - a.db) end
+          end
+          return knots[#knots].db
+        end
+        local function norm_to_db(n) return n * 48.0 - 24.0 end
+        local function db_to_norm(db) return (db + 24.0) / 48.0 end
+
+        reaper.TrackFX_GetCount = function() return 2 end
+        reaper.TrackFX_GetNumParams = function() return 20 end
+        reaper.TrackFX_GetParamName = function(_, _, p) return true, p == 4 and "Gain-Band 2" or ("Param " .. p) end
+        reaper.TrackFX_GetFXName = function() return true, "VST: ReaEQ (Cockos)" end
+        reaper.TrackFX_GetFXGUID = function() return "{FXGUID0000}" end
+        reaper.TrackFX_GetParam = function(_, _, p) return db_to_raw(__param_db_21), 0.0, 1.0 end
+        reaper.TrackFX_GetParamNormalized = function(_, _, p) return db_to_norm(__param_db_21) end
+        reaper.TrackFX_SetParamNormalized = function(_, _, _, n) __param_db_21 = norm_to_db(n); return true end
+        reaper.TrackFX_SetParam = function(_, _, _, r) __param_db_21 = raw_to_db(r); return true end
+        reaper.TrackFX_FormatParamValue = function(_, _, _, r) return true, string.format("%.2f dB", raw_to_db(r)) end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, _, n) return true, string.format("%.2f dB", norm_to_db(n)) end
+
+        __envs_21 = {
+          ["0:4"] = { key = "0:4", fx = 0, p = 4, act = false, eguid = "{ENVAAAA-1111}", points = {} },
+        }
+        reaper.GetFXEnvelope = function(_, fx, p, create)
+          local k = fx .. ":" .. p
+          local e = __envs_21[k]
+          if not e and create then
+            e = { key = k, fx = fx, p = p, act = false, eguid = "{ENVNEW-" .. k .. "}", points = {} }
+            __envs_21[k] = e
+          end
+          return e
+        end
+        reaper.CountEnvelopePoints = function(e) return #e.points end
+        reaper.GetEnvelopePoint = function(e, i)
+          local pt = e.points[i + 1]
+          if not pt then return false end
+          return true, pt[1], pt[2], pt[3] or 0, pt[4] or 0, false
+        end
+        reaper.InsertEnvelopePointEx = function(e, _, t, v, sh, tn)
+          e.points[#e.points + 1] = { t, v, sh or 0, tn or 0 }
+          return true
+        end
+        reaper.DeleteEnvelopePointEx = function(e, _, i)
+          if not e.points[i + 1] then return false end
+          table.remove(e.points, i + 1)
+          return true
+        end
+        reaper.Envelope_SortPoints = function(e)
+          table.sort(e.points, function(a, b) return a[1] < b[1] end)
+          return true
+        end
+        reaper.GetEnvelopeStateChunk = function(e)
+          return true, string.format("PARMENV\nEGUID %s\nACT %d\nVIS 1\nARM 0\n>", e.eguid, e.act and 1 or 0)
+        end
+        reaper.SetEnvelopeStateChunk = function(e, chunk)
+          local a = chunk:match("ACT (%d)")
+          if a ~= nil then e.act = a == "1" end
+          return true
+        end
+        reaper.GetEnvelopeInfo_Value = function(e, k)
+          if k == "B_ACTIVE" then return e.act and 1 or 0 end
+          return 0
+        end
+        reaper.Envelope_Evaluate = function(e, t, _, _)
+          if #e.points == 0 then return 1, 0 end
+          local first = e.points[1]
+          if t <= first[1] then return 1, first[2] end
+          for i = 1, #e.points - 1 do
+            local a, b = e.points[i], e.points[i + 1]
+            if t <= b[1] then
+              local f = b[1] ~= a[1] and (t - a[1]) / (b[1] - a[1]) or 0
+              return 1, a[2] + f * (b[2] - a[2])
+            end
+          end
+          return 1, e.points[#e.points][2]
+        end
+        reaper.UpdateArrange = function() end
+
+        __track_chunk_21 = ""
+        reaper.GetTrackStateChunk = function()
+          local lines = { "<TRACK", "  FXID {FXGUID0000}", "  <VST \"ReaEQ\"", "    <PARMENV 4 0 1" }
+          if __envs_21["0:4"] then
+            lines[#lines + 1] = "      EGUID " .. __envs_21["0:4"].eguid
+            lines[#lines + 1] = "      ACT " .. (__envs_21["0:4"].act and "1" or "0")
+            lines[#lines + 1] = "    >"
+          end
+          if __envs_21["0:5"] then
+            lines[#lines + 1] = "    <PARMENV 5 0 1"
+            lines[#lines + 1] = "      EGUID " .. __envs_21["0:5"].eguid
+            lines[#lines + 1] = "    >"
+          end
+          for _, l in ipairs({ "  >", ">" }) do lines[#lines + 1] = l end
+          return true, table.concat(lines, "\n") .. "\n"
+        end
+        reaper.SetTrackStateChunk = function(_, chunk, _)
+          __track_chunk_21 = chunk
+          for k, e in pairs(__envs_21) do
+            if not chunk:find(e.eguid, 1, true) then __envs_21[k] = nil end
+          end
+          return true
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // Envelope pre-exists with ACT 0. Writing points must activate it by default and compute raw PT (0.25 for 0 dB, not 0.5 norm).
+    let r1 = call_lua(&lua, temp.path(), "fx.envelope_set_points", json!({
+        "track_index": 0, "fx_index": 0, "param": 4,
+        "points": [{"time": 0.0, "value": 0.0}, {"time": 131.0, "value": -15.0}],
+    }));
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["data"]["verified"], true, "{r1}");
+    assert_eq!(r1["data"]["envelope_active"], true, "{r1}");
+    assert_eq!(r1["data"]["pt_conversion_method"], "live_set_norm_to_get_param_probes", "{r1}");
+    let pt0 = r1["data"]["written"][0]["pt_value"].as_f64().unwrap();
+    assert!((pt0 - 0.25).abs() < 1e-6, "0 dB raw PT must be 0.25, got {pt0} ({r1})");
+    let pt1 = r1["data"]["written"][1]["pt_value"].as_f64().unwrap();
+    assert!((pt1 - 0.0884036).abs() < 1e-3, "-15 dB raw PT must be ~0.0884036 (display 2-decimal search tolerance), got {pt1}");
+    assert!(r1["data"]["written"][1]["formatted_value"].as_str().unwrap().contains("-15.00"), "{r1}");
+    assert!(r1["data"]["written"][1]["evaluated_formatted_value"].as_str().unwrap().contains("-15.00"), "{r1}");
+    assert!(r1["data"]["written"][1]["evaluated_pt_value"].as_f64().unwrap() - pt1 < 1e-5);
+    let restored_db: f64 = lua.load("return __param_db_21").eval().unwrap();
+    assert!((restored_db - (-2.0)).abs() < 1e-6, "live parameter must be restored after calibration, got {restored_db}");
+
+    // active:false explicitly writes deactivated envelope.
+    let r2 = call_lua(&lua, temp.path(), "fx.envelope_set_points", json!({
+        "track_index": 0, "fx_index": 0, "param": 5, "active": false,
+        "points": [{"time": 1.0, "value": -6.0}],
+    }));
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["data"]["envelope_active"], false, "{r2}");
+
+    // fx.envelope_evaluate: read-only, uses Envelope_Evaluate second return, does not create missing envelopes or move cursor.
+    let ev = call_lua(&lua, temp.path(), "fx.envelope_evaluate", json!({
+        "track_index": 0, "fx_index": 0, "param": 4, "times": [0.0, 131.0],
+    }));
+    assert_eq!(ev["ok"], true, "{ev}");
+    assert_eq!(ev["data"]["envelope_active"], true);
+    assert_eq!(ev["data"]["count"], 2);
+    assert!(ev["data"]["values"][0]["formatted_value"].as_str().unwrap().contains("0.00"), "{ev}");
+    let ev_missing = call_lua(&lua, temp.path(), "fx.envelope_evaluate", json!({
+        "track_index": 0, "fx_index": 0, "param": 6, "times": [1.0],
+    }));
+    assert_eq!(ev_missing["ok"], true, "{ev_missing}");
+    assert_eq!(ev_missing["data"]["envelope_exists"], false);
+    assert!(lua.load("return __envs_21['0:6'] == nil").eval::<bool>().unwrap(), "evaluate must not create envelope");
+
+    // fx.envelope_delete removes ONLY target PARMENV block; other envelope stays.
+    let undo_before_del = undo_log.borrow().len();
+    let del = call_lua(&lua, temp.path(), "fx.envelope_delete", json!({
+        "track_index": 0, "fx_index": 0, "param": 4,
+    }));
+    assert_eq!(del["ok"], true, "{del}");
+    assert_eq!(del["data"]["deleted"], true, "{del}");
+    assert_eq!(del["data"]["envelope_exists_after"], false, "{del}");
+    assert_eq!(undo_log.borrow().len(), undo_before_del + 1, "delete must be one undo step");
+    assert!(lua.load("return __envs_21['0:4'] == nil and __envs_21['0:5'] ~= nil").eval::<bool>().unwrap());
+}
+
+#[test]
+fn lua_21_fx_set_param_quantized_step_and_batch_set_params() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, undo_log, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local vals = { [6] = 0.219, [7] = 0.5, [8] = 0.4 }
+        local names = { [6] = "1-Release", [7] = "1-Ratio", [8] = "1-Attack" }
+        __q_writes_21 = 0
+        local function quant(n)
+          if math.abs(n - 0.221) < 1e-6 then return 0.22 end
+          if math.abs(n - 0.218999996781349) < 1e-6 then return 0.217 end
+          return n
+        end
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetNumParams = function() return 9 end
+        reaper.TrackFX_GetParamName = function(_, _, p) return true, names[p] or ("P" .. p) end
+        reaper.TrackFX_GetFXName = function() return true, "Cockos ReaXComp" end
+        reaper.TrackFX_GetParam = function(_, _, p) return vals[p], 0.0, 1.0 end
+        reaper.TrackFX_GetParamNormalized = function(_, _, p) return vals[p] end
+        reaper.TrackFX_SetParam = function(_, _, p, v) vals[p] = v; __q_writes_21 = __q_writes_21 + 1; return true end
+        reaper.TrackFX_SetParamNormalized = function(_, _, p, v) vals[p] = quant(v); __q_writes_21 = __q_writes_21 + 1; return true end
+        reaper.TrackFX_GetParameterStepSizes = function() return false, 0, 0, 0, false end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, p, v)
+          if p == 6 then return true, string.format("%.0f ms", v * 500) end
+          return true, string.format("%.3f", v)
+        end
+        reaper.TrackFX_FormatParamValue = function(_, _, p, v) return reaper.TrackFX_FormatParamValueNormalized(0, 0, p, v) end
+        reaper.GetParameterStepSizes = function() return false end
+        reaper.UpdateArrange = function() end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // Quantized 0.221 -> 0.22 accepted immediately without settle pending or rewrites.
+    let r = call_lua(&lua, temp.path(), "fx.set_param", json!({
+        "track_index": 0, "fx_index": 0, "param": 6, "normalized_value": 0.221,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["success"], true, "{r}");
+    assert_eq!(r["data"]["verified"], true, "{r}");
+    assert_eq!(r["data"]["exact"], false, "{r}");
+    assert_eq!(r["data"]["quantized"], true, "{r}");
+    assert_eq!(r["data"]["pending_settle"], false, "{r}");
+    assert_eq!(r["data"]["attempts"], 1);
+    assert!((r["data"]["landed_normalized"].as_f64().unwrap() - 0.22).abs() < 1e-9);
+    let writes_after_one = lua.load("return __q_writes_21").eval::<i64>().unwrap();
+    assert_eq!(writes_after_one, 1, "must not do idempotent rewrites on quantized step landing");
+
+    // Restore-like target also accepted within default tolerance.
+    let r_rest = call_lua(&lua, temp.path(), "fx.set_param", json!({
+        "track_index": 0, "fx_index": 0, "param": 6, "normalized_value": 0.218999996781349,
+    }));
+    assert_eq!(r_rest["data"]["verified"], true, "{r_rest}");
+    assert_eq!(r_rest["data"]["quantized"], true, "{r_rest}");
+    assert!((r_rest["data"]["landed_normalized"].as_f64().unwrap() - 0.217).abs() < 1e-9);
+
+    // tolerance=0 restores strict exactness -> pending_settle true on step mismatch.
+    let r_strict = call_lua(&lua, temp.path(), "fx.set_param", json!({
+        "track_index": 0, "fx_index": 0, "param": 6, "normalized_value": 0.221, "tolerance": 0.0,
+    }));
+    assert_eq!(r_strict["data"]["pending_settle"], true, "{r_strict}");
+    assert_eq!(r_strict["data"]["success"], false);
+
+    // Batch: all validated first; invalid batch does ZERO writes; valid batch = ONE undo block.
+    let undo_before = undo_log.borrow().len();
+    let writes_before_bad = lua.load("return __q_writes_21").eval::<i64>().unwrap();
+    let bad = call_lua(&lua, temp.path(), "fx.batch_set_params", json!({
+        "track_index": 0,
+        "entries": [
+            {"fx_index": 0, "param": 6, "normalized_value": 0.221},
+            {"fx_index": 0, "param": 999, "normalized_value": 0.5},
+        ],
+    }));
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert_eq!(lua.load("return __q_writes_21").eval::<i64>().unwrap(), writes_before_bad, "invalid batch must perform zero writes");
+    assert_eq!(undo_log.borrow().len(), undo_before);
+
+    let ok = call_lua(&lua, temp.path(), "fx.batch_set_params", json!({
+        "track_index": 0,
+        "entries": [
+            {"fx_index": 0, "param": 6, "normalized_value": 0.221},
+            {"fx_index": 0, "param": 7, "normalized_value": 0.65},
+            {"fx_index": 0, "param": 8, "value": 0.42, "normalized": true},
+        ],
+    }));
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["data"]["success"], true, "{ok}");
+    assert_eq!(ok["data"]["applied"], 3, "{ok}");
+    assert_eq!(ok["data"]["quantized_count"], 1, "{ok}");
+    assert_eq!(ok["data"]["exact_count"], 2, "{ok}");
+    assert_eq!(undo_log.borrow().len(), undo_before + 1, "batch must produce exactly ONE undo point");
+}
+
+#[test]
+fn lua_21_render_peak_0dbfs_speed_workrender_and_fx_chain_render() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(RENDER_MOCK_FOR_20).exec().unwrap();
+    lua.load(
+        r#"
+        __cfg_vars_21 = { workrender = "17" }
+        reaper.get_config_var_string = function(k)
+          if __cfg_vars_21[k] ~= nil then return true, __cfg_vars_21[k] end
+          return false, ""
+        end
+        reaper.set_config_var_string = function(k, v, _)
+          __cfg_vars_21[k] = tostring(v)
+          return 1
+        end
+        reaper.CalculateNormalization = function(src, mode, target_db, _, _)
+          if src.path:find("zero_mix") then
+            if target_db == 0 then return 1.0 end
+            if target_db == -6 then return 0.5011872336 end
+            return 0.5011872336
+          end
+          if target_db == 0 then return 3.9810717 end
+          return 3.9810717 * 0.5011872
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let out_wav = temp.path().join("zero_mix.wav").to_string_lossy().into_owned();
+    let r = call_lua(&lua, temp.path(), "render.project", json!({
+        "output_path": out_wav, "start_time": 0.0, "end_time": 10.0, "overwrite": true, "workrender": 16,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["silent"], false, "0 dBFS file must never be silent:true: {r}");
+    assert!((r["data"]["peak_dbfs"].as_f64().unwrap()).abs() < 1e-6, "{r}");
+    assert_eq!(r["data"]["files"][0]["silent"], false);
+    assert!(r["data"]["render_wall_seconds"].is_number(), "{r}");
+    assert!(r["data"]["render_speed_ratio"].is_number(), "{r}");
+    assert!(r["data"]["render_speed"].is_string(), "{r}");
+    assert_eq!(r["data"]["workrender_before"], 17);
+    assert_eq!(r["data"]["workrender_override"], 16);
+    let wr_now: String = lua.load("return __cfg_vars_21.workrender").eval().unwrap();
+    assert_eq!(wr_now, "17", "workrender must be restored after render");
+
+    // Live render_fx_chain_to_file on cached input file with master FX chain: temp track deleted and master FX re-enabled.
+    lua.load(
+        r#"
+        __master_en_21 = { [0] = true, [1] = true }
+        __fx_copied_21 = {}
+        reaper.GetMasterTrack = function() return 9001 end
+        reaper.TrackFX_GetCount = function(tr) return tr == 9001 and 2 or 0 end
+        reaper.TrackFX_GetNumParams = function() return 2 end
+        reaper.TrackFX_GetParamName = function(_, _, p) return true, p == 0 and "Bypass" or "Gain" end
+        reaper.TrackFX_GetFXName = function() return true, "Cockos ReaComp" end
+        reaper.TrackFX_GetEnabled = function(_, fx) return __master_en_21[fx] ~= false end
+        reaper.TrackFX_SetEnabled = function(_, fx, en) __master_en_21[fx] = en end
+        reaper.TrackFX_CopyToTrack = function(_, fx, dst)
+          __fx_copied_21[#__fx_copied_21 + 1] = fx
+          return #__fx_copied_21 - 1
+        end
+        reaper.InsertTrackAtIndex = function(idx, _)
+          local new_tr = { id = 9002, name = "", D_VOL = 1.0, D_PAN = 0.0, I_NCHAN = 2, I_SOLO = 0, B_MUTE = 0, I_FOLDERDEPTH = 0, selected = false }
+          table.insert(__test_state.tracks, new_tr)
+        end
+        reaper.DeleteTrack = function(tr)
+          for i, t in ipairs(__test_state.tracks) do
+            if t.id == tr or t == tr then table.remove(__test_state.tracks, i); return end
+          end
+        end
+        reaper.GetSetMediaTrackInfo_String = function(tr, k, v, set)
+          if set then for _, t in ipairs(__test_state.tracks) do if t.id == tr then t.name = v end end end
+          return true, ""
+        end
+        reaper.AddMediaItemToTrack = function(tr) return { track = tr } end
+        reaper.AddTakeToMediaItem = function(it) return { item = it } end
+        reaper.SetMediaItemTake_Source = function() end
+        reaper.GetSetMediaItemTakeInfo_String = function() return true, "" end
+        reaper.SetMediaItemInfo_Value = function() end
+        reaper.DeleteTrackMediaItem = function() end
+        reaper.GetMediaSourceLength = function() return 10.0, false end
+        reaper.ValidatePtr2 = function() return true end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let in_wav = temp.path().join("cached_premaster.wav");
+    std::fs::write(&in_wav, b"fake pcm wav bytes for path open").unwrap();
+    let out_fx = temp.path().join("master_preview.wav").to_string_lossy().into_owned();
+    let rf = call_lua(&lua, temp.path(), "render.fx_chain_to_file", json!({
+        "input_path": in_wav.to_string_lossy(), "output_path": out_fx, "overwrite": true,
+    }));
+    assert_eq!(rf["ok"], true, "{rf}");
+    assert_eq!(rf["data"]["rendered"], true, "{rf}");
+    assert_eq!(rf["data"]["fx_count_copied"], 2, "{rf}");
+    assert_eq!(rf["data"]["temp_track_removed"], true);
+    assert_eq!(rf["data"]["bypassed_master_fx"], true);
+    let counts: bool = lua.load("return (#__test_state.tracks == 2) and __master_en_21[0] == true and __master_en_21[1] == true").eval().unwrap();
+    assert!(counts, "temp track must be deleted and master FX enabled restored: {rf}");
+
+    let dry = dry_run_lua(&lua, temp.path(), "render.fx_chain_to_file", json!({
+        "input_path": in_wav.to_string_lossy(), "output_path": out_fx, "fx_indices": [1],
+    }), "MCP: fx_chain_dry");
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["data"]["fx_count"], 1);
+}
+
+#[test]
+fn lua_21_script_run_math_log10_and_reacomp_external_sidechain() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    let r = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "return math.log10(1000)", "timeout_seconds": 5, "suppress_undo": true,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["return_value"].as_f64().unwrap(), 3.0);
+    let nil_code = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "return { present = 1 }", "timeout_seconds": 5, "suppress_undo": true,
+    }));
+    assert_eq!(nil_code["ok"], true);
+    assert!(nil_code["data"]["return_value"]["present"].is_number());
+
+    // reacomp_external one-call sidechain recipe sets I_NCHAN=4, I_SRCCHAN=0, I_DSTCHAN=2, SignIn, Dry, Wet.
+    lua.load(
+        r#"
+        __sc_params_21 = {}
+        __send_ch_21 = {}
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetNumParams = function() return 10 end
+        reaper.TrackFX_GetParamName = function(_, _, p)
+          local m = { [0]="Thresh", [1]="Ratio", [2]="Attack", [3]="Release", [4]="Dry", [5]="Wet", [8]="SignIn" }
+          return true, m[p] or ("P" .. p)
+        end
+        reaper.TrackFX_GetFXName = function() return true, "ReaComp" end
+        reaper.TrackFX_SetParam = function(_, _, p, v) __sc_params_21[p] = v; return true end
+        reaper.TrackFX_GetParam = function(_, _, p) return __sc_params_21[p] or 0 end
+        reaper.TrackFX_SetPinMappings = function() return true end
+        reaper.GetTrackNumSends = function() return 0 end
+        reaper.CreateTrackSend = function() return 0 end
+        reaper.SetTrackSendInfo_Value = function(_, _, _, key, v) __send_ch_21[key] = v end
+        reaper.GetTrackSendInfo_Value = function() return 0 end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let sc = call_lua(&lua, temp.path(), "sidechain.setup", json!({
+        "mode": "reacomp_external", "source_track": 0, "target_track": 1, "fx_index": 0,
+    }));
+    assert_eq!(sc["ok"], true, "{sc}");
+    let nchan: i64 = lua.load("return reaper.GetMediaTrackInfo_Value(102, 'I_NCHAN')").eval().unwrap();
+    assert_eq!(nchan, 4);
+    assert_eq!(sc["data"]["send_index"], 0);
+    let dst_ch: i64 = lua.load("return __send_ch_21.I_DSTCHAN").eval().unwrap();
+    let src_ch: i64 = lua.load("return __send_ch_21.I_SRCCHAN").eval().unwrap();
+    assert_eq!(dst_ch, 2);
+    assert_eq!(src_ch, 0);
+    assert!((lua.load("return __sc_params_21[8]").eval::<f64>().unwrap() - 0.0018450184725225).abs() < 1e-12);
+    assert_eq!(lua.load("return __sc_params_21[4]").eval::<f64>().unwrap(), 0.0);
+    assert_eq!(lua.load("return __sc_params_21[5]").eval::<f64>().unwrap(), 1.0);
+}
