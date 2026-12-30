@@ -1608,7 +1608,7 @@ struct UndoParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ProjectNotesParams {
-    /// Note specifications (native array or JSON array string of note objects with pitch, velocity, start/duration/end and optional channel).
+    /// Project notes plain-text string (stored in .rpp <NOTES>; max 100 KB; empty string clears all project notes). NOT a MIDI note array.
     notes: String,
 }
 
@@ -4313,7 +4313,7 @@ struct InstrumentInventoryParams {
     articulations: Option<Value>,
     /// Tags array of strings categorizing the library item, preset or style search.
     tags: Option<Vec<String>>,
-    /// Note specifications (native array or JSON array string of note objects with pitch, velocity, start/duration/end and optional channel).
+    /// Optional free-text comment/notes string for library metadata (reserved optional field, plain text — not MIDI note objects).
     notes: Option<String>,
     /// Allow replacing an existing saved user chain/entry.
     overwrite: Option<bool>,
@@ -8608,7 +8608,7 @@ impl ReaperUnifiedServer {
             .await
     }
 
-    #[tool(description = "Set project notes text, capped at 100 KB, and return the stored value.")]
+    #[tool(description = "Set project notes plain-text string (stored in .rpp <NOTES> block; max 100 KB; empty string clears; readable via project_read section=\"notes\"), and return the stored value. `notes` is a single text string — NOT an array of MIDI note objects (for MIDI notes use midi_insert_notes_batch / midi_insert_events_batch).")]
     async fn project_set_notes(
         &self,
         Parameters(params): Parameters<ProjectNotesParams>,
@@ -15749,6 +15749,32 @@ mod issue19_20_rust_tests {
         assert!(!crate::surface::tool_is_read_only(
             &ReaperUnifiedServer::domain_catalog().into_iter().find(|x| x.name == "fx_envelope_set_points").unwrap()
         ));
+    }
+
+    #[test]
+    fn schema_descriptions_do_not_mislabel_string_notes_as_midi_arrays() {
+        let router = ReaperUnifiedServer::tool_router();
+        let psn = router.get("project_set_notes").expect("project_set_notes registered");
+        let notes_desc = psn.input_schema["properties"]["notes"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(!notes_desc.contains("pitch"), "project_set_notes.notes must describe text, got: {notes_desc}");
+        assert!(notes_desc.contains("Project notes"), "{notes_desc}");
+
+        for tool in ReaperUnifiedServer::domain_catalog() {
+            let Some(props) = tool.input_schema["properties"].as_object() else { continue };
+            for (fname, prop) in props {
+                let desc = prop["description"].as_str().unwrap_or("");
+                let is_string = prop.get("type").and_then(serde_json::Value::as_str) == Some("string");
+                if is_string {
+                    assert!(
+                        !desc.contains("note objects with pitch") && !desc.contains("array string of note objects"),
+                        "{}.{} is string but has MIDI-array description: {desc}",
+                        tool.name, fname
+                    );
+                }
+            }
+        }
     }
 
     #[test]
