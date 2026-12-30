@@ -3027,13 +3027,9 @@ local RENDER_TELEMETRY = (function()
     return restore, tonumber(before or "") or nil, iv, nil
   end
 
-  local function render_stats_str(key)
-    if type(reaper.GetSetProjectInfo_String) ~= "function" then return nil end
-    local ok, _, val = pcall(reaper.GetSetProjectInfo_String, 0, key, "", false)
-    if ok and type(val) == "string" and val ~= "" then return val end
-    return nil
-  end
-
+  -- NEVER query GetSetProjectInfo_String "RENDER_STATS" / "RENDER_STATS_SUMMARY" here:
+  -- on REAPER setups with save-render-statistics preference disabled (incl. clean CI installs)
+  -- merely reading RENDER_STATS opens a modal "REAPER Error" Yes/No prompt and hangs the bridge main thread.
   function M.speed_fields(wall_s, audio_s, pass_count)
     local out = {
       render_wall_seconds = math.floor(wall_s * 10000 + 0.5) / 10000,
@@ -3047,10 +3043,6 @@ local RENDER_TELEMETRY = (function()
     else
       out.render_speed = json.null
     end
-    local rs = render_stats_str("RENDER_STATS")
-    local rss = render_stats_str("RENDER_STATS_SUMMARY")
-    if rs then out.render_stats = rs end
-    if rss then out.render_stats_summary = rss end
     local wr = M.read_config_var("workrender")
     if wr then out.workrender = tonumber(wr) or wr end
     return out

@@ -17412,6 +17412,12 @@ fn lua_21_render_peak_0dbfs_speed_workrender_and_fx_chain_render() {
           if __cfg_vars_21[k] ~= nil then return true, __cfg_vars_21[k] end
           return false, ""
         end
+        __render_stats_reads_21 = 0
+        local orig_gspis = reaper.GetSetProjectInfo_String
+        reaper.GetSetProjectInfo_String = function(p, key, val, set)
+          if tostring(key):find("^RENDER_STATS") then __render_stats_reads_21 = __render_stats_reads_21 + 1 end
+          return orig_gspis(p, key, val, set)
+        end
         reaper.set_config_var_string = function(k, v, _)
           __cfg_vars_21[k] = tostring(v)
           return 1
@@ -17443,6 +17449,8 @@ fn lua_21_render_peak_0dbfs_speed_workrender_and_fx_chain_render() {
     assert!(r["data"]["render_speed"].is_string(), "{r}");
     assert_eq!(r["data"]["workrender_before"], 17);
     assert_eq!(r["data"]["workrender_override"], 16);
+    assert_eq!(lua.load("return __render_stats_reads_21").eval::<i64>().unwrap(), 0,
+        "render must NEVER query RENDER_STATS API (pops modal preference prompt on clean REAPER)");
     let wr_now: String = lua.load("return __cfg_vars_21.workrender").eval().unwrap();
     assert_eq!(wr_now, "17", "workrender must be restored after render");
 
