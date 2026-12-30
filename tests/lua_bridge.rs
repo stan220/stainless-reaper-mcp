@@ -17537,7 +17537,20 @@ fn lua_21_script_run_math_log10_and_reacomp_external_sidechain() {
         end
         reaper.TrackFX_GetFXName = function() return true, "ReaComp" end
         reaper.TrackFX_SetParam = function(_, _, p, v) __sc_params_21[p] = v; return true end
-        reaper.TrackFX_GetParam = function(_, _, p) return __sc_params_21[p] or 0 end
+        local __sc_norm_21 = {}
+        local function fmt_sc(n) return string.format("%.1f dB", -60 + 60 * n) end
+        reaper.TrackFX_GetParam = function(_, _, p) return __sc_norm_21[p] or __sc_params_21[p] or 0.5 end
+        reaper.TrackFX_GetParamNormalized = function(_, _, p) return __sc_norm_21[p] or 0.5 end
+        reaper.TrackFX_SetParamNormalized = function(_, _, p, n) __sc_norm_21[p] = n; return true end
+        reaper.TrackFX_GetParameterStepSizes = function() return false, 0, 0, 0, false end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, p, n)
+          if p == 0 then return true, fmt_sc(n) end
+          if p == 1 then return true, string.format("%.2f", 1 + 19 * n) end
+          if p == 2 then return true, string.format("%.1f ms", 0.1 + 200 * n) end
+          if p == 3 then return true, string.format("%.0f ms", 1 + 3000 * n) end
+          return true, string.format("%.3f", n)
+        end
+        reaper.TrackFX_FormatParamValue = function(_, _, p, v) return reaper.TrackFX_FormatParamValueNormalized(0, 0, p, v) end
         reaper.TrackFX_SetPinMappings = function() return true end
         reaper.GetTrackNumSends = function() return 0 end
         reaper.CreateTrackSend = function() return 0 end
@@ -17561,4 +17574,186 @@ fn lua_21_script_run_math_log10_and_reacomp_external_sidechain() {
     assert!((lua.load("return __sc_params_21[8]").eval::<f64>().unwrap() - 0.0018450184725225).abs() < 1e-12);
     assert_eq!(lua.load("return __sc_params_21[4]").eval::<f64>().unwrap(), 0.0);
     assert_eq!(lua.load("return __sc_params_21[5]").eval::<f64>().unwrap(), 1.0);
+}
+
+#[test]
+fn lua_followup_sidechain_calibrated_display_params_and_param_readback() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        __sc_norms = { [0]=0.3, [1]=0.2, [2]=0.1, [3]=0.2, [8]=0 }
+        __sc_raw_set_calls = 0
+        local function disp_of(pi, n)
+          if pi == 0 then return string.format("%.1f dB", -60 + 108 * n) end
+          if pi == 1 then return string.format("%.1f", 1 + 36 * n) end
+          if pi == 2 then return string.format("%.1f ms", 0.5 + 30 * n) end
+          if pi == 3 then return string.format("%.0f ms", 5 + 295 * n) end
+          return string.format("%.3f", n)
+        end
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetNumParams = function() return 10 end
+        reaper.TrackFX_GetParamName = function(_, _, p)
+          local m = { [0]="Threshold", [1]="Ratio", [2]="Attack", [3]="Release", [4]="Dry", [5]="Wet", [8]="SignIn" }
+          return true, m[p] or ("P" .. p)
+        end
+        reaper.TrackFX_GetFXName = function() return true, "ReaComp" end
+        reaper.TrackFX_GetParam = function(_, _, p) return __sc_norms[p] * 0.5, 0, 1 end  -- raw != norm!
+        reaper.TrackFX_GetParamNormalized = function(_, _, p) return __sc_norms[p] end
+        reaper.TrackFX_SetParam = function(_, _, p, v) if p < 8 then __sc_raw_set_calls = __sc_raw_set_calls + 1 end; __sc_norms[p] = v * 2 end
+        reaper.TrackFX_SetParamNormalized = function(_, _, p, n) __sc_norms[p] = n end
+        reaper.TrackFX_GetParameterStepSizes = function() return false, 0, 0, 0, false end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, p, n) return true, disp_of(p, n) end
+        reaper.TrackFX_FormatParamValue = function(_, _, p, raw_v) return true, disp_of(p, raw_v * 2) end
+        reaper.TrackFX_SetPinMappings = function() return true end
+        reaper.GetTrackNumSends = function() return 0 end
+        reaper.CreateTrackSend = function() return 0 end
+        reaper.SetTrackSendInfo_Value = function() end
+        reaper.GetTrackSendInfo_Value = function() return 0 end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let r = call_lua(&lua, temp.path(), "sidechain.setup", json!({
+        "mode": "compress", "source_track": 0, "target_track": 1, "fx_index": 0,
+        "threshold_db": -30.0, "ratio": 8.0, "attack_ms": 5.0, "release_ms": 80.0,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["success"], true, "{r}");
+    assert_eq!(r["data"]["params_verified"], true, "{r}");
+    let pr = r["data"]["param_readback"].as_array().expect("param_readback array");
+    assert_eq!(pr.len(), 4, "{r}");
+    for row in pr {
+        assert_eq!(row["verified"], true, "row not verified: {row} in {r}");
+    }
+    let th = &pr[0];
+    assert!(th["display_after"].as_str().unwrap().contains("-30.0"), "{th}");
+    let ratio_v = th_or_num(&pr[1]["display_after"]);
+    assert!((ratio_v - 8.0).abs() < 0.2, "ratio display {ratio_v} != 8: {r}");
+    let atk_v = th_or_num(&pr[2]["display_after"]);
+    assert!((atk_v - 5.0).abs() < 0.2, "attack {atk_v} != 5: {r}");
+    let rel_v = th_or_num(&pr[3]["display_after"]);
+    assert!((rel_v - 80.0).abs() < 0.6, "release {rel_v} != 80: {r}");
+    assert_eq!(lua.load("return __sc_raw_set_calls").eval::<i64>().unwrap(), 0,
+        "compress comp params (p0..p3) must never write via raw SetParam (only SignIn p8 uses raw)");
+}
+
+fn th_or_num(v: &serde_json::Value) -> f64 {
+    v.as_str().and_then(|s| {
+        s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).find(|p| !p.is_empty())
+    }).and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::NAN)
+}
+
+#[test]
+fn lua_followup_envelope_active_defaults_and_pt_value_option() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local envs = { ["0:2"] = { key="0:2", act=false, points={} } }
+        __e_envs = envs
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetNumParams = function() return 4 end
+        reaper.TrackFX_GetParamName = function(_, _, p) return true, "P" .. p end
+        reaper.TrackFX_GetFXName = function() return true, "FX" end
+        reaper.TrackFX_GetParam = function(_, _, p) return 0.25, 0.0, 1.0 end
+        reaper.TrackFX_GetParamNormalized = function() return 0.5 end
+        reaper.TrackFX_SetParamNormalized = function() return true end
+        reaper.TrackFX_SetParam = function() return true end
+        reaper.TrackFX_FormatParamValue = function() return true, "0.00 dB" end
+        reaper.TrackFX_FormatParamValueNormalized = function() return true, "0.0 dB" end
+        reaper.GetFXEnvelope = function(_, fx, p, create)
+          local k = fx .. ":" .. p
+          local e = envs[k]
+          if not e and create then e = { key=k, act=false, points={} }; envs[k] = e end
+          return e
+        end
+        reaper.CountEnvelopePoints = function(e) return #e.points end
+        reaper.GetEnvelopePoint = function(e, i)
+          local pt = e.points[i+1]
+          if not pt then return false end
+          return true, pt[1], pt[2], pt[3] or 0, pt[4] or 0, false
+        end
+        reaper.InsertEnvelopePointEx = function(e, _, t, v, sh, tn)
+          e.points[#e.points+1] = { t, v, sh or 0, tn or 0 }; return true
+        end
+        reaper.DeleteEnvelopePointEx = function(e, _, i) table.remove(e.points, i+1); return true end
+        reaper.Envelope_SortPoints = function(e) table.sort(e.points, function(a,b) return a[1] < b[1] end); return true end
+        reaper.GetEnvelopeStateChunk = function(e)
+          return true, "PARMENV\nACT " .. (e.act and "1" or "0") .. "\nVIS 0\nARM 0\n>"
+        end
+        reaper.SetEnvelopeStateChunk = function(e, chunk)
+          local a = chunk:match("ACT (%d)")
+          if a then e.act = a == "1" end
+          return true
+        end
+        reaper.UpdateArrange = function() end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // envelope.add_points defaults active=true on pre-existing ACT 0 FX envelope.
+    let add = call_lua(&lua, temp.path(), "envelope.add_points", json!({
+        "track_index": 0, "fx_index": 0, "param_index": 2, "envelope_name": "P2",
+        "points": [{"time": 1.0, "value": 1.0}, {"time": 2.0, "value": 0.3}],
+    }));
+    assert_eq!(add["ok"], true, "{add}");
+    assert_eq!(add["data"]["envelope_active"], true, "{add}");
+    assert_eq!(add["data"]["envelope"]["active"], true);
+    assert_eq!(add["data"]["points"][0]["value"], 1.0, "envelope_add_points FX value must be raw PT direct");
+
+    // envelope.add_points with active=false leaves ACT 0.
+    let add_off = call_lua(&lua, temp.path(), "envelope.add_points", json!({
+        "track_index": 0, "fx_index": 0, "param_index": 2, "envelope_name": "P2", "active": false,
+        "points": [{"time": 3.0, "value": 0.5}],
+    }));
+    assert_eq!(add_off["ok"], true, "{add_off}");
+    assert_eq!(add_off["data"]["envelope_active"], false, "{add_off}");
+
+    // automation.apply defaults active=true and reports envelope_active; explicit active=false respected.
+    let batch_on = call_lua(&lua, temp.path(), "automation.apply", json!({
+        "writes": [{"track_index": 0, "fx_index": 0, "param_index": 2, "envelope_name": "P2",
+                    "points": [{"time": 4.0, "value": 0.8}]}],
+    }));
+    assert_eq!(batch_on["ok"], true, "{batch_on}");
+    assert_eq!(batch_on["data"]["writes"][0]["envelope_active"], true, "{batch_on}");
+
+    let batch_off = call_lua(&lua, temp.path(), "automation.apply", json!({
+        "writes": [{"track_index": 0, "fx_index": 0, "param_index": 2, "envelope_name": "P2",
+                    "active": false, "points": [{"time": 5.0, "value": 0.2}]}],
+    }));
+    assert_eq!(batch_off["ok"], true, "{batch_off}");
+    assert_eq!(batch_off["data"]["writes"][0]["envelope_active"], false, "{batch_off}");
+
+    // fx.envelope_set_points pt_value direct raw PT bypasses norm conversion.
+    let direct = call_lua(&lua, temp.path(), "fx.envelope_set_points", json!({
+        "track_index": 0, "fx_index": 0, "param": 2,
+        "points": [{"time": 10.0, "pt_value": 0.123456}],
+    }));
+    assert_eq!(direct["ok"], true, "{direct}");
+    assert_eq!(direct["data"]["verified"], true, "{direct}");
+    let landed = direct["data"]["written"][0]["landed_pt_value"].as_f64().unwrap();
+    assert!((landed - 0.123456).abs() < 1e-9, "direct pt_value not preserved: {landed}");
+}
+
+#[test]
+fn lua_followup_script_run_insert_media_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load("reaper.InsertMedia = function(_, mode) return 1 end").exec().unwrap();
+    let r0 = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.InsertMedia('a.wav', 0); return 7", "timeout_seconds": 5, "suppress_undo": true,
+    }));
+    assert_eq!(r0["ok"], true, "{r0}");
+    assert_eq!(r0["data"]["return_value"], 7);
+    assert_eq!(r0["data"]["warnings"].as_array().map(|a| a.len()), Some(1), "{r0}");
+    assert!(r0["data"]["output"].as_str().unwrap().contains("WARNING"), "{r0}");
+
+    let r1 = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.InsertMedia('a.wav', 1); return 8", "timeout_seconds": 5, "suppress_undo": true,
+    }));
+    assert_eq!(r1["ok"], true);
+    assert!(r1["data"]["warnings"].is_null(), "{r1}");
 }

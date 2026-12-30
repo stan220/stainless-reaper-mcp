@@ -9503,11 +9503,17 @@ handlers["envelope.add_points"] = mutating("MCP: envelope_add_points", function(
   end
   local pts, p_err = envkit.validate_points(args.points)
   if not pts then return nil, p_err end
+  local active_flag = true
+  if e_arg_has(args.active) then
+    if type(args.active) ~= "boolean" then return nil, "active must be a boolean" end
+    active_flag = args.active
+  end
   local meta_use = meta
   if request.dry_run then
     return dry_run_result(request, {
       selector = envkit.meta_json(meta_use),
       points_count = #pts,
+      active = active_flag,
       would_create_envelope = not meta_use.existed,
     })
   end
@@ -9522,6 +9528,9 @@ handlers["envelope.add_points"] = mutating("MCP: envelope_add_points", function(
     end
   end
   if reaper.Envelope_SortPoints then reaper.Envelope_SortPoints(used_env) end
+  if type(reaper.SetEnvelopeStateChunk) == "function" then
+    pcall(envkit.set_flags, used_env, { active = active_flag })
+  end
   if reaper.UpdateArrange then reaper.UpdateArrange() end
   local count = reaper.CountEnvelopePoints(used_env)
   local returned = math.min(count, 2000)
@@ -9534,14 +9543,21 @@ handlers["envelope.add_points"] = mutating("MCP: envelope_add_points", function(
       shape = sh, tension = tn, selected = sel,
     }
   end
+  local env_state = envkit.state(used_env)
+  local can_read_act = (reaper.GetEnvelopeStateChunk ~= nil) or (reaper.GetEnvelopeInfo_Value ~= nil)
+  local env_active = json.null
+  if can_read_act then env_active = env_state.active == true end
   return {
     success = true,
     points_added = #pts,
     total_points = count,
     created = meta_real.created,
-    envelope = envkit.state(used_env),
+    active = active_flag,
+    envelope_active = env_active,
+    envelope = env_state,
     points = readback,
     returned = returned,
+    warning = (active_flag and env_active == false) and "Points were added but envelope ACTIVE flag is still false (envelope_active=false)" or nil,
   }
 end, true, true)
 
@@ -9710,6 +9726,13 @@ handlers["automation.apply"] = mutating("MCP: automation_apply", function(reques
     if #ranges == 0 and w.clear_existing_in_range == true then
       ranges[#ranges + 1] = { start_time = pts[1].time, ["end_time"] = pts[#pts].time }
     end
+    local active_flag = true
+    local a_src = w.active
+    if not e_arg_has(a_src) and e_arg_has(request.args.active) then a_src = request.args.active end
+    if e_arg_has(a_src) then
+      if type(a_src) ~= "boolean" then return nil, "Write " .. wi .. ": active must be a boolean" end
+      active_flag = a_src
+    end
     local replace_mode = #ranges > 0
     local function in_ranges(t)
       for _, r in ipairs(ranges) do
@@ -9728,7 +9751,8 @@ handlers["automation.apply"] = mutating("MCP: automation_apply", function(reques
     prepared[#prepared + 1] = {
       write = w, meta = meta, args = w, points = pts, ranges = ranges,
       replace_mode = replace_mode, in_ranges = in_ranges, preimage = preimage, existed = env ~= nil,
-      env = env, mutated = false,
+      env = env, mutated = false, active_flag = active_flag,
+      active_preimage = env and envkit.chunk_flags(env) or nil,
     }
   end
 
@@ -9756,6 +9780,7 @@ handlers["automation.apply"] = mutating("MCP: automation_apply", function(reques
         total_points_after = (#p.preimage - replaced_n + #p.points),
         points_preview = pts_prev,
         points_preview_truncated = #p.points > 100,
+        active = p.active_flag,
       }
     end
     return dry_run_result(request, { write_count = #prepared, writes = plans, would_apply_count = #prepared })
@@ -9773,6 +9798,9 @@ handlers["automation.apply"] = mutating("MCP: automation_apply", function(reques
       if reaper.Envelope_SortPoints then reaper.Envelope_SortPoints(env) end
     end
     if reaper.SetMediaTrackInfo_Value then pcall(reaper.SetMediaTrackInfo_Value, p.meta.track, "I_AUTOMODE", p.automation_mode or 0) end
+    if p.active_preimage ~= nil and reaper.SetEnvelopeStateChunk then
+      pcall(envkit.set_flags, env, { active = p.active_preimage == true })
+    end
   end
 
   local summaries = {}
@@ -9818,9 +9846,21 @@ handlers["automation.apply"] = mutating("MCP: automation_apply", function(reques
       if not env_multiset_equal(expected_base, live_raw) then
         error("Envelope readback verification failed after write")
       end
+      if type(reaper.SetEnvelopeStateChunk) == "function" then
+        local ok_f, st_f = pcall(envkit.set_flags, env, { active = p.active_flag })
+        if not ok_f or type(st_f) ~= "table" then error("Failed to set envelope ACTIVE flag to requested state") end
+      end
+      local can_read_act = (reaper.GetEnvelopeStateChunk ~= nil) or (reaper.GetEnvelopeInfo_Value ~= nil)
+      local env_active = json.null
+      if can_read_act then
+        local act_now = envkit.chunk_flags(env)
+        env_active = act_now == true
+        if env_active ~= p.active_flag then error("Envelope ACTIVE flag readback mismatch after write") end
+      end
       summaries[idx] = {
         selector = envkit.meta_json(p.meta), inserted = inserted,
         replaced = replaced_count, total_points = #live_raw, verified = true,
+        active = p.active_flag, envelope_active = env_active,
       }
     end)
     if not ok then
@@ -12009,22 +12049,26 @@ handlers["fx.envelope_set_points"] = mutating("MCP: fx_envelope_set_points", fun
     if type(rp) ~= "table" then return nil, "points[" .. (i - 1) .. "] must be an object" end
     local tv, t_err = checked_finite_number(rp.time, "points[" .. (i - 1) .. "].time")
     if not tv or tv < 0 then return nil, "points[" .. (i - 1) .. "].time must be a finite number >= 0 (project seconds)" end
-    local target_norm, input_val
-    if is_present(rp.normalized_value) then
-      if is_present(rp.value) then return nil, "points[" .. (i - 1) .. "] gives both value and normalized_value (pass one)" end
+    local target_norm, input_val, direct_pt
+    local n_modes = (is_present(rp.normalized_value) and 1 or 0) + (is_present(rp.value) and 1 or 0) + (is_present(rp.pt_value) and 1 or 0)
+    if n_modes ~= 1 then return nil, "points[" .. (i - 1) .. "] must give exactly one of value, normalized_value or pt_value" end
+    if is_present(rp.pt_value) then
+      local pv, pver = checked_finite_number(rp.pt_value, "pt_value")
+      if not pv then return nil, pver end
+      direct_pt = pv
+      input_val = pv
+    elseif is_present(rp.normalized_value) then
       local nv, nerr = checked_finite_number(rp.normalized_value, "normalized_value")
       if not nv or nv < 0 or nv > 1 then return nil, "points[" .. (i - 1) .. "].normalized_value must be 0..1" end
       target_norm = nv
       input_val = rp.normalized_value
-    elseif is_present(rp.value) then
+    else
       local cv, cerr = fxkit.continuous_value(iface, p, rp.value)
       if not cv then return nil, "points[" .. (i - 1) .. "] value conversion failed: " .. tostring(cerr) end
       target_norm = cv
       input_val = rp.value
-    else
-      return nil, "points[" .. (i - 1) .. "] needs value (display units, e.g. dB/Hz/ms) or normalized_value"
     end
-    target_norms[#target_norms + 1] = target_norm
+    if target_norm then target_norms[#target_norms + 1] = target_norm end
     local shape = 0
     if is_present(rp.shape) then
       local sh, sh_err = checked_integer(rp.shape, "shape", 0)
@@ -12037,14 +12081,19 @@ handlers["fx.envelope_set_points"] = mutating("MCP: fx_envelope_set_points", fun
       if not tn then return nil, tn_err end
       tension = tn
     end
-    planned[#planned + 1] = { time = tv, target_norm = target_norm, shape = shape, tension = tension, input_value = input_val }
+    planned[#planned + 1] = { time = tv, target_norm = target_norm, direct_pt = direct_pt, shape = shape, tension = tension, input_value = input_val }
     if tv < min_t then min_t = tv end
     if tv > max_t then max_t = tv end
   end
 
   local conv = fxkit.pt_converter(iface, p, target_norms)
   for _, pl in ipairs(planned) do
-    pl.pt_value = conv.norm_to_pt(pl.target_norm)
+    if pl.direct_pt ~= nil then
+      pl.pt_value = pl.direct_pt
+      pl.target_norm = conv.pt_to_norm(pl.direct_pt)
+    else
+      pl.pt_value = conv.norm_to_pt(pl.target_norm)
+    end
   end
 
   local replace_flag = args.replace_in_range == true or args.replace == true
@@ -13036,12 +13085,14 @@ handlers["sidechain.setup"] = mutating("MCP: sidechain_setup", function(request)
   local thresh_db = (args.threshold_db ~= nil and tonumber(args.threshold_db)) or (-10.0 - amount * 20.0)
   local ratio = (args.ratio ~= nil and tonumber(args.ratio)) or (2.0 + amount * 10.0)
   local comp_params = {
-    { names = { "thresh", "threshold" }, norm = function() return math.max(0, math.min(1, (thresh_db + 60) / 60)) end },
-    { names = { "ratio" }, norm = function() return math.max(0, math.min(1, (ratio - 1) / 19)) end },
-    { names = { "attack" }, norm = function() return math.max(0, math.min(1, math.log(math.max(0.1, attack) / 0.1, 10) / 4)) end },
-    { names = { "release" }, norm = function() return math.max(0, math.min(1, math.min(1, math.log(math.max(1, release)) / math.log(3000)))) end },
+    { key = "threshold_db", unit = "dB", names = { "thresh", "threshold" }, disp = thresh_db },
+    { key = "ratio", unit = ":1", names = { "ratio" }, disp = ratio },
+    { key = "attack_ms", unit = "ms", names = { "attack" }, disp = attack },
+    { key = "release_ms", unit = "ms", names = { "release" }, disp = release },
   }
-  local unmatched = {}
+  local iface_sc = fxkit.fx_iface("track", dst_tr, fx_index)
+  local unmatched, param_readback = {}, {}
+  local params_verified = true
   for _, cp in ipairs(comp_params) do
     local found = false
     for pi = 0, num_params - 1 do
@@ -13049,22 +13100,58 @@ handlers["sidechain.setup"] = mutating("MCP: sidechain_setup", function(request)
       local low = (pn or ""):lower()
       for _, kw in ipairs(cp.names) do
         if low:find(kw, 1, true) then
-          reaper.TrackFX_SetParam(dst_tr, fx_index, pi, cp.norm())
           found = true
+          -- Convert DISPLAY units (dB, ratio, ms) to normalized via calibrated
+          -- FormatParamValueNormalized search, then write via SetParamNormalized (never raw SetParam with 0..1).
+          local pl, ap_or_err = fxkit.plan_fx_param(iface_sc, { param = pi, value = cp.disp })
+          local verified, disp_after, write_err = false, nil, nil
+          if not pl then
+            write_err = tostring(ap_or_err)
+          else
+            local out, aerr = ap_or_err()
+            if out then
+              verified = out.verified == true
+              write_err = (not verified) and (out.warning or "parameter readback mismatch") or nil
+            else
+              write_err = tostring(aerr)
+            end
+          end
+          disp_after = fxkit.current_display(iface_sc, pi)
+          local raw_after = select(1, iface_sc.param(pi))
+          local norm_after = iface_sc.get_norm(pi)
+          if not verified then params_verified = false end
+          param_readback[#param_readback + 1] = {
+            key = cp.key, unit = cp.unit, param_index = pi, name = iface_sc.name(pi),
+            requested_display = cp.disp, display_after = disp_after, formatted_value = disp_after,
+            raw_value = raw_after, normalized_value = norm_after,
+            verified = verified, error = write_err,
+          }
           break
         end
       end
       if found then break end
     end
-    if not found then unmatched[#unmatched + 1] = cp.names[1] end
+    if not found then unmatched[#unmatched + 1] = cp.names[1]; params_verified = false end
+  end
+
+  local extra_readback = {}
+  if mode == "reacomp_external" then
+    for _, spec in ipairs({ { key = "sign_in", p = 8, requested = 0.0018450184725225 }, }) do
+      local v = select(1, reaper.TrackFX_GetParam(dst_tr, fx_index, spec.p))
+      extra_readback[#extra_readback + 1] = { key = spec.key, param_index = spec.p, raw_value = v, display_after = iface_sc.format_val(spec.p, v) }
+    end
   end
 
   return {
-    mode = mode, success = true, source_track = src_i, target_track = dst_i,
+    mode = mode, success = true, verified = params_verified, params_verified = params_verified,
+    source_track = src_i, target_track = dst_i,
     send_index = send_idx, fx_index = fx_index, compressor_name = comp_name,
     target_channels = math.floor(reaper.GetMediaTrackInfo_Value(dst_tr, "I_NCHAN")),
     send_db = sdb, threshold_db = thresh_db, ratio = ratio,
     attack_ms = attack, release_ms = release, unmatched_params = unmatched,
+    param_readback = param_readback,
+    sidechain_params = extra_readback,
+    warning = (not params_verified) and "One or more compressor parameters did not verify against requested display values — inspect param_readback (raw_value, display_after, verified) instead of trusting requested echoes" or nil,
   }
 end, true, true)
 
@@ -18630,6 +18717,7 @@ end)()
       output[#output + 1] = text
       out_len = out_len + #text
     end
+    local __sb_warnings = {}
     local blocked_reaper = { defer = true, atexit = true, runloop = true }
     local proxy = setmetatable({}, {
       __index = function(_, key)
@@ -18639,6 +18727,18 @@ end)()
           end
         end
         if key == "ShowConsoleMsg" then return function(msg) capture(msg) end end
+        if key == "InsertMedia" and type(reaper.InsertMedia) == "function" then
+          return function(path, mode)
+            local m = tonumber(mode) or 0
+            local ret = reaper.InsertMedia(path, mode)
+            if (m % 4) == 0 then
+              local w = "reaper.InsertMedia(path, mode=0) inserted into REAPER's internal last-touched track (which may NOT be your SetTrackSelected track) and copies files into project Media/ holding file locks — prefer domain tool item_insert_media(track_index, path, position), or Lua AddMediaItemToTrack(track) + PCM_Source_CreateFromFile on an explicit track pointer"
+              capture("WARNING: " .. w .. "\n")
+              __sb_warnings[#__sb_warnings + 1] = w
+            end
+            return ret
+          end
+        end
         return reaper[key]
       end,
       __newindex = function(_, key)
@@ -18813,6 +18913,7 @@ end)()
       return_count = math.max(0, results.n - 1),
       output = table.concat(output), output_truncated = out_trunc,
       elapsed_ms = math.floor(elapsed_ms * 100 + 0.5) / 100, timeout_seconds = tv,
+      warnings = (#__sb_warnings > 0) and __sb_warnings or nil,
     }
   end, false, false)
 

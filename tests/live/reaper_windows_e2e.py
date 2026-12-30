@@ -1259,11 +1259,14 @@ reaper.defer(tick)
             local tr = reaper.GetTrack(0, base)
             reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E Issue4 Tune", true)
             reaper.SetOnlyTrackSelected(tr)
-            reaper.InsertMedia([[{tone_wav}]], 0)
-            local it0 = reaper.GetTrackMediaItem(tr, 0)
-            if it0 then reaper.SetMediaItemInfo_Value(it0, "D_POSITION", 0.0) end
             return base
             """))
+            c.call("reaper_tool_describe", {"name": "item_insert_media"})
+            ins_b, ins_err = self.call_meta(c, "item_insert_media", {
+                "track_index": ti, "path": tone_wav, "position": 0.0,
+            }, timeout=60)
+            require(not ins_err and ins_b.get("success") is True,
+                    f"item_insert_media failed: {str(ins_b)[:800]}")
             c.call("reaper_tool_describe", {"names": [
                 "fx_add", "fx_eq_set_band", "fx_get_params", "fx_set_param", "fx_tune_multi",
                 "measure_loudness", "track_freeze", "track_unfreeze", "track_job_status", "track_delete_batch",
@@ -1372,11 +1375,14 @@ reaper.defer(tick)
                     "async_freeze_count": fc_live,
                 }
             finally:
-                self.run_lua(c, f"""
-                local tr = reaper.GetTrack(0, {base_n})
-                if tr then reaper.DeleteTrack(tr) end
-                return true
-                """, timeout=30)
+                try:
+                    self.run_lua(c, f"""
+                    local tr = reaper.GetTrack(0, {base_n})
+                    if tr then reaper.DeleteTrack(tr) end
+                    return true
+                    """, timeout=30)
+                except Exception:
+                    pass  # never mask the original failure with a cleanup timeout
 
         self.check("issue4_feature_roadmap_live", t_issue4_feature_roadmap_live)
 
@@ -1387,7 +1393,7 @@ reaper.defer(tick)
             return {
                 "confirmed_silent_accept_of_-0.5": bool(b.get("success")),
                 "engine": b.get("engine"),
-                "response_excerpt": json.dumps(b)[:300],
+                "response_excerpt": json.dumps(b)[:2000],
             }
 
         self.probe("item_set_fade_minus_0_5_validation_parity", p_item_set_fade_frac)
