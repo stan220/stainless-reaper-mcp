@@ -2829,6 +2829,21 @@ handlers["project.close"] = function(request)
   else
     reaper.SelectProjectInstance(target.handle)
   end
+  if before_count == 1 and type(reaper.defer) == "function" then
+    -- Last open tab: closing it tears down/reinitializes project context and used to lose the bridge
+    -- response (60 s transport timeout with outcome_unknown=true although project closed). Return ack first;
+    -- execute close on next defer tick after write_response has flushed the reply file. #26 A
+    local closed_id, closed_tab = target.info.project_id, target.info.tab_index
+    reaper.defer(function()
+      pcall(reaper.Main_OnCommand, 40860, 0)
+    end)
+    return {
+      closed = true, close_scheduled_deferred = true, closing_deferred = true,
+      closed_project_id = closed_id, closed_tab_index = closed_tab,
+      remaining_count = 0, expected_remaining_count = 0, projects = {}, active_project_id = json.null,
+      hint = "Last open tab close was scheduled on next bridge defer tick AFTER this response was written (avoids tab-teardown transport timeout); verify via project_list_open.",
+    }
+  end
   reaper.Main_OnCommand(40860, 0)
   local after_list = proj_kit.list_open()
   local still_open = false
@@ -10439,6 +10454,7 @@ function fxkit.param_exact(target_norm, target_raw, landed_val, display_text, ra
 end
 
 function fxkit.plan_fx_param(iface, args)
+  if args.param == nil and args.param_index ~= nil then args = setmetatable({ param = args.param_index }, { __index = args }) end
   if type(args.param) ~= "number" and type(args.param) ~= "string" then
     return nil, "param must be a parameter name (string) or index (integer)"
   end
@@ -10608,9 +10624,13 @@ function fxkit.read_band(track, fx_index, band)
   local _, enabled = reaper.TrackFX_GetNamedConfigParm(track, fx_index, "BANDENABLED" .. band)
   local _, bandtype, bandidx = reaper.TrackFX_GetEQParam(track, fx_index, band * 3)
   return {
-    band = band, type = math.floor(tonumber(kind)), enabled = tonumber(enabled) ~= 0,
+    band = band, band_index = band,
+    type = bandtype, config_bandtype = math.floor(tonumber(kind)),
+    enabled = tonumber(enabled) ~= 0,
     bandtype = bandtype, bandidx = bandidx,
+    bandtype_name = fxkit.eq_bandtype_names[bandtype] or "unknown",
     type_name = fxkit.band_type_names[math.floor(tonumber(kind))] or "unknown",
+    band_type = fxkit.band_type_names[math.floor(tonumber(kind))] or "unknown",
   }
 end
 
@@ -10643,28 +10663,61 @@ function fxkit.eq_bands(track, fx_index)
   end
   local by_addr = {}
   for _, st in ipairs(states) do by_addr[st.bandtype .. ":" .. st.bandidx] = st end
-  local bands = {}
+
+  -- Flat parameter-slot listing kept under `params` (NOT `bands`): param_index is the VST param slot.
+  local params_flat = {}
   for i = 0, num_params - 1 do
     local ok, bt, bi, pt, normval = reaper.TrackFX_GetEQParam(track, fx_index, i)
-    if ok then
-      local band_data = {
-        band_index = i, bandtype = bt,
-        bandtype_name = fxkit.eq_bandtype_names[bt] or "unknown",
-        bandidx = bi, paramtype = pt,
-        paramtype_name = fxkit.eq_paramtype_names[pt] or "unknown",
-        normval = normval,
-      }
-      if pt == 1 and normval ~= nil then band_data.gain_db = round_to(fxkit.eq_norm_to_db(normval), 2) end
-      local st = (bt ~= -1) and by_addr[bt .. ":" .. bi] or nil
-      if st then
-        band_data.band, band_data.type, band_data.enabled, band_data.type_name = st.band, st.type_name, st.enabled, st.type_name
-      end
-      local _, fmt = reaper.TrackFX_FormatParamValue(track, fx_index, i, reaper.TrackFX_GetParam(track, fx_index, i), "")
-      band_data.formatted = fmt or ""
-      bands[#bands + 1] = band_data
-    end
+    local raw_val, fmt
+    raw_val = select(1, reaper.TrackFX_GetParam(track, fx_index, i))
+    local _, ftxt = reaper.TrackFX_FormatParamValue(track, fx_index, i, raw_val, "")
+    fmt = ftxt or ""
+    local st = (ok and bt ~= -1) and by_addr[tostring(bt) .. ":" .. tostring(bi)] or nil
+    params_flat[#params_flat + 1] = {
+      param_index = i, band = st and st.band or nil, band_index = st and st.band or nil,
+      bandtype = ok and bt or -1, bandtype_name = ok and (fxkit.eq_bandtype_names[bt] or "unknown") or "unknown",
+      bandidx = ok and bi or 0, paramtype = ok and pt or -1,
+      paramtype_name = ok and (fxkit.eq_paramtype_names[pt] or "unknown") or "unknown",
+      normalized_value = ok and normval or nil, normval = ok and normval or nil,
+      raw_value = raw_val, formatted = fmt,
+      is_eq_band_param = ok == true and (pt == 0 or pt == 1 or pt == 2) and st ~= nil,
+    }
   end
-  return bands, #states
+
+  -- `bands` is ONE entry per band position (length == band_count), consistent with fx_eq_set_band band_index.
+  local bands = {}
+  for _, st in ipairs(states) do
+    local pos = st.band
+    local fp, gp, bp = pos * 3, pos * 3 + 1, pos * 3 + 2
+    local function fmt_of(pi)
+      local raw = select(1, reaper.TrackFX_GetParam(track, fx_index, pi))
+      local _, t = reaper.TrackFX_FormatParamValue(track, fx_index, pi, raw, "")
+      return t or "", raw
+    end
+    local ff, fraw = fmt_of(fp)
+    local gf, graw = fmt_of(gp)
+    local bf, braw = fmt_of(bp)
+    local freq_hz = fxkit.parse_number(ff)
+    local gain_db = fxkit.parse_number(gf)
+    local bw_oct = fxkit.parse_number(bf)
+    local _, gn_norm = pcall(reaper.TrackFX_GetParamNormalized, track, fx_index, gp)
+    bands[#bands + 1] = {
+      band = pos, band_index = pos,
+      bandtype = st.bandtype, type = st.bandtype,
+      bandtype_name = st.bandtype_name,
+      band_type = st.band_type, type_name = st.type_name,
+      config_bandtype = st.config_bandtype, bandidx = st.bandidx,
+      enabled = st.enabled == true,
+      freq_hz = freq_hz, freq = freq_hz,
+      gain_db = gain_db, gain_db_source = "TrackFX_FormatParamValue (plugin display precision)",
+      bw_octaves = bw_oct, bandwidth = bw_oct,
+      freq_param_index = fp, gain_param_index = gp, bw_param_index = bp,
+      param_index = fp, param_indices = { fp, gp, bp },
+      freq_formatted = ff, gain_formatted = gf, bw_formatted = bf,
+      freq_raw = fraw, gain_raw = graw, bw_raw = braw,
+    }
+  end
+  return bands, #bands, params_flat
 end
 
 local REAEQ_FREQ_POINTS = {
@@ -10733,12 +10786,23 @@ function fxkit.reaeq_entry(eq)
   if low_shelf then write_band(0, low_shelf, "0", 0.8) else table.insert(bell_slots, 1, 0) end
   if high_shelf then write_band(3, high_shelf, "1", 0.8) else bell_slots[#bell_slots + 1] = 3 end
   table.sort(bells, function(a, b) return (a.freq or 0) < (b.freq or 0) end)
-  for idx, slot in ipairs(bell_slots) do
-    local b = bells[idx]
-    if b then write_band(slot, b, "8", 1.0)
-    else params[slot * 3 + 1] = fxkit.db_to_reaeq_gain(0.0) end
+  local dropped = 0
+  for idx, b in ipairs(bells) do
+    local slot = bell_slots[idx]
+    if slot then
+      write_band(slot, b, "8", 1.0)
+    else
+      dropped = dropped + 1
+    end
   end
-  return { name = "ReaEQ", params_by_index = params, named_config = named, add_mode = "find_or_add" }
+  for _, slot in ipairs(bell_slots) do
+    if not params[slot * 3 + 1] then params[slot * 3 + 1] = fxkit.db_to_reaeq_gain(0.0) end
+  end
+  local warn = nil
+  if dropped > 0 then
+    warn = dropped .. " bell/cut EQ point(s) omitted: default 5-band ReaEQ recipe reserves slot 4 for HP and both shelf slots are occupied (only " .. #bell_slots .. " bell slots available). Use fx_eq_set_band for extra bands or explicit band indices."
+  end
+  return { name = "ReaEQ", params_by_index = params, named_config = named, add_mode = "find_or_add", warning = warn }
 end
 
 function fxkit.reacomp_entry(c)
@@ -10748,19 +10812,18 @@ function fxkit.reacomp_entry(c)
   local attack = map_get(c, "attack_ms", 20)
   local release = map_get(c, "release_ms", 150)
   local makeup = map_get(c, "makeup_db", 2)
-  local knee = map_get(c, "knee_db", 6)
-  local clamp = function(v) return math.max(0.0, math.min(1.0, v)) end
+  -- Use calibrated DISPLAY strings (set_one string path -> formatted_value continuous_value search)
+  -- instead of raw SetParam formulas which landed Threshold ~-46 dB when -18 dB was requested.
+  -- Do not blindly write unverified slots 4/6/7/14 (risk of toggling switches like Auto Release).
   return {
     name = "ReaComp",
     add_mode = "find_or_add",
     params_by_index = {
-      [0] = clamp(10 ^ (thresh / 20.0)),
-      [1] = clamp((ratio - 1.0) / 99.0),
-      [2] = clamp(attack / 500.0),
-      [3] = clamp(release / 5000.0),
-      [4] = 0.0, [6] = 1.0, [7] = 0.0,
-      [11] = math.max(0.0, math.min(4.0, 10 ^ (makeup / 20.0))),
-      [14] = clamp(knee / 24.0),
+      ["0"] = string.format("%.2f dB", thresh),
+      ["1"] = string.format("%.2f", ratio),
+      ["2"] = string.format("%.2f ms", attack),
+      ["3"] = string.format("%.2f ms", release),
+      ["11"] = string.format("%.2f dB", makeup),
     },
   }
 end
@@ -10772,25 +10835,24 @@ function fxkit.reaverbate_entry(r)
     name = "ReaVerbate",
     add_mode = "find_or_add",
     params_by_index = {
-      [0] = math.max(0.0, math.min(1.0, 10 ^ (map_get(r, "wet_db", -6.0) / 20.0))),
-      [1] = 0.0,
-      [2] = map_get(r, "room_size", 0.5),
-      [3] = map_get(r, "dampening", 0.5),
-      [4] = width,
-      [5] = 0.0,
-      [6] = math.max(0.0, math.min(1.0, map_get(r, "lowpass_hz", 20000) / 20000.0)),
-      [7] = math.max(0.0, math.min(1.0, map_get(r, "hipass_hz", 0) / 20000.0)),
+      ["0"] = string.format("%.2f dB", map_get(r, "wet_db", -6.0)),
+      ["2"] = string.format("%.3f", map_get(r, "room_size", 0.5)),
+      ["3"] = string.format("%.3f", map_get(r, "dampening", 0.5)),
+      ["6"] = string.format("%.1f Hz", map_get(r, "lowpass_hz", 20000)),
+      ["7"] = string.format("%.1f Hz", map_get(r, "hipass_hz", 0)),
     },
+    warning = "width parameter omitted from calibrated string preset (plugin-specific range); set explicitly via fx_set_param if needed (old code passed normalized value to raw SetParam)",
   }
 end
 
 function fxkit.realimiter_entry(true_peak_db)
   local tp = true_peak_db or -1.0
-  local ceiling = math.max(0.0, math.min(1.0, (tp + 24.0) / 24.0))
   return {
     name = "ReaLimit",
     add_mode = "find_or_add",
-    params_by_index = { [0] = (0.0 + 60.0) / 72.0, [1] = ceiling, [2] = 0.4 },
+    params_by_index = {
+      ["0"] = "0.00 dB", ["1"] = string.format("%.2f dB", tp),
+    },
   }
 end
 
@@ -11770,13 +11832,18 @@ handlers["fx.eq_get_bands"] = function(request)
   if not track then return nil, terr end
   local fx_index, _, ferr = fxkit.ensure_reaeq(track, args.fx_index)
   if not fx_index then return nil, ferr end
-  local bands, band_count = fxkit.eq_bands(track, fx_index)
-  local band_type_states = {}
-  for b = 0, band_count - 1 do band_type_states[#band_type_states + 1] = fxkit.read_band(track, fx_index, b) end
+  local bands, band_count, params_flat = fxkit.eq_bands(track, fx_index)
+  local states = {}
+  for i, b in ipairs(bands) do
+    local copy = {}
+    for k, v in pairs(b) do copy[k] = v end
+    states[i] = copy
+  end
   return {
     track_index = track_index, fx_index = fx_index, bands = bands,
     band_count = band_count, param_count = reaper.TrackFX_GetNumParams(track, fx_index),
-    states = band_type_states,
+    states = states, params = params_flat,
+    note = "bands and states are one entry per band position (band_index == band, length == band_count), matching fx_eq_set_band band_index; bandidx is index among same API bandtype. `params` is the flat VST parameter-slot list (param_index = VST slot). bandtype/type are API bandtype ints (GetEQParam); band_type/type_name are readable labels; config_bandtype is raw BANDTYPE named-config int. gain_db is parsed from TrackFX_FormatParamValue plugin display (plugin display precision).",
   }
 end
 
@@ -11938,31 +12005,49 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     return dry_run_result(request, out_dry)
   end
 
+  local _, band_count_before = fxkit.eq_bands(track, fx_index)
+
+  -- #25 fix: write BANDTYPE / BANDENABLED POSITIONALLY by band slot via named config, and write
+  -- freq/gain/bw POSITIONALLY via SetParamNormalized on exact band*3+pt indices — never via SetEQParam
+  -- or SetEQBandEnabled with stale pre-type-change (bandtype, bandidx), which made ReaEQ spawn a new band.
   if has_type then
     reaper.TrackFX_SetNamedConfigParm(track, fx_index, "BANDTYPE" .. band_pos, tostring(type_code))
   end
   if has_enabled then
-    reaper.TrackFX_SetEQBandEnabled(track, fx_index, bandtype, bandidx, args.enabled)
-    if band_pos then reaper.TrackFX_SetNamedConfigParm(track, fx_index, "BANDENABLED" .. band_pos, args.enabled and "1" or "0") end
-  elseif has_type then
-    local _, cur_en = reaper.TrackFX_GetNamedConfigParm(track, fx_index, "BANDENABLED" .. band_pos)
-    reaper.TrackFX_SetNamedConfigParm(track, fx_index, "BANDENABLED" .. band_pos, tonumber(cur_en) ~= 0 and "1" or "0")
+    if band_pos ~= nil then
+      reaper.TrackFX_SetNamedConfigParm(track, fx_index, "BANDENABLED" .. band_pos, args.enabled and "1" or "0")
+    else
+      reaper.TrackFX_SetEQBandEnabled(track, fx_index, bandtype, bandidx, args.enabled)
+    end
+  end
+
+  -- Refresh current API (bandtype, bandidx) AFTER type change (response echo + non-positional path only).
+  if resolved_band_pos then
+    local st_now = fxkit.read_band(track, fx_index, resolved_band_pos)
+    if st_now then bandtype, bandidx = st_now.bandtype, st_now.bandidx end
   end
 
   local iface_rw = fxkit.fx_iface("track", track, fx_index)
   for _, wp in ipairs(write_plans) do
     if wp.pt >= 0 and wp.pt <= 2 and (wp.param_idx or wp.key) then
-      local ok = reaper.TrackFX_SetEQParam(track, fx_index, bandtype, bandidx, wp.pt, wp.write_val, wp.write_isnorm)
-      if not ok then return nil, "TrackFX_SetEQParam failed for " .. wp.key .. " (check bandtype/bandidx/paramtype)" end
-      if wp.param_idx and wp.write_isnorm and reaper.TrackFX_SetParamNormalized then
-        reaper.TrackFX_SetParamNormalized(track, fx_index, wp.param_idx, wp.write_val)
+      if wp.param_idx then
+        local write_val = wp.write_val
+        if args.is_normalized == true then
+          write_val = math.max(0, math.min(1, wp.value_val))
+        else
+          local conv = fxkit.continuous_value(iface_rw, wp.param_idx, wp.value_val)
+          if conv then write_val = conv end
+        end
+        wp.write_val = write_val
+        wp.write_isnorm = true
+        local ok_s = reaper.TrackFX_SetParamNormalized(track, fx_index, wp.param_idx, write_val)
+        if ok_s == false then return nil, "SetParamNormalized failed for " .. wp.key .. " (band param " .. tostring(wp.param_idx) .. ")" end
+        wp.landed_norm_at_set = reaper.TrackFX_GetParamNormalized(track, fx_index, wp.param_idx)
+      else
+        local ok = reaper.TrackFX_SetEQParam(track, fx_index, bandtype, bandidx, wp.pt, wp.write_val, wp.write_isnorm)
+        if not ok then return nil, "TrackFX_SetEQParam failed for " .. wp.key .. " (check bandtype/bandidx/paramtype)" end
       end
-      if wp.param_idx then wp.landed_norm_at_set = reaper.TrackFX_GetParamNormalized(track, fx_index, wp.param_idx) end
     end
-  end
-
-  if has_type and band_index_for_param then
-    reaper.TrackFX_SetParam(track, fx_index, band_index_for_param, reaper.TrackFX_GetParam(track, fx_index, band_index_for_param))
   end
 
   local bands = fxkit.eq_bands(track, fx_index)
@@ -11998,11 +12083,18 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
     }
   end
 
+  local _, band_count_after = fxkit.eq_bands(track, fx_index)
+  local band_count_ok = band_count_after <= band_count_before
+  if not band_count_ok then
+    verified_all = false
+  end
   local out = {
     track_index = track_index, fx_index = fx_index, band = band_pos, band_index = resolved_band_pos,
     bandtype = bandtype, bandidx = bandidx, updated = matched, bands = bands,
     fields = fields_out, display_after_fields = display_after_fields,
-    applied_fields = #fields_out, success = true, verified = verified_all,
+    applied_fields = #fields_out, success = band_count_ok, verified = verified_all,
+    band_count_before = band_count_before, band_count_after = band_count_after,
+    warning = (not band_count_ok) and ("Band count increased unexpectedly from " .. band_count_before .. " to " .. band_count_after .. " during fx_eq_set_band — refusing to report verified") or nil,
   }
   local f0 = fields_out[1]
   if f0 then
@@ -12831,6 +12923,7 @@ local function apply_fx_chain_entry(track, entry)
     fx_index = fx_idx, name = entry.name or actual_fx_name, actual_name = actual_fx_name,
     enabled = reaper.TrackFX_GetEnabled(track, fx_idx), params_set = params_set,
   }
+  if type(entry.warning) == "string" and entry.warning ~= "" then result.warning = entry.warning end
   return result
 end
 
@@ -15418,13 +15511,15 @@ function itemkit.rr_execute(plan)
     local lp_band = fxkit.read_band(swell_tr, eq, 3)
     if not hp_band or not lp_band then error("Could not read ReaEQ bands on swell track") end
     reaper.TrackFX_SetEQParam(swell_tr, eq, hp_band.bandtype, hp_band.bandidx, 0, plan.highpass_hz, false)
-    local lp_param = 3 * 3
-    local function lp_norm_for(hz)
-      local was = reaper.TrackFX_GetParamNormalized(swell_tr, eq, lp_param)
+    local lp_param = lp_band.band * 3
+    -- Envelope PT domain is raw TrackFX_GetParam domain (NOT GetParamNormalized on warped ReaEQ scales) and
+    -- FX raw PT points must not be passed through ScaleToEnvelopeMode (volume/pan scaling) — #21/#23 PT rule.
+    local function lp_raw_pt_for(hz)
+      local was_raw = select(1, reaper.TrackFX_GetParam(swell_tr, eq, lp_param))
       reaper.TrackFX_SetEQParam(swell_tr, eq, lp_band.bandtype, lp_band.bandidx, 0, hz, false)
-      local norm = reaper.TrackFX_GetParamNormalized(swell_tr, eq, lp_param)
-      reaper.TrackFX_SetParamNormalized(swell_tr, eq, lp_param, was)
-      return norm
+      local raw_pt = select(1, reaper.TrackFX_GetParam(swell_tr, eq, lp_param))
+      reaper.TrackFX_SetParam(swell_tr, eq, lp_param, was_raw)
+      return raw_pt
     end
     local lp_env = reaper.GetFXEnvelope(swell_tr, eq, lp_param, true)
     if not lp_env then error("REAPER did not create lowpass FX envelope") end
@@ -15434,11 +15529,12 @@ function itemkit.rr_execute(plan)
       for k = 0, 8 do
         local u = k / 8
         local hz = math.exp(from_log + (to_log - from_log) * (u ^ plan.nums.lowpass_curve))
-        rr_env_point(lp_env, w - plan.nums.lead_in_s + plan.nums.lead_in_s * u, lp_norm_for(hz))
+        envkit.insert_raw_point(lp_env, w - plan.nums.lead_in_s + plan.nums.lead_in_s * u, lp_raw_pt_for(hz), 0, 0, false)
       end
-      rr_env_point(lp_env, w + plan.nums.length_s - plan.nums.lead_in_s, lp_norm_for(plan.lp_to))
+      envkit.insert_raw_point(lp_env, w + plan.nums.length_s - plan.nums.lead_in_s, lp_raw_pt_for(plan.lp_to), 0, 0, false)
     end
     reaper.Envelope_SortPoints(lp_env)
+    if type(reaper.SetEnvelopeStateChunk) == "function" then pcall(envkit.set_flags, lp_env, { active = true }) end
 
     local enc = reaper.TrackFX_AddByName(swell_tr, "JS: Mid/Side Encoder", false, -1)
     local dec = reaper.TrackFX_AddByName(swell_tr, "JS: Mid/Side Decoder", false, -1)
@@ -18753,6 +18849,12 @@ end)()
       out_len = out_len + #text
     end
     local __sb_warnings = {}
+    local __sb_blocked_actions = {}
+    local script_blocked_cmds = {
+      [40026] = { label = "File: Close current project", tool = "project_close" },
+      [40860] = { label = "File: Close current project tab (40860)", tool = "project_close" },
+      [40023] = { label = "File: New project", tool = "project_new" },
+    }
     local blocked_reaper = { defer = true, atexit = true, runloop = true }
     local proxy = setmetatable({}, {
       __index = function(_, key)
@@ -18762,6 +18864,21 @@ end)()
           end
         end
         if key == "ShowConsoleMsg" then return function(msg) capture(msg) end end
+        if key == "Main_OnCommand" and type(reaper.Main_OnCommand) == "function" then
+          return function(cmd, flag)
+            local c = tonumber(cmd)
+            local spec = c and script_blocked_cmds[math.floor(c)] or nil
+            if spec then
+              local cid = math.floor(c)
+              __sb_blocked_actions[#__sb_blocked_actions + 1] = cid
+              local w = "Main_OnCommand(" .. cid .. ") was NOT executed: " .. spec.label .. " cannot run synchronously inside script_run — use the " .. spec.tool .. " domain tool after script_run returns"
+              __sb_warnings[#__sb_warnings + 1] = w
+              capture("WARNING: " .. w .. "\n")
+              error("__SRM_BLOCKED_ACTION__" .. cid, 0)
+            end
+            return reaper.Main_OnCommand(cmd, flag)
+          end
+        end
         if key == "InsertMedia" and type(reaper.InsertMedia) == "function" then
           return function(path, mode)
             local m = tonumber(mode) or 0
@@ -18903,6 +19020,16 @@ end)()
           msg = msg .. " (hint: integer/number parameter received boolean — check positional argument order via reaper_api_list so values land in their matching parameters)"
         end
       end
+      local bid = msg:match("__SRM_BLOCKED_ACTION__(%d+)")
+      if bid then
+        local bc = tonumber(bid)
+        local spec = script_blocked_cmds[bc] or { label = "blocked project action", tool = "project_close" }
+        return nil, {
+          code = "ACTION_BLOCKED",
+          message = "Main_OnCommand(" .. bid .. ") is blocked inside script_run: " .. spec.label .. " cannot run synchronously inside a running ReaScript (previously silently ignored/no-op or lost response). Use the `" .. spec.tool .. "` domain tool after script_run instead.",
+          details = { command_id = bc, blocked_actions = __sb_blocked_actions, tool = spec.tool },
+        }
+      end
       local detail = msg
       if type(failure) == "table" and failure.traceback and failure.traceback ~= "" and not msg:find("^SCRIPT_TIMEOUT:") then
         detail = msg .. "\n" .. failure.traceback
@@ -18949,6 +19076,7 @@ end)()
       output = table.concat(output), output_truncated = out_trunc,
       elapsed_ms = math.floor(elapsed_ms * 100 + 0.5) / 100, timeout_seconds = tv,
       warnings = (#__sb_warnings > 0) and __sb_warnings or nil,
+      blocked_actions = (#__sb_blocked_actions > 0) and __sb_blocked_actions or nil,
     }
   end, false, false)
 

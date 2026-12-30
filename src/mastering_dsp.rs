@@ -1619,19 +1619,16 @@ fn reaeq_param_entries(points: &[EqPoint], hp_freq: Option<f64>) -> Vec<Value> {
 }
 
 fn reacomp_entry(c: &CompSpec) -> Value {
-    let clamp01 = |v: f64| v.clamp(0.0, 1.0);
+    // Display strings calibrated via FormatParamValueNormalized search in setup_chain (set_one string path),
+    // never raw SetParam with linear/exponential guesses (threshold 10^(db/20) raw landed ~-46 dB for -18 dB).
     json!({
         "name": "ReaComp",
         "params_by_index": {
-            "0": r3(10f64.powf(c.threshold_db / 20.0)),
-            "1": r3(clamp01((c.ratio - 1.0) / 99.0)),
-            "2": r3(clamp01(c.attack_ms / 500.0)),
-            "3": r3(clamp01(c.release_ms / 5000.0)),
-            "4": 0.0,
-            "6": 1.0,
-            "7": 0.0,
-            "11": r3((10f64.powf(c.makeup_db / 20.0)).clamp(0.0, 4.0)),
-            "14": r3(clamp01(c.knee_db / 24.0)),
+            "0": format!("{:.2} dB", c.threshold_db),
+            "1": format!("{:.2}", c.ratio),
+            "2": format!("{:.2} ms", c.attack_ms),
+            "3": format!("{:.2} ms", c.release_ms),
+            "11": format!("{:.2} dB", c.makeup_db),
         }
     })
 }
@@ -1640,9 +1637,8 @@ fn realimiter_entry(ceiling_dbtp: f64) -> Value {
     json!({
         "name": "ReaLimit",
         "params_by_index": {
-            "0": r3(60.0 / 72.0),
-            "1": r3(((ceiling_dbtp + 24.0) / 24.0).clamp(0.0, 1.0)),
-            "2": 0.4,
+            "0": "0.00 dB".to_string(),
+            "1": format!("{ceiling_dbtp:.2} dB"),
         }
     })
 }

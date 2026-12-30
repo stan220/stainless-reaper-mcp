@@ -9900,10 +9900,16 @@ fn block11_multi_lua(root: &Path) -> Lua {
         ensure_fx_entry(tr, fx)
         return tr.fx_params[fx][p + 1] or 0
       end
-      reaper.TrackFX_GetParamNormalized = function(tr, fx, p) return reaper.TrackFX_GetParam(tr, fx, p) end
+      reaper.TrackFX_GetParamNormalized = function(tr, fx, p) ensure_fx_entry(tr, fx); return ((tr.fx_params[fx][p + 1] or 0.5) + 50) / 100 end
+      reaper.TrackFX_SetParamNormalized = function(tr, fx, p, v)
+        ensure_fx_entry(tr, fx)
+        tr.fx_params[fx][p + 1] = v * 100 - 50
+        return true
+      end
       reaper.TrackFX_GetNumParams = function(tr, fx) local t = tr.fx_params[fx] or {0.5,0.5,0.5,0.5} return math.max(16, #t) end
       reaper.TrackFX_GetParamName = function(_, _, p) return true, "Param " .. p end
       reaper.TrackFX_FormatParamValue = function(_, _, _, v) return true, string.format("%.3f", v) end
+      reaper.TrackFX_FormatParamValueNormalized = function(_, _, _, v) return true, string.format("%.3f", v * 100 - 50) end
       reaper.TrackFX_GetEnabled = function() return true end
       reaper.TrackFX_SetEnabled = function() return true end
       reaper.TrackFX_GetOffline = function() return false end
@@ -11312,17 +11318,17 @@ fn mastering_planned_chain_applies_and_replaces_via_real_lua_fx_setup_chain() {
         reaper.TrackFX_SetParam = function(tr, fx, p, v)
           local f = bucket(tr)[fx + 1]
           f.vals[p] = v
-          f.norms[p] = math.max(0, math.min(1, (v + 5.0) / 10.0))
+          f.norms[p] = math.max(0, math.min(1, (v + 100.0) / 1100.0))
           return true
         end
         reaper.TrackFX_SetParamNormalized = function(tr, fx, p, v)
           local f = bucket(tr)[fx + 1]
           f.norms[p] = v
-          f.vals[p] = v * 10.0 - 5.0
+          f.vals[p] = v * 1100.0 - 100.0
           return true
         end
         reaper.TrackFX_FormatParamValue = function(_, _, _, v) return true, string.format("%.4f", v) end
-        reaper.TrackFX_FormatParamValueNormalized = function(_, _, _, v) return true, string.format("%.4f", v * 10.0 - 5.0) end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, p, v) return true, string.format("%.3f dB", v * 1100.0 - 100.0) end
         reaper.TrackFX_GetEnabled = function(tr, fx) return bucket(tr)[fx + 1].enabled end
         reaper.TrackFX_SetEnabled = function(tr, fx, en) bucket(tr)[fx + 1].enabled = en == true return true end
         reaper.TrackFX_SetNamedConfigParm = function(tr, fx, k, v)
@@ -17894,4 +17900,359 @@ fn lua_24_render_project_track_indices_sip_keeps_return_signal() {
     assert_eq!(ret_solo, 2.0, "selected return must have I_SOLO=2 (Solo-In-Place) during render: {obs}");
     let after_solo: f64 = lua.load("return __test_state.tracks[2].I_SOLO").eval().unwrap();
     assert_eq!(after_solo, 0.0, "original I_SOLO must be restored after render");
+}
+
+#[test]
+fn lua_25_and_26b_reaeq_no_extra_band_and_consistent_get_bands_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        -- Realistic ReaEQ mock: 5 bands + Global Gain + wrapper params; SetEQParam/SetEQBandEnabled
+        -- with non-existent (API bandtype, bandidx-within-type) APPENDS a new band copying band 0 (the bug).
+        local band_configs = {
+          [0] = { btype_code = 0, label = "Low Shelf", api_bt = 1, bandidx = 0, enabled = true, freq = 80, gain = 0, bw = 1 },
+          [1] = { btype_code = 8, label = "Band", api_bt = 2, bandidx = 0, enabled = true, freq = 300, gain = 0, bw = 1 },
+          [2] = { btype_code = 8, label = "Band", api_bt = 2, bandidx = 1, enabled = true, freq = 1200, gain = 0, bw = 1 },
+          [3] = { btype_code = 1, label = "High Shelf", api_bt = 4, bandidx = 0, enabled = true, freq = 4000, gain = 0, bw = 1 },
+          [4] = { btype_code = 4, label = "High Pass", api_bt = 0, bandidx = 0, enabled = false, freq = 40, gain = 0, bw = 1 },
+        }
+        local bands = band_configs
+        __eq_bands_25 = bands
+        local btype_map = { [0]="Low Shelf", [1]="High Shelf", [4]="High Pass", [8]="Band" }
+        local api_bt_for_btype = { [0]=1, [1]=4, [4]=0, [8]=2 }
+
+        local function band_count() local n = 0 for _ in pairs(bands) do n = n + 1 end return n end
+        __eq_band_count = band_count
+        local function find_band_by_addr(bt, bidx)
+          local seen = 0
+          for pos = 0, band_count() - 1 do
+            local b = bands[pos]
+            if b.api_bt == bt then
+              if seen == bidx then return b, pos end
+              seen = seen + 1
+            end
+          end
+          return nil
+        end
+        local function slot_exists(pi) return pi >= 0 and pi < (band_count() * 3 + 4) end
+        local function val_of(pi)
+          local pos = math.floor(pi / 3)
+          local pt = pi % 3
+          local b = bands[pos]
+          if not b then return 1 end
+          return (pt == 0 and b.freq) or (pt == 1 and b.gain) or b.bw
+        end
+        local function disp_of(pi)
+          local pos = math.floor(pi / 3)
+          local pt = pi % 3
+          local b = bands[pos]
+          if not b then return string.format("%.2f dB", 0) end
+          if pt == 0 then return string.format("%.1f Hz", b.freq) end
+          if pt == 1 then return string.format("%.1f dB", b.gain) end
+          return string.format("%.2f oct", b.bw)
+        end
+
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetNumParams = function() return band_count() * 3 + 4 end  -- includes Global Gain + wrapper
+        reaper.TrackFX_GetEQ = function() return 0 end
+        reaper.TrackFX_GetParamName = function(_, _, p) return true, p == band_count() * 3 and "Global Gain" or ("BandParam" .. p) end
+        reaper.TrackFX_GetFXName = function() return true, "VST: ReaEQ (Cockos)" end
+        reaper.TrackFX_GetNamedConfigParm = function(_, _, key)
+          local n = tonumber(key:match("^BANDTYPE(%d+)"))
+          if n then local b = bands[n]; if not b then return false, "" end return true, tostring(b.btype_code) end
+          local e = tonumber(key:match("^BANDENABLED(%d+)"))
+          if e then local b = bands[e]; if not b then return false, "" end return true, b.enabled and "1" or "0" end
+          return false, ""
+        end
+        reaper.TrackFX_SetNamedConfigParm = function(_, _, key, value)
+          local n = tonumber(key:match("^BANDTYPE(%d+)"))
+          if n then
+            local code = tonumber(value)
+            if not bands[n] then return false end
+            local label = btype_map[code] or "Band"
+            bands[n].btype_code = code
+            bands[n].label = label
+            bands[n].api_bt = api_bt_for_btype[code] or 2
+            return true
+          end
+          local e = tonumber(key:match("^BANDENABLED(%d+)"))
+          if e then if not bands[e] then return false end; bands[e].enabled = value == "1"; return true end
+          return true
+        end
+        reaper.TrackFX_GetEQParam = function(_, _, p)
+          if not slot_exists(p) then return false, 0, 0, 0, 0 end
+          local pos = math.floor(p / 3)
+          local b = bands[pos]
+          if not b then return false, -1, 0, -1, 0 end  -- Global Gain / wrapper params
+          local pt = p % 3
+          return true, b.api_bt, b.bandidx, pt, 0.5
+        end
+        reaper.TrackFX_GetParam = function(_, _, p) return val_of(p), 0, 1 end
+        reaper.TrackFX_GetParamNormalized = function(_, _, p)
+          local pt = p % 3
+          local val = val_of(p)
+          if pt == 0 then return math.log(math.max(20, val) / 20) / math.log(1000) end
+          if pt == 1 then return (val + 24) / 48 end
+          return val / 4
+        end
+        local function phys_of(pt, v)
+          if pt == 0 then return 20 * (1000 ^ v) end
+          if pt == 1 then return -24 + 48 * v end
+          return 4 * v
+        end
+        reaper.TrackFX_SetParamNormalized = function(_, _, p, v)
+          local pos = math.floor(p / 3)
+          local pt = p % 3
+          local b = bands[pos]
+          if not b then return false end
+          local val = phys_of(pt, v)
+          if pt == 0 then b.freq = val elseif pt == 1 then b.gain = val else b.bw = val end
+          return true
+        end
+        reaper.TrackFX_SetParam = function(_, _, p, v)
+          local pos = math.floor(p / 3)
+          local pt = p % 3
+          local b = bands[pos]
+          if b then if pt == 0 then b.freq = v elseif pt == 1 then b.gain = v else b.bw = v end end
+          return true
+        end
+        reaper.TrackFX_GetParameterStepSizes = function() return false, 0, 0, 0, false end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, p, v)
+          local pt = p % 3
+          local val = phys_of(pt, v)
+          if pt == 0 then return true, string.format("%.1f Hz", val) end
+          if pt == 1 then return true, string.format("%.1f dB", val) end
+          return true, string.format("%.2f oct", val)
+        end
+        reaper.TrackFX_FormatParamValue = function(_, _, p, raw_v)
+          local pt = p % 3
+          if p >= (band_count() * 3) then return true, "0.0 dB" end
+          if pt == 0 then return true, string.format("%.1f Hz", val_of(p)) end
+          if pt == 1 then return true, string.format("%.1f dB", val_of(p)) end
+          return true, string.format("%.2f oct", val_of(p))
+        end
+        reaper.TrackFX_SetEQBandEnabled = function(_, _, bt, bi, en)
+          local b = find_band_by_addr(bt, bi)
+          if not b then
+            -- BUGGY REAPER BEHAVIOR: creates a new band copying band 0!
+            local n = band_count()
+            local copy = {}
+            for k, v in pairs(bands[0]) do copy[k] = v end
+            copy.api_bt = bt
+            local seen = 0
+            for pos = 0, n - 1 do if bands[pos].api_bt == bt then seen = seen + 1 end end
+            copy.bandidx = seen
+            copy.enabled = en
+            bands[n] = copy
+            return true
+          end
+          b.enabled = en
+          return true
+        end
+        reaper.TrackFX_SetEQParam = function(_, _, bt, bi, pt, val, isnorm)
+          local b = find_band_by_addr(bt, bi)
+          if not b then
+            local n = band_count()
+            local copy = {}
+            for k, v in pairs(bands[0]) do copy[k] = v end
+            copy.api_bt = bt
+            local seen = 0
+            for pos = 0, n - 1 do if bands[pos].api_bt == bt then seen = seen + 1 end end
+            copy.bandidx = seen
+            bands[n] = copy
+            b = copy
+          end
+          local v = isnorm and val * 100 or val
+          if pt == 0 then b.freq = v elseif pt == 1 then b.gain = v else b.bw = v end
+          return true
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // Exact #25 reproduction: band_index 0 Low Shelf -> High Shelf 6500 Hz +2.5 dB, must NOT create band 5.
+    let r = call_lua(&lua, temp.path(), "fx.eq_set_band", json!({
+        "track_index": 0, "fx_index": 0, "band_index": 0, "band_type": "High Shelf",
+        "freq_hz": 6500.0, "gain_db": 2.5, "bw_octaves": 0.8, "enabled": true,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["success"], true, "{r}");
+    assert_eq!(r["data"]["verified"], true, "{r}");
+    assert_eq!(r["data"]["band_count_before"], 5, "{r}");
+    assert_eq!(r["data"]["band_count_after"], 5, "{r}");
+    assert_eq!(lua.load("return __eq_band_count()").eval::<i64>().unwrap(), 5, "no 6th band may be appended");
+    let b4_enabled: bool = lua.load("return __eq_bands_25[4].enabled").eval().unwrap();
+    assert!(!b4_enabled, "other bands enabled flags must stay untouched");
+
+    // #26 B: fx_eq_get_bands schema consistency.
+    let gb = call_lua(&lua, temp.path(), "fx.eq_get_bands", json!({"track_index": 0, "fx_index": 0}));
+    assert_eq!(gb["ok"], true, "{gb}");
+    let bc = gb["data"]["band_count"].as_i64().unwrap();
+    let nb = gb["data"]["bands"].as_array().unwrap().len();
+    let ns = gb["data"]["states"].as_array().unwrap().len();
+    assert_eq!(bc as usize, nb);
+    assert_eq!(nb, ns);
+    assert!(gb["data"]["param_count"].as_i64().unwrap() > bc, "param_count includes global/wrapper params");
+    for (i, b) in gb["data"]["bands"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(b["band_index"].as_i64().unwrap(), i as i64, "{b}");
+        assert_eq!(b["band"].as_i64().unwrap(), i as i64);
+        assert_eq!(b["type"], b["bandtype"]);
+        assert!(b["bandtype"].is_i64());
+        assert!(b["type_name"].is_string());
+        assert!(b["gain_db"].is_number());
+        let gf = b["gain_formatted"].as_str().unwrap_or("");
+        assert!(gf.contains(&b["gain_db"].to_string()) || b["gain_db"].is_number());
+    }
+    assert!(gb["data"]["params"].as_array().unwrap().iter().any(|p| p["param_index"] == 0));
+
+    // Round-trip bands[3].band_index into fx_eq_set_band edits band position 3 only.
+    let pos3 = gb["data"]["bands"][3]["band_index"].as_i64().unwrap();
+    let r3 = call_lua(&lua, temp.path(), "fx.eq_set_band", json!({
+        "track_index": 0, "fx_index": 0, "band_index": pos3, "gain_db": -4.0,
+    }));
+    assert_eq!(r3["ok"], true, "{r3}");
+    assert_eq!(r3["data"]["band_index"], 3);
+    assert_eq!(lua.load("return __eq_band_count()").eval::<i64>().unwrap(), 5);
+    assert!((lua.load("return __eq_bands_25[3].gain").eval::<f64>().unwrap() - (-4.0)).abs() < 0.1);
+}
+
+#[test]
+fn lua_26a_project_close_last_tab_ack_then_deferred_close() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local tabs = { { handle = 501, name = "LastMix", path = "C:/mix/Last.rpp", dirty = 0 } }
+        local active_h = 501
+        reaper.EnumProjects = function(idx, _)
+          if idx == -1 then return active_h, tabs[1] and tabs[1].path or "" end
+          local t = tabs[idx + 1]
+          return t and t.handle or nil, t and t.path or nil
+        end
+        reaper.SelectProjectInstance = function(p) active_h = p end
+        reaper.IsProjectDirty = function() return 0 end
+        reaper.GetProjectName = function(p) return (p == active_h or p == 0) and (tabs[1] and tabs[1].name or "(untitled)") or "" end
+        __last_close_defers = {}
+        reaper.defer = function(fn) __last_close_defers[#__last_close_defers + 1] = fn end
+        __action_40860_calls = 0
+        reaper.Main_OnCommand = function(cmd)
+          if cmd == 40860 then
+            __action_40860_calls = __action_40860_calls + 1
+            tabs = {}
+            active_h = 0
+          end
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let r = call_lua(&lua, temp.path(), "project.close", json!({"project_id": "501"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["closed"], true);
+    assert_eq!(r["data"]["close_scheduled_deferred"], true, "{r}");
+    assert_eq!(r["data"]["closed_project_id"], "501");
+    // At the moment response was written, close action must NOT have run yet (ack before teardown).
+    assert_eq!(lua.load("return __action_40860_calls").eval::<i64>().unwrap(), 0,
+        "Main_OnCommand(40860) must run AFTER response, on deferred tick");
+
+    lua.load("__last_close_defers[1]()").exec().unwrap();
+    assert_eq!(lua.load("return __action_40860_calls").eval::<i64>().unwrap(), 1);
+}
+
+#[test]
+fn lua_26c_script_run_project_main_oncommand_explicit_action_blocked() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        __mo_calls = 0
+        reaper.Main_OnCommand = function() __mo_calls = __mo_calls + 1 end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let r = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.Main_OnCommand(40026, 0); return 'closed'", "timeout_seconds": 5, "suppress_undo": true,
+    }));
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["code"], "ACTION_BLOCKED", "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("project_close"), "{r}");
+    assert_eq!(r["error"]["details"]["blocked_actions"], json!([40026]));
+    assert_eq!(lua.load("return __mo_calls").eval::<i64>().unwrap(), 0, "blocked action must not execute");
+
+    // pcall-wrapped blocked action: script succeeds, but blocked_actions and warnings surface it explicitly.
+    let r2 = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "local ok = pcall(reaper.Main_OnCommand, 40026, 0); return tostring(ok)", "timeout_seconds": 5, "suppress_undo": true,
+    }));
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["data"]["blocked_actions"], json!([40026]), "{r2}");
+    assert!(r2["data"]["warnings"].as_array().is_some_and(|a| !a.is_empty()), "{r2}");
+    assert_eq!(lua.load("return __mo_calls").eval::<i64>().unwrap(), 0);
+
+    // Non-blocked actions still run normally.
+    let r3 = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.Main_OnCommand(12345, 0); return 1", "timeout_seconds": 5, "suppress_undo": true,
+    }));
+    assert_eq!(r3["ok"], true, "{r3}");
+    assert_eq!(lua.load("return __mo_calls").eval::<i64>().unwrap(), 1);
+}
+
+#[test]
+fn review_internal_reacomp_recipe_uses_calibrated_display_strings_not_raw_setparam() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local vals = { [0] = 0.5, [1] = 0.2, [2] = 0.1, [3] = 0.2, [11] = 1.0 }
+        __rv_vals = vals
+        __rv_raw_p = 0
+        local function fmt_disp(p, n)
+          if p == 0 then return string.format("%.2f dB", -60 + 100 * n) end
+          if p == 1 then return string.format("%.2f:1", 1 + 49 * n) end
+          if p == 2 then return string.format("%.1f ms", n * 200) end
+          if p == 3 then return string.format("%.1f ms", n * 2000) end
+          return string.format("%.2f dB", -60 + 120 * n)
+        end
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetNumParams = function() return 20 end
+        reaper.TrackFX_GetParamName = function() return true, "Param" end
+        reaper.TrackFX_GetFXName = function() return true, "ReaComp" end
+        reaper.TrackFX_GetParam = function(_, _, p) return vals[p] * 0.5, 0, 1 end
+        reaper.TrackFX_GetParamNormalized = function(_, _, p) return vals[p] end
+        reaper.TrackFX_SetParam = function(_, _, p, v) __rv_raw_p = __rv_raw_p + 1; vals[p] = v end
+        reaper.TrackFX_SetParamNormalized = function(_, _, p, v) vals[p] = v; return true end
+        reaper.TrackFX_GetParameterStepSizes = function() return false, 0, 0, 0, false end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, p, v) return true, fmt_disp(p, v) end
+        reaper.TrackFX_FormatParamValue = function(_, _, p, r) return true, fmt_disp(p, r * 2) end
+        reaper.PreventUIRefresh = function() end
+        reaper.UpdateArrange = function() end
+        reaper.TrackFX_AddByName = function() return 0 end
+        reaper.TrackFX_SetPresetByIndex = function() return true end
+        reaper.TrackFX_SetPreset = function() return true end
+        reaper.TrackFX_GetPreset = function() return true, "Preset" end
+        reaper.TrackFX_GetEnabled = function() return true end
+        reaper.TrackFX_SetEnabled = function() return true end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let r = call_lua(&lua, temp.path(), "fx.setup_chain", json!({
+        "tracks": [{"track_index": 0, "fx_chain": [
+            {"name": "ReaComp", "add_mode": "find_or_add", "params_by_index": {
+                "0": "-30.00 dB", "1": "4.00", "2": "5.00 ms", "3": "80.00 ms", "11": "2.00 dB"
+            }}
+        ]}],
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(lua.load("return __rv_raw_p").eval::<i64>().unwrap(), 0, "string formatted values must never use raw SetParam");
+    // Mock format_norm maps: threshold n -> -60+100n dB, attack n -> 200n ms; verify exact calibrated landings.
+    assert!((lua.load("return __rv_vals[0]").eval::<f64>().unwrap() - 0.30).abs() < 1e-3,
+        "threshold -30 dB must land at norm 0.30, not raw formula 10^(-30/20)");
+    assert!((lua.load("return __rv_vals[2]").eval::<f64>().unwrap() - 0.025).abs() < 1e-3,
+        "attack 5 ms must land at norm 0.025");
 }
