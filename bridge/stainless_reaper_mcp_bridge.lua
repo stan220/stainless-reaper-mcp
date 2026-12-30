@@ -3430,10 +3430,13 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
       end
 
       if has_inc then
-        -- Keep included tracks AND their folder ancestors unmuted: muting a folder parent
-        -- would silence its included child tracks routed through it.
-        local inc_keep = {}
-        for _, ti in ipairs(args.track_indices) do inc_keep[ti] = true end
+        -- Use native Solo-In-Place (I_SOLO=2) on selected tracks instead of B_MUTE-muting every
+        -- non-listed track: muting upstream feeder tracks kills their post-fader track sends, which
+        -- made send-fed FX returns/buses render pure silence (#24). Solo-In-Place silences unrelated
+        -- tracks while keeping send routing into selected tracks alive. Also clear B_MUTE on included
+        -- tracks and their folder ancestors (muting a folder parent would silence its child return).
+        local inc_set, inc_keep = {}, {}
+        for _, ti in ipairs(args.track_indices) do inc_set[ti] = true; inc_keep[ti] = true end
         local stack = {}
         for ti = 0, reaper.CountTracks(0) - 1 do
           local tr = reaper.GetTrack(0, ti)
@@ -3444,9 +3447,10 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
           if fd > 0 then stack[#stack + 1] = ti
           elseif fd < 0 then for _ = 1, -fd do table.remove(stack) end end
         end
-        -- Clear existing solos so soloed excluded tracks/folders cannot silence the selection.
-        for i = 0, reaper.CountTracks(0) - 1 do apply_solo(i, 0) end
-        for i = 0, reaper.CountTracks(0) - 1 do apply_mute(i, inc_keep[i] ~= true) end
+        for i = 0, reaper.CountTracks(0) - 1 do apply_solo(i, inc_set[i] == true and 2 or 0) end
+        for i = 0, reaper.CountTracks(0) - 1 do
+          if inc_keep[i] == true then apply_mute(i, false) end
+        end
       elseif has_exc then
         local exc_set = {}
         for _, ti in ipairs(args.exclude_track_indices) do exc_set[ti] = true end
@@ -12456,18 +12460,57 @@ handlers["fx.envelope_delete"] = mutating("MCP: fx_envelope_delete", function(re
 
   local new_chunk = table.concat(new_lines, "\n") .. "\n"
   local ok_sc, sc_ret = pcall(reaper.SetTrackStateChunk, track, new_chunk, false)
-  if not ok_sc or sc_ret == false then
-    return nil, "SetTrackStateChunk rejected updated track chunk (envelope not deleted)"
+  local chunk_rejected = (not ok_sc) or sc_ret == false
+  if not chunk_rejected then
+    if reaper.UpdateArrange then reaper.UpdateArrange() end
+    local env_after = reaper.GetFXEnvelope(track, fx_index, p, false)
+    if not env_after then
+      return {
+        success = true, deleted = true, deleted_blocks = removed, method = "track_state_chunk",
+        track_index = track_index, fx_index = fx_index, param_index = p, param_name = iface.name(p),
+        envelope_exists_after = false,
+      }
+    end
   end
+
+  -- Fallback (required for VST3 <PARMENV> blocks which REAPER rejects on SetTrackStateChunk rewrite,
+  -- or keeps a re-seeded handle after chunk apply): deactivate envelope (ACT 0) and delete all points,
+  -- which makes REAPER drop the envelope block completely (verified live on VST3 plugins). #23
+  local env_fb = reaper.GetFXEnvelope(track, fx_index, p, false) or env
+  local deactivated_ok = true
+  if type(reaper.SetEnvelopeStateChunk) == "function" then
+    local ok_f, st_f = pcall(envkit.set_flags, env_fb, { active = false })
+    deactivated_ok = ok_f and type(st_f) == "table"
+  end
+  envkit.clear_raw_points(env_fb)
+  if reaper.Envelope_SortPoints then reaper.Envelope_SortPoints(env_fb) end
   if reaper.UpdateArrange then reaper.UpdateArrange() end
-  local env_after = reaper.GetFXEnvelope(track, fx_index, p, false)
-  local exists_after = env_after ~= nil
-  return {
-    success = true, deleted = true, deleted_blocks = removed,
-    track_index = track_index, fx_index = fx_index, param_index = p, param_name = iface.name(p),
-    envelope_exists_after = exists_after,
-    warning = exists_after and "SetTrackStateChunk applied, but GetFXEnvelope still returns a handle (REAPER may retain a re-seeded envelope)" or nil,
-  }
+
+  local env_after2 = reaper.GetFXEnvelope(track, fx_index, p, false)
+  local exists_after2 = env_after2 ~= nil
+  local pts_left = exists_after2 and reaper.CountEnvelopePoints(env_after2) or 0
+  local act_left = false
+  if exists_after2 then act_left = envkit.chunk_flags(env_after2) end
+
+  if not exists_after2 then
+    return {
+      success = true, deleted = true, deleted_blocks = 0, method = "deactivate_and_clear_points",
+      track_index = track_index, fx_index = fx_index, param_index = p, param_name = iface.name(p),
+      envelope_exists_after = false, chunk_rejected = chunk_rejected or nil,
+    }
+  end
+  if pts_left == 0 and not act_left then
+    return {
+      success = true, deleted = false, cleared_and_deactivated = true,
+      remaining_points = 0, envelope_active = false, deleted_blocks = removed,
+      track_index = track_index, fx_index = fx_index, param_index = p, param_name = iface.name(p),
+      envelope_exists_after = true, chunk_rejected = chunk_rejected or nil,
+      warning = "Envelope deactivated (ACT 0) and all points removed, but REAPER still exposes an empty inactive PARMENV handle for this VST3 parameter (no audible modulation)",
+    }
+  end
+  return nil, "Could not remove FX parameter envelope: SetTrackStateChunk rejected=" .. tostring(chunk_rejected)
+    .. ", fallback deactivate+clear left points=" .. tostring(pts_left) .. ", active=" .. tostring(act_left)
+    .. " (deactivated_ok=" .. tostring(deactivated_ok) .. ")"
 end, true, true)
 
 handlers["render.fx_chain_to_file"] = mutating("MCP: render_fx_chain_to_file", function(request)

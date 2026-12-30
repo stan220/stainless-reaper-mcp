@@ -4683,7 +4683,7 @@ struct RenderProjectParams {
     /// Audio level threshold in dB below which passages are treated as silence by detection tools.
     #[serde(default)]
     sound_threshold_db: Option<f64>,
-    /// Render only these tracks mixed together through the master bus (other tracks are temporarily muted during render and restored after). Mutually exclusive with exclude_track_indices.
+    /// Isolate these tracks through the master bus using native Solo-In-Place (`I_SOLO=2`) so upstream send feeders keep feeding selected FX returns/buses (mutes unrelated tracks via SIP rather than B_MUTE which kills sends; all mutes/solos restored after). Mutually exclusive with exclude_track_indices and solo_tracks.
     #[serde(default)]
     track_indices: Option<Vec<i64>>,
     /// Exclude these tracks (e.g. reference tracks) from the master render while keeping them unmuted in the project. Mutually exclusive with track_indices.
@@ -7664,7 +7664,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Render master mix to audio file (wav/mp3/ogg/flac/aiff) over project (default render_bounds="project"), time range or time_selection. `track_indices` renders only chosen tracks through master (mutes others except folder ancestors and clears solos, all restored after); or `exclude_track_indices`, `solo_tracks`, `mute_tracks`. `async: true` returns job_id immediately — poll track_job_status(job_id, wait=true) from disk (works during modal renders). Returns measured speed telemetry (`render_wall_seconds`, `audio_seconds`, `render_speed_ratio` x realtime) and Rust PCM-verified `peak_dbfs`/`silent`. `workrender` (0..255) temporarily overrides render flags in memory with guaranteed restore (bit 0 clear 17->16 measured slower on CPU-bound VSTs). For fast FX-chain iteration on a cached mix WAV use render_fx_chain_to_file. Note: rendering marks REAPER project dirty (`IsProjectDirty=1`) even after settings restore (normal REAPER dirty-counter behavior, not an accidental edit)."#
+        description = r#"Render master mix to audio file (wav/mp3/ogg/flac/aiff) over project (default render_bounds="project"), time range or time_selection. `track_indices` isolates chosen tracks via native Solo-In-Place (`I_SOLO=2`: silences unrelated tracks while keeping upstream track sends into FX returns/buses alive, preventing silent -400 dBFS return renders; `B_MUTE` cleared on included tracks and folder ancestors, all mutes/solos restored after); or `exclude_track_indices`, `solo_tracks`, `mute_tracks`. `async: true` returns job_id immediately — poll track_job_status(job_id, wait=true) from disk (works during modal renders). Returns measured speed telemetry (`render_wall_seconds`, `audio_seconds`, `render_speed_ratio` x realtime) and Rust PCM-verified `peak_dbfs`/`silent`. `workrender` (0..255) temporarily overrides render flags in memory with guaranteed restore (bit 0 clear 17->16 measured slower on CPU-bound VSTs). For fast FX-chain iteration on a cached mix WAV use render_fx_chain_to_file. Note: rendering marks REAPER project dirty (`IsProjectDirty=1`) even after settings restore (normal REAPER dirty-counter behavior, not an accidental edit)."#
     )]
     async fn render_project(&self, Parameters(params): Parameters<RenderProjectParams>) -> String {
         let path = match host::safe_path(&params.output_path) {
@@ -9444,7 +9444,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Delete an FX parameter envelope entirely (removes its `<PARMENV>` block via verified track state chunk update, NOT just deleting points which leaves an empty PARMENV that REAPER re-seeds with a default point). Use this to remove test envelopes or clear a Bypass envelope before rendering an FX-off reference (active Bypass envelopes override TrackFX_SetEnabled in renders). `track_index` -1 = master track. Note: `reaper.DeleteTrackEnvelope` does NOT exist in REAPER's Lua API (nil outside sandbox too) — use this tool instead. Supports dry_run."#
+        description = r#"Delete an FX parameter envelope entirely. Tries `<PARMENV>` block removal via track state chunk update; on VST3 parameter envelopes (where REAPER rejects SetTrackStateChunk or retains a handle) automatically falls back to deactivating the envelope (ACT 0) and deleting all points — verified live to make `GetFXEnvelope(..., false)` return nil on VST3 too. Response reports `method` (`track_state_chunk` or `deactivate_and_clear_points`), `deleted`, `envelope_exists_after` (and `cleared_and_deactivated` + warning if REAPER still exposes an empty inactive handle with 0 points). Use this to clean up test envelopes or clear a Bypass envelope before FX-off reference renders. `track_index` -1 = master. `reaper.DeleteTrackEnvelope` does NOT exist in REAPER's Lua API — use this tool. Supports dry_run."#
     )]
     async fn fx_envelope_delete(&self, Parameters(params): Parameters<FxEnvelopeDeleteParams>) -> String {
         if params.track_index < -1 || params.fx_index < 0 {

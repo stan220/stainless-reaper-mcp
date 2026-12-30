@@ -14664,8 +14664,8 @@ fn render_project_track_indices_keeps_folder_ancestors_unmuted_and_restores_solo
         .unwrap();
     assert_eq!(
         observed,
-        (0, 0, 1, 0, 0, 0),
-        "folder parent (0) and included child (1) must stay unmuted during render, unrelated solo cleared"
+        (0, 0, 1, 0, 2, 0),
+        "included child (1) must have Solo-In-Place I_SOLO=2 and B_MUTE=0 during render, folder parent unmuted, unrelated track I_SOLO=0 and original mute preserved"
     );
 
     let after: (i64, i64, i64, i64, i64, i64) = lua
@@ -17764,4 +17764,134 @@ fn lua_followup_script_run_insert_media_warning() {
     }));
     assert_eq!(r1["ok"], true);
     assert!(r1["data"]["warnings"].is_null(), "{r1}");
+}
+
+#[test]
+fn lua_23_fx_envelope_delete_vst3_chunk_rejected_falls_back_to_clear() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local vst_env = { fx = 1, p = 2, act = true, points = { {0, 0.5}, {50, 0.5}, {200, 0.5} }, eguid = "{VST3ENV-1}" }
+        __vst3_env_present = true
+        __vst3_fb_points_cleared = false
+        reaper.TrackFX_GetCount = function() return 2 end
+        reaper.TrackFX_GetNumParams = function() return 10 end
+        reaper.TrackFX_GetParamName = function(_, _, p) return true, p == 2 and "Offset" or ("P" .. p) end
+        reaper.TrackFX_GetFXName = function() return true, "VST3: Stuttermation" end
+        reaper.TrackFX_GetFXGUID = function() return "{VST3FXGUID}" end
+        reaper.GetFXEnvelope = function(_, fx, p, _)
+          if fx == 1 and p == 2 and __vst3_env_present then return vst_env end
+          return nil
+        end
+        reaper.CountEnvelopePoints = function(e) return #e.points end
+        reaper.GetEnvelopePoint = function(e, i)
+          local pt = e.points[i + 1]
+          if not pt then return false end
+          return true, pt[1], pt[2], 0, 0, false
+        end
+        reaper.DeleteEnvelopePointEx = function(e, _, i)
+          if not e.points[i + 1] then return false end
+          table.remove(e.points, i + 1)
+          if #e.points == 0 then __vst3_fb_points_cleared = true end
+          return true
+        end
+        reaper.Envelope_SortPoints = function() return true end
+        reaper.GetEnvelopeStateChunk = function(e)
+          return true, "PARMENV\nEGUID " .. e.eguid .. "\nACT " .. (e.act and "1" or "0") .. "\nVIS 0\nARM 0\n>"
+        end
+        reaper.SetEnvelopeStateChunk = function(e, chunk)
+          local a = chunk:match("ACT (%d)")
+          if a then e.act = a == "1" end
+          return true
+        end
+        reaper.UpdateArrange = function()
+          -- Simulate REAPER dropping a deactivated 0-point VST3 PARMENV envelope after UpdateArrange.
+          if __vst3_fb_points_cleared and not vst_env.act then __vst3_env_present = false end
+        end
+        -- Simulate VST3 <PARMENV> rewrite being rejected by REAPER chunk validation.
+        reaper.GetTrackStateChunk = function()
+          return true, "<TRACK\n  <VST \"VST3: Stuttermation\"\n    <PARMENV 2:12345 0 1\n      EGUID {VST3ENV-1}\n    >\n  >\n>\n"
+        end
+        reaper.SetTrackStateChunk = function() return false end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let r = call_lua(&lua, temp.path(), "fx.envelope_delete", json!({
+        "track_index": 0, "fx_index": 1, "param": 2,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["deleted"], true, "{r}");
+    assert_eq!(r["data"]["method"], "deactivate_and_clear_points", "{r}");
+    assert_eq!(r["data"]["chunk_rejected"], true, "{r}");
+    assert_eq!(r["data"]["envelope_exists_after"], false, "{r}");
+}
+
+#[test]
+fn lua_24_render_project_track_indices_sip_keeps_return_signal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_str = temp.path().to_string_lossy().replace('\\', "/");
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local state = __test_state
+        state.tracks[1].B_MUTE = 0
+        state.tracks[1].I_SOLO = 0
+        state.tracks[2].B_MUTE = 0
+        state.tracks[2].I_SOLO = 0
+        state.rcfg_num = { RENDER_SETTINGS = 0, RENDER_BOUNDSFLAG = 1, RENDER_STARTPOS = 0, RENDER_ENDPOS = 10,
+          RENDER_ADDTOPROJ = 0, RENDER_NORMALIZE = 0, RENDER_DELAY = 0 }
+        state.rcfg_str = { RENDER_FILE = "orig", RENDER_PATTERN = "orig", RENDER_FORMAT = "evaw" }
+        reaper.GetSetProjectInfo = function(_, k, v, set) if set then state.rcfg_num[k] = v end return state.rcfg_num[k] or 0 end
+        reaper.GetSetProjectInfo_String = function(_, k, v, set)
+          if k == "RENDER_TARGETS" then return true, (state.rcfg_str.RENDER_FILE or "") .. "/" .. (state.rcfg_str.RENDER_PATTERN or "") .. ".wav" end
+          if set then state.rcfg_str[k] = v return true end
+          return true, state.rcfg_str[k] or ""
+        end
+        reaper.GetProjectLength = function() return 10.0 end
+        reaper.UpdateArrange = function() end
+        reaper.Main_OnCommand = function(cmd)
+          local r = state.rcfg_str.RENDER_FILE .. "/" .. state.rcfg_str.RENDER_PATTERN .. ".wav"
+          local outdir = r:match("^(.*)[/\\]") or "."
+          reaper.RecursiveCreateDirectory(outdir, 0)
+          local f = assert(io.open(r, "wb")); f:write("WAV"); f:close()
+          __obs_24 = {
+            feeder_mute = state.tracks[1].B_MUTE, ret_mute = state.tracks[2].B_MUTE,
+            feeder_solo = state.tracks[1].I_SOLO, ret_solo = state.tracks[2].I_SOLO,
+          }
+        end
+        -- Simulate REAPER SIP: selected return (track idx 1, I_SOLO=2) receives signal from unmuted feeder (track idx 0).
+        reaper.PCM_Source_CreateFromFile = function(p) return { path = p } end
+        reaper.CalculateNormalization = function(src, _, target)
+          local has_signal = __obs_24 and __obs_24.ret_solo == 2 and __obs_24.feeder_mute == 0
+          local peak_lin = has_signal and 0.6 or 0
+          if not has_signal then return 1.0 end
+          local gain0 = 1 / peak_lin
+          if target == 0 then return gain0 end
+          return gain0 * 0.501187
+        end
+        reaper.PCM_Source_Destroy = function() end
+        reaper.GetMediaSourceFileName = function() return nil end
+        reaper.RecursiveCreateDirectory = function() return true end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // Ensure dir exists for io.open in Main_OnCommand mock: render.project uses RENDER_FILE dir from output_path.
+    let out = format!("{root_str}/sip_return.wav");
+    let r = call_lua(&lua, temp.path(), "render.project", json!({
+        "output_path": out, "track_indices": [1], "start_time": 1.0, "end_time": 3.0, "overwrite": true,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["silent"], false, "send-fed return with track_indices must not be silent: {r}");
+    let obs = &r["data"];
+    let feeder_mute: f64 = lua.load("return __obs_24.feeder_mute").eval().unwrap();
+    let ret_solo: f64 = lua.load("return __obs_24.ret_solo").eval().unwrap();
+    assert_eq!(feeder_mute, 0.0, "upstream feeder must NOT be B_MUTE-muted under track_indices: {obs}");
+    assert_eq!(ret_solo, 2.0, "selected return must have I_SOLO=2 (Solo-In-Place) during render: {obs}");
+    let after_solo: f64 = lua.load("return __test_state.tracks[2].I_SOLO").eval().unwrap();
+    assert_eq!(after_solo, 0.0, "original I_SOLO must be restored after render");
 }
