@@ -11,6 +11,20 @@ The AI gets full control over tracks, MIDI, effects, mixing and mastering, audio
 - **REAPER** — **7.86+ recommended** (earlier versions work too; on older than 7.86 the installer can use the Lua adapter — see [Installation details](docs/installation.md)).
 - **An AI client that supports local MCP servers** — installed on the same computer as REAPER.
 
+## Works with
+
+Stainless REAPER MCP works with any AI agent or client that supports local [MCP](https://modelcontextprotocol.io) stdio servers:
+
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) — Anthropic's CLI agent
+- [Claude Desktop](https://claude.ai/download) — Anthropic's desktop app
+- [Kimi Code](https://www.kimi.com/code) — CLI / TUI agent (and Kimi Work with the default compact tool surface)
+- [ChatGPT desktop app](https://chatgpt.com/download) — OpenAI's desktop app (local MCP via Codex config)
+- [Codex CLI / IDE extension](https://developers.openai.com/codex/mcp) — OpenAI's coding agent
+- [Cursor](https://www.cursor.com/) — AI code editor with MCP support
+- Any other MCP-compatible stdio client — see [AI client configuration](docs/clients.md) for config snippets and per-client notes
+
+> **ChatGPT on the web** cannot connect: it only supports remote HTTP connectors, while this server runs locally over stdio.
+
 ## Quick start (no compiling, no Python)
 
 ### 1. Download the binary
