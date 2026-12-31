@@ -221,7 +221,7 @@ fn window_loudness(filt: &[Vec<f64>], start: usize, len: usize) -> f64 {
     -0.691 + 10.0 * power.max(1e-20).log10()
 }
 
-fn true_peak_4x(x: &[f32]) -> f64 {
+pub(crate) fn true_peak_4x(x: &[f32]) -> f64 {
     if x.is_empty() {
         return 0.0;
     }
@@ -457,7 +457,7 @@ const THIRD_OCTAVE_CENTERS: [f64; 31] = [
     8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
 ];
 
-fn band_power(psd: &[f64], bin_hz: f64, lo: f64, hi: f64) -> f64 {
+pub(crate) fn band_power(psd: &[f64], bin_hz: f64, lo: f64, hi: f64) -> f64 {
     let bins = psd.len();
     let k0 = ((lo / bin_hz).ceil() as usize).max(1);
     let k1 = ((hi / bin_hz).floor() as usize).min(bins.saturating_sub(2));
@@ -473,7 +473,7 @@ fn band_power(psd: &[f64], bin_hz: f64, lo: f64, hi: f64) -> f64 {
     sum
 }
 
-fn compute_psd(channels: &[Vec<f32>], sr: u32, n_fft: usize, max_frames: usize) -> (Vec<f64>, f64) {
+pub(crate) fn compute_psd(channels: &[Vec<f32>], sr: u32, n_fft: usize, max_frames: usize) -> (Vec<f64>, f64) {
     let sr_f = sr.max(1) as f64;
     let n = channels.iter().map(|c| c.len()).max().unwrap_or(0);
     let n_fft = n_fft.max(256);
@@ -2350,7 +2350,7 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
-fn heat_color(t: f64) -> (u8, u8, u8) {
+pub(crate) fn heat_color(t: f64) -> (u8, u8, u8) {
     let stops = [
         (0.0, (8.0, 6.0, 24.0)),
         (0.25, (55.0, 18.0, 105.0)),
@@ -2446,17 +2446,47 @@ pub fn render_spectrogram_png(
         }
     }
     let floor_db = global_max_db - 80.0;
-    let mut raw = Vec::with_capacity(height * (1 + width * 3));
+    let mut rgb = Vec::with_capacity(height * width * 3);
     for y in 0..height {
-        raw.push(0u8);
         for x in 0..width {
             let v =
                 ((col_db[x][y] - floor_db) / (global_max_db - floor_db).max(1.0)).clamp(0.0, 1.0);
             let (r, g, b) = heat_color(v);
-            raw.push(r);
-            raw.push(g);
-            raw.push(b);
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
         }
+    }
+    write_rgb_png(width, height, &rgb, out_path)?;
+    let lufs = loudness(channels, sr)["integrated_lufs"].clone();
+    Ok(json!({
+        "png_path": out_path,
+        "width": width,
+        "height": height,
+        "f_min_hz": r1(f_min),
+        "f_max_hz": r1(f_max),
+        "duration_seconds": r3(n as f64 / sr_f),
+        "sample_rate": sr,
+        "max_bin_db": r1(global_max_db),
+        "integrated_lufs": lufs,
+        "scale": "log frequency (high at top), color normalized to loudest band within -80 dB window",
+    }))
+}
+
+pub(crate) fn write_rgb_png(
+    width: usize,
+    height: usize,
+    rgb: &[u8],
+    out_path: &str,
+) -> Result<(), String> {
+    if rgb.len() != width.saturating_mul(height).saturating_mul(3) {
+        return Err("write_rgb_png: rgb buffer length does not match width*height*3".into());
+    }
+    let mut raw = Vec::with_capacity(height * (1 + width * 3));
+    let stride = width * 3;
+    for y in 0..height {
+        raw.push(0u8);
+        raw.extend_from_slice(&rgb[y * stride..(y + 1) * stride]);
     }
     let mut zlib = vec![0x78, 0x01];
     let mut pos = 0usize;
@@ -2480,22 +2510,7 @@ pub fn render_spectrogram_png(
     push_png_chunk(&mut png, b"IHDR", &ihdr);
     push_png_chunk(&mut png, b"IDAT", &zlib);
     push_png_chunk(&mut png, b"IEND", &[]);
-    std::fs::write(out_path, &png)
-        .map_err(|e| format!("Cannot write spectrogram PNG {out_path}: {e}"))?;
-
-    let lufs = loudness(channels, sr)["integrated_lufs"].clone();
-    Ok(json!({
-        "png_path": out_path,
-        "width": width,
-        "height": height,
-        "f_min_hz": r1(f_min),
-        "f_max_hz": r1(f_max),
-        "duration_seconds": r3(n as f64 / sr_f),
-        "sample_rate": sr,
-        "max_bin_db": r1(global_max_db),
-        "integrated_lufs": lufs,
-        "scale": "log frequency (high at top), color normalized to loudest band within -80 dB window",
-    }))
+    std::fs::write(out_path, &png).map_err(|e| format!("Cannot write PNG {out_path}: {e}"))
 }
 
 #[cfg(test)]

@@ -242,7 +242,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-async fn bridge_call(
+pub(crate) async fn bridge_call(
     bridge: &BridgeClient,
     command: &str,
     args: Value,
@@ -1164,8 +1164,71 @@ fn validate_resolution(res: Option<&str>) -> Result<String, String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FragmentInputNamed {
+    /// Fragment label (default "fragment_<index>"). Used for group base name in group_median mode.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Explicit group name for reference="group_median" (default derived by stripping trailing digits/separators from name, e.g. "ch1"/"ch2" -> "ch").
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Fragment start in seconds on the A/project timeline (or B base timeline before offset_b_s).
+    pub start: f64,
+    /// Fragment end in seconds (must be > start).
+    pub end: f64,
+    /// Optional override of window start in file A (use with end_a to compare different A timeline positions).
+    #[serde(default)]
+    pub start_a: Option<f64>,
+    /// Optional override of window end in file A.
+    #[serde(default)]
+    pub end_a: Option<f64>,
+    /// Optional override of window start in file B (default start + offset_b_s).
+    #[serde(default)]
+    pub start_b: Option<f64>,
+    /// Optional override of window end in file B (default end + offset_b_s).
+    #[serde(default)]
+    pub end_b: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum FragmentInputSpec {
+    Named(FragmentInputNamed),
+    /// Compact [start, end] pair; auto label "fragment_<index>".
+    Pair(Vec<f64>),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FragmentThresholds {
+    /// Max allowed |raw RMS B-A delta| in dB per fragment (default 1.5).
+    #[serde(default)]
+    pub rms_delta_db: Option<f64>,
+    /// Any octave band with |raw_delta_db| above this raises a band_delta flag and worst_bands entry (default 3.0).
+    #[serde(default)]
+    pub band_raw_delta_db: Option<f64>,
+    /// Minimum Pearson correlation of short-term dB RMS envelopes (default 0.85).
+    #[serde(default)]
+    pub env_corr_min: Option<f64>,
+    /// Minimum linear-power cosine similarity of octave-band spectra (default 0.98).
+    #[serde(default)]
+    pub spec_cos_min: Option<f64>,
+    /// Max allowed |lag_drift_ms| (first vs last third cross-correlation lag drift, flags clock_drift; default 2.0 ms, checked when fragment >= 1.5s and signals non-silent).
+    #[serde(default)]
+    pub clock_drift_max_ms: Option<f64>,
+    /// Optional minimum per-fragment B L/R windowed correlation (flags phase_issue when below, e.g. -0.5; default disabled).
+    #[serde(default)]
+    pub min_lr_corr: Option<f64>,
+    /// Optional max allowed sample discontinuities per fragment (flags clicks when exceeded; default disabled, clicks always reported).
+    #[serde(default)]
+    pub clicks_max: Option<usize>,
+    /// Optional max allowed crest-factor drop B-A in dB (flags dynamics_squashed when b - a < -value, e.g. 2.0; default disabled).
+    #[serde(default)]
+    pub crest_drop_db: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CompareAudioFilesParams {
-    /// Path to audio file A (WAV/FLAC/MP3/OGG) on disk. Read directly in Rust without touching REAPER.
+    /// Path to audio file A (WAV/FLAC/MP3/OGG) on disk. Read directly in Rust without touching REAPER. Optional only when reference="group_median".
+    #[serde(default)]
     pub path_a: String,
     /// Path to audio file B (WAV/FLAC/MP3/OGG) on disk.
     pub path_b: String,
@@ -1187,6 +1250,75 @@ pub struct CompareAudioFilesParams {
     /// Octave band array resolution: "1/3" (31 bands, default) or "1/1" (10 octave bands). Every entry carries center_hz.
     #[serde(default)]
     pub resolution: Option<String>,
+    /// Batch mode: list of fragments {name?, group?, start, end, start_a?, end_a?, start_b?, end_b?} or [start, end] pairs. Returns one combined batch response with per-fragment metrics + summary. Default timeline alignment compares B[start+offset_b_s] with A[start] at the same timeline seconds.
+    #[serde(default)]
+    pub fragments: Option<Vec<FragmentInputSpec>>,
+    /// Batch mode: derive fragments from REAPER project markers/regions via the bridge (marker.get_all, read-only). Uses regions when regions exist, else sorted point markers with final fragment ending at max(last marker pos, project length). Requires live bridge; never dirties project.
+    #[serde(default)]
+    pub from_project_markers: Option<bool>,
+    /// Minimum fragment duration in seconds for from_project_markers fragments (default 0.5; shorter fragments are dropped).
+    #[serde(default)]
+    pub marker_min_duration_s: Option<f64>,
+    /// Batch mode fallback: fixed window length in seconds scanned over the whole file B (or start_time_b..end_time_b) when neither fragments nor from_project_markers are given.
+    #[serde(default)]
+    pub window_s: Option<f64>,
+    /// Hop in seconds for window_s grid (default = window_s, i.e. non-overlapping windows).
+    #[serde(default)]
+    pub hop_s: Option<f64>,
+    /// Compare B against A strictly at timeline positions (default false for lag alignment = strict timeline). When true, measures per-fragment cross-correlation lag_ms (positive = B delayed relative to A window start; matching B time = A time + offset_b_s + lag) and computes env_corr/wave_corr on lag-aligned overlap while band/LUFS deltas stay on unshifted windows.
+    #[serde(default)]
+    pub align_lag: Option<bool>,
+    /// Max absolute lag searched by FFT cross-correlation in milliseconds when align_lag=true (default 2000, 10..10000).
+    #[serde(default)]
+    pub max_lag_ms: Option<f64>,
+    /// Short-term RMS envelope window in milliseconds for env_corr in dB domain (default 50, 5..1000).
+    #[serde(default)]
+    pub env_window_ms: Option<f64>,
+    /// A 1s-window RMS dBFS above which A is considered active for dropout detection (default -35.0).
+    #[serde(default)]
+    pub dropout_ref_min_rms_dbfs: Option<f64>,
+    /// B is flagged as dropout when B RMS drops below A RMS by more than this dB in a 1s window (default 18.0).
+    #[serde(default)]
+    pub dropout_diff_db: Option<f64>,
+    /// Optional absolute B RMS dBFS floor below which B is considered dropped out (when A is active above dropout_ref_min_rms_dbfs), in addition to dropout_diff_db.
+    #[serde(default)]
+    pub dropout_threshold_dbfs: Option<f64>,
+    /// Pass/fail thresholds per fragment (all optional with defaults).
+    #[serde(default)]
+    pub thresholds: Option<FragmentThresholds>,
+    /// Comparison reference: "file" (default, compares B to path_a) or "group_median" (compares each fragment to the median metrics of its group across B alone; path_a optional; detects inconsistent verses/choruses).
+    #[serde(default)]
+    pub reference: Option<String>,
+    /// Global time offset in seconds of B relative to A: fragment [start, end] maps to B [start+offset_b_s, end+offset_b_s] unless fragment overrides start_b/end_b (default 0).
+    #[serde(default)]
+    pub offset_b_s: Option<f64>,
+    /// Include full octave_bands array in each fragment entry (default true unless compact=true). worst_bands and band flags always use all bands regardless of this flag.
+    #[serde(default)]
+    pub include_octave_bands: Option<bool>,
+    /// Include 8 mastering stereo_bands array in each fragment entry (default false for fragments to keep payload compact; stereo_overall is always included in non-compact mode).
+    #[serde(default)]
+    pub include_stereo_bands: Option<bool>,
+    /// Compact fragment entries: omit full octave_bands and stereo_bands arrays and keep compact metrics, worst_bands, perceptual_zones, env_corr, spec_cos, flags, hints (default false).
+    #[serde(default)]
+    pub compact: Option<bool>,
+    /// Write a native-Rust 3-panel PNG (A/B spectra + band raw_delta bars, short-term RMS curves with dropout/click markers, per-fragment RMS delta bars) to this path. Does not dirty REAPER project.
+    #[serde(default)]
+    pub output_plot_path: Option<String>,
+    /// Write a native-Rust 3-row stacked spectrogram PNG (A log-frequency, B log-frequency on shared color scale, B-A dB diverging difference map with fragment boundaries and flagged-section markers) to this path.
+    #[serde(default)]
+    pub output_spectrogram_plot_path: Option<String>,
+    /// Write the FULL (non-compacted) batch JSON report to this path on disk while returning the compact/partial view in the MCP response.
+    #[serde(default)]
+    pub output_report_json_path: Option<String>,
+}
+
+impl CompareAudioFilesParams {
+    pub fn is_batch_mode(&self) -> bool {
+        self.fragments.is_some()
+            || self.from_project_markers.unwrap_or(false)
+            || self.window_s.is_some()
+            || self.reference.as_deref() == Some("group_median")
+    }
 }
 
 fn wav_duration_secs(wav: &audio_dsp::WavData) -> f64 {
@@ -2507,6 +2639,20 @@ pub async fn verify_audio_fx_set_param(
 }
 
 pub async fn compare_audio_files(p: CompareAudioFilesParams) -> Result<Value, String> {
+    compare_audio_files_with_bridge(None, p).await
+}
+
+pub async fn compare_audio_files_with_bridge(
+    bridge: Option<&BridgeClient>,
+    p: CompareAudioFilesParams,
+) -> Result<Value, String> {
+    if p.is_batch_mode() {
+        return crate::fragment_compare::run(bridge, p).await;
+    }
+    compare_audio_files_legacy(p).await
+}
+
+async fn compare_audio_files_legacy(p: CompareAudioFilesParams) -> Result<Value, String> {
     let path_a = p.path_a.trim().to_string();
     let path_b = p.path_b.trim().to_string();
     if path_a.is_empty() || !std::path::Path::new(&path_a).is_file() {
@@ -2521,7 +2667,9 @@ pub async fn compare_audio_files(p: CompareAudioFilesParams) -> Result<Value, St
     ] {
         for v in [s, e].into_iter().flatten() {
             if !v.is_finite() || v < 0.0 {
-                return Err(format!("Window bounds for {label} must be finite numbers >= 0"));
+                return Err(format!(
+                    "Window bounds for {label} must be finite numbers >= 0"
+                ));
             }
         }
         if let (Some(a), Some(b)) = (s, e)
@@ -2552,129 +2700,7 @@ pub async fn compare_audio_files(p: CompareAudioFilesParams) -> Result<Value, St
         let dur_a = wav_duration_secs(&wa);
         let dur_b = wav_duration_secs(&wb);
 
-        let dyn_a = mastering_dsp::dynamics_analysis(&wa.channels, wa.sample_rate, None);
-        let dyn_b = mastering_dsp::dynamics_analysis(&wb.channels, wb.sample_rate, None);
-        let sp_a = audio_dsp::spectrum_with_resolution(&wa.channels, wa.sample_rate, &resolution);
-        let sp_b = audio_dsp::spectrum_with_resolution(&wb.channels, wb.sample_rate, &resolution);
-
-        let lufs_a = dyn_a["integrated_lufs"].as_f64().unwrap_or(-70.0);
-        let lufs_b = dyn_b["integrated_lufs"].as_f64().unwrap_or(-70.0);
-        let rms_a = sp_a["rms_dbfs"].as_f64().unwrap_or(-120.0);
-        let rms_b = sp_b["rms_dbfs"].as_f64().unwrap_or(-120.0);
-        let offset_to_b = match normalize.as_str() {
-            "lufs" => lufs_b - lufs_a,
-            "power" => rms_b - rms_a,
-            _ => 0.0,
-        };
-        let norm_delta = |a_db: f64, b_db: f64| -> f64 { round2((b_db - offset_to_b) - a_db) };
-        let pair = |a: f64, b: f64| -> Value {
-            json!({"a": a, "b": b, "delta": round2(b - a)})
-        };
-
-        let metrics_pairs = json!({
-            "lufs_i": pair(lufs_a, lufs_b),
-            "lra": pair(
-                dyn_a["loudness_range_lu"].as_f64().unwrap_or(0.0),
-                dyn_b["loudness_range_lu"].as_f64().unwrap_or(0.0),
-            ),
-            "micro_crest_db": pair(
-                dyn_a["micro_crest_20ms_median_db"].as_f64().unwrap_or(0.0),
-                dyn_b["micro_crest_20ms_median_db"].as_f64().unwrap_or(0.0),
-            ),
-            "crest_factor_db": pair(
-                dyn_a["crest_factor_db"].as_f64().unwrap_or(0.0),
-                dyn_b["crest_factor_db"].as_f64().unwrap_or(0.0),
-            ),
-            "plr_db": pair(
-                dyn_a["plr_db"].as_f64().unwrap_or(0.0),
-                dyn_b["plr_db"].as_f64().unwrap_or(0.0),
-            ),
-            "true_peak_db": pair(
-                dyn_a["true_peak_dbtp"].as_f64().unwrap_or(-120.0),
-                dyn_b["true_peak_dbtp"].as_f64().unwrap_or(-120.0),
-            ),
-            "sample_peak_db": pair(
-                dyn_a["sample_peak_dbfs"].as_f64().unwrap_or(-120.0),
-                dyn_b["sample_peak_dbfs"].as_f64().unwrap_or(-120.0),
-            ),
-            "rms_db": pair(rms_a, rms_b),
-        });
-
-        let mut zones_out = serde_json::Map::new();
-        for zname in ["sub", "low_mid", "mid", "presence", "air"] {
-            let za = &sp_a["perceptual_zones"][zname];
-            let zb = &sp_b["perceptual_zones"][zname];
-            let adb = za["dbfs"].as_f64().unwrap_or(-120.0);
-            let bdb = zb["dbfs"].as_f64().unwrap_or(-120.0);
-            let a_exact = za.get("dbfs_exact").and_then(Value::as_f64).unwrap_or(adb);
-            let b_exact = zb.get("dbfs_exact").and_then(Value::as_f64).unwrap_or(bdb);
-            zones_out.insert(
-                zname.to_string(),
-                json!({
-                    "range_hz": za.get("range_hz").cloned().unwrap_or(json!([20, 20000])),
-                    "a_dbfs": adb, "b_dbfs": bdb,
-                    "a_norm_db": round2(a_exact), "b_norm_db": round2(b_exact - offset_to_b),
-                    "delta_db": norm_delta(adb, bdb),
-                    "raw_delta_db": round2(bdb - adb),
-                    "a_share_pct": za["share_pct"], "b_share_pct": zb["share_pct"],
-                    "share_delta_pp": round2(
-                        zb["share_pct"].as_f64().unwrap_or(0.0) - za["share_pct"].as_f64().unwrap_or(0.0),
-                    ),
-                }),
-            );
-        }
-
-        let bands_b = sp_b["bands"].as_array().cloned().unwrap_or_default();
-        let mut octave_out = Vec::new();
-        for b in sp_a["bands"].as_array().into_iter().flatten() {
-            let hz = b["center_hz"].as_f64().unwrap_or(0.0);
-            let adb = b["dbfs"].as_f64().unwrap_or(-120.0);
-            let b_entry = bands_b
-                .iter()
-                .find(|c| (c["center_hz"].as_f64().unwrap_or(-1.0) - hz).abs() < 1e-3);
-            if let Some(be) = b_entry {
-                let bdb = be["dbfs"].as_f64().unwrap_or(-120.0);
-                let a_ex = b.get("dbfs_exact").and_then(Value::as_f64).unwrap_or(adb);
-                let b_ex = be.get("dbfs_exact").and_then(Value::as_f64).unwrap_or(bdb);
-                octave_out.push(json!({
-                    "center_hz": hz,
-                    "a_dbfs": adb, "b_dbfs": bdb,
-                    "a_norm_db": round2(a_ex), "b_norm_db": round2(b_ex - offset_to_b),
-                    "delta_db": norm_delta(adb, bdb),
-                    "raw_delta_db": round2(bdb - adb),
-                }));
-            }
-        }
-
-        let bands8_a = mastering_dsp::resolve_bands(Some("mastering_8"), None, None, wa.sample_rate)?;
-        let bands8_b = mastering_dsp::resolve_bands(Some("mastering_8"), None, None, wb.sample_rate)?;
-        let st_a = mastering_dsp::stereo_analysis(&wa.channels, wa.sample_rate, &bands8_a, Some(60.0));
-        let st_b = mastering_dsp::stereo_analysis(&wb.channels, wb.sample_rate, &bands8_b, Some(60.0));
-        let mut stereo_bands_out = Vec::new();
-        let sb_a = st_a["bands"].as_array().cloned().unwrap_or_default();
-        let sb_b = st_b["bands"].as_array().cloned().unwrap_or_default();
-        for ba in &sb_a {
-            let name = ba["name"].as_str().unwrap_or("");
-            if let Some(bb) = sb_b.iter().find(|x| x["name"].as_str() == Some(name)) {
-                let asm = ba["side_to_mid_db"].as_f64().unwrap_or(0.0);
-                let bsm = bb["side_to_mid_db"].as_f64().unwrap_or(0.0);
-                let ac = ba["correlation"].as_f64().unwrap_or(0.0);
-                let bc = bb["correlation"].as_f64().unwrap_or(0.0);
-                stereo_bands_out.push(json!({
-                    "name": name,
-                    "range_hz": ba["range_hz"],
-                    "a_side_to_mid_db": asm, "b_side_to_mid_db": bsm,
-                    "side_to_mid_delta_db": round2(bsm - asm),
-                    "a_correlation": ac, "b_correlation": bc,
-                    "correlation_delta": round2((bc - ac) * 1000.0) / 1000.0,
-                }));
-            }
-        }
-        let sm_a = st_a["side_to_mid_db"].as_f64().unwrap_or(0.0);
-        let sm_b = st_b["side_to_mid_db"].as_f64().unwrap_or(0.0);
-        let corr_a = st_a["correlation"].as_f64().unwrap_or(0.0);
-        let corr_b = st_b["correlation"].as_f64().unwrap_or(0.0);
-
+        let pm = crate::fragment_compare::pair_metrics(&wa, &wb, &normalize, &resolution, true, true);
         let window_mismatch = (dur_a - dur_b).abs() > 0.05 * dur_a.max(dur_b).max(1e-6);
         let mut warnings = Vec::new();
         if window_mismatch {
@@ -2687,7 +2713,7 @@ pub async fn compare_audio_files(p: CompareAudioFilesParams) -> Result<Value, St
             "ok": true, "engine": "rust_native_dsp",
             "path_a": path_a, "path_b": path_b,
             "normalize": normalize,
-            "level_offset_applied_to_b_db": round2(-offset_to_b),
+            "level_offset_applied_to_b_db": pm["level_offset_applied_to_b_db"],
             "resolution": resolution,
             "source_window": {
                 "a": {
@@ -2707,15 +2733,12 @@ pub async fn compare_audio_files(p: CompareAudioFilesParams) -> Result<Value, St
             },
             "window_mismatch_warning": window_mismatch,
             "warnings": warnings,
-            "loudness_and_dynamics": metrics_pairs,
-            "perceptual_zones": Value::Object(zones_out),
+            "loudness_and_dynamics": pm["loudness_and_dynamics"],
+            "perceptual_zones": pm["perceptual_zones"],
             "perceptual_zone_note": "5 perceptual zones (sub 20-120, low_mid 120-400, mid 400-2000, presence 2000-5000, air 5000-20000 Hz). For tonal deltas delta_db applies `normalize` level matching and raw_delta_db is un-normalized B-A.",
-            "octave_bands": octave_out,
-            "stereo_overall": {
-                "side_to_mid_db": pair(sm_a, sm_b),
-                "correlation": pair(corr_a, corr_b),
-            },
-            "stereo_bands": stereo_bands_out,
+            "octave_bands": pm["octave_bands"],
+            "stereo_overall": pm["stereo_overall"],
+            "stereo_bands": pm["stereo_bands"],
             "stereo_band_profile": "stereo8 (mastering_8): sub 20-60, bass 60-120, low_mid 120-350, mid 350-1000, upper_mid 1000-2500, presence 2500-5000, brilliance 5000-10000, air 10000-20000 Hz. Different band edges from the 5 perceptual zones — do not merge low_mid/mid/air rows across the two tables.",
         }))
     })
@@ -5724,6 +5747,7 @@ mod issue4_tests {
             path_b: pa.to_string_lossy().into_owned(),
             start_time_a: None, end_time_a: None, start_time_b: None, end_time_b: None,
             normalize: None, resolution: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -5737,6 +5761,7 @@ mod issue4_tests {
             path_b: pb.to_string_lossy().into_owned(),
             start_time_a: None, end_time_a: None, start_time_b: None, end_time_b: None,
             normalize: Some("lufs".into()), resolution: Some("1/3".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -5754,6 +5779,7 @@ mod issue4_tests {
             start_time_a: Some(0.2), end_time_a: Some(1.0),
             start_time_b: None, end_time_b: Some(1.5),
             normalize: Some("none".into()), resolution: Some("1/1".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -5766,6 +5792,7 @@ mod issue4_tests {
             path_b: pb.to_string_lossy().into_owned(),
             start_time_a: None, end_time_a: None, start_time_b: None, end_time_b: None,
             normalize: Some("bad".into()), resolution: None,
+            ..Default::default()
         })
         .await;
         assert!(bad.is_err());

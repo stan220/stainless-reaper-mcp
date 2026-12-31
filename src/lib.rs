@@ -1,3 +1,4 @@
+pub mod ab_plots;
 pub mod analysis_tools;
 pub mod audio_dsp;
 pub mod bridge;
@@ -5,6 +6,7 @@ pub mod bridge_identity;
 pub mod config;
 pub mod consolidated;
 pub mod file_tools;
+pub mod fragment_compare;
 pub mod guide;
 pub mod host;
 pub mod install;

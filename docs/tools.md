@@ -12,11 +12,106 @@ Back to [README](../README.md)
 
 ### Multi-parameter tuning, offline A/B, audio verification and async freeze jobs
 
-- **`compare_audio_files`** (read-only, pure Rust, no REAPER bridge needed): offline A/B of two audio files with optional per-file `start_time_*`/`end_time_*`, LUFS/power/un-normalized tonal deltas on the 5 perceptual zones and octave bands with `center_hz`, stereo bands on `mastering_8` (`range_hz` included — note the 5 perceptual zones and 8 stereo bands have different frequency edges) and `window_mismatch_warning`.
+- **`compare_audio_files`** (REAPER project read-only, pure native Rust DSP, works with bridge offline for file paths): offline A/B of two audio files. Without batch parameters it runs the original single-window mode: `start_time_a`/`end_time_a`, `start_time_b`/`end_time_b`, LUFS/power/un-normalized tonal deltas on the 5 perceptual zones and octave bands with `center_hz`, stereo bands on `mastering_8` (`range_hz` included — note the 5 perceptual zones and 8 stereo bands have different frequency edges) and `window_mismatch_warning`. With batch parameters it compares a list of fragments/markers/grid windows in one call with a single PCM decode per file — see **Batch fragment comparison (`compare_audio_files`)** below.
 - **`fx_tune_multi`**: tunes 1..8 FX parameters together to a weighted vector of target metrics (`lufs_i`, `lufs_s_max`, `lra`, `true_peak`, `peak_db`, `rms_db`, `band_db` with `freq_hz`, `band_side_mid`/`band_correlation` with `band_name`) with optional min/max constraints, within a strict audio-render budget `max_renders` (counts baseline + Jacobian probes + candidates). `dry_run: true` resolves parameters/window and returns the budget plan without renders or writes; `restore_best` (default `true`) writes the best found vector with host readback, `false` restores initial values. Initial values are restored on failure and track selection is restored.
 - **`fx_set_param` `verify_audio: true`**: after host readback, renders an isolated window (`verify_start_time`/`verify_end_time` or `verify_seconds`, default 8s) before and after the write and reports `audible_effect` and `metric_delta` (thresholds: LUFS ≥ 0.05 LU or ≥ 0.1 dB in any of the 5 zones / RMS / side-to-mid). `revert_if_silent: true` reverts to `normalized_before` and reports `reverted` + `revert_display`. Note: `metric_delta.spectral_delta_db` uses raw band-level deltas so pure gain changes count as audible.
 - **`track_freeze` `async: true` and `track_job_status`** (read-only): `track_freeze` starts the freeze on a subsequent Lua defer tick and returns immediately with `job_id` (Lua precheck still refuses non-renderable tracks and requires `allow_disk_write: true`). `track_job_status(job_id)` reads `jobs/<job_id>.json` directly from disk and returns immediately even while the render modal blocks the bridge. `track_job_status(job_id, wait: true)` waits Rust-side (polling disk + Win32 modal windows, never sending bridge commands during modal), checks `I_FREEZECOUNT` result, freeze file size stability and selection restoration, and reports `RENDER_MODAL_ERROR` on `Render Error` modals without blind-retrying (`close_modal_on_error: true` opt-in closes only such error modals via WM_CLOSE). Synchronous `track_freeze` (`async: false` default) keeps its `I_FREEZECOUNT` semantics unchanged.
 
+
+## Batch fragment comparison (`compare_audio_files`)
+
+Designed for DAW-port verification (e.g. Cakewalk Sonar bounce vs REAPER master render), mix v1-vs-v2 checks, mastering reference checks and defect audits — without external Python/numpy scripts. Triggered by any of `fragments`, `from_project_markers: true`, `window_s`, or `reference: "group_median"`. Both files are decoded to PCM once; every window reuses the exact `compare_audio_files` per-window DSP in native Rust (`engine: "rust_native_dsp"`). `path_a`/`path_b` file mode works with the REAPER bridge offline and never touches or dirties the project (`readOnlyHint: true`).
+
+### Fragment sources (pick one)
+
+- **`fragments`**: array of `{name?, group?, start, end, start_a?, end_a?, start_b?, end_b?}` objects or compact `[start, end]` two-value arrays (auto name `"fragment_<index>"`). `start`/`end` are on the A/project timeline in seconds; B window defaults to `[start + offset_b_s, end + offset_b_s]`. Per-fragment `start_a`/`end_a` (or `start_b`/`end_b`) override either window explicitly — useful when comparing a remake against a reference song with a different arrangement timeline. Out-of-range fragments that clamp to `< 0.02 s` are skipped and listed in `warnings` (`skipped_fragments_count`).
+- **`from_project_markers: true`**: calls read-only `marker.get_all` (and `project.get_info` for project length) via a **live REAPER bridge** (errors clearly if bridge offline). If project regions exist, uses regions; otherwise sorts point markers by position with each ending at the next marker and the last ending at `max(last_pos, project_length)`. Drops fragments shorter than `marker_min_duration_s` (default `0.5`). Explicit `fragments` takes precedence if both are given.
+- **`window_s`** (+ optional **`hop_s`**, default `hop_s = window_s`): uniform grid over file B (`start_time_b`..`end_time_b` or full file). Also used as a 5 s default grid when `reference: "group_median"` is set without explicit fragments/markers. All grid windows share `group: "grid"`, so `window_s` combined with `reference: "group_median"` flags windows that deviate from the median across the track.
+
+### Alignment and normalization semantics
+
+- Default `align_lag: false` is **strict timeline comparison**: compares `B[start + offset_b_s]` against `A[start]` at the same seconds — never auto-picks a reference window by closest LUFS like `measure_compare_to_reference`.
+- `align_lag: true` measures per-fragment cross-correlation `lag_ms` (`lag_ms > 0` = B delayed relative to A window start; matching B time = A time + `lag`) using FFT cross-correlation with NCC normalization on 8 kHz mono mixdown, searched within `±max_lag_ms` (default `2000`). Envelope/wave correlations are computed on the lag-aligned overlap; `octave_bands` and LUFS deltas stay on the unshifted fragment windows.
+- `normalize` (`"lufs"` default, `"power"`, `"none"`) affects `delta_db`/`a_norm_db`/`b_norm_db` tonal fields exactly as in single-window mode. **Pass/fail flags always use un-normalized deltas**: `rms_delta_db` is raw B−A RMS dB and `band_delta` compares raw `raw_delta_db` — so for port checks pass `normalize: "none"` (or leave default `"lufs"`, flags still see raw level/band shifts).
+- Different sample rates (e.g. 44.1 kHz vs 48 kHz) are supported: PSDs and loudness run at native per-file rates (`sr_a`, `sr_b` reported), bands are matched by `center_hz`, and envelope/waveform correlations sample each slice at its own native rate over the common overlap.
+
+### Per-fragment output (`fragments` array)
+
+Always: `index`, `name`, `group`, `start`, `end`, `duration_s`, `window_a`, `window_b`, `rms_delta_db`, `lufs_delta_db`, `loudness_and_dynamics`, `perceptual_zones`, `octave_bands` (unless `compact: true` or `include_octave_bands: false` — `raw_delta_db` is always computed internally for flags and `worst_bands`), `stereo_overall` (`stereo_bands` behind `include_stereo_bands: true`, default false for fragments to keep payloads small), plus:
+
+- `lag_ms`, `lag_ncc` (`null` unless `align_lag: true`), `lag_drift_ms` (first vs last third lag difference — catches sample-clock/SR conversion or tempo drift even with `align_lag: false`; `null` for fragments `< 1.5 s` or low-correlation signals);
+- `env_corr` — Pearson of short-term RMS envelopes in **dB domain** (`env_window_ms` default `50`, clamped 5–1000; `null` when fewer than 3 windows fit);
+- `spec_cos_linear` and `spec_cos_log` — cosine similarity of octave-band power spectrum (`dbfs_exact` band powers) in linear power domain and mean-centered dB domain (`spec_cos_log` is spectral-shape similarity, broadband-level-shift invariant);
+- `wave_corr_l` / `wave_corr_r` — waveform Pearson on overlap (or `null` in `group_median`); **caveat**: free-running synth unison/LFO/reverb phases lower it even for identical mixes — never use alone as pass/fail;
+- `clipping`: `a_samples_ge_0dbfs`, `b_samples_ge_0dbfs`, `a_samples_ge_minus0_01dbfs`, `b_samples_ge_minus0_01dbfs` (exact sample counts summed over channels — catches flat-tops that round sample peak to −0.11 dB);
+- `dc_offset` `{a, b}` (mean linear sample value), `lr_correlation` and `lr_corr_min` `{a, b}` (overall and min over 200 ms windows), `mono_loss_db` `{a, b, delta_db}` (`10*log10(P_mid / P_stereo_avg)` — `delta_db` negative means extra mono cancellation in B);
+- `dropout_seconds` — sliding 1 s windows (0.25 s hop) where A RMS ≥ `dropout_ref_min_rms_dbfs` (default `-35`) and B is below `A - dropout_diff_db` (`dropout_diff_db` default `18`) or below `dropout_threshold_dbfs` if given; merged into runs `{t, duration_s, a_rms_db, b_rms_db}` where **`t` is offset in seconds inside the fragment**, plus `dropout_total_seconds`;
+- `clicks_count` and `click_times_s` (up to 20 offsets) — isolated sample-to-sample discontinuities (`|dx| >= 0.08` and `> 8x` local 10 ms baseline) catching edit crossfade/buffer glitches that RMS misses;
+- `worst_bands`: top 3 `{center_hz, raw_delta_db}` by `|raw_delta_db|` among bands whose level is within **45 dB of fragment RMS** (ignores −65 dBFS FFT-leakage bins so they don't mask audible band problems; `band_delta` flag uses the same relevant-band set);
+- `pass` (boolean), `flags` (array — invariant **`pass == flags.is_empty()`**), `severity` (0–100 weighted score), `hints` (up to 3 short human-readable strings explaining what is wrong and likely cause).
+
+### Flags and `thresholds`
+
+`thresholds` (all optional):
+
+| Key | Default | Flag raised |
+|---|---|---|
+| `rms_delta_db` | `1.5` | `rms_delta` when `abs(rms_delta_db)` exceeds it |
+| `band_raw_delta_db` | `3.0` | `band_delta:<hz>Hz<dB>` (e.g. `band_delta:400Hz+7.4dB`) when worst relevant band `abs(raw_delta_db)` exceeds it |
+| `env_corr_min` | `0.85` | `env_corr` when `env_corr` is non-null and below it |
+| `spec_cos_min` | `0.98` | `spec_cos` when `spec_cos_linear` is below it |
+| `clock_drift_max_ms` | `2.0` | `clock_drift` when `abs(lag_drift_ms)` exceeds it (when drift measurable) |
+| `min_lr_corr` | unset (disabled) | `phase_issue` when B `lr_corr_min` below it (e.g. `-0.5`) |
+| `clicks_max` | unset (disabled) | `clicks` when `clicks_count` exceeds it |
+| `crest_drop_db` | unset (disabled) | `dynamics_squashed` when crest factor B−A drops more than this (e.g. `2.0` for over-limited sections) |
+
+`dropout` and `polarity_flip` (`wave_corr_l` and `wave_corr_r` both `< -0.5`) are also flagged automatically.
+
+### Top-level `summary`, `global_lag_ms` and `reference: "group_median"`
+
+- `summary.fragments_total`, `fragments_passed`, `fragments_flagged` (names array).
+- `flagged_sections_ranked`: `[{index, name, severity, top_reason}]` sorted by descending `severity` — an agent reads the top 2–3 entries first instead of scanning all bands.
+- `summary.global`: whole-compared-window metrics (`loudness_and_dynamics`, `perceptual_zones`, `stereo_overall`, `worst_bands`, `octave_bands` unless compact, `rms_delta_db`, `env_corr`, `spec_cos_*`, `wave_corr`, `global_lag_ms`, `global_lag_ncc`, `clipping`). `global_lag_ms` is also mirrored at top level: computed **once** over the first ≤40 s of overlap via FFT cross-correlation with median voting over up to 6 high-confidence (`ncc >= 0.35`) sub-windows so a single clipped/dropout section cannot skew global render offset.
+- **`reference: "group_median"`**: `path_a` is not required. Each fragment is compared to the element-wise median of its group (`group` field if given, else fragment `name` stripped of trailing digits/underscores/spaces — `ch1`, `ch2`, `ch3` all map to `ch`). `a_*` fields are the group median, `b_*` are the fragment values, `reference_group_size` is reported; `env_corr` compares against the group median normalized envelope. Ideal for catching a duller/louder 3rd chorus without an external reference bounce.
+
+### Optional native-Rust PNG plots and full JSON dump (no Python/matplotlib)
+
+- **`output_plot_path`**: 3-panel figure (`1600x1240`) plus top timeline strip with fragment boundary lines, names and green/red pass bars, seconds ticks on axes:
+  1. log-frequency A/B average spectra (30 Hz–20 kHz) overlaid + per-band `raw_delta_db` bar sub-row along the same log-frequency axis;
+  2. short-term RMS curves A vs B (0.5 s window / 0.25 s hop, dBFS) with red dropout ticks at bottom, yellow click ticks at top and dashed fragment boundary lines;
+  3. per-fragment `rms_delta_db` bars positioned on the timeline with signed value labels (`+1.2`) and red highlight on threshold-exceeding bars.
+- **`output_spectrogram_plot_path`**: 3-row stacked log-frequency (30 Hz–20 kHz) spectrograms (`A`, `B` on a shared 80 dB color scale, then `B − A` diverging difference map with blue = B quieter, red = B louder, auto symmetric `±6..±24 dB` robust limit from the 90th percentile of `|B−A|`), with fragment boundary vertical lines and green/red status bars + names on row 1.
+- **`output_report_json_path`**: writes the **full non-compacted** report JSON (including all `octave_bands` and `stereo_bands` per fragment) to disk even when the MCP response uses `compact: true` / partial band flags. Parent folders for all three paths are created automatically; writing them never marks the REAPER project dirty.
+
+### Example call
+
+```json
+{
+  "path_a": "C:/ref/sonar_entire_mix.wav",
+  "path_b": "C:/work/reaper_master.wav",
+  "normalize": "none",
+  "resolution": "1/3",
+  "fragments": [
+    {"name": "intro", "start": 1.714, "end": 15.429},
+    {"name": "vs1", "start": 15.429, "end": 29.143},
+    {"name": "ch1", "start": 29.143, "end": 56.571},
+    [56.571, 70.0]
+  ],
+  "align_lag": false,
+  "thresholds": {"rms_delta_db": 1.5, "band_raw_delta_db": 3.0, "env_corr_min": 0.85, "spec_cos_min": 0.98},
+  "compact": true,
+  "output_report_json_path": "C:/reports/ab_full.json",
+  "output_plot_path": "C:/reports/ab_overview.png",
+  "output_spectrogram_plot_path": "C:/reports/ab_spec_diff.png"
+}
+```
+
+Or replace `fragments` with `"from_project_markers": true, "marker_min_duration_s": 0.5` when connected to REAPER with arrangement markers.
+
+## Render notes for verification workflows (`render_project`)
+
+- Use explicit **`start_time` + `end_time`** (both in project seconds) for an exact time range — there is no separate `time_range` parameter on `render_project` (`RENDER_BOUNDSFLAG=0` exact custom time range is used when both are given; bridge rejects giving only one of them). Note `tail_seconds` appends reverb tail after `end_time`, which shifts end-of-render audio relative to the reference if left non-zero.
+- `track_indices` on `render_project` uses native Solo-In-Place (`I_SOLO=2`) since 1.4.13 — send-fed return tracks and tracks with sends no longer render digital silence (`-400 dBFS`) from mute-based isolation (**closed #24**). For track-port checks you can render isolated tracks via `render_project` `track_indices` (or render master normally) and compare them offline in one batch `compare_audio_files` call.
 
 ## Surface modes, profiles and read-only mode
 
