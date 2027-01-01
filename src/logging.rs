@@ -376,6 +376,7 @@ pub fn operation_kind(tool: &str) -> &'static str {
         | "config_list_keys"
         | "audio_detect_bpm_file"
         | "drum_riff_grid"
+        | "envelope_evaluate"
         | "envelope_get"
         | "envelope_get_points"
         | "fx_eq_get_bands"

@@ -17358,6 +17358,7 @@ fn lua_21_fx_set_param_quantized_step_and_batch_set_params() {
     assert_eq!(r["data"]["verified"], true, "{r}");
     assert_eq!(r["data"]["exact"], false, "{r}");
     assert_eq!(r["data"]["quantized"], true, "{r}");
+    assert_eq!(r["data"]["coerced"], true, "{r}");
     assert_eq!(r["data"]["pending_settle"], false, "{r}");
     assert_eq!(r["data"]["attempts"], 1);
     assert!((r["data"]["landed_normalized"].as_f64().unwrap() - 0.22).abs() < 1e-9);
@@ -19061,4 +19062,315 @@ fn audit_render_stems_and_export_audio_abort_on_format_reject_and_restore() {
     assert_eq!(rcfg.get::<String>("RENDER_FILE").unwrap(), "orig_dir");
     assert_eq!(rcfg.get::<String>("RENDER_PATTERN").unwrap(), "orig_pat");
     assert!(command_log.borrow().iter().any(|c| c == "render_exec"));
+}
+
+#[test]
+fn lua_issue36_ozone_comma_locale_set_param_fields_consistent() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        local q_pts = { {0.0, 0.2}, {0.043, 0.71}, {0.06737288, 1.0}, {0.49152544, 6.0}, {1.0, 36.0} }
+        local function q_of(n)
+          n = math.max(0.0, math.min(1.0, n))
+          for i = 1, #q_pts - 1 do
+            local a, b = q_pts[i], q_pts[i + 1]
+            if n >= a[1] and n <= b[1] then
+              local t = (b[1] > a[1]) and ((n - a[1]) / (b[1] - a[1])) or 0
+              return a[2] + t * (b[2] - a[2])
+            end
+          end
+          return q_pts[#q_pts][2]
+        end
+        local function fmt_q(q) return (string.format("%.2f", q):gsub("%.", ",")) end
+        _G.__oz = { landed = 0.49152544, pending = nil, calls = 0, stale_reads = 1 }
+        reaper.GetTrack = function(_, i) return i == 0 and 101 or nil end
+        reaper.GetMasterTrack = function() return 999 end
+        reaper.TrackFX_GetCount = function(tr) return tr == 101 and 1 or 0 end
+        reaper.TrackFX_GetNumParams = function() return 25 end
+        reaper.TrackFX_GetParamName = function() return true, "EQ: St/M/L Q 3" end
+        reaper.TrackFX_GetFXName = function() return true, "VST3: Ozone 9 (iZotope)" end
+        reaper.TrackFX_GetPreset = function() return true, "default" end
+        reaper.TrackFX_GetEnabled = function() return true end
+        reaper.TrackFX_GetParameterStepSizes = function() return false, 0, 0, 0, false end
+        reaper.TrackFX_FormatParamValueNormalized = function(_, _, _, v) return true, fmt_q(q_of(v)) end
+        reaper.TrackFX_FormatParamValue = function(_, _, _, v) return true, fmt_q(q_of(v)) end
+        reaper.TrackFX_SetParamNormalized = function(_, _, _, v)
+          local st = _G.__oz
+          st.pending = v
+          st.calls = 0
+          return true
+        end
+        reaper.TrackFX_SetParam = function(_, _, _, v)
+          _G.__oz.landed = v
+          return true
+        end
+        reaper.TrackFX_GetParamNormalized = function()
+          local st = _G.__oz
+          st.calls = st.calls + 1
+          if st.pending ~= nil and st.calls > st.stale_reads then
+            st.landed = st.pending
+            st.pending = nil
+          end
+          return st.landed
+        end
+        reaper.TrackFX_GetParam = function() return _G.__oz.landed, 0.0, 1.0 end
+        _G.__oz_reset = function(stale)
+          _G.__oz.landed = 0.49152544
+          _G.__oz.pending = nil
+          _G.__oz.calls = 0
+          _G.__oz.stale_reads = stale
+        end
+        _G.__oz_apply_now = function()
+          local st = _G.__oz
+          if st.pending ~= nil then st.landed = st.pending; st.pending = nil end
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // Case A: first post-write read is stale (0.4915), a second read in the same handler would already be new (0.043).
+    // All after-fields must come from ONE read: landed_normalized=0.4915 with display "0,71" must never happen.
+    lua.load("__oz_reset(1)").exec().unwrap();
+    let a = call_lua(&lua, temp.path(), "fx.set_param", json!({
+        "track_index": 0, "fx_index": 0, "param": 19, "normalized_value": 0.043,
+    }));
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["data"]["pending_settle"], true, "{a}");
+    assert_eq!(a["data"]["verified"], false, "{a}");
+    assert_eq!(a["data"]["readback_verified"], false, "{a}");
+    assert!((a["data"]["landed_normalized"].as_f64().unwrap() - 0.49152544).abs() < 1e-5, "{a}");
+    assert_eq!(a["data"]["display_after"], "6,00", "{a}");
+    assert_eq!(a["data"]["display"], a["data"]["display_after"], "{a}");
+    assert_eq!(a["data"]["raw_value_after"], a["data"]["raw_param_value"], "{a}");
+    assert_eq!(a["data"]["landed_normalized"], a["data"]["landed_normalized_exact"], "{a}");
+
+    // Settled readback poll reports consistent fields and readback_verified=true with value=0.71 for display "0,71".
+    lua.load("__oz_apply_now()").exec().unwrap();
+    let poll = call_lua(&lua, temp.path(), "fx.param_settle_poll", json!({
+        "track_index": 0, "fx_index": 0, "param": 19,
+        "target_norm_value": 0.043, "normalized_value": 0.043,
+    }));
+    assert_eq!(poll["ok"], true, "{poll}");
+    assert_eq!(poll["data"]["verified"], true, "{poll}");
+    assert_eq!(poll["data"]["readback_verified"], true, "{poll}");
+    assert_eq!(poll["data"]["exact"], true, "{poll}");
+    assert_eq!(poll["data"]["display_after"], "0,71", "{poll}");
+    assert_eq!(poll["data"]["value"], json!(0.71), "{poll}");
+    assert!((poll["data"]["landed_normalized"].as_f64().unwrap() - 0.043).abs() < 1e-6, "{poll}");
+    assert_eq!(poll["data"]["raw_value_after"], poll["data"]["raw_param_value"], "{poll}");
+
+    // Case B/C: comma formatted_value, dot formatted_value and display numeric value all land on 0.043 / "0,71" (not 0 or "1,00").
+    for input in [
+        json!({"formatted_value": "0,71"}),
+        json!({"formatted_value": "0.71"}),
+        json!({"value": 0.71}),
+    ] {
+        lua.load("__oz_reset(0)").exec().unwrap();
+        let mut args = json!({"track_index": 0, "fx_index": 0, "param": 19});
+        for (k, v) in input.as_object().unwrap() { args[k] = v.clone(); }
+        let r = call_lua(&lua, temp.path(), "fx.set_param", args);
+        assert_eq!(r["ok"], true, "{input}: {r}");
+        assert_eq!(r["data"]["verified"], true, "{input}: {r}");
+        assert_eq!(r["data"]["readback_verified"], true, "{input}: {r}");
+        assert_eq!(r["data"]["exact"], true, "{input}: {r}");
+        assert_eq!(r["data"]["display_after"], "0,71", "{input}: {r}");
+        assert!((r["data"]["landed_normalized"].as_f64().unwrap() - 0.043).abs() < 1e-3, "{input}: {r}");
+        let landed: f64 = lua.load("return _G.__oz.landed").eval().unwrap();
+        assert!((landed - 0.043).abs() < 1e-3, "plugin actual norm after 0.3s landed wrong for {input}: {landed}");
+    }
+
+    // fx.get_params display round-trip value also handles comma display.
+    lua.load("__oz_reset(0)").exec().unwrap();
+    lua.load("__oz.landed = 0.043; __oz.pending = nil").exec().unwrap();
+    let gp = call_lua(&lua, temp.path(), "fx.get_params", json!({"track_index": 0, "fx_index": 0, "param_indices": [19]}));
+    assert_eq!(gp["ok"], true, "{gp}");
+    assert_eq!(gp["data"]["params"][0]["display"], "0,71", "{gp}");
+    assert_eq!(gp["data"]["params"][0]["value"], json!(0.71), "{gp}");
+}
+
+#[test]
+fn lua_issue36_eq_bands_comma_locale_matches_dot_locale() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetNumParams = function() return 11 end
+        local g_norms = { 0.5166667, 0.2916667, 0.7, 0.4 }
+        local function pnorm(p)
+          local b = math.floor(p / 3)
+          local pt = p % 3
+          if pt == 0 then return 0.25 end
+          if pt == 1 then return g_norms[b + 1] or 0.5 end
+          return 0.0
+        end
+        local function fmt_raw(p, raw)
+          local pt = p % 3
+          if pt == 0 then return string.format("%.1f Hz", raw * 10000) end
+          if pt == 1 then return string.format("%.2f dB", raw * 12 - 6) end
+          return string.format("%.2f", 0.25 + raw)
+        end
+        reaper.TrackFX_GetEQParam = function(_, _, p)
+          return true, (p % 3 == 1 and 2 or 0), math.floor(p / 3), p % 3, pnorm(p)
+        end
+        reaper.TrackFX_GetNamedConfigParm = function(_, _, key)
+          local b = tonumber(key:match("^BANDTYPE(%d+)$"))
+          if b then
+            if b < 4 then return true, "2" end
+            return false, ""
+          end
+          if key:match("^BANDENABLED%d+$") then return true, "1" end
+          return false, ""
+        end
+        reaper.TrackFX_GetParam = function(_, _, p) return pnorm(p), 0, 1 end
+        reaper.TrackFX_GetParamNormalized = function(_, _, p) return pnorm(p) end
+        reaper.TrackFX_FormatParamValue = function(_, _, p, v) return true, fmt_raw(p, v) end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let gb_dot = call_lua(&lua, temp.path(), "fx.eq_get_bands", json!({"track_index": 0, "fx_index": 0}));
+    assert_eq!(gb_dot["ok"], true, "{gb_dot}");
+
+    lua.load(
+        r#"
+        local orig_fmt = reaper.TrackFX_FormatParamValue
+        reaper.TrackFX_FormatParamValue = function(tr, fx, p, v, buf)
+          local r1, r2 = orig_fmt(tr, fx, p, v, buf)
+          if type(r2) == "string" then r2 = r2:gsub("%.", ",") end
+          if type(r1) == "string" and r2 == nil then r1 = r1:gsub("%.", ",") end
+          return r1, r2
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let gb_comma = call_lua(&lua, temp.path(), "fx.eq_get_bands", json!({"track_index": 0, "fx_index": 0}));
+    assert_eq!(gb_comma["ok"], true, "{gb_comma}");
+    let bands_dot = gb_dot["data"]["bands"].as_array().unwrap();
+    let bands_comma = gb_comma["data"]["bands"].as_array().unwrap();
+    assert_eq!(bands_dot.len(), bands_comma.len());
+    for (i, (d, c)) in bands_dot.iter().zip(bands_comma.iter()).enumerate() {
+        for key in ["gain_db", "freq_hz", "bw_octaves"] {
+            let vd = d[key].as_f64().unwrap_or(0.0);
+            let vc = c[key].as_f64().unwrap_or(f64::NAN);
+            assert!((vd - vc).abs() < 1e-9, "band {i} {key} differs under comma locale: dot={vd}, comma={vc}");
+        }
+    }
+}
+
+#[test]
+fn lua_issue38_envelope_evaluate_matches_get_points_pt_domain() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        reaper.GetTrackEnvelopeByName = function(_, name)
+          if name == "Volume" then return 501 elseif name == "Pan" then return 502 end
+          return nil
+        end
+        reaper.CountEnvelopePoints = function() return 1 end
+        reaper.GetEnvelopePoint = function() return true, 0.0, 358.0, 0, 0, false end
+        reaper.GetEnvelopeScalingMode = function() return 1 end
+        reaper.ScaleFromEnvelopeMode = function(m, v) return m == 1 and (v / 716.0) or v end
+        reaper.ScaleToEnvelopeMode = function(m, v) return m == 1 and (v * 716.0) or v end
+        reaper.GetEnvelopeStateChunk = function() return true, "<ENV>\nACT 1\nVIS 1\nARM 0\n>" end
+        reaper.GetEnvelopeInfo_Value = function(_, k) return k == "B_ACTIVE" and 1 or 0 end
+        reaper.GetEnvelopeName = function() return true, "Vol" end
+        reaper.Envelope_Evaluate = function(env, t, _, _)
+          if env == 501 then
+            local pt = 0.84139514 + (1.0 - 0.84139514) * math.min(1.0, t / 10.0)
+            return 1, pt * 716.0, 0, 0, 0
+          elseif env == 502 then
+            return 1, 358.0, 0, 0, 0
+          end
+          return 1, 0, 0, 0, 0
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let ev = call_lua(&lua, temp.path(), "envelope.evaluate", json!({
+        "track_index": 0, "envelope_name": "Volume", "times": [0.0, 10.0],
+    }));
+    assert_eq!(ev["ok"], true, "{ev}");
+    assert_eq!(ev["data"]["envelope_exists"], true, "{ev}");
+    assert_eq!(ev["data"]["scaling_mode"], 1, "{ev}");
+    assert!((ev["data"]["values"][0]["value"].as_f64().unwrap() - 0.84139514).abs() < 1e-9, "{ev}");
+    let want_db = 20.0 * (0.84139514_f64).log10();
+    assert!((ev["data"]["values"][0]["value_db"].as_f64().unwrap() - want_db).abs() < 1e-9, "{ev}");
+    assert!((ev["data"]["values"][1]["value"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{ev}");
+
+    // Domain parity with envelope_get_points: Volume point[0] in mock is scaled 358 -> PT 0.5; Pan applies sign convention too.
+    let pts = call_lua(&lua, temp.path(), "envelope.get_points", json!({"track_index": 0, "envelope_name": "Volume"}));
+    assert_eq!(pts["data"]["scaling_mode"], 1, "{pts}");
+    assert!((pts["data"]["points"][0]["value"].as_f64().unwrap() - 0.5).abs() < 1e-9, "{pts}");
+
+    let pan_ev = call_lua(&lua, temp.path(), "envelope.evaluate", json!({
+        "track_index": 0, "envelope_name": "Pan", "time": 0.0,
+    }));
+    let pan_pts = call_lua(&lua, temp.path(), "envelope.get_points", json!({"track_index": 0, "envelope_name": "Pan"}));
+    let pv_eval = pan_ev["data"]["values"][0]["value"].as_f64().unwrap();
+    let pv_pts = pan_pts["data"]["points"][0]["value"].as_f64().unwrap();
+    assert!((pv_eval - pv_pts).abs() < 1e-9, "pan domain mismatch: eval={pv_eval}, points={pv_pts}");
+
+    // Missing envelope is read-only: envelope_exists=false, empty values, never created.
+    let missing = call_lua(&lua, temp.path(), "envelope.evaluate", json!({
+        "track_index": 0, "envelope_name": "Width", "times": [1.0],
+    }));
+    assert_eq!(missing["ok"], true, "{missing}");
+    assert_eq!(missing["data"]["envelope_exists"], false, "{missing}");
+    assert_eq!(missing["data"]["count"], 0, "{missing}");
+
+    // Invalid envelope name or negative times rejected cleanly.
+    let bad_name = call_lua(&lua, temp.path(), "envelope.evaluate", json!({
+        "track_index": 0, "envelope_name": "Bogus", "times": [1.0],
+    }));
+    assert_eq!(bad_name["ok"], false, "{bad_name}");
+    let bad_time = call_lua(&lua, temp.path(), "envelope.evaluate", json!({
+        "track_index": 0, "envelope_name": "Volume", "times": [-1.0],
+    }));
+    assert_eq!(bad_time["ok"], false, "{bad_time}");
+}
+
+#[test]
+fn lua_issue37_render_stems_cfg_base64_and_format_effective() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(RENDER_MOCK_FOR_20).exec().unwrap();
+
+    let folder = temp.path().join("stems_fmt").to_string_lossy().into_owned();
+    let r = call_lua(&lua, temp.path(), "render.stems", json!({
+        "output_folder": folder, "track_indices": [0, 1], "overwrite": true,
+        "render_cfg_base64": "ZXZhdyAAAQ==", "sample_format": "float32",
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["render_format_effective"], "ZXZhdyAAAQ==", "{r}");
+    assert_eq!(r["data"]["requested_sample_format"], "float32", "{r}");
+    assert_eq!(r["data"]["format_code"], "ZXZhdyAAAQ==", "{r}");
+
+    // RENDER_FORMAT restored to project value after render.
+    let rcfg_fmt: String = lua.load("return __test_state.rcfg_str.RENDER_FORMAT").eval().unwrap();
+    assert_eq!(rcfg_fmt, "evaw");
+
+    // Default (no override) also reports render_format_effective and omits requested_sample_format.
+    let folder2 = temp.path().join("stems_default").to_string_lossy().into_owned();
+    let r2 = call_lua(&lua, temp.path(), "render.stems", json!({
+        "output_folder": folder2, "track_indices": [0], "overwrite": true,
+    }));
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["data"]["render_format_effective"], "evaw", "{r2}");
+    assert!(r2["data"].get("requested_sample_format").is_none() || r2["data"]["requested_sample_format"].is_null(), "{r2}");
+
+    // Invalid base64 rejected before any render.
+    let r_bad = call_lua(&lua, temp.path(), "render.stems", json!({
+        "output_folder": folder2, "track_indices": [0], "overwrite": true,
+        "render_cfg_base64": "not valid base64!!",
+    }));
+    assert_eq!(r_bad["ok"], false, "{r_bad}");
 }

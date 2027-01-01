@@ -2238,13 +2238,19 @@ pub(crate) async fn run_fx_param_settle(
     let mut polls = 0u64;
     let mut rewrites = 0u32;
     let mut next_rewrite_ms = 650.0_f64;
+    let mut confirm_norm: Option<f64> = None;
+    let stability_tol = data
+        .get("tolerance_norm")
+        .and_then(Value::as_f64)
+        .unwrap_or(2e-3)
+        .clamp(1e-5, 0.05);
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
             break;
         }
         let elapsed_ms = now.duration_since(started).as_secs_f64() * 1000.0;
-        let do_rewrite = rewrites < 3 && elapsed_ms >= next_rewrite_ms;
+        let do_rewrite = confirm_norm.is_none() && rewrites < 3 && elapsed_ms >= next_rewrite_ms;
         if do_rewrite {
             rewrites += 1;
             next_rewrite_ms += 650.0;
@@ -2265,43 +2271,78 @@ pub(crate) async fn run_fx_param_settle(
             let exact = poll.get("exact").and_then(Value::as_bool) == Some(true);
             let verified = poll.get("verified").and_then(Value::as_bool) == Some(true);
             if exact || verified {
-                if let Some(dobj) = data.as_object_mut() {
-                    dobj.insert("verified".into(), json!(true));
-                    dobj.insert("success".into(), json!(true));
-                    dobj.insert("exact".into(), json!(exact));
-                    if poll.get("quantized").and_then(Value::as_bool) == Some(true) {
-                        dobj.insert("quantized".into(), json!(true));
-                    }
-                    dobj.insert("pending_settle".into(), json!(false));
-                    dobj.insert("settled_after_ms".into(), json!((elapsed_ms * 10.0).round() / 10.0));
-                    dobj.insert("settle_polls".into(), json!(polls));
-                    dobj.insert("idempotent_rewrites".into(), json!(rewrites));
-                    for (dst, src) in [
-                        ("normalized_after", "normalized_after"),
-                        ("normalized", "normalized"),
-                        ("display_after", "display_after"),
-                        ("display", "display"),
-                        ("value", "value"),
-                        ("raw_param_value", "raw_param_value"),
-                    ] {
-                        if let Some(v) = poll.get(src).cloned() {
-                            dobj.insert(dst.to_string(), v);
-                        }
-                    }
-                    if let Some(w) = dobj.get("warning").and_then(Value::as_str) {
-                        let kept: Vec<&str> = w
-                            .split("; ")
-                            .filter(|part| !part.starts_with("Parameter readback mismatch on immediate readback"))
-                            .collect();
-                        if kept.is_empty() {
-                            dobj.remove("warning");
+                let poll_norm = poll
+                    .get("normalized")
+                    .and_then(Value::as_f64)
+                    .or_else(|| poll.get("normalized_after").and_then(Value::as_f64));
+                let stable_match = match (confirm_norm, poll_norm) {
+                    (Some(prev), Some(cur)) => (cur - prev).abs() <= stability_tol,
+                    _ => false,
+                };
+                if stable_match {
+                    if let Some(dobj) = data.as_object_mut() {
+                        dobj.insert("verified".into(), json!(true));
+                        dobj.insert("readback_verified".into(), json!(true));
+                        dobj.insert("readback_skipped".into(), json!(false));
+                        dobj.insert("success".into(), json!(true));
+                        dobj.insert("exact".into(), json!(exact));
+                        if poll.get("quantized").and_then(Value::as_bool) == Some(true) {
+                            dobj.insert("quantized".into(), json!(true));
+                            dobj.insert("coerced".into(), json!(true));
                         } else {
-                            dobj.insert("warning".into(), json!(kept.join("; ")));
+                            dobj.insert("quantized".into(), json!(false));
+                            dobj.insert("coerced".into(), json!(false));
+                        }
+                        dobj.insert("pending_settle".into(), json!(false));
+                        dobj.insert("settled_after_ms".into(), json!((elapsed_ms * 10.0).round() / 10.0));
+                        dobj.insert("settle_polls".into(), json!(polls));
+                        dobj.insert("stable_readbacks".into(), json!(2));
+                        dobj.insert("idempotent_rewrites".into(), json!(rewrites));
+                        for (dst, src) in [
+                            ("normalized_after", "normalized_after"),
+                            ("normalized", "normalized"),
+                            ("landed_normalized", "normalized"),
+                            ("landed_normalized_exact", "normalized"),
+                            ("display_after", "display_after"),
+                            ("display", "display"),
+                            ("value", "value"),
+                            ("raw_param_value", "raw_param_value"),
+                            ("raw_value_after", "raw_param_value"),
+                        ] {
+                            if let Some(v) = poll.get(src).cloned() {
+                                dobj.insert(dst.to_string(), v);
+                            }
+                        }
+                        if let Some(v) = poll.get("landed_normalized").cloned() {
+                            dobj.insert("landed_normalized".into(), v.clone());
+                            dobj.insert("landed_normalized_exact".into(), v);
+                        }
+                        if let Some(v) = poll.get("raw_value_after").cloned() {
+                            dobj.insert("raw_value_after".into(), v);
+                        }
+                        if let Some(w) = dobj.get("warning").and_then(Value::as_str) {
+                            let kept: Vec<&str> = w
+                                .split("; ")
+                                .filter(|part| !part.starts_with("Parameter readback mismatch on immediate readback"))
+                                .collect();
+                            if kept.is_empty() {
+                                dobj.remove("warning");
+                            } else {
+                                dobj.insert("warning".into(), json!(kept.join("; ")));
+                            }
                         }
                     }
+                    return data;
                 }
-                return data;
+                confirm_norm = poll_norm;
+                let after_first = std::time::Instant::now();
+                if after_first < deadline {
+                    let rem_ms = deadline.saturating_duration_since(after_first).as_millis() as u64;
+                    tokio::time::sleep(Duration::from_millis(rem_ms.clamp(1, 80))).await;
+                }
+                continue;
             }
+            confirm_norm = None;
             if let Some(n) = poll.get("normalized").and_then(Value::as_f64)
                 && let Some(dobj) = data.as_object_mut()
             {
@@ -2320,6 +2361,9 @@ pub(crate) async fn run_fx_param_settle(
     }
 
     if let Some(dobj) = data.as_object_mut() {
+        dobj.insert("verified".into(), json!(false));
+        dobj.insert("readback_verified".into(), json!(false));
+        dobj.insert("success".into(), json!(false));
         dobj.insert("pending_settle".into(), json!(true));
         dobj.insert("settle_timeout".into(), json!(true));
         dobj.insert("settle_timeout_ms".into(), json!(timeout_ms));

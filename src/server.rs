@@ -462,6 +462,28 @@ struct EnvelopeGetParams {
     param_index: i64,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct EnvelopeEvaluateParams {
+    /// Zero-based track index on the project track list (-1 = master track).
+    track_index: i64,
+    /// Named track envelope (Volume, Pan, Mute, Width, Volume (Pre-FX), Pan (Pre-FX), Width (Pre-FX)); ignored when fx_index and param_index are both >= 0. Default "Volume".
+    #[serde(default = "default_envelope_name")]
+    envelope_name: String,
+    /// Zero-based FX chain index for an FX parameter envelope, or -1 for a track envelope (default -1). Also requires param_index >= 0.
+    #[serde(default = "default_all_tracks")]
+    fx_index: i64,
+    /// Zero-based FX parameter index for an FX parameter envelope, or -1 for a track envelope (default -1).
+    #[serde(default = "default_all_tracks")]
+    param_index: i64,
+    /// Timestamps (project timeline seconds, >= 0) at which to evaluate the envelope: array of 1..5000 numbers (or JSON array string). Give `times` or `time`.
+    #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
+    times: Option<Value>,
+    /// Single timestamp shorthand (project seconds, >= 0) when `times` omitted.
+    #[serde(default)]
+    time: Option<f64>,
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct EnvelopePointInput {
     /// Automation point time in project timeline seconds (>= 0; matches envelope_get_points `time`).
@@ -4920,6 +4942,15 @@ struct RenderStemsParams {
     /// Optional temporary `workrender` render-threading flag override (integer 0..255, default 17; note bit 0 clear 17->16 measured SLOWER on CPU-bound heavy VST chains — benchmark with returned render_speed_ratio). Applied in-memory (persist=0) only for this render and guaranteed restored afterwards. Works for sync and async renders.
     #[serde(default)]
     workrender: Option<i64>,
+    /// WAV sample format override: "float32" (32-bit, avoids clipping >0 dBFS peaks on stems), "int16" or "int24" (WAV only, header-verified per stem in format_matches_requested).
+    #[serde(default)]
+    sample_format: Option<String>,
+    /// WAV bit depth override 16, 24 or 32 (32 = float32); mutually exclusive with render_cfg_base64.
+    #[serde(default)]
+    bit_depth: Option<u32>,
+    /// Base64 render sink config passthrough overriding default WAV/config (mutually exclusive with sample_format/bit_depth).
+    #[serde(default)]
+    render_cfg_base64: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -5401,6 +5432,15 @@ fn normalize_fx_set_param_response(raw: String) -> String {
     if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
         && payload.get("success").and_then(Value::as_bool) == Some(true)
     {
+        let mut fixed_readback_flag = false;
+        if let Some(d) = payload.get_mut("data").and_then(Value::as_object_mut)
+            && d.get("verified").and_then(Value::as_bool) == Some(true)
+            && d.get("readback_skipped").and_then(Value::as_bool) != Some(true)
+            && d.get("readback_verified").and_then(Value::as_bool) == Some(false)
+        {
+            d.insert("readback_verified".into(), json!(true));
+            fixed_readback_flag = true;
+        }
         let mismatch = payload
             .get("data")
             .and_then(|d| d.get("verified"))
@@ -5411,6 +5451,9 @@ fn normalize_fx_set_param_response(raw: String) -> String {
                 .and_then(|d| d.get("readback_skipped"))
                 .and_then(Value::as_bool)
                 != Some(true);
+        if fixed_readback_flag && !mismatch {
+            return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+        }
         if mismatch {
             let data = payload.get("data").cloned().unwrap_or(json!({}));
             let pending_settle = data.get("pending_settle").and_then(Value::as_bool) == Some(true);
@@ -5444,6 +5487,39 @@ fn normalize_fx_set_param_response(raw: String) -> String {
             payload["error"] = err;
             return serde_json::to_string_pretty(&payload).unwrap_or(raw);
         }
+    }
+    raw
+}
+
+fn normalize_verified_false_outer_success(raw: String, code: &str) -> String {
+    if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+        && payload.get("success").and_then(Value::as_bool) == Some(true)
+        && payload
+            .get("data")
+            .and_then(|d| d.get("verified"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        && payload
+            .get("data")
+            .and_then(|d| d.get("dry_run"))
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        let data = payload.get("data").cloned().unwrap_or(json!({}));
+        let msg = data
+            .get("warning")
+            .and_then(Value::as_str)
+            .unwrap_or("Operation reported verified=false — parameter/field readback did not match target")
+            .to_string();
+        payload["success"] = json!(false);
+        if let Some(d) = payload.get_mut("data").and_then(Value::as_object_mut) {
+            d.insert("success".into(), json!(false));
+        }
+        payload["error"] = json!({
+            "code": code, "message": msg, "retryable": false,
+            "verification_scope": "host_parameter_readback",
+        });
+        return serde_json::to_string_pretty(&payload).unwrap_or(raw);
     }
     raw
 }
@@ -5640,6 +5716,45 @@ fn resolve_wav_sample_format(
     Ok(out)
 }
 
+fn apply_format_match_check(
+    data: &mut serde_json::Map<String, Value>,
+    exp_sf: &str,
+    exp_bits: u32,
+) {
+    let mut targets: Vec<(String, String, u64)> = Vec::new();
+    if let Some(arr) = data.get("files").and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        for entry in arr {
+            if entry.get("missing").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let f = entry.get("file").and_then(Value::as_str).unwrap_or("").to_string();
+            let sf = entry.get("sample_format").and_then(Value::as_str).unwrap_or("").to_string();
+            let bits = entry.get("bit_depth").and_then(Value::as_u64).unwrap_or(0);
+            targets.push((f, sf, bits));
+        }
+    }
+    if targets.is_empty() {
+        let got_sf = data.get("sample_format").and_then(Value::as_str).unwrap_or("").to_string();
+        let got_bits = data.get("bit_depth").and_then(Value::as_u64).unwrap_or(0);
+        targets.push((String::new(), got_sf, got_bits));
+    }
+    let failed: Vec<&(String, String, u64)> = targets
+        .iter()
+        .filter(|(_, sf, bits)| !(sf == exp_sf && (exp_bits == 0 || *bits == u64::from(exp_bits))))
+        .collect();
+    let ok_match = failed.is_empty();
+    data.insert("format_matches_requested".into(), json!(ok_match));
+    if !ok_match {
+        let (f, got_sf, got_bits) = failed[0];
+        let prefix = if f.is_empty() { String::new() } else { format!("file {f}: ") };
+        data.insert("format_mismatch_warning".into(), json!(format!(
+            "{prefix}requested WAV sample_format='{exp_sf}' ({exp_bits} bit) but rendered file header reports sample_format='{got_sf}', bit_depth={got_bits} — inspect actual header before comparing levels."
+        )));
+    }
+}
+
 fn enhance_render_result_json(raw: String) -> String {
     let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else {
         return raw;
@@ -5721,6 +5836,19 @@ fn enhance_render_result_json(raw: String) -> String {
             if let Some(pk) = first.get("peak_dbfs").cloned() {
                 data.insert("peak_dbfs".into(), pk);
             }
+        }
+        let req_sf = data
+            .get("requested_sample_format")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(req_sf) = req_sf {
+            let exp_bits = match req_sf.as_str() {
+                "float32" => 32,
+                "int24" => 24,
+                "int16" => 16,
+                _ => 0,
+            };
+            apply_format_match_check(data, &req_sf, exp_bits);
         }
     }
     serde_json::to_string_pretty(&payload).unwrap_or(raw)
@@ -7334,7 +7462,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Read track or FX-parameter automation points with scaling conversion, shape, tension and selection. If the envelope does not exist yet returns success with {envelope_exists: false, active: false, points: [], count: 0, total_points: 0} (never creates anything — there is no `create` parameter on this read-only tool). To create automation use fx_envelope_set_points or envelope_batch_apply (create defaults true). Read-only."
+        description = "Read track or FX-parameter automation points with scaling conversion, shape, tension and selection. If the envelope does not exist yet returns success with {envelope_exists: false, active: false, points: [], count: 0, total_points: 0} (never creates anything — there is no `create` parameter on this read-only tool). To create automation use fx_envelope_set_points or envelope_batch_apply (create defaults true). To evaluate curve values at arbitrary timestamps in this same PT domain without reading all points use envelope_evaluate (NOT raw Lua Envelope_Evaluate which returns scaled numbers). Read-only."
     )]
     async fn envelope_get_points(
         &self,
@@ -7348,6 +7476,54 @@ impl ReaperUnifiedServer {
                 "fx_index": params.fx_index,
                 "param_index": params.param_index,
                 "max_results": params.max_results,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Evaluate a track envelope (e.g. Volume, Pan, Width) or FX parameter envelope at `times` (array of 1..5000 project seconds, or single `time`) WITHOUT moving edit cursor, transport seek or rendering. Read-only; never creates a missing envelope (`envelope_exists: false` returned if absent). IMPORTANT: output `value` is in the EXACT same domain as `envelope_get_points` and `envelope_batch_apply` (PT = linear amplitude for Volume, e.g. 0.9694 = -0.27 dB, plus `value_db` per point on Volume), NOT the scaled value raw Lua `reaper.Envelope_Evaluate`/`GetEnvelopePoint` returns on scaling_mode=1 Volume envelopes (e.g. 663.17 vs 0.8414). Top-level `scaling_mode` and `envelope_active` included. Prefer this over raw Lua Envelope_Evaluate to verify track automation."
+    )]
+    async fn envelope_evaluate(&self, Parameters(params): Parameters<EnvelopeEvaluateParams>) -> String {
+        if params.track_index < -1 {
+            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1 (-1 = master)");
+        }
+        if (params.fx_index >= 0) != (params.param_index >= 0) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "fx_index and param_index must both be >= 0 (FX envelope) or both -1 (track envelope)",
+            );
+        }
+        if params.times.is_none() && params.time.is_none() {
+            return command_error("INVALID_PARAMETER", "Provide times array or single time");
+        }
+        if let Some(t) = params.time
+            && (!t.is_finite() || t < 0.0)
+        {
+            return command_error("VALUE_OUT_OF_RANGE", "time must be finite and >= 0");
+        }
+        if let Some(arr) = params.times.as_ref().and_then(Value::as_array) {
+            if arr.is_empty() || arr.len() > 5000 {
+                return command_error("VALUE_OUT_OF_RANGE", "times must contain 1..5000 timestamps");
+            }
+            for (i, v) in arr.iter().enumerate() {
+                let Some(n) = v.as_f64() else {
+                    return command_error("INVALID_PARAMETER", format!("times[{i}] must be a number"));
+                };
+                if !n.is_finite() || n < 0.0 {
+                    return command_error("VALUE_OUT_OF_RANGE", format!("times[{i}] must be finite and >= 0"));
+                }
+            }
+        }
+        self.execute_read_only(
+            "envelope.evaluate",
+            json!({
+                "track_index": params.track_index,
+                "envelope_name": params.envelope_name,
+                "fx_index": params.fx_index,
+                "param_index": params.param_index,
+                "times": params.times,
+                "time": params.time,
             }),
         )
         .await
@@ -8235,30 +8411,19 @@ impl ReaperUnifiedServer {
         )
         .await;
         let enhanced = enhance_render_result_json(raw);
-        if expected_sf_label.is_some()
+        if let Some(exp_sf) = expected_sf_label.as_deref()
             && let Ok(mut payload) = serde_json::from_str::<Value>(&enhanced)
             && payload.get("success").and_then(Value::as_bool) == Some(true)
             && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
         {
-            let got_sf = data.get("sample_format").and_then(Value::as_str).unwrap_or("").to_string();
-            let got_bits = data.get("bit_depth").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let exp_sf = expected_sf_label.clone().unwrap_or_default();
-            let exp_bits = expected_sf_bits.unwrap_or(0);
-            let ok_match = (got_sf == exp_sf) && (exp_bits == 0 || got_bits == exp_bits);
-            data.insert("format_matches_requested".into(), json!(ok_match));
-            if !ok_match {
-                let ch = data.get("channels").and_then(Value::as_u64).unwrap_or(0);
-                data.insert("format_mismatch_warning".into(), json!(format!(
-                    "Requested WAV sample_format='{exp_sf}' ({exp_bits} bit) but rendered file header reports sample_format='{got_sf}', bit_depth={got_bits}, channels={ch} — inspect actual header before comparing levels."
-                )));
-            }
+            apply_format_match_check(data, exp_sf, expected_sf_bits.unwrap_or(0));
             return serde_json::to_string_pretty(&payload).unwrap_or(enhanced);
         }
         enhanced
     }
 
     #[tool(
-        description = r#"Render one stem file per selected track (or all tracks with items by default) into an output folder (data.stems array of {track_index, track_name, file, peak_dbfs, silent, missing?} — also returned under alias key data.files for parity with render_project). Includes track FX, volume and pan; optional through_master pass. Uses native array track_indices. Bounds: when start_time/end_time are given renders exact [start_time, end_time] (RENDER_BOUNDSFLAG=0). When omitted, `render_bounds` defaults to "project" (0..project length — avoids silently rendering a stale time selection and truncating tail); pass render_bounds="time_selection" to use current REAPER time selection (RENDER_BOUNDSFLAG=1). Response echoes `start_time`, `end_time`, `render_bounds` and `render_bounds_flag` actually rendered, plus measured `render_wall_seconds`, `audio_seconds`, `render_speed_ratio` (x realtime) and `workrender` temporary override. Peaks cross-checked via Rust PCM sample scan (0 dBFS never silent:true). NOTE: active plugin `Bypass` parameter envelope overrides SetEnabled during render — deactivate Bypass envelope first for FX-off reference renders; ReaEQ band-gain PARMENV can be inert in stems (verify with fx_envelope_set_points verify_audio=true). Rendering marks project dirty (`IsProjectDirty=1`) despite full settings restoration (REAPER dirty tracking). Supports async: true: returns job_id immediately and runs render on next bridge defer tick, writing jobs/<job_id>.json — poll track_job_status(job_id, wait=true, timeout_seconds=...) (reads disk JSON and Win32 modal state, so it works during modal stem renders; full-length stem renders with heavy VSTs can exceed 60 s)."#
+        description = r#"Render one stem file per selected track (or all tracks with items by default) into an output folder (data.stems array of {track_index, track_name, file, peak_dbfs, silent, bit_depth, sample_format, missing?} — also returned under alias key data.files for parity with render_project). Includes track FX, volume and pan; optional through_master pass. WAV `sample_format` (`float32` prevents clipping >0 dBFS peaks on stems; int16/int24) or `bit_depth` (32=float32) overrides are applied via RENDER_FORMAT and verified per stem header in `format_matches_requested` + `render_format_effective`; or pass `render_cfg_base64` (mutually exclusive with sample_format/bit_depth). Uses native array track_indices. Bounds: when start_time/end_time are given renders exact [start_time, end_time] (RENDER_BOUNDSFLAG=0). When omitted, `render_bounds` defaults to "project" (0..project length — avoids silently rendering a stale time selection and truncating tail); pass render_bounds="time_selection" to use current REAPER time selection (RENDER_BOUNDSFLAG=1). Response echoes `start_time`, `end_time`, `render_bounds` and `render_bounds_flag` actually rendered, plus measured `render_wall_seconds`, `audio_seconds`, `render_speed_ratio` (x realtime) and `workrender` temporary override. Peaks cross-checked via Rust PCM sample scan (0 dBFS never silent:true). NOTE: active plugin `Bypass` parameter envelope overrides SetEnabled during render — deactivate Bypass envelope first for FX-off reference renders; ReaEQ band-gain PARMENV can be inert in stems (verify with fx_envelope_set_points verify_audio=true). Rendering marks project dirty (`IsProjectDirty=1`) despite full settings restoration (REAPER dirty tracking). Supports async: true: returns job_id immediately and runs render on next bridge defer tick, writing jobs/<job_id>.json — poll track_job_status(job_id, wait=true, timeout_seconds=...) (reads disk JSON and Win32 modal state, so it works during modal stem renders; full-length stem renders with heavy VSTs can exceed 60 s)."#
     )]
     async fn render_stems(&self, Parameters(params): Parameters<RenderStemsParams>) -> String {
         let folder = match host::safe_path(&params.output_folder) {
@@ -8269,6 +8434,34 @@ impl ReaperUnifiedServer {
             Ok(code) => code,
             Err(error) => return command_error("INVALID_FORMAT", error),
         };
+        if params.render_cfg_base64.is_some() && (params.sample_format.is_some() || params.bit_depth.is_some()) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "render_cfg_base64 is mutually exclusive with sample_format/bit_depth",
+            );
+        }
+        let resolved_sf = match resolve_wav_sample_format(params.sample_format.as_deref(), params.bit_depth) {
+            Ok(v) => v,
+            Err(e) => return command_error("INVALID_PARAMETER", e),
+        };
+        if resolved_sf.is_some() && format_code != "evaw" {
+            return command_error(
+                "INVALID_PARAMETER",
+                "sample_format/bit_depth override requires WAV output (format='wav')",
+            );
+        }
+        let render_cfg_b64 = if let Some(cf) = &params.render_cfg_base64 {
+            if cf.trim().is_empty() || !cf.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=') {
+                return command_error("INVALID_PARAMETER", "render_cfg_base64 must be a non-empty base64 string");
+            }
+            Some(cf.trim().to_string())
+        } else {
+            resolved_sf.as_ref().map(|(_, tail, _)| {
+                encode_base64_std(&[101, 118, 97, 119, tail[0], tail[1], tail[2]])
+            })
+        };
+        let expected_sf_label = resolved_sf.as_ref().map(|x| x.0.clone());
+        let expected_sf_bits = resolved_sf.as_ref().map(|x| x.2);
         if let Err(error) = check_finite_min(params.start_time, "start_time", 0.0) {
             return command_error("VALUE_OUT_OF_RANGE", error);
         }
@@ -8306,6 +8499,8 @@ impl ReaperUnifiedServer {
                 "format_code": format_code,
                 "render_bounds": params.render_bounds,
                 "workrender": params.workrender,
+                "render_cfg_base64": render_cfg_b64,
+                "sample_format": expected_sf_label,
             });
             return self
                 .execute_bridge_with_timeout(
@@ -8334,12 +8529,23 @@ impl ReaperUnifiedServer {
                 "format_code": format_code,
                 "render_bounds": params.render_bounds,
                 "workrender": params.workrender,
+                "render_cfg_base64": render_cfg_b64,
+                "sample_format": expected_sf_label,
             }),
             Some("MCP: render_stems".into()),
             Duration::from_secs(900),
         )
         .await;
-        enhance_render_result_json(raw)
+        let enhanced = enhance_render_result_json(raw);
+        if let Some(exp_sf) = expected_sf_label.as_deref()
+            && let Ok(mut payload) = serde_json::from_str::<Value>(&enhanced)
+            && payload.get("success").and_then(Value::as_bool) == Some(true)
+            && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
+        {
+            apply_format_match_check(data, exp_sf, expected_sf_bits.unwrap_or(0));
+            return serde_json::to_string_pretty(&payload).unwrap_or(enhanced);
+        }
+        enhanced
     }
 
     #[tool(
@@ -8671,7 +8877,7 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = r#"Read status of an asynchronous freeze OR render job (track_freeze/track_freeze_batch with async=true, render_project/render_stems/render_fx_chain_to_file with async=true). Reads jobs/<job_id>.json directly from disk so it keeps answering DURING modal render when normal bridge tools are busy, and attaches current Win32 modal dialog info. EXACT RESPONSE SHAPE (poll these fields — do NOT guess): `data.job_state` and `data.job.state` are strings `"queued"` -> `"rendering"` -> `"finished"` or `"failed"` (success is `"finished"`, NEVER `"completed"` or `"done"`). `data.job.completed` is integer 0 or 1 and **`1` is also set on failure** — never treat `completed==1` as success! Success check: `data.success == true` / `data.job_state == "finished"` and `data.job.verified == true` (for freeze jobs also `data.verified_freeze_count == true` and `data.selection_restored == true`). Failure reason string is at `data.job.error` (mirrored at `data.job_error`). For render jobs the normal sync render payload is at `data.result` (and `data.job.result`), with output paths at `data.result.files[*].file` (key `file`, NOT `path`; `render.stems` also has `data.result.stems`) and mirrored convenience arrays `data.files` / `data.stems`; finished render results are PCM-peak cross-checked and `render_fx_chain_to_file` results include `lufs_i`/`true_peak_dbtp`/`flat_top_ratio`. Default (`wait=false`) returns `{job_state, job, modal_dialogs, modal_dialog_count}`. With `wait=true` blocks only in Rust until state finished/failed, a 'Render Error' modal appears (RENDER_MODAL_ERROR, never blind-retried) or `timeout_seconds` (default 600) expires."#
+    #[tool(description = r#"Read status of an asynchronous freeze OR render job (track_freeze/track_freeze_batch with async=true, render_project/render_stems/render_fx_chain_to_file with async=true). Reads jobs/<job_id>.json directly from disk so it keeps answering DURING modal render when normal bridge tools are busy, and attaches current Win32 modal dialog info. EXACT RESPONSE SHAPE (poll these fields — do NOT guess): `data.job_state` and `data.job.state` are strings `"queued"` -> `"rendering"` -> `"finished"` or `"failed"` (success is `"finished"`, NEVER `"completed"` or `"done"`). `data.job.completed` is integer 0 or 1 and **`1` is also set on failure** — never treat `completed==1` as success! Success check: `data.success == true` / `data.job_state == "finished"` and `data.job.verified == true` (for freeze jobs also `data.verified_freeze_count == true` and `data.selection_restored == true`). Failure reason string is at `data.job.error` (mirrored at `data.job_error`). For render jobs the normal sync render payload is at `data.result` (and `data.job.result`), with output paths at `data.result.files[*].file` (key `file`, NOT `path`; `render.stems` also has `data.result.stems`) and mirrored convenience arrays `data.files` / `data.stems`; finished render results are PCM-peak cross-checked and `render_fx_chain_to_file` results include `lufs_i`/`true_peak_dbtp`/`flat_top_ratio`. Default (`wait=false`) returns `{job_state, job, modal_dialogs, modal_dialog_count}` (plus enriched `result`/`files`/`stems` once a render job finishes). With `wait=true` blocks only in Rust until state finished/failed, a 'Render Error' modal appears (RENDER_MODAL_ERROR, never blind-retried) or `timeout_seconds` (default 600) expires."#
     )]
     async fn track_job_status(
         &self,
@@ -8719,16 +8925,47 @@ impl ReaperUnifiedServer {
                 );
             };
             match serde_json::from_str::<Value>(&text) {
-                Ok(job) => {
+                Ok(mut job) => {
                     let dialogs = crate::win32::find_reaper_modal_dialogs();
+                    let mut data = json!({
+                        "job_id": job_id, "job_state": job.get("state"),
+                        "job": job, "modal_dialogs": crate::win32::modal_dialogs_json(&dialogs),
+                        "modal_dialog_count": dialogs.len(),
+                        "source": "job_json_on_disk",
+                    });
+                    if let Some(res) = job.get("result").cloned() {
+                        let mut res_v = res;
+                        let kind = job.get("kind").and_then(Value::as_str).or_else(|| job.get("action").and_then(Value::as_str)).unwrap_or("");
+                        if job.get("state").and_then(Value::as_str) == Some("finished")
+                            && matches!(kind, "render.project" | "render.stems" | "render.fx_chain_to_file")
+                        {
+                            let wrapped = json!({"success": true, "data": res_v}).to_string();
+                            let enhanced = if kind == "render.fx_chain_to_file" { enhance_fx_chain_result_json(wrapped) } else { enhance_render_result_json(wrapped) };
+                            if let Ok(ev) = serde_json::from_str::<Value>(&enhanced)
+                                && let Some(d) = ev.get("data")
+                            {
+                                res_v = d.clone();
+                            }
+                            if let Some(job_obj) = job.as_object_mut() {
+                                job_obj.insert("result".into(), res_v.clone());
+                            }
+                            data["job"] = job.clone();
+                        }
+                        if let Some(dobj) = data.as_object_mut() {
+                            dobj.insert("result".into(), res_v.clone());
+                            if let Some(files) = res_v.get("files").cloned() {
+                                dobj.insert("files".into(), files);
+                            }
+                            if let Some(stems) = res_v.get("stems").cloned() {
+                                dobj.insert("stems".into(), stems);
+                            }
+                            if let Some(fm) = res_v.get("format_matches_requested").cloned() {
+                                dobj.insert("format_matches_requested".into(), fm);
+                            }
+                        }
+                    }
                     return serde_json::to_string_pretty(&json!({
-                        "success": true, "engine": "rust_disk",
-                        "data": {
-                            "job_id": job_id, "job_state": job.get("state"),
-                            "job": job, "modal_dialogs": crate::win32::modal_dialogs_json(&dialogs),
-                            "modal_dialog_count": dialogs.len(),
-                            "source": "job_json_on_disk",
-                        },
+                        "success": true, "engine": "rust_disk", "data": data,
                     }))
                     .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
                 }
@@ -8838,6 +9075,12 @@ impl ReaperUnifiedServer {
                             {
                                 res_v = d.clone();
                             }
+                        }
+                        if let Some(fm) = res_v.get("format_matches_requested").cloned() {
+                            data_body["format_matches_requested"] = fm;
+                        }
+                        if let Some(job_obj) = data_body.get_mut("job").and_then(Value::as_object_mut) {
+                            job_obj.insert("result".into(), res_v.clone());
                         }
                         data_body["result"] = res_v.clone();
                         if let Some(files) = res_v.get("files").cloned() {
@@ -9213,7 +9456,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_set_param",
-        description = r#"Set FX parameter with readback (or write-only `verify_readback: false`). Units: numeric `value` is DISPLAY (dB/Hz) unless normalized=true or raw=true; 0..1 position -> `normalized_value`. `param` = index or name (`param_index` alias; output returns both). Round-trip fx_get_params: `value`->`value`, `normalized_value`->`normalized_value`. Quantized steps within `tolerance` return `verified=true, exact=false, quantized=true` without settle. Async plugins (Ozone): never extrapolates; polls `settle_timeout_ms` (default 2500, 0=off) with <=3 idempotent rewrites; timeout -> ASYNC_SETTLE_TIMEOUT. Cached-getter/bypassed VSTs (Neutron 5 modules): `verify_readback: false` writes once with no settle/getter check -> `success: true, written: true, readback_verified: false, readback_skipped: true` (verify via render + compare_audio_files). 1..128 writes in one undo: `fx_batch_set_params_normalized`. `verified` is host readback only; `verify_audio=true` renders before/after (`verify_seconds` or verify_start_time/end_time) for `audible_effect` (`revert_if_silent` restores). Track FX: track_index (-1=master); take FX: item_index."#
+        description = r#"Set FX parameter with readback (or write-only `verify_readback: false`). Units: numeric `value` is DISPLAY (dB/Hz) unless normalized=true or raw=true; 0..1 position -> `normalized_value`. `formatted_value` and `value` accept both `.` and `,` decimal separators (locale displays like `0,71`). `param` = index or name (`param_index` alias; output returns both). Round-trip fx_get_params: `value`->`value`, `normalized_value`->`normalized_value`. Quantized steps within `tolerance` return `verified=true, exact=false, quantized=true, coerced=true` without settle. Async plugins (Ozone): never extrapolates; if immediate readback mismatches, polls `settle_timeout_ms` (default 2500, 0=off) until TWO consecutive post-write readbacks agree with target and each other (<=3 idempotent rewrites); timeout -> ASYNC_SETTLE_TIMEOUT. `verified` and `readback_verified` agree and all after-fields come from the same settled read. Cached-getter/bypassed VSTs (Neutron 5 modules): `verify_readback: false` writes once with no settle/getter check -> `success: true, written: true, readback_verified: false, readback_skipped: true` (verify via render + compare_audio_files). 1..128 writes in one undo: `fx_batch_set_params_normalized`. `verified` is host readback only; `verify_audio=true` renders before/after (`verify_seconds` or verify_start_time/end_time) for `audible_effect` (`revert_if_silent` restores). Track FX: track_index (-1=master); take FX: item_index."#
     )]
     async fn fx_set_param(&self, Parameters(params): Parameters<FxSetParamParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1) {
@@ -9404,7 +9647,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_batch_set_params_normalized",
-        description = "Write 1..128 FX parameters with normalized 0..1 values in ONE bridge round-trip and ONE named undo point (fast batch alternative to looping fx_set_param). Each entry: {param: index or name (or param_index), normalized_value: 0..1}. Pre-validates all param indices/names and ranges before writing anything (nothing written on validation error). Default verify_readback=false: no getter polling or extrapolation (ideal for cached-getter iZotope Neutron 5 module VST3s with closed UI); entries return {param, param_index, name, requested_norm, written, readback_verified, formatted_from_target} where formatted_from_target is TrackFX_FormatParamValueNormalized of the requested norm (hypothetical format, NOT plugin state). Set verify_readback=true to compare GetParamNormalized within 0.01 per entry. Verify audibly via render_project + compare_audio_files."
+        description = "Write 1..128 FX parameters with normalized 0..1 values in ONE bridge round-trip and ONE named undo point (fast batch alternative to looping fx_set_param). Each entry: {param: index or name (or param_index), normalized_value: 0..1}. Pre-validates all param indices/names and ranges before writing anything (nothing written on validation error). Default verify_readback=false: no getter polling or extrapolation (ideal for cached-getter iZotope Neutron 5 module VST3s with closed UI); entries return {param, param_index, name, requested_norm, written, readback_verified, formatted_from_target} where formatted_from_target is TrackFX_FormatParamValueNormalized of the requested norm (hypothetical format, NOT plugin state). Set verify_readback=true to compare GetParamNormalized within 0.01 per entry (fails outer success with BATCH_SET_PARAMS_PARTIAL_FAILURE if verified_count != total). Verify audibly via render_project + compare_audio_files."
     )]
     async fn fx_batch_set_params_normalized(
         &self,
@@ -9456,16 +9699,28 @@ impl ReaperUnifiedServer {
         if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
             && payload.get("success").and_then(Value::as_bool) == Some(true)
         {
-            let data_ok = payload["data"]
+            let total = payload["data"].get("total").and_then(Value::as_u64);
+            let written_ok = payload["data"]
                 .get("written_count")
                 .and_then(Value::as_u64)
-                == payload["data"].get("total").and_then(Value::as_u64);
+                == total;
+            let readback_ok = !params.verify_readback
+                || payload["data"].get("verified_count").and_then(Value::as_u64) == total;
+            let data_ok = written_ok && readback_ok;
             if !data_ok {
                 payload["success"] = json!(false);
+                if let Some(d) = payload.get_mut("data").and_then(Value::as_object_mut) {
+                    d.insert("success".into(), json!(false));
+                }
                 payload["error"] = json!({
                     "code": "BATCH_SET_PARAMS_PARTIAL_FAILURE",
-                    "message": "Some normalized FX parameter writes failed; see data.results",
+                    "message": if written_ok {
+                        format!("{} of {:?} FX parameter writes failed verify_readback comparison (readback_verified=false); see data.results — async plugins may apply queued writes later, re-read fx_get_params", payload["data"].get("verified_count").and_then(Value::as_u64).map(|v| (total.unwrap_or(0) - v).to_string()).unwrap_or_else(|| "?".into()), total)
+                    } else {
+                        "Some normalized FX parameter writes failed; see data.results".to_string()
+                    },
                     "retryable": false,
+                    "verification_scope": "host_parameter_readback",
                 });
                 return serde_json::to_string_pretty(&payload).unwrap_or(raw);
             }
@@ -9738,7 +9993,7 @@ impl ReaperUnifiedServer {
         {
             return command_error("VALUE_OUT_OF_RANGE", "value must be finite");
         }
-        self.execute_mutation(
+        let raw = self.execute_mutation(
             "fx.eq_set_band",
             json!({
                 "track_index": params.track_index, "fx_index": params.fx_index,
@@ -9751,7 +10006,8 @@ impl ReaperUnifiedServer {
             }),
             "fx_eq_set_band",
         )
-        .await
+        .await;
+        normalize_verified_false_outer_success(raw, "PARAM_READBACK_MISMATCH")
     }
 
     #[tool(
@@ -10107,7 +10363,7 @@ impl ReaperUnifiedServer {
                 "source_track and target_track are required",
             );
         }
-        self.execute_mutation(
+        let raw = self.execute_mutation(
             "sidechain.setup",
             json!({
                 "mode": params.mode, "source_track": params.source_track,
@@ -10120,7 +10376,8 @@ impl ReaperUnifiedServer {
             }),
             "sidechain_setup",
         )
-        .await
+        .await;
+        normalize_verified_false_outer_success(raw, "PARAM_READBACK_MISMATCH")
     }
 
     #[tool(
@@ -13827,8 +14084,8 @@ mod tests {
         );
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 268);
-        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 265);
+        assert_eq!(router.list_all().len(), 269);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 266);
         let brs = router.get("bridge_run_script_file").unwrap();
         for f in ["script_path", "engine", "persist", "allow_bridge_script", "dry_run"] {
             assert!(brs.input_schema["properties"].get(f).is_some(), "missing {f}");
@@ -14097,6 +14354,7 @@ mod tests {
         for name in [
             "envelope_get",
             "envelope_get_points",
+            "envelope_evaluate",
             "envelope_add_points",
             "envelope_delete_point",
             "envelope_clear",
@@ -14412,7 +14670,7 @@ mod block11_tests {
             );
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 268);
+        assert_eq!(listed.len(), 269);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
@@ -14657,7 +14915,7 @@ mod surface_handler_tests {
             surface: ToolSurfaceMode::Typed,
         })
         .await;
-        assert_eq!(typed.list_tools().await.len(), 265);
+        assert_eq!(typed.list_tools().await.len(), 266);
     }
 
     #[tokio::test]
@@ -16684,5 +16942,365 @@ mod issue19_20_rust_tests {
         assert_eq!(ev["hint"], "Hint: ...");
         assert_eq!(ev["did_you_mean"][0], "Foo");
         assert_eq!(ev["details"]["partial_effects"], true);
+    }
+}
+
+#[cfg(test)]
+mod issue36_38_and_audit_tests {
+    use super::*;
+    use crate::surface::{SurfaceConfig, ToolSurfaceMode};
+
+    fn make_server(root: std::path::PathBuf) -> ReaperUnifiedServer {
+        let bc = BridgeClient::with_root(root)
+            .with_adapter(crate::bridge::BridgeAdapterMode::Lua);
+        ReaperUnifiedServer::with_bridge_and_surface_config(
+            bc,
+            SurfaceConfig {
+                profiles: vec![crate::surface::ProfileName::All],
+                read_only: false,
+                surface: ToolSurfaceMode::Typed,
+            },
+        )
+    }
+
+    fn spawn_bridge_mock<F>(root: std::path::PathBuf, handler: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(&crate::bridge::protocol::BridgeRequest) -> Value + Send + Sync + 'static,
+    {
+        tokio::spawn(async move {
+            let handler = Arc::new(handler);
+            loop {
+                if let Ok(rd) = std::fs::read_dir(root.join("inbox")) {
+                    for ent in rd.filter_map(|e| e.ok()) {
+                        let p = ent.path();
+                        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                            continue;
+                        }
+                        let raw = match std::fs::read_to_string(&p) {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        let req: crate::bridge::protocol::BridgeRequest = match serde_json::from_str(&raw) {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        if std::fs::remove_file(&p).is_err() {
+                            continue;
+                        }
+                        let data = handler(&req);
+                        let outbox = root.join("outbox");
+                        std::fs::create_dir_all(&outbox).unwrap();
+                        let resp = crate::bridge::protocol::BridgeResponse {
+                            version: 4,
+                            id: req.id,
+                            ok: true,
+                            engine: Some("lua".into()),
+                            data: Some(data),
+                            error: None,
+                        };
+                        let outp = outbox.join(format!("{}.json", req.id));
+                        let tmp = outbox.join(format!(".{}.tmp", req.id));
+                        std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                        let _ = std::fs::rename(&tmp, &outp);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+    }
+
+    fn write_test_wav(path: &std::path::Path, tag: u16, bits: u16) {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&40u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00");
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        bytes.extend_from_slice(&(48_000u32 * u32::from(bits) / 8).to_le_bytes());
+        bytes.extend_from_slice(&(bits / 8).to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fx_set_param_settle_requires_two_stable_reads_and_syncs_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let polls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let unstable_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let polls_c = polls.clone();
+        let unstable_c = unstable_only.clone();
+        let mock = spawn_bridge_mock(dir.path().to_path_buf(), move |req| {
+            match req.command.as_str() {
+                "fx.set_param" => json!({
+                    "param_index": 19, "target_norm_value": 0.043,
+                    "normalized": 0.49152544, "normalized_after": 0.491525,
+                    "landed_normalized": 0.49152544,
+                    "display": "0,71", "display_after": "0,71",
+                    "raw_param_value": 1.23, "raw_value_after": 0.9,
+                    "value": 0.71, "verified": false, "readback_verified": false,
+                    "success": false, "exact": false, "pending_settle": true,
+                    "attempts": 1, "error_code": "PARAM_READBACK_MISMATCH",
+                }),
+                "fx.param_settle_poll" => {
+                    let n = polls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let target_ok = |v: f64| json!({
+                        "verified": true, "readback_verified": true, "exact": true,
+                        "normalized": v, "normalized_after": 0.043, "landed_normalized": v,
+                        "display": "0,71", "display_after": "0,71",
+                        "raw_param_value": 0.0455, "raw_value_after": 0.0455, "value": 0.71,
+                    });
+                    if unstable_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        return if n % 2 == 1 { target_ok(0.043) } else { json!({"verified": false, "exact": false, "normalized": 0.0, "display": "0,20"}) };
+                    }
+                    match n {
+                        1 => target_ok(0.043),
+                        2 => json!({"verified": false, "readback_verified": false, "exact": false, "normalized": 0.0, "normalized_after": 0.0, "landed_normalized": 0.0, "display": "0,20", "display_after": "0,20", "raw_param_value": 0.0, "raw_value_after": 0.0, "value": 0.2}),
+                        _ => target_ok(0.043),
+                    }
+                }
+                other => json!({"unknown": other}),
+            }
+        });
+        let server = make_server(dir.path().to_path_buf());
+
+        let p: FxSetParamParams = serde_json::from_value(json!({
+            "track_index": 21, "fx_index": 0, "param": 19, "normalized_value": 0.043
+        }))
+        .unwrap();
+        let raw = server.fx_set_param(Parameters(p)).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(v["data"]["verified"], true, "{v}");
+        assert_eq!(v["data"]["readback_verified"], true, "{v}");
+        assert_eq!(v["data"]["exact"], true, "{v}");
+        assert!(v["data"]["settle_polls"].as_u64().unwrap() >= 3, "{v}");
+        assert_eq!(v["data"]["stable_readbacks"], 2, "{v}");
+        let ln = v["data"]["landed_normalized"].as_f64().unwrap();
+        assert!((ln - 0.043).abs() < 1e-4, "stale landed_normalized: {v}");
+        assert_eq!(v["data"]["raw_value_after"], v["data"]["raw_param_value"], "{v}");
+        assert_eq!(v["data"]["raw_param_value"], json!(0.0455), "{v}");
+        assert_eq!(v["data"]["display_after"], "0,71");
+        assert_eq!(v["data"]["value"], json!(0.71));
+        mock.abort();
+
+        // Unstable value that alternates ok/bad until timeout must never report verified=true.
+        let dir2 = tempfile::tempdir().unwrap();
+        let polls2 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let polls2_c = polls2.clone();
+        let mock2 = spawn_bridge_mock(dir2.path().to_path_buf(), move |req| {
+            match req.command.as_str() {
+                "fx.set_param" => json!({
+                    "param_index": 19, "target_norm_value": 0.043,
+                    "normalized": 0.0, "verified": false, "readback_verified": false,
+                    "success": false, "exact": false, "pending_settle": true, "attempts": 1,
+                }),
+                "fx.param_settle_poll" => {
+                    let n = polls2_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if n % 2 == 1 {
+                        json!({"verified": true, "readback_verified": true, "exact": true, "normalized": 0.043, "normalized_after": 0.043})
+                    } else {
+                        json!({"verified": false, "exact": false, "normalized": 0.0, "normalized_after": 0.0})
+                    }
+                }
+                _ => json!({}),
+            }
+        });
+        let server2 = make_server(dir2.path().to_path_buf());
+        let p2: FxSetParamParams = serde_json::from_value(json!({
+            "track_index": 21, "fx_index": 0, "param": 19, "normalized_value": 0.043, "settle_timeout_ms": 300
+        }))
+        .unwrap();
+        let raw2 = server2.fx_set_param(Parameters(p2)).await;
+        let v2: Value = serde_json::from_str(&raw2).unwrap();
+        assert_eq!(v2["success"], false, "{v2}");
+        assert_eq!(v2["data"]["verified"], false, "{v2}");
+        assert_eq!(v2["data"]["readback_verified"], false, "{v2}");
+        assert_eq!(v2["error"]["code"], "ASYNC_SETTLE_TIMEOUT", "{v2}");
+        mock2.abort();
+
+        // Invariant in response normalizer: verified=true forces readback_verified=true when readback ran.
+        let norm_raw = json!({"success": true, "data": {"verified": true, "readback_verified": false, "readback_skipped": false}}).to_string();
+        let norm: Value = serde_json::from_str(&normalize_fx_set_param_response(norm_raw)).unwrap();
+        assert_eq!(norm["data"]["readback_verified"], true);
+    }
+
+    #[tokio::test]
+    async fn render_stems_sample_format_overrides_and_header_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mismatch_c = mismatch.clone();
+        let mock = spawn_bridge_mock(dir.path().to_path_buf(), move |req| {
+            match req.command.as_str() {
+                "render.stems" => {
+                    let folder = req.args["output_folder"].as_str().unwrap();
+                    std::fs::create_dir_all(folder).unwrap();
+                    let bad = mismatch_c.load(std::sync::atomic::Ordering::SeqCst);
+                    let f0 = format!("{folder}/s0.wav");
+                    let f1 = format!("{folder}/s1.wav");
+                    write_test_wav(std::path::Path::new(&f0), 3, 32);
+                    // Second stem deliberately written in int24 on mismatch: top-level file[0] check alone would miss it.
+                    if bad { write_test_wav(std::path::Path::new(&f1), 1, 24); } else { write_test_wav(std::path::Path::new(&f1), 3, 32); }
+                    let fmt_eff = req.args.get("render_cfg_base64").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| req.args["format_code"].clone());
+                    json!({
+                        "rendered": true, "folder": folder, "render_format_effective": fmt_eff,
+                        "stems": [{"track_index": 0, "file": f0}, {"track_index": 1, "file": f1}],
+                        "files": [{"track_index": 0, "file": f0}, {"track_index": 1, "file": f1}],
+                    })
+                }
+                "render.job_start" => json!({"job_id": "j1", "state": "queued", "echo_args": req.args["render_args"]}),
+                other => json!({"unknown": other}),
+            }
+        });
+        let server = make_server(dir.path().to_path_buf());
+
+        let out_folder = dir.path().join("good").to_string_lossy().into_owned();
+        let p: RenderStemsParams = serde_json::from_value(json!({
+            "output_folder": out_folder, "track_indices": [0, 1], "sample_format": "float32"
+        }))
+        .unwrap();
+        let raw = server.render_stems(Parameters(p)).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["success"], true, "{v}");
+        assert_eq!(v["data"]["format_matches_requested"], true, "{v}");
+        assert_eq!(v["data"]["bit_depth"], 32, "{v}");
+        assert_eq!(v["data"]["sample_format"], "float32", "{v}");
+        assert_eq!(v["data"]["render_format_effective"], "ZXZhdyAAAQ==", "{v}");
+        assert_eq!(v["data"]["files"][1]["sample_format"], "float32", "{v}");
+
+        mismatch.store(true, std::sync::atomic::Ordering::SeqCst);
+        let out_bad = dir.path().join("bad").to_string_lossy().into_owned();
+        let pb: RenderStemsParams = serde_json::from_value(json!({
+            "output_folder": out_bad, "track_indices": [0, 1], "bit_depth": 32
+        }))
+        .unwrap();
+        let rawb = server.render_stems(Parameters(pb)).await;
+        let vb: Value = serde_json::from_str(&rawb).unwrap();
+        assert_eq!(vb["data"]["format_matches_requested"], false, "{vb}");
+        assert!(vb["data"]["format_mismatch_warning"].is_string(), "{vb}");
+        assert_eq!(vb["data"]["files"][1]["bit_depth"], 24, "{vb}");
+        assert_eq!(vb["data"]["files"][1]["sample_format"], "int24", "{vb}");
+
+        // Mutually exclusive and non-WAV validation errors.
+        let bad_combo: RenderStemsParams = serde_json::from_value(json!({
+            "output_folder": out_folder, "sample_format": "float32", "render_cfg_base64": "ZXZhdyAAAQ=="
+        }))
+        .unwrap();
+        let rc: Value = serde_json::from_str(&server.render_stems(Parameters(bad_combo)).await).unwrap();
+        assert_eq!(rc["error"]["code"], "INVALID_PARAMETER", "{rc}");
+
+        let bad_fmt: RenderStemsParams = serde_json::from_value(json!({
+            "output_folder": out_folder, "format": "mp3", "sample_format": "float32"
+        }))
+        .unwrap();
+        let rf: Value = serde_json::from_str(&server.render_stems(Parameters(bad_fmt)).await).unwrap();
+        assert_eq!(rf["error"]["code"], "INVALID_PARAMETER", "{rf}");
+
+        let bad_depth: RenderStemsParams = serde_json::from_value(json!({
+            "output_folder": out_folder, "bit_depth": 48
+        }))
+        .unwrap();
+        let rd: Value = serde_json::from_str(&server.render_stems(Parameters(bad_depth)).await).unwrap();
+        assert_eq!(rd["error"]["code"], "INVALID_PARAMETER", "{rd}");
+
+        // Async render_args carry overrides and format_code stays the 4-char WAV code for Lua dry-run validation.
+        let pa: RenderStemsParams = serde_json::from_value(json!({
+            "output_folder": out_folder, "bit_depth": 24, "async": true
+        }))
+        .unwrap();
+        let ra: Value = serde_json::from_str(&server.render_stems(Parameters(pa)).await).unwrap();
+        assert_eq!(ra["success"], true, "{ra}");
+        assert_eq!(ra["data"]["echo_args"]["render_cfg_base64"], "ZXZhdxgAAQ==", "{ra}");
+        assert_eq!(ra["data"]["echo_args"]["sample_format"], "int24", "{ra}");
+        assert_eq!(ra["data"]["echo_args"]["format_code"], "evaw", "{ra}");
+        mock.abort();
+
+        // Async finished jobs enriched via requested_sample_format from Lua result.
+        let job_json = json!({
+            "job_id": "j-done", "state": "finished", "verified": true, "kind": "render.stems", "action": "render.stems",
+            "result": {
+                "requested_sample_format": "float32",
+                "files": [{"file": format!("{}/g0.wav", dir.path().display())}],
+            },
+        });
+        write_test_wav(&dir.path().join("g0.wav"), 1, 24);
+        let jobs_dir = dir.path().join("jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        std::fs::write(jobs_dir.join("j-done.json"), serde_json::to_vec(&job_json).unwrap()).unwrap();
+        let tjs: Value = serde_json::from_str(&server.track_job_status(Parameters(TrackJobStatusParams {
+            job_id: "j-done".into(), wait: false, timeout_seconds: None, close_modal_on_error: false,
+        })).await).unwrap();
+        assert_eq!(tjs["data"]["result"]["format_matches_requested"], false, "{tjs}");
+        assert_eq!(tjs["data"]["format_matches_requested"], false, "{tjs}");
+    }
+
+    #[tokio::test]
+    async fn envelope_evaluate_schema_readonly_validation_and_bridge_call() {
+        let router = ReaperUnifiedServer::tool_router();
+        let t = router.get("envelope_evaluate").expect("envelope_evaluate registered");
+        for f in ["track_index", "envelope_name", "fx_index", "param_index", "times", "time"] {
+            assert!(t.input_schema["properties"].get(f).is_some(), "missing {f}");
+            assert!(t.input_schema["properties"][f]["description"].as_str().is_some_and(|s| !s.is_empty()), "{f} desc");
+        }
+        assert!(t.input_schema.get("required").is_none() || t.input_schema["required"] == json!(["track_index"]));
+        assert!(crate::logging::is_read_only_tool("envelope_evaluate"));
+        let cat = ReaperUnifiedServer::domain_catalog();
+        let domain_t = cat.iter().find(|x| x.name.as_ref() == "envelope_evaluate").unwrap();
+        assert!(crate::surface::tool_is_read_only(domain_t));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock = spawn_bridge_mock(dir.path().to_path_buf(), move |req| {
+            assert_eq!(req.command, "envelope.evaluate");
+            json!({
+                "envelope_exists": true, "scaling_mode": 1, "envelope_active": true, "count": 1,
+                "values": [{"time": 5.0, "value": 0.84139514, "value_db": -1.5}],
+                "echo_args": req.args,
+            })
+        });
+        let server = make_server(dir.path().to_path_buf());
+
+        for bad in [
+            json!({"track_index": 22}),
+            json!({"track_index": 22, "times": []}),
+            json!({"track_index": 22, "time": -1.0}),
+            json!({"track_index": 22, "times": [0.0, -3.0]}),
+            json!({"track_index": 22, "fx_index": 0, "time": 1.0}),
+            json!({"track_index": -2, "time": 1.0}),
+        ] {
+            let p: EnvelopeEvaluateParams = serde_json::from_value(bad.clone()).unwrap();
+            let out: Value = serde_json::from_str(&server.envelope_evaluate(Parameters(p)).await).unwrap();
+            assert_eq!(out["success"], false, "{bad} should fail: {out}");
+        }
+
+        let ok_p: EnvelopeEvaluateParams = serde_json::from_value(json!({
+            "track_index": 22, "envelope_name": "Volume", "times": [5.0, 1.5]
+        }))
+        .unwrap();
+        let ok: Value = serde_json::from_str(&server.envelope_evaluate(Parameters(ok_p)).await).unwrap();
+        assert_eq!(ok["success"], true, "{ok}");
+        assert_eq!(ok["data"]["scaling_mode"], 1);
+        assert_eq!(ok["data"]["values"][0]["value"], json!(0.84139514));
+        assert_eq!(ok["data"]["echo_args"]["fx_index"], -1);
+        assert_eq!(ok["data"]["echo_args"]["param_index"], -1);
+        assert_eq!(ok["data"]["echo_args"]["times"], json!([5.0, 1.5]));
+        mock.abort();
+    }
+
+    #[test]
+    fn verified_false_outer_success_normalization_audit() {
+        let raw = json!({
+            "success": true, "data": {"success": true, "verified": false, "warning": "field readback mismatch"}
+        })
+        .to_string();
+        let out: Value = serde_json::from_str(&normalize_verified_false_outer_success(raw, "PARAM_READBACK_MISMATCH")).unwrap();
+        assert_eq!(out["success"], false);
+        assert_eq!(out["data"]["success"], false);
+        assert_eq!(out["error"]["code"], "PARAM_READBACK_MISMATCH");
+
+        let ok_raw = json!({"success": true, "data": {"success": true, "verified": true}}).to_string();
+        let ok_out: Value = serde_json::from_str(&normalize_verified_false_outer_success(ok_raw, "X")).unwrap();
+        assert_eq!(ok_out["success"], true);
     }
 }

@@ -866,16 +866,51 @@ local function build_fx_chain(track)
   }
 end
 
+local function normalize_decimal_token(tok)
+  local s = tostring(tok or ""):gsub("\226\136\146", "-"):gsub("\226\128\147", "-")
+  local has_comma, has_dot = s:find(",", 1, true) ~= nil, s:find(".", 1, true) ~= nil
+  if has_comma and has_dot then
+    local lc, ld = 0, 0
+    for i = 1, #s do
+      local ch = s:sub(i, i)
+      if ch == "," then lc = i elseif ch == "." then ld = i end
+    end
+    if lc > ld then
+      s = s:gsub("%.", ""):gsub(",", ".")
+    else
+      s = s:gsub(",", "")
+    end
+  elseif has_comma then
+    s = s:gsub(",", ".")
+  end
+  s = s:gsub("[%.,]+$", "")
+  return tonumber(s)
+end
+
+local function parse_locale_number(text, apply_k)
+  if type(text) == "number" then return text end
+  if type(text) ~= "string" then return nil end
+  local lower = text:gsub("\226\136\146", "-"):gsub("\226\128\147", "-"):lower()
+  if lower:find("%-inf") then return -math.huge end
+  if lower:find("inf") then return math.huge end
+  local s, e = lower:find("[-+]?%d[%d%.%,]*")
+  if not s then s, e = lower:find("[-+]?[%.,]%d+") end
+  if not s then return nil end
+  local n = normalize_decimal_token(lower:sub(s, e))
+  if not n then return nil end
+  if apply_k then
+    local rest = lower:sub(e + 1):gsub("^%s+", "")
+    if rest:sub(1, 1) == "k" and rest:sub(2, 2):match("%a") then n = n * 1000 end
+  end
+  return n
+end
+
 local function display_roundtrip_value(display, raw_value)
   if type(display) == "string" then
-    local s_norm = display:gsub("\226\136\146", "-"):gsub("\226\128\147", "-")
-    local lower = s_norm:lower()
+    local lower = display:gsub("\226\136\146", "-"):gsub("\226\128\147", "-"):lower()
     if lower:find("inf") then return display end
-    local s, e = lower:find("[-+]?%d*%.?%d+")
-    if s then
-      local n = tonumber(lower:sub(s, e))
-      if n then return n end
-    end
+    local n = parse_locale_number(display, false)
+    if n then return n end
     if display ~= "" then return display end
   end
   return raw_value
@@ -3795,6 +3830,7 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   result.dirty_preserved = (dirty_before_num == dirty_after_num)
   result.undo_cursor_restored = undo_cursor_restored
   result.render_format_effective = render_format_readback
+  result.requested_sample_format = (type(args.sample_format) == "string" and args.sample_format ~= "") and args.sample_format or nil
   if preserve_dirty then
     if dirty_before_num == dirty_after_num and undo_cursor_restored then
       result.preserve_dirty_note = string.format("IsProjectDirty unchanged (%d -> %d) and undo cursor at pre-render position (undo_cursor_restored=true; if a net-zero block was created, one entry sits on redo stack).", dirty_before_num, dirty_after_num)
@@ -3969,6 +4005,10 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
   if sp_err then return nil, sp_err end
   local format_code, fc_err = format_code_or_default(args, "evaw")
   if not format_code then return nil, fc_err end
+  if type(args.render_cfg_base64) == "string" and args.render_cfg_base64 ~= "" then
+    if not args.render_cfg_base64:match("^[%w%+%/=]+$") then return nil, "render_cfg_base64 must be a base64 string" end
+    format_code = args.render_cfg_base64
+  end
   local pattern = has_val(args.name_pattern) and args.name_pattern or "$track"
   if type(pattern) ~= "string" or pattern == "" then return nil, "name_pattern must be a non-empty string" end
 
@@ -4026,6 +4066,8 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
       ["end_time"] = echo_e,
       overwrite = overwrite,
       pass_count = #passes,
+      render_cfg_base64 = args.render_cfg_base64,
+      sample_format = args.sample_format,
     })
   end
 
@@ -4034,6 +4076,7 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
   local saved = render_save_state()
   local backups = nil
   local wall_total = 0.0
+  local render_format_readback = nil
   local plan_ok, plan_err = pcall(function()
     for _, pass in ipairs(passes) do
       render_select_tracks(pass.tracks)
@@ -4059,6 +4102,8 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
       wall_total = wall_total + (reaper.time_precise() - t_r0)
       if not rok then error("Stem render failed: " .. tostring(rerr)) end
     end
+    local _, fmt_rb = reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", "", false)
+    render_format_readback = fmt_rb
   end)
   render_restore_state(saved)
   if wr_restore then pcall(wr_restore) end
@@ -4104,6 +4149,8 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
     render_bounds_flag = rb_flag,
     through_master = through_master,
     format_code = format_code,
+    render_format_effective = render_format_readback,
+    requested_sample_format = (type(args.sample_format) == "string" and args.sample_format ~= "") and args.sample_format or nil,
     missing_files = render_missing_media(),
   }
   for k, v in pairs(RENDER_TELEMETRY.speed_fields(wall_total, echo_e - echo_s, #passes)) do res[k] = v end
@@ -8209,8 +8256,9 @@ local function fx_cache_path(fx_name, max_params)
 end
 
 local function parse_formatted_number(text)
-  local number, unit = tostring(text):match("^%s*([%+%-]*%d+%.?%d*)%s*([a-zA-Z%%]*)")
-  local value = tonumber(number)
+  local s_norm = tostring(text):gsub("\226\136\146", "-"):gsub("\226\128\147", "-")
+  local number, unit = s_norm:match("^%s*([%+%-]*%d[%d%.%,]*)%s*([a-zA-Z%%]*)")
+  local value = number and normalize_decimal_token(number) or nil
   if not value then return nil, nil end
   unit = unit or ""
   if #unit > 1 then
@@ -10242,10 +10290,105 @@ handlers["envelope.get_points"] = function(request)
     truncated = (has_range and returned >= max_results) or (count > returned and not has_range),
     points = points,
     envelope = env_state,
+    scaling_mode = env_state.scaling_mode,
     active = env_state.active,
     visible = env_state.visible,
     armed = env_state.armed,
   }
+end
+
+handlers["envelope.evaluate"] = function(request)
+  local args = request.args or {}
+  local track, _, track_err = resolve_track(args)
+  if not track then return nil, track_err end
+  local sa = envkit.selector_args(args)
+  local ti = (reaper.GetMasterTrack and reaper.GetMasterTrack(0) == track) and -1
+    or math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER") - 1)
+
+  local raw_times = args.times
+  if not is_present(raw_times) and is_present(args.time) then raw_times = { args.time } end
+  local times, derr = decode_array(raw_times, "times")
+  if not times then return nil, derr or "times (array of timestamps in project seconds) is required" end
+  if #times == 0 or #times > 5000 then return nil, "times must contain 1..5000 timestamps" end
+  local clean_times = {}
+  for i, t in ipairs(times) do
+    local tv, te = checked_finite_number(t, "times[" .. (i - 1) .. "]")
+    if not tv or tv < 0 then return nil, "times[" .. (i - 1) .. "] must be a finite number >= 0" end
+    clean_times[i] = tv
+  end
+
+  if (sa.fx_index >= 0) ~= (sa.param_index >= 0) then
+    return nil, "fx_index and param_index must both be >= 0 (FX envelope) or both -1 (track envelope)"
+  end
+  local is_fx = sa.fx_index >= 0 and sa.param_index >= 0
+  local envelope
+  if is_fx then
+    envelope = reaper.GetFXEnvelope(track, sa.fx_index, sa.param_index, false)
+  else
+    if not TRACK_ENVELOPE_NAMES[sa.envelope_name] then
+      return nil, "Invalid track envelope name: " .. tostring(args.envelope_name)
+    end
+    envelope = reaper.GetTrackEnvelopeByName(track, sa.envelope_name)
+  end
+
+  if not envelope then
+    local out_missing = {
+      envelope_exists = false, envelope_active = false, active = false,
+      track_index = ti, values = {}, count = 0,
+      hint = "Envelope does not exist (read-only call never creates it). To create automation use envelope_batch_apply, envelope_add_points or fx_envelope_set_points.",
+    }
+    if is_fx then
+      out_missing.fx_index = sa.fx_index
+      out_missing.param_index = sa.param_index
+    else
+      out_missing.envelope_name = sa.envelope_name
+    end
+    return out_missing
+  end
+
+  if type(reaper.Envelope_Evaluate) ~= "function" then
+    return nil, "reaper.Envelope_Evaluate is unavailable in this REAPER build"
+  end
+
+  local scaling = 0
+  if reaper.GetEnvelopeScalingMode then
+    local ok_s, sc = pcall(reaper.GetEnvelopeScalingMode, envelope)
+    if ok_s and type(sc) == "number" then scaling = sc end
+  end
+
+  local vals = {}
+  for i, t in ipairs(clean_times) do
+    local ok_e, _, ev_scaled = pcall(reaper.Envelope_Evaluate, envelope, t, 0, 0)
+    if not ok_e or type(ev_scaled) ~= "number" or ev_scaled ~= ev_scaled then
+      return nil, "Envelope_Evaluate failed at time " .. tostring(t)
+    end
+    local value = envelope_value_from_reaper(envelope, sa, ev_scaled)
+    local row = { time = t, value = value }
+    if not is_fx and (sa.envelope_name == "Volume" or sa.envelope_name == "Volume (Pre-FX)") then
+      row.value_db = value > 0 and (20.0 * (math.log(value) / math.log(10.0))) or json.null
+    end
+    vals[i] = row
+  end
+
+  local act = envkit.chunk_flags(envelope)
+  local out = {
+    envelope_exists = true,
+    track_index = ti,
+    values = vals,
+    count = #vals,
+    scaling_mode = scaling,
+    envelope_active = act == true,
+    active = act == true,
+    value_domain = "same PT / linear-amplitude domain as envelope_get_points and envelope_batch_apply (converted via ScaleFromEnvelopeMode from raw Envelope_Evaluate second return); value_db = 20*log10(value) on Volume envelopes",
+    eval_method = "reaper.Envelope_Evaluate(env, t, 0, 0) (second return value converted to SRM PT domain; no cursor seek, transport move or parameter writes)",
+  }
+  if is_fx then
+    out.fx_index = sa.fx_index
+    out.param_index = sa.param_index
+  else
+    out.envelope_name = sa.envelope_name
+  end
+  return out
 end
 
 local function error_body(code, message, retryable)
@@ -10453,9 +10596,20 @@ function fxkit.display_at(iface, p, v)
 end
 
 function fxkit.current_display(iface, p)
-  local text = fxkit.display_at(iface, p, iface.get_norm(p))
+  local landed = iface.get_norm(p)
+  local text = fxkit.display_at(iface, p, landed)
   if text then return text end
-  return iface.format_val(p, iface.param(p)) or ""
+  return iface.format_val(p, select(1, iface.param(p))) or ""
+end
+
+function fxkit.read_landed(iface, p)
+  local landed = iface.get_norm(p)
+  local raw_landed = select(1, iface.param(p))
+  local after = fxkit.display_at(iface, p, landed)
+  if not after or after == "" then
+    after = iface.format_val(p, raw_landed) or ""
+  end
+  return landed, after, raw_landed
 end
 
 local ON_WORDS = { on = 1, ["true"] = 1, yes = 1, enabled = 1, off = 0, ["false"] = 0, no = 0, disabled = 0 }
@@ -10472,27 +10626,15 @@ function fxkit.param_steps(iface, p)
 end
 
 function fxkit.parse_number(text)
-  if type(text) == "number" then return text end
-  if type(text) ~= "string" then return nil end
-  local s_norm = text:gsub("\226\136\146", "-"):gsub("\226\128\147", "-")
-  local lower = s_norm:lower()
-  if lower:find("%-inf") then return -math.huge end
-  if lower:find("inf") then return math.huge end
-  local s, e = lower:find("[-+]?%d*%.?%d+")
-  if not s then return nil end
-  local n = tonumber(lower:sub(s, e))
-  if not n then return nil end
-  local rest = lower:sub(e + 1):gsub("^%s+", "")
-  if rest:sub(1, 1) == "k" and rest:sub(2, 2):match("%a") then n = n * 1000 end
-  return n
+  return parse_locale_number(text, true)
 end
 
 function fxkit.squash(text)
-  return (tostring(text or ""):lower():gsub("%s+", ""))
+  return (tostring(text or ""):lower():gsub("%s+", ""):gsub(",", "."))
 end
 
 function fxkit.decimals(text)
-  local frac = tostring(text or ""):match("%d%.(%d+)")
+  local frac = tostring(text or ""):match("%d%.(%d+)") or tostring(text or ""):match("%d,(%d+)")
   return frac and #frac or 0
 end
 
@@ -10583,8 +10725,10 @@ function fxkit.continuous_value(iface, p, value)
       local rising = b[2] > a[2]
       for _ = 1, 50 do
         local mid = (lo + hi) / 2
-        local n = fxkit.parse_number(fxkit.display_at(iface, p, mid))
+        local text_mid = fxkit.display_at(iface, p, mid)
+        local n = fxkit.parse_number(text_mid)
         if not n then break end
+        if text_mid and fxkit.squash(text_mid) == wanted then return mid end
         if (n < target) == rising then lo = mid else hi = mid end
       end
       local nl = fxkit.parse_number(fxkit.display_at(iface, p, lo))
@@ -10877,15 +11021,13 @@ function fxkit.plan_fx_param(iface, args)
       plan.target_norm = target_norm and round_to(target_norm, 6) or nil
       local ok_fmt, fmt_s = pcall(iface.format_norm, p, target_norm)
       plan.display_target = (use_norm and ok_fmt and type(fmt_s) == "string") and fmt_s or nil
-      plan.value = plan.display_target
+      plan.value = display_roundtrip_value(plan.display_target, target_raw or target_norm)
       plan.verification_scope = "write_only_no_readback"
       plan.note = "readback skipped (verify_readback=false): written once without getter comparison or settle polling; display_target uses TrackFX_FormatParamValueNormalized on requested norm (hypothetical format, not plugin state) — verify via offline render (render_project + compare_audio_files) or fx_envelope_evaluate if automated"
       return plan
     end
     local attempts = 1
-    local landed = iface.get_norm(p)
-    local after = fxkit.current_display(iface, p)
-    local raw_landed = select(1, iface.param(p))
+    local landed, after, raw_landed = fxkit.read_landed(iface, p)
     local exact, accepted, tol_used = fxkit.param_match(iface, p, target_norm, target_raw, landed, after, raw_landed, args)
     local quantized = (not exact) and accepted
 
@@ -10900,6 +11042,7 @@ function fxkit.plan_fx_param(iface, args)
     plan.raw_value_after = raw_landed
     plan.exact = exact
     plan.quantized = quantized
+    plan.coerced = quantized
     plan.tolerance_norm = (target_raw == nil) and tol_used or nil
     plan.success = accepted == true
     plan.readback_verified = accepted == true
@@ -10910,6 +11053,7 @@ function fxkit.plan_fx_param(iface, args)
     plan.normalized_after = round_to(landed, 6)
     plan.verified = accepted == true
     plan.pending_settle = (not accepted)
+    plan.display_target = target_norm and fxkit.display_at(iface, p, target_norm) or nil
     plan.target_norm_value = target_norm
     plan.target_raw_value = target_raw
     plan.verification_scope = "host_parameter_readback (not an audible check: unloaded plugin modules or disabled bands can still return verified=true)"
@@ -11584,10 +11728,11 @@ handlers["fx.batch_set_params_normalized"] = mutating("MCP: fx_batch_set_params_
     results[#results + 1] = entry_out
   end
 
+  local batch_ok = (written_count == #results) and ((not verify_readback) or verified_count == #results)
   return {
-    success = true, ok = true, written = true,
+    success = batch_ok, ok = batch_ok, written = written_count > 0,
     written_count = written_count, total = #results,
-    verified_count = verified_count,
+    verified_count = verified_count, verified = batch_ok and verify_readback,
     verify_readback = verify_readback,
     track_index = tidx, fx_index = fx_index, fx_name = iface.fx_name(),
     undo_single_block = true,
@@ -11630,19 +11775,21 @@ handlers["fx.param_settle_poll"] = function(request)
     did_rewrite = true
   end
 
-  local landed = iface.get_norm(p)
-  local after = fxkit.current_display(iface, p)
-  local raw_landed = select(1, iface.param(p))
+  local landed, after, raw_landed = fxkit.read_landed(iface, p)
   local exact, accepted = fxkit.param_match(iface, p, args.target_norm_value, args.target_raw_value, landed, after, raw_landed, args)
+  local quantized = (not exact) and accepted == true
   return {
     param_index = p,
     track_index = track_index, fx_index = fx_index, scope = kind,
     item_index = resolved_item_index,
     normalized = landed, normalized_after = round_to(landed, 6),
+    landed_normalized = landed,
     display = after, display_after = after,
-    raw_param_value = raw_landed, value = display_roundtrip_value(after, raw_landed),
-    exact = exact, quantized = (not exact) and accepted == true,
-    verified = accepted == true, within_tolerance = accepted == true, did_rewrite = did_rewrite,
+    raw_param_value = raw_landed, raw_value_after = raw_landed,
+    value = display_roundtrip_value(after, raw_landed),
+    exact = exact, quantized = quantized, coerced = quantized,
+    verified = accepted == true, readback_verified = accepted == true,
+    readback_skipped = false, within_tolerance = accepted == true, did_rewrite = did_rewrite,
   }
 end
 
@@ -12874,13 +13021,18 @@ handlers["fx.eq_set_band"] = mutating("MCP: fx_eq_set_band", function(request)
   if not band_count_ok then
     verified_all = false
   end
+  local warn_msg = (not band_count_ok) and ("Band count increased unexpectedly from " .. band_count_before .. " to " .. band_count_after .. " during fx_eq_set_band — refusing to report verified") or nil
+  if not verified_all and band_count_ok then
+    warn_msg = "One or more FX EQ band field readbacks did not match requested values — inspect fields[*].verified and display_after"
+  end
   local out = {
     track_index = track_index, fx_index = fx_index, band = band_pos, band_index = resolved_band_pos,
     bandtype = bandtype, bandidx = bandidx, updated = matched, bands = bands,
     fields = fields_out, display_after_fields = display_after_fields,
-    applied_fields = #fields_out, success = band_count_ok, verified = verified_all,
+    applied_fields = #fields_out, success = band_count_ok and verified_all, verified = verified_all,
+    readback_verified = verified_all, readback_skipped = false,
     band_count_before = band_count_before, band_count_after = band_count_after,
-    warning = (not band_count_ok) and ("Band count increased unexpectedly from " .. band_count_before .. " to " .. band_count_after .. " during fx_eq_set_band — refusing to report verified") or nil,
+    warning = warn_msg,
   }
   local f0 = fields_out[1]
   if f0 then
@@ -14057,7 +14209,7 @@ handlers["sidechain.setup"] = mutating("MCP: sidechain_setup", function(request)
   end
 
   return {
-    mode = mode, success = true, verified = params_verified, params_verified = params_verified,
+    mode = mode, success = params_verified, verified = params_verified, params_verified = params_verified,
     source_track = src_i, target_track = dst_i,
     send_index = send_idx, fx_index = fx_index, compressor_name = comp_name,
     target_channels = math.floor(reaper.GetMediaTrackInfo_Value(dst_tr, "I_NCHAN")),

@@ -5,7 +5,7 @@
 
 **Your AI music producer for REAPER via MCP** — talk to your AI and it composes, mixes, masters, and measures your music. Write a groove, build a drum bus with sidechain, tune your master to -14 LUFS, or clean up silence in vocal takes — just ask in plain language with **Claude Code**, **Claude Desktop**, **ChatGPT** (desktop app / Codex), **Kimi Code**, Cursor or any other MCP client.
 
-**265 domain tools + 3 discovery meta-tools, built for safe and affordable AI sessions.** A single Rust binary (zero Python runtime) with Lua/EEL2 bridges, native DSP measurement and analysis, `dry_run` previews, atomic multi-tool transactions and named undo blocks. By default the AI sees a compact searchable tool surface instead of hundreds of schemas (88% less tool-definition context; pass `--surface typed` for full typed listings or `--read-only` for read-only sessions), leaving more context for your music. Everything stays 100% local on your machine — no open network ports.
+**266 domain tools + 3 discovery meta-tools, built for safe and affordable AI sessions.** A single Rust binary (zero Python runtime) with Lua/EEL2 bridges, native DSP measurement and analysis, `dry_run` previews, atomic multi-tool transactions and named undo blocks. By default the AI sees a compact searchable tool surface instead of hundreds of schemas (88% less tool-definition context; pass `--surface typed` for full typed listings or `--read-only` for read-only sessions), leaving more context for your music. Everything stays 100% local on your machine — no open network ports.
 
 **Requirements:**
 - **REAPER** — **7.86+ recommended** (earlier versions work too; on older than 7.86 the installer can use the Lua adapter — see [Installation details](docs/installation.md)).
