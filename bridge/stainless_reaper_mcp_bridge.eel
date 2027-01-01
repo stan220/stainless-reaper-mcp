@@ -1838,37 +1838,35 @@ local(np, i, k, skipped, capped, emitted_n, matched_total, offset_left, is_proq,
     );
   ) : (0);
   i = 0;
-  while (i < np && capped == 0) (
-    (emitted_n >= max_r) ? ( capped = 1 ) : (
-      in_win = ((g_fp_min_idx < 0 || i >= g_fp_min_idx) && (g_fp_max_idx < 0 || i <= g_fp_max_idx)) ? 1 : 0;
-      idx_ok = (g_fp_want_on == 0 || fp_want_arr[i] == g_fp_want_gen) ? 1 : 0;
-      (in_win != 0 && idx_ok != 0) ? (
-        TrackFX_GetParamName(tr, fx, i, #pv_nm_b);
-        skip_p = 0;
-        (explicit_mode != 0) ? (
-          (g_fp_has_needle != 0) ? (
-            str_lower_ascii(#pv_nm_b, #fp_disp_lc);
-            (contains_plain(#fp_disp_lc, #fp_needle_lc) == 0) ? ( skip_p = 1 ) : (0);
+  while (i < np) (
+    in_win = ((g_fp_min_idx < 0 || i >= g_fp_min_idx) && (g_fp_max_idx < 0 || i <= g_fp_max_idx)) ? 1 : 0;
+    idx_ok = (g_fp_want_on == 0 || fp_want_arr[i] == g_fp_want_gen) ? 1 : 0;
+    (in_win != 0 && idx_ok != 0) ? (
+      TrackFX_GetParamName(tr, fx, i, #pv_nm_b);
+      skip_p = 0;
+      (explicit_mode != 0) ? (
+        (g_fp_has_needle != 0) ? (
+          str_lower_ascii(#pv_nm_b, #fp_disp_lc);
+          (contains_plain(#fp_disp_lc, #fp_needle_lc) == 0) ? ( skip_p = 1 ) : (0);
+        ) : (0);
+      ) : (
+        (is_skipped_fx_param(tr, fx, i) != 0) ? ( skip_p = 1 ) : (
+          (is_proq != 0) ? (
+            band_n = proq_band_num(#pv_nm_b, 0);
+            (band_n >= 0 && (band_n >= 10000 || band_arr[band_n] != g_fp_band_gen)) ? ( skip_p = 1 ) : (0);
           ) : (0);
-        ) : (
-          (is_skipped_fx_param(tr, fx, i) != 0) ? ( skip_p = 1 ) : (
-            (is_proq != 0) ? (
-              band_n = proq_band_num(#pv_nm_b, 0);
-              (band_n >= 0 && (band_n >= 10000 || band_arr[band_n] != g_fp_band_gen)) ? ( skip_p = 1 ) : (0);
-            ) : (0);
-          );
         );
-        (skip_p == 1) ? ( skipped += 1 ) : (
-          (offset_left > 0) ? ( offset_left -= 1; skipped += 1 ) : (
-            matched_total += 1;
-            fp_sel_arr[emitted_n] = i;
-            emitted_n += 1;
-          );
+      );
+      (skip_p == 1) ? ( skipped += 1 ) : (
+        matched_total += 1;
+        (offset_left > 0) ? ( offset_left -= 1; skipped += 1 ) : (
+          (emitted_n < max_r) ? ( fp_sel_arr[emitted_n] = i; emitted_n += 1 ) : (0);
         );
-      ) : (0);
+      );
     );
     i += 1;
   );
+  capped = ((matched_total - g_fp_offset) > emitted_n) ? 1 : 0;
   TrackFX_GetFXName(tr, fx, #fp_nm_b);
   obj_begin();
   kv_str("fx_name", #fp_nm_b);
@@ -1877,8 +1875,12 @@ local(np, i, k, skipped, capped, emitted_n, matched_total, offset_left, is_proq,
   kv_int("param_count", np);
   kv_int("params_shown", emitted_n);
   kv_int("params_skipped", skipped);
+  kv_int("total_matched", matched_total);
   kv_int("matched_params", matched_total);
   kv_int("offset", g_fp_offset);
+  kv_int("max_results", max_r);
+  kv_bool("has_more", capped != 0);
+  (capped != 0) ? ( kv_int("next_offset", g_fp_offset + emitted_n) ) : ( kv_null("next_offset") );
   kv_bool("truncated", capped != 0);
   kv_str("value_units", "display (matches fx_set_param numeric value; use normalized_value for 0..1 position or raw_param_value with raw=true)");
   kv_pre(); emit_jstr("params"); emit_lit(":[");
@@ -29571,7 +29573,9 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
   strcpy(#fp_needle, ""); strcpy(#fp_needle_lc, "");
   ok == 1 ? (
     resolve_track_fx_i(args);
-    (g_arg_err == 0) ? ( arg_int(args, "max_results", 0, 1, 2000); g_mr_params = g_val_found ? g_val_int : 300 );
+    (g_arg_err == 0) ? ( arg_int(args, "max_results", 0, 0, 2000); g_mr_params = g_val_found ? g_val_int : 64 );
+    (g_arg_err == 0) ? ( arg_bool(args, "all", 0, 0); (g_arg_err == 0 && g_val_bool != 0) ? ( g_mr_params = 100000 ) : (0) ) : (0);
+    (g_arg_err == 0 && g_mr_params < 1) ? ( g_mr_params = 100000 ) : (0);
     (g_arg_err == 0 && ok == 1) ? (
       fp_list = arg_array_node(args, "param_indices", 0, 1, 2000);
       (g_arg_err == 0 && fp_list != 0) ? (

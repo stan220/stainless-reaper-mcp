@@ -447,39 +447,150 @@ fn empty_features() -> SingleFeatures {
     }
 }
 
-fn compute_band_summary(
-    fa: &SingleFeatures,
-    fb: &SingleFeatures,
-) -> (Value, f64, Option<(f64, f64)>) {
-    let rel_floor = fa.rms_exact_db.max(fb.rms_exact_db) - 45.0;
-    let mut all: Vec<(f64, f64, f64)> = Vec::new(); // (hz, raw_delta_db rounded from rounded dbfs, level_dbfs)
+struct BandSummary {
+    worst_bands: Value,
+    max_raw_abs: f64,
+    worst_raw: Option<(f64, f64)>,
+    max_norm_abs: f64,
+    worst_norm: Option<(f64, f64)>,
+}
+
+fn band_eligible(hz: f64, level_max_db: f64, share: f64, rel_floor_db: f64) -> bool {
+    let _ = hz;
+    level_max_db >= rel_floor_db && share >= 0.0005
+}
+
+fn compute_band_summary(fa: &SingleFeatures, fb: &SingleFeatures, offset_to_b: f64) -> BandSummary {
+    let rel_floor = fa.rms_exact_db.max(fb.rms_exact_db) - 40.0;
+    let mut pairs: Vec<(&BandFeature, &BandFeature, f64, f64)> = Vec::new(); // (ba, bb, pow_a, pow_b)
     for b in &fa.bands {
         if let Some(be) = fb
             .bands
             .iter()
             .find(|c| (c.center_hz - b.center_hz).abs() < 1e-3)
         {
-            all.push((b.center_hz, be.dbfs - b.dbfs, b.dbfs.max(be.dbfs)));
+            pairs.push((
+                b,
+                be,
+                10f64.powf(b.dbfs_exact / 10.0).max(1e-20),
+                10f64.powf(be.dbfs_exact / 10.0).max(1e-20),
+            ));
         }
     }
-    let mut rel: Vec<(f64, f64, f64)> = all.iter().copied().filter(|r| r.2 >= rel_floor).collect();
-    if rel.is_empty() {
-        rel = all;
+    let sum_pa: f64 = pairs.iter().map(|p| p.2).sum();
+    let sum_pb: f64 = pairs.iter().map(|p| p.3).sum();
+    let mut rows: Vec<(f64, f64, f64, bool)> = Vec::new(); // hz, raw_d, norm_d, eligible
+    for (ba, bb, pa, pb) in &pairs {
+        let share_a = if sum_pa > 0.0 { pa / sum_pa } else { 0.0 };
+        let share_b = if sum_pb > 0.0 { pb / sum_pb } else { 0.0 };
+        let level_max = ba.dbfs.max(bb.dbfs);
+        let elig = band_eligible(ba.center_hz, level_max, share_a.max(share_b), rel_floor);
+        rows.push((
+            ba.center_hz,
+            bb.dbfs - ba.dbfs,
+            (bb.dbfs_exact - offset_to_b) - ba.dbfs_exact,
+            elig,
+        ));
     }
-    rel.sort_by(|a, b| {
-        b.1.abs()
-            .partial_cmp(&a.1.abs())
+    let any_elig = rows.iter().any(|r| r.3);
+    let mut elig_rows: Vec<(f64, f64, f64)> = rows
+        .iter()
+        .filter(|r| !any_elig || r.3)
+        .map(|r| (r.0, r.1, r.2))
+        .collect();
+    elig_rows.sort_by(|a, b| {
+        a.1.abs()
+            .partial_cmp(&b.1.abs())
             .unwrap_or(std::cmp::Ordering::Equal)
+            .reverse()
             .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
     });
-    let max_abs = rel.first().map(|r| r.1.abs()).unwrap_or(0.0);
-    let worst_info = rel.first().map(|r| (r.0, r.1));
-    let top3 = rel
-        .iter()
-        .take(3)
-        .map(|r| json!({"center_hz": r.0, "raw_delta_db": r2(r.1)}))
-        .collect();
-    (Value::Array(top3), max_abs, worst_info)
+    let max_raw_abs = elig_rows.first().map(|r| r.1.abs()).unwrap_or(0.0);
+    let worst_raw = elig_rows.first().map(|r| (r.0, r2(r.1)));
+
+    let mut norm_sorted = elig_rows.clone();
+    norm_sorted.sort_by(|a, b| {
+        a.2.abs()
+            .partial_cmp(&b.2.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .reverse()
+            .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let max_norm_abs = norm_sorted.first().map(|r| r.2.abs()).unwrap_or(0.0);
+    let worst_norm = norm_sorted.first().map(|r| (r.0, r2(r.2)));
+
+    let mut raw_sorted = elig_rows.clone();
+    raw_sorted.sort_by(|a, b| {
+        a.1.abs()
+            .partial_cmp(&b.1.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .reverse()
+            .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let worst_bands = Value::Array(
+        raw_sorted
+            .iter()
+            .take(3)
+            .map(|r| json!({"center_hz": r.0, "raw_delta_db": r2(r.1), "delta_db": r2(r.2)}))
+            .collect(),
+    );
+    BandSummary {
+        worst_bands,
+        max_raw_abs,
+        worst_raw,
+        max_norm_abs,
+        worst_norm,
+    }
+}
+
+fn residual_metrics(
+    wa: &WavData,
+    wb: &WavData,
+    a_start: f64,
+    b_start: f64,
+    dur_s: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if dur_s <= 1e-3 {
+        return None;
+    }
+    let n_steps = ((dur_s * 2000.0).round() as usize).clamp(64, 1_000_000);
+    let mut ea = 0.0f64;
+    let mut eb = 0.0f64;
+    let mut eab = 0.0f64;
+    let mut ediff = 0.0f64;
+    let mut cnt = 0.0f64;
+    for i in 0..n_steps {
+        let u = i as f64 / n_steps as f64;
+        let ta = a_start + u * dur_s;
+        let tb = b_start + u * dur_s;
+        for ch in 0..2 {
+            let av = channel_at(&wa.channels, ch, wa.sample_rate, ta);
+            let bv = channel_at(&wb.channels, ch, wb.sample_rate, tb);
+            ea += av * av;
+            eb += bv * bv;
+            eab += av * bv;
+            let d = bv - av;
+            ediff += d * d;
+        }
+        cnt += 2.0;
+    }
+    if cnt <= 0.0 || eb / cnt < 1e-14 {
+        return None;
+    }
+    ea /= cnt;
+    eb /= cnt;
+    eab /= cnt;
+    ediff /= cnt;
+    let rms_res = 10.0 * ediff.max(1e-12).log10();
+    let b_rms_local = 10.0 * eb.max(1e-12).log10();
+    let g = eab / eb.max(1e-20);
+    let ediff_fit = (ea - (eab * eab) / eb.max(1e-20)).max(1e-12);
+    Some((
+        r2(rms_res),
+        r2(rms_res - b_rms_local),
+        r2(20.0 * g.max(1e-9).log10()),
+        r2(10.0 * ediff_fit.log10()),
+    ))
 }
 
 fn pearson(a: &[f64], b: &[f64]) -> f64 {
@@ -1171,6 +1282,7 @@ fn r6(v: f64) -> f64 {
 
 #[derive(Clone, Copy)]
 struct FragSignals<'a> {
+    pass: bool,
     rms_delta: f64,
     lufs_delta: f64,
     max_band_abs: f64,
@@ -1180,6 +1292,7 @@ struct FragSignals<'a> {
     dropout: &'a [Value],
     dropout_s: f64,
     clicks_count: usize,
+    clicks_a_count: Option<usize>,
     click_times: &'a [f64],
     lag_ms: Option<f64>,
     lag_drift_ms: Option<f64>,
@@ -1215,6 +1328,17 @@ fn compute_severity(pass: bool, s: &FragSignals, th: &ResolvedThresholds) -> i64
 }
 
 fn build_hints(s: &FragSignals, th: &ResolvedThresholds) -> Vec<String> {
+    if s.pass {
+        return Vec::new();
+    }
+    let clicks_b = s.clicks_count;
+    let click_excess = s
+        .clicks_a_count
+        .map(|a| (clicks_b as f64) > 1.25 * (a as f64) + 10.0)
+        .unwrap_or(false);
+    let click_flag_set = th.clicks_max.is_some_and(|m| clicks_b > m);
+    let click_hint_allowed = click_flag_set || click_excess;
+
     let FragSignals {
         rms_delta,
         lufs_delta,
@@ -1223,7 +1347,8 @@ fn build_hints(s: &FragSignals, th: &ResolvedThresholds) -> Vec<String> {
         env_corr,
         spec_cos_linear,
         dropout,
-        clicks_count,
+        clicks_count: _,
+        clicks_a_count,
         click_times,
         lag_ms,
         lag_drift_ms,
@@ -1263,7 +1388,7 @@ fn build_hints(s: &FragSignals, th: &ResolvedThresholds) -> Vec<String> {
         && let Some((hz, db)) = worst_band
     {
         hints.push(format!(
-            "B is {:+.2} dB in {} Hz band while overall RMS delta is {:+.2} dB -> localized band buildup/missing instrument (check patches/EQ around {} Hz), not broadband level",
+            "B is {:+.2} dB (raw) in {} Hz band while overall raw RMS delta is {:+.2} dB -> band buildup/missing instrument around {} Hz (or check pass_tonal/flags_tonal for normalized tonal match)",
             db,
             fmt_hz(hz),
             rms_delta,
@@ -1271,7 +1396,7 @@ fn build_hints(s: &FragSignals, th: &ResolvedThresholds) -> Vec<String> {
         ));
     } else if rms_delta.abs() > th.rms_delta_db {
         hints.push(format!(
-            "B overall level differs by {:+.2} dB raw RMS (LUFS-I delta {:+.2} dB) with bands within threshold -> check fader/gain staging/bus compression",
+            "B overall raw level differs by {:+.2} dB RMS (LUFS-I delta {:+.2} dB); if this level change is intended under normalize, use pass_tonal/flags_tonal",
             rms_delta, lufs_delta
         ));
     }
@@ -1292,11 +1417,24 @@ fn build_hints(s: &FragSignals, th: &ResolvedThresholds) -> Vec<String> {
             spec_cos_linear, th.spec_cos_min
         ));
     }
-    if clicks_count > 0 {
+    if click_hint_allowed {
+        let side_note = match clicks_a_count {
+            Some(a) if a > 0 => format!(
+                " (A already has {} in this fragment; excess of {} may be source material or edit/render spikes)",
+                a,
+                clicks_b.saturating_sub(a)
+            ),
+            _ => {
+                " in B (A count unavailable/low) -> check edit crossfades or render buffer glitches"
+                    .to_string()
+            }
+        };
         hints.push(format!(
-            "{} sample discontinuities (clicks) detected, first at offsets {:?}s -> check edit crossfades or render buffer glitches",
-            clicks_count,
-            &click_times[..click_times.len().min(3)]
+            "B discontinuities={} vs A={} at offsets {:?}s{}",
+            clicks_b,
+            clicks_a_count.map(|a| a as i64).unwrap_or(-1),
+            &click_times[..click_times.len().min(3)],
+            side_note
         ));
     }
     if mono_loss_delta_db < -2.0 {
@@ -1305,15 +1443,15 @@ fn build_hints(s: &FragSignals, th: &ResolvedThresholds) -> Vec<String> {
             mono_loss_delta_db
         ));
     }
-    if crest_delta < -2.0 {
+    if crest_delta < -2.0 && th.crest_drop_db.is_some() {
         hints.push(format!(
             "Crest factor drops by {:.2} dB vs reference -> heavier limiting/compression reducing punch in this section",
             crest_delta
         ));
     }
-    if b_clip_near_zero > 0 || b_true_peak > -0.2 {
+    if b_clip_near_zero > 0 || b_true_peak > 0.0 {
         hints.push(format!(
-            "B has {} samples >= -0.01 dBFS and true peak {:.2} dBTP -> check limiter ceiling for clipping/overs",
+            "B has {} samples >= -0.01 dBFS and true peak {:.2} dBTP (>0 or near-full-scale) -> check limiter ceiling for clipping/overs",
             b_clip_near_zero, b_true_peak
         ));
     }
@@ -1967,49 +2105,88 @@ fn run_blocking(cfg: BatchConfig, source: FragSource) -> Result<Value, String> {
         b_clip = clipping_counts(&wb.channels);
 
         let (spec_cos_l, spec_cos_g) = spec_cosines(fa_ref, fb);
-        let (worst_bands, max_band_abs, worst_band_info) = compute_band_summary(fa_ref, fb);
+        let bsum = compute_band_summary(fa_ref, fb, offset_to_b);
+        let worst_bands = bsum.worst_bands.clone();
+        let max_band_abs = bsum.max_raw_abs;
+        let worst_band_info = bsum.worst_raw;
 
-        let (clicks_count, click_times) = detect_clicks(&wb.channels, wb.sample_rate);
+        let (clicks_b_count, click_times) = detect_clicks(&wb.channels, wb.sample_rate);
+        let clicks_a_count: Option<usize> = if cfg.reference == "file" {
+            let wa = &a_slices[i];
+            let (ca, _) = detect_clicks(&wa.channels, wa.sample_rate);
+            Some(ca)
+        } else {
+            None
+        };
+        let clicks_count = clicks_b_count;
+
+        let (res_db, res_rel_db, gain_fit_db, res_after_gain_db) = if let Some(wa) = a_slices.get(i)
+        {
+            let lag_s = lag_ms.unwrap_or(0.0) / 1000.0;
+            let u0 = 0.0f64.max(-lag_s);
+            let u1 = wav_dur(wa).min(wav_dur(wb) - lag_s);
+            residual_metrics(wa, wb, u0, u0 + lag_s, (u1 - u0).max(0.0))
+                .map(|(a, b, c, d)| (Some(a), Some(b), Some(c), Some(d)))
+                .unwrap_or((None, None, None, None))
+        } else {
+            (None, None, None, None)
+        };
 
         let mono_loss_delta = r2(fb.mono_loss_db - fa_ref.mono_loss_db);
         let crest_delta = fb.crest - fa_ref.crest;
 
         let mut flags: Vec<String> = Vec::new();
+        let mut flags_tonal: Vec<String> = Vec::new();
         if !dropout.is_empty() {
             flags.push("dropout".into());
+            flags_tonal.push("dropout".into());
         }
         if wave_corr_l.is_some_and(|c| c < -0.5) && wave_corr_r.is_some_and(|c| c < -0.5) {
             flags.push("polarity_flip".into());
+            flags_tonal.push("polarity_flip".into());
         }
         if lag_drift_ms.is_some_and(|d| d.abs() > th.clock_drift_max_ms) {
             flags.push("clock_drift".into());
+            flags_tonal.push("clock_drift".into());
         }
         if max_band_abs > th.band_raw_delta_db
             && let Some((hz, db)) = worst_band_info
         {
             flags.push(format!("band_delta:{}Hz{:+.1}dB", fmt_hz(hz), db));
         }
+        if bsum.max_norm_abs > th.band_raw_delta_db
+            && let Some((hz, ndb)) = bsum.worst_norm
+        {
+            flags_tonal.push(format!("band_delta_norm:{}Hz{:+.1}dB", fmt_hz(hz), ndb));
+        }
         if rms_delta.abs() > th.rms_delta_db {
             flags.push("rms_delta".into());
         }
         if env_corr.is_some_and(|c| c < th.env_corr_min) {
             flags.push("env_corr".into());
+            flags_tonal.push("env_corr".into());
         }
         if spec_cos_l < th.spec_cos_min {
             flags.push("spec_cos".into());
+            flags_tonal.push("spec_cos".into());
         }
         if th.min_lr_corr.is_some_and(|m| fb.lr_corr_min < m) {
             flags.push("phase_issue".into());
+            flags_tonal.push("phase_issue".into());
         }
         if th.clicks_max.is_some_and(|m| clicks_count > m) {
             flags.push("clicks".into());
+            flags_tonal.push("clicks".into());
         }
         if th.crest_drop_db.is_some_and(|d| crest_delta < -d) {
             flags.push("dynamics_squashed".into());
+            flags_tonal.push("dynamics_squashed".into());
         }
         let pass = flags.is_empty();
+        let pass_tonal = flags_tonal.is_empty();
         let top_reason = flags.first().cloned().unwrap_or_default();
         let sig = FragSignals {
+            pass,
             rms_delta,
             lufs_delta,
             max_band_abs,
@@ -2019,6 +2196,7 @@ fn run_blocking(cfg: BatchConfig, source: FragSource) -> Result<Value, String> {
             dropout: &dropout,
             dropout_s,
             clicks_count,
+            clicks_a_count,
             click_times: &click_times,
             lag_ms,
             lag_drift_ms,
@@ -2085,10 +2263,21 @@ fn run_blocking(cfg: BatchConfig, source: FragSource) -> Result<Value, String> {
             obj.insert("dropout_seconds".into(), Value::Array(dropout.clone()));
             obj.insert("dropout_total_seconds".into(), json!(dropout_s));
             obj.insert("clicks_count".into(), json!(clicks_count));
+            obj.insert("clicks_b_count".into(), json!(clicks_b_count));
+            obj.insert("clicks_a_count".into(), json!(clicks_a_count));
             obj.insert("click_times_s".into(), json!(click_times));
+            obj.insert("rms_residual_db".into(), json!(res_db));
+            obj.insert("rms_residual_rel_db".into(), json!(res_rel_db));
+            obj.insert("gain_fit_db".into(), json!(gain_fit_db));
+            obj.insert(
+                "rms_residual_after_gain_db".into(),
+                json!(res_after_gain_db),
+            );
             obj.insert("worst_bands".into(), worst_bands.clone());
             obj.insert("pass".into(), json!(pass));
             obj.insert("flags".into(), json!(flags));
+            obj.insert("pass_tonal".into(), json!(pass_tonal));
+            obj.insert("flags_tonal".into(), json!(flags_tonal));
             obj.insert("severity".into(), json!(severity));
             obj.insert("hints".into(), json!(hints));
             if let Some(gm) = gm_entry {
@@ -2107,7 +2296,11 @@ fn run_blocking(cfg: BatchConfig, source: FragSource) -> Result<Value, String> {
             "env_corr": env_corr, "spec_cos_linear": spec_cos_l, "spec_cos_log": spec_cos_g,
             "lag_ms": lag_ms, "lag_drift_ms": lag_drift_ms,
             "dropout_seconds": dropout, "clicks_count": clicks_count,
-            "pass": pass, "flags": flags, "severity": severity, "hints": hints,
+            "clicks_a_count": clicks_a_count, "clicks_b_count": clicks_b_count,
+            "rms_residual_db": res_db, "rms_residual_rel_db": res_rel_db,
+            "pass": pass, "flags": flags,
+            "pass_tonal": pass_tonal, "flags_tonal": flags_tonal,
+            "severity": severity, "hints": hints,
         });
 
         let frag_dur = (fw.b1 - fw.b0).max(1e-6);
@@ -2116,6 +2309,7 @@ fn run_blocking(cfg: BatchConfig, source: FragSource) -> Result<Value, String> {
             end_frac: 0.0,
             name: fw.name.clone(),
             flagged: !pass,
+            clicks_flagged: flags.contains(&"clicks".to_string()),
             rms_delta_db: rms_delta,
             dropout_fracs: dropout
                 .iter()
@@ -2210,7 +2404,7 @@ fn run_blocking(cfg: BatchConfig, source: FragSource) -> Result<Value, String> {
         (None, None, None)
     };
     let (g_spec_l, g_spec_g) = spec_cosines(&fa_g, &fb_g);
-    let (g_worst_bands, _, _) = compute_band_summary(&fa_g, &fb_g);
+    let g_worst_bands = compute_band_summary(&fa_g, &fb_g, offset_to_b_g).worst_bands;
     let g_clip_b = clipping_counts(&wb_g.channels);
     let g_clip_a = wa_g_opt.as_ref().map(|w| clipping_counts(&w.channels));
 
@@ -2304,7 +2498,7 @@ fn run_blocking(cfg: BatchConfig, source: FragSource) -> Result<Value, String> {
             "abs_threshold_dbfs": cfg.dropout_threshold_dbfs,
         },
         "thresholds_used": thresholds_used,
-        "pass_rule": "pass == flags.is_empty(). Flags use raw un-normalized deltas: rms_delta (|raw rms_delta_db|), band_delta:<hz>Hz<dB> (any band |raw_delta_db| over band_raw_delta_db), env_corr, spec_cos (spec_cos_linear), dropout (dropout_seconds non-empty), polarity_flip (wave_corr_l & r < -0.5 on overlap), clock_drift (|lag_drift_ms| over threshold when measurable), optional phase_issue/clicks/dynamics_squashed thresholds.",
+        "pass_rule": "pass == flags.is_empty() (strict raw-delta pass for port verification). pass_tonal == flags_tonal.is_empty() excludes raw rms_delta and uses NORMALIZED band delta_db (band_delta_norm:<hz>Hz<dB> at band_raw_delta_db threshold, respecting normalize='lufs'|'power'|'none') alongside env_corr, spec_cos, dropout, polarity_flip, clock_drift and optional phase_issue/clicks/dynamics_squashed. Band flags and worst_bands only consider relevant bands within 40 dB of fragment RMS and >=0.05% power share. hints are emitted only on pass=false fragments (empty on pass=true). Raw clicks_count == clicks_b_count (clicks_a_count reported for comparison). rms_residual_db = RMS(B - A) on overlap, rms_residual_rel_db = residual dB minus B RMS dB (negative = quieter than B), gain_fit_db/rms_residual_after_gain_db after best scalar gain fit.",
         "wave_corr_note": WAVE_CORR_NOTE,
         "global_lag_ms": global_lag_ms,
         "summary": {
@@ -2895,5 +3089,70 @@ mod tests {
             .unwrap_or_default();
         assert!(required.contains(&"path_b"));
         assert!(!required.contains(&"path_a"));
+    }
+
+    #[tokio::test]
+    async fn package_a_self_compare_clean_hints_tonal_flags_and_legacy_compact_plots() {
+        let dir = tempfile::tempdir().unwrap();
+        let pa = dir.path().join("a.wav");
+        let pb = dir.path().join("b_loud.wav");
+        let sr = 32_000u32;
+        let n = (sr as f64 * 6.0) as usize;
+        let mut rng = Lcg(555);
+        let mut la = vec![0.0f32; n];
+        let mut lb = vec![0.0f32; n];
+        let loud = 10f32.powf(4.0 / 20.0);
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            // Transient-rich signal so raw click detector sees source-material steps on A itself.
+            let env = if (t % 0.5) < 0.01 { 1.8 } else { 0.6 };
+            let v = ((0.2 * (2.0 * PI * 150.0 * t).sin() + 0.15 * rng.next_f64()) * env) as f32;
+            la[i] = v * 0.08;
+            lb[i] = v * 0.08 * loud;
+        }
+        write_f32_wav(&pa, sr, &la, &la);
+        write_f32_wav(&pb, sr, &lb, &lb);
+
+        // 1. Self compare in batch compact mode: hints must be empty, clicks_a == clicks_b, residual tiny.
+        let mut ps = base_batch_params(pa.to_str().unwrap(), pa.to_str().unwrap());
+        ps.normalize = Some("lufs".into());
+        ps.compact = Some(true);
+        ps.fragments = Some(vec![FragmentInputSpec::Pair(vec![0.0, 6.0])]);
+        let rs = compare_audio_files_with_bridge(None, ps).await.unwrap();
+        let f0 = &rs["fragments"][0];
+        assert_eq!(f0["pass"], true, "self compare should pass: {f0}");
+        assert_eq!(f0["pass_tonal"], true);
+        assert_eq!(f0["hints"].as_array().unwrap().len(), 0, "hints must be empty on pass=true: {f0}");
+        assert_eq!(f0["clicks_a_count"], f0["clicks_b_count"]);
+        assert!(f0["rms_residual_db"].as_f64().unwrap() < -80.0, "residual of identical files should be tiny: {}", f0["rms_residual_db"]);
+
+        // 2. Intentional +4 dB loudness change under normalize='lufs': raw pass=false (rms_delta) but pass_tonal=true.
+        let mut pl = base_batch_params(pa.to_str().unwrap(), pb.to_str().unwrap());
+        pl.normalize = Some("lufs".into());
+        pl.fragments = Some(vec![FragmentInputSpec::Pair(vec![0.0, 6.0])]);
+        let rl = compare_audio_files_with_bridge(None, pl).await.unwrap();
+        let fl = &rl["fragments"][0];
+        assert_eq!(fl["pass"], false, "raw pass still false on +4 dB level difference: {fl}");
+        assert!(fl["flags"].as_array().unwrap().iter().any(|f| f == "rms_delta"));
+        assert_eq!(fl["pass_tonal"], true, "tonal match should pass after lufs normalize: {} flags_tonal={}", fl["pass_tonal"], fl["flags_tonal"]);
+        assert!(fl["hints"].as_array().unwrap().iter().all(|h| !h.as_str().unwrap_or("").contains("clipping/overs")), "no false limiter hint on healthy true peak: {}", fl["hints"]);
+
+        // 3. Legacy single-window compact + PNG paths must actually write PNGs and omit bands.
+        let legacy_plot = dir.path().join("legacy_overview.png");
+        let legacy_spec = dir.path().join("legacy_spec.png");
+        let pleg = CompareAudioFilesParams {
+            path_a: pa.to_str().unwrap().to_string(),
+            path_b: pb.to_str().unwrap().to_string(),
+            compact: Some(true),
+            output_plot_path: Some(legacy_plot.to_string_lossy().into_owned()),
+            output_spectrogram_plot_path: Some(legacy_spec.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let rleg = compare_audio_files_with_bridge(None, pleg).await.unwrap();
+        assert_eq!(rleg["mode"], Value::Null, "legacy mode response preserved");
+        assert!(rleg.get("octave_bands").is_none() && rleg.get("stereo_bands").is_none());
+        assert!(rleg["loudness_and_dynamics"]["lufs_i"]["delta"].as_f64().unwrap() > 3.5);
+        assert_eq!(&std::fs::read(&legacy_plot).unwrap()[0..4], &[0x89, 80, 78, 71]);
+        assert_eq!(&std::fs::read(&legacy_spec).unwrap()[0..4], &[0x89, 80, 78, 71]);
     }
 }

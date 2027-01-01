@@ -1703,13 +1703,10 @@ fn lua_read_only_handlers_cover_midi_routing_and_envelopes() {
             "max_results": 2000,
         }),
     );
-    assert_eq!(missing_envelope["ok"], false);
-    assert!(
-        missing_envelope["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Track envelope 'Mute' not found")
-    );
+    assert_eq!(missing_envelope["ok"], true, "{missing_envelope}");
+    assert_eq!(missing_envelope["data"]["envelope_exists"], false);
+    assert_eq!(missing_envelope["data"]["count"], 0);
+    assert_eq!(missing_envelope["data"]["points"], json!([]));
 }
 
 #[test]
@@ -1967,10 +1964,8 @@ fn lua_read_only_handlers_cover_composite_analysis_and_fx_inventory() {
         json!({"category": "", "full_list": false, "user_overrides": preferences}),
     );
     assert_eq!(inventory["ok"], true);
-    assert_eq!(
-        inventory["data"]["all_installed"].as_array().unwrap().len(),
-        6
-    );
+    assert_eq!(inventory["data"].get("all_installed"), None);
+    assert_eq!(inventory["data"]["installed_fx_count"], 6);
     assert_eq!(inventory["data"]["best_eq"], "VST3: ReaEQ");
     assert_eq!(
         inventory["data"]["best_compressor"],
@@ -2037,11 +2032,19 @@ fn lua_read_only_handlers_cover_composite_analysis_and_fx_inventory() {
         .unwrap(),
     )
     .unwrap();
-    let capped = call_lua(
+    let default_compact = call_lua(
         &lua,
         temp.path(),
         "fx.list_installed",
         json!({"category": "", "full_list": false, "user_overrides": {}}),
+    );
+    assert!(default_compact["data"].get("all_installed").is_none());
+    assert_eq!(default_compact["data"]["installed_fx_count"], 151);
+    let capped = call_lua(
+        &lua,
+        temp.path(),
+        "fx.list_installed",
+        json!({"category": "", "include_all_installed": true, "full_list": false, "user_overrides": {}}),
     );
     assert_eq!(
         capped["data"]["all_installed"].as_array().unwrap().len(),
@@ -17756,14 +17759,27 @@ fn lua_followup_envelope_active_defaults_and_pt_value_option() {
 fn lua_followup_script_run_insert_media_warning() {
     let temp = tempfile::tempdir().unwrap();
     let (lua, _, _) = mutation_lua(temp.path()).unwrap();
-    lua.load("reaper.InsertMedia = function(_, mode) return 1 end").exec().unwrap();
+    lua.load("reaper.InsertMedia = function(_, mode) __im_calls = (__im_calls or 0) + 1; return 1 end").exec().unwrap();
+    // Default: mode 0 is blocked BEFORE any side effect with ACTION_BLOCKED and partial_effects=false.
     let r0 = call_lua(&lua, temp.path(), "script.run", json!({
-        "code": "reaper.InsertMedia('a.wav', 0); return 7", "timeout_seconds": 5, "suppress_undo": true,
+        "code": "local item = reaper.InsertMedia('a.wav', 0); reaper.SetMediaItemInfo_Value(item, 'D_POSITION', 0.0); return 7", "timeout_seconds": 5, "suppress_undo": true,
     }));
-    assert_eq!(r0["ok"], true, "{r0}");
-    assert_eq!(r0["data"]["return_value"], 7);
-    assert_eq!(r0["data"]["warnings"].as_array().map(|a| a.len()), Some(1), "{r0}");
-    assert!(r0["data"]["output"].as_str().unwrap().contains("WARNING"), "{r0}");
+    assert_eq!(r0["ok"], false, "{r0}");
+    assert_eq!(r0["error"]["code"], "ACTION_BLOCKED", "{r0}");
+    assert!(r0["error"]["message"].as_str().unwrap().contains("item_insert_media"), "{r0}");
+    assert_eq!(r0["error"]["details"]["partial_effects"], false, "{r0}");
+    let im_calls: i64 = lua.load("return __im_calls or 0").eval().unwrap();
+    assert_eq!(im_calls, 0, "mode 0 must NOT reach underlying reaper.InsertMedia");
+
+    // Explicit opt-in allow_unsafe_insert_media=true runs legacy behavior with warning.
+    let r_allow = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.InsertMedia('a.wav', 0); return 7", "timeout_seconds": 5, "suppress_undo": true,
+        "allow_unsafe_insert_media": true,
+    }));
+    assert_eq!(r_allow["ok"], true, "{r_allow}");
+    assert_eq!(r_allow["data"]["return_value"], 7);
+    assert_eq!(r_allow["data"]["warnings"].as_array().map(|a| a.len()), Some(1), "{r_allow}");
+    assert!(r_allow["data"]["output"].as_str().unwrap().contains("WARNING"), "{r_allow}");
 
     let r1 = call_lua(&lua, temp.path(), "script.run", json!({
         "code": "reaper.InsertMedia('a.wav', 1); return 8", "timeout_seconds": 5, "suppress_undo": true,
@@ -18255,4 +18271,448 @@ fn review_internal_reacomp_recipe_uses_calibrated_display_strings_not_raw_setpar
         "threshold -30 dB must land at norm 0.30, not raw formula 10^(-30/20)");
     assert!((lua.load("return __rv_vals[2]").eval::<f64>().unwrap() - 0.025).abs() < 1e-3,
         "attack 5 ms must land at norm 0.025");
+}
+
+#[test]
+fn bcd_fx_params_pagination_envelope_missing_and_inventory_matching() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+
+    lua.load(r#"
+        __fxm = { {n="Gain", v=0.5}, {n="Ratio", v=0.2}, {n="Mix", v=0.8}, {n="Attack", v=0.1} }
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetFXName = function() return true, "MockComp" end
+        reaper.TrackFX_GetPreset = function() return true, "Default" end
+        reaper.TrackFX_GetEnabled = function() return true end
+        reaper.TrackFX_GetNumParams = function() return #__fxm end
+        reaper.TrackFX_GetParamName = function(tr, fx, i) return true, __fxm[i + 1].n end
+        reaper.TrackFX_GetParam = function(tr, fx, i) local p = __fxm[i + 1] return p.v, 0, 1 end
+        reaper.TrackFX_GetParamNormalized = function(tr, fx, i) return __fxm[i + 1].v end
+        reaper.TrackFX_FormatParamValue = function(tr, fx, i, v) return true, tostring(v) end
+    "#).exec().unwrap();
+    let page1 = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "max_results": 1, "offset": 0}),
+    );
+    assert_eq!(page1["ok"], true, "{page1}");
+    assert_eq!(page1["data"]["max_results"], 1);
+    assert_eq!(page1["data"]["params_shown"], 1);
+    assert_eq!(page1["data"]["total_matched"], 4);
+    assert_eq!(page1["data"]["has_more"], true);
+    assert_eq!(page1["data"]["next_offset"], 1);
+    let page_last = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0, "max_results": 1, "offset": 3}),
+    );
+    assert_eq!(page_last["data"]["params"][0]["name"], "Attack");
+    assert_eq!(page_last["data"]["has_more"], false);
+    assert_eq!(page_last["data"]["next_offset"], Value::Null);
+
+    let default_page = call_lua(
+        &lua,
+        temp.path(),
+        "fx.get_params",
+        json!({"track_index": 0, "fx_index": 0}),
+    );
+    assert_eq!(default_page["data"]["max_results"], 64);
+
+    lua.load("reaper.GetFXEnvelope = function() return nil end").exec().unwrap();
+    let missing_fx_env = call_lua(
+        &lua,
+        temp.path(),
+        "envelope.get_points",
+        json!({"track_index": 0, "envelope_name": "Volume", "fx_index": 0, "param_index": 1}),
+    );
+    assert_eq!(missing_fx_env["ok"], true, "{missing_fx_env}");
+    assert_eq!(missing_fx_env["data"]["envelope_exists"], false);
+
+    lua.load(
+        r#"
+        local names = {
+          "VST3: Pro-L (FabFilter)",
+          "VST3: Pro-L 2 (FabFilter)",
+          "VST3: ValhallaRoom (Valhalla)",
+          "VST3: ValhallaDelay (Valhalla)",
+          "VST3i: Kontakt 8 (Native Instruments)",
+        }
+        reaper.EnumInstalledFX = function(i)
+          if i < #names then return true, names[i + 1], "id" end
+          return false, "", ""
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let lim = call_lua(
+        &lua,
+        temp.path(),
+        "fx.list_installed",
+        json!({"category": "limiter"}),
+    );
+    assert_eq!(lim["data"]["best"], "VST3: Pro-L 2 (FabFilter)");
+    assert_eq!(lim["data"]["available"][0], "VST3: Pro-L 2 (FabFilter)");
+    assert_eq!(lim["data"]["available"].as_array().unwrap().len(), 2);
+
+    let rev = call_lua(
+        &lua,
+        temp.path(),
+        "fx.list_installed",
+        json!({"category": "reverb"}),
+    );
+    assert_eq!(rev["data"]["best"], "VST3: ValhallaRoom (Valhalla)");
+    assert_eq!(rev["data"]["available"][0], "VST3: ValhallaRoom (Valhalla)");
+
+    let compact_inv = call_lua(&lua, temp.path(), "fx.list_installed", json!({}));
+    assert!(compact_inv["data"].get("all_installed").is_none());
+    assert_eq!(compact_inv["data"]["installed_fx_count"], 4);
+    assert_eq!(compact_inv["data"]["excluded_instrument_count"], 1);
+    assert_eq!(compact_inv["data"]["best_reverb"], "VST3: ValhallaRoom (Valhalla)");
+
+    let fx_only = call_lua(
+        &lua,
+        temp.path(),
+        "fx.list_installed",
+        json!({"include_all_installed": true}),
+    );
+    assert_eq!(fx_only["data"]["all_installed"].as_array().unwrap().len(), 4);
+    let with_inst = call_lua(
+        &lua,
+        temp.path(),
+        "fx.list_installed",
+        json!({"full_list": true, "include_instruments": true}),
+    );
+    assert_eq!(with_inst["data"]["all_installed"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn d_fx_set_param_verify_readback_false_and_batch_normalized() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+
+    // Simulate cached-getter VST3: writes succeed on audio thread (counted), getters stay stale at 0.11.
+    lua.load(
+        r#"
+        __writes = 0
+        __written_norms = {}
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetFXName = function() return true, "CachedGetterVST" end
+        reaper.TrackFX_GetNumParams = function(tr, fx) return 4 end
+        reaper.TrackFX_GetParamName = function(tr, fx, p, buf) return true, "Param " .. p end
+        reaper.TrackFX_SetParamNormalized = function(tr, fx, p, v)
+          __writes = __writes + 1
+          __written_norms[p] = v
+          return true
+        end
+        reaper.TrackFX_GetParamNormalized = function() return 0.11 end
+        reaper.TrackFX_GetParam = function() return 0.11, 0, 1 end
+        reaper.TrackFX_FormatParamValue = function() return true, "stale" end
+        reaper.TrackFX_FormatParamValueNormalized = function(tr, fx, p, v) return true, string.format("%.2f norm", v) end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let unverified = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param_index": 2, "normalized_value": 0.42, "verify_readback": false}),
+    );
+    assert_eq!(unverified["ok"], true, "{unverified}");
+    assert_eq!(unverified["data"]["written"], true);
+    assert_eq!(unverified["data"]["readback_skipped"], true);
+    assert_eq!(unverified["data"]["readback_verified"], false);
+    assert_eq!(unverified["data"]["verified"], false);
+    assert_eq!(unverified["data"]["pending_settle"], false);
+    assert_eq!(unverified["data"]["param"], 2);
+    assert_eq!(unverified["data"]["param_index"], 2);
+    assert_eq!(unverified["data"]["target_norm"], 0.42);
+
+    let default_checked = call_lua(
+        &lua,
+        temp.path(),
+        "fx.set_param",
+        json!({"track_index": 0, "fx_index": 0, "param": 2, "normalized_value": 0.42}),
+    );
+    assert_eq!(default_checked["data"]["verified"], false);
+    assert_eq!(default_checked["data"]["readback_skipped"], false);
+
+    // Batch normalized with verify_readback=false: 2 writes in one handler call, no settle.
+    let before = unverified["data"].is_object();
+    assert!(before);
+    let batch = call_lua(
+        &lua,
+        temp.path(),
+        "fx.batch_set_params_normalized",
+        json!({
+            "track_index": 0, "fx_index": 0, "verify_readback": false,
+            "values": [
+                {"param_index": 1, "normalized_value": 0.33},
+                {"param": 3, "normalized_value": 0.77}
+            ]
+        }),
+    );
+    assert_eq!(batch["ok"], true, "{batch}");
+    assert_eq!(batch["data"]["written_count"], 2);
+    assert_eq!(batch["data"]["total"], 2);
+    assert_eq!(batch["data"]["results"][0]["formatted_from_target"], "0.33 norm");
+    assert_eq!(batch["data"]["results"][1]["param"], 3);
+
+    let w_before: i64 = lua.globals().get("__writes").unwrap();
+    let bad_batch = call_lua(
+        &lua,
+        temp.path(),
+        "fx.batch_set_params_normalized",
+        json!({
+            "track_index": 0, "fx_index": 0,
+            "values": [
+                {"param": 1, "normalized_value": 0.5},
+                {"param": 2, "normalized_value": 1.7}
+            ]
+        }),
+    );
+    assert_eq!(bad_batch["ok"], false);
+    let w_after: i64 = lua.globals().get("__writes").unwrap();
+    assert_eq!(w_before, w_after, "invalid batch must not write any parameter");
+
+    let writes_recorded = lua.load("return __written_norms[1], __written_norms[3]").eval::<(f64, f64)>().unwrap();
+    assert!((writes_recorded.0 - 0.33).abs() < 1e-6);
+    assert!((writes_recorded.1 - 0.77).abs() < 1e-6);
+}
+
+#[test]
+fn e_script_run_partial_effects_warnings_fuzzy_and_atomic_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(r#"
+        __cc = 100
+        __undo_calls = 0
+        reaper.GetProjectStateChangeCount = function() return __cc end
+        reaper.SetTrackName = function() __cc = __cc + 1 end
+        reaper.TrackFX_GetNumParams = function() return 4 end
+        reaper.TrackFX_GetNumParameters_alias_unused = function() return 4 end
+        reaper.Undo_CanUndo2 = function() return __undo_label_now or "MCP: script_run" end
+        reaper.Undo_DoUndo2 = function() __undo_calls = __undo_calls + 1; return true end
+    "#).exec().unwrap();
+
+    // 1. Mid-execution error after mutation: partial_effects=true, warnings/undo_label preserved, fuzzy hint present.
+    let r = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "print('before crash marker'); reaper.SetTrackName(nil, 'x'); reaper.TrackFX_GetNumParameters(nil, 0)",
+        "timeout_seconds": 5,
+    }));
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["code"], "SCRIPT_FAILED", "{r}");
+    assert_eq!(r["error"]["details"]["partial_effects"], true, "{r}");
+    assert_eq!(r["error"]["details"]["pre_execution"], Value::Null);
+    assert!(r["error"]["details"]["undo_label"].is_string(), "{r}");
+    assert!(r["error"]["details"]["output_tail"].as_str().unwrap_or("").contains("before crash marker"), "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("Closest API: TrackFX_GetNumParams"), "{r}");
+    assert_eq!(r["error"]["details"]["did_you_mean"][0], "TrackFX_GetNumParams", "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("partial changes remain in project"), "{r}");
+    let mlen = r["error"]["message"].as_str().unwrap().len();
+    assert!(mlen < 2600, "message should stay compact for token economy, got {mlen}");
+    assert_eq!(lua.load("return __undo_calls").eval::<i64>().unwrap(), 0);
+
+    // 2. atomic_undo=true with matching undo label -> rolled_back=true and Undo_DoUndo2 called once.
+    let r_atomic = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.SetTrackName(nil, 'y'); reaper.TrackFX_GetNumParameters(nil, 0)",
+        "timeout_seconds": 5, "atomic_undo": true,
+    }));
+    assert_eq!(r_atomic["ok"], false);
+    assert_eq!(r_atomic["error"]["details"]["rolled_back"], true, "{r_atomic}");
+    assert_eq!(lua.load("return __undo_calls").eval::<i64>().unwrap(), 1);
+
+    // 3. atomic_undo protection: unrelated current undo label -> never undo user history.
+    lua.load("__undo_label_now = 'user unrelated previous edit'").exec().unwrap();
+    let r_protect = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.SetTrackName(nil, 'z'); reaper.TrackFX_GetNumParameters(nil, 0)",
+        "timeout_seconds": 5, "atomic_undo": true,
+    }));
+    assert_eq!(r_protect["error"]["details"]["rolled_back"], false, "{r_protect}");
+    assert_eq!(lua.load("return __undo_calls").eval::<i64>().unwrap(), 1);
+
+    // 4. Read-only script failing before any mutation: partial_effects=false.
+    lua.load("__undo_label_now = nil").exec().unwrap();
+    let r_clean = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.TrackFX_GetNumParameters(nil, 0)", "timeout_seconds": 5,
+    }));
+    assert_eq!(r_clean["ok"], false);
+    assert_eq!(r_clean["error"]["details"]["partial_effects"], false, "{r_clean}");
+    assert!(r_clean["error"]["message"].as_str().unwrap().contains("Closest API: TrackFX_GetNumParams"));
+
+    // 5. InsertMedia mode 0 blocked mid-script AFTER earlier mutation: partial_effects=true, error.action hints.
+    lua.load("reaper.InsertMedia = function() __im_ran = true; return 1 end").exec().unwrap();
+    let r_im_late = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.SetTrackName(nil, 'x'); local item = reaper.InsertMedia('a.wav', 0); return item",
+        "timeout_seconds": 5,
+    }));
+    assert_eq!(r_im_late["ok"], false);
+    assert_eq!(r_im_late["error"]["code"], "ACTION_BLOCKED", "{r_im_late}");
+    assert_eq!(r_im_late["error"]["details"]["partial_effects"], true);
+    assert!(!lua.load("return __im_ran == true").eval::<bool>().unwrap());
+}
+
+#[test]
+fn f_fx_set_chunk_splices_preserving_fxid_and_checks_counts() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(r#"
+        __chunk = table.concat({
+          "<TRACK",
+          "  <FXCHAIN",
+          "    SHOW 0",
+          "    BYPASS 0 0 0",
+          [[    <VST "VST3: PluginA"]],
+          "      VAL 0 0.1",
+          "      VAL 1 0.2",
+          "    >",
+          "    FXID {GUID-AAAA}",
+          "    BYPASS 0 0 0",
+          [[    <VST "VST3: PluginB"]],
+          "      VAL 0 0.3",
+          "      VAL 1 0.4",
+          "    >",
+          "    FXID {GUID-BBBB}",
+          "  >",
+          ">",
+        }, "\n") .. "\n"
+        __norms = { [0] = { [0] = 0.1, [1] = 0.2 }, [1] = { [0] = 0.3, [1] = 0.4 } }
+        reaper.TrackFX_GetCount = function() return 2 end
+        reaper.TrackFX_GetFXName = function(tr, i) return true, (i == 0 and "VST3: PluginA" or "VST3: PluginB") end
+        reaper.TrackFX_GetNumParams = function() return 2 end
+        reaper.TrackFX_GetParamNormalized = function(tr, i, p) return __norms[i][p] end
+        reaper.GetTrackStateChunk = function(tr) return true, __chunk end
+        reaper.SetTrackStateChunk = function(tr, new_chunk)
+          __chunk = new_chunk
+          local fx_slot = -1
+          for ln in (new_chunk .. "\n"):gmatch("([^\n]*)\n") do
+            local trimmed = ln:gsub("^%s+", ""):gsub("%s+$", "")
+            if trimmed == "BYPASS 0 0 0" then fx_slot = fx_slot + 1 end
+            local a, b = trimmed:match("^VAL (%d+) ([%d%.]+)$")
+            if a and b and fx_slot >= 0 then __norms[fx_slot][tonumber(a)] = tonumber(b) end
+          end
+          return true
+        end
+        reaper.GetProjectStateChangeCount = function() return 10 end
+        reaper.Undo_OnStateChangeEx2 = function() end
+    "#).exec().unwrap();
+
+    let before_chunk: String = lua.load("return __chunk").eval().unwrap();
+
+    // dry_run must not write anything
+    let dry = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 1, "dry_run": true,
+        "chunk": "BYPASS 0 0 0\n<VST PluginB>\n"
+    }));
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["data"]["dry_run"], true);
+    assert_eq!(lua.load("return __chunk").eval::<String>().unwrap(), before_chunk);
+
+    // Real splice of slot 1 via <VST> block text without BYPASS, containing donor FXID that must be stripped.
+    let w = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 1,
+        "chunk": r#"<VST "VST3: PluginB"
+  VAL 0 0.91
+  VAL 1 0.92
+>
+FXID {DONOR-GUID}
+"#
+    }));
+    assert_eq!(w["ok"], true, "{w}");
+    assert_eq!(w["data"]["fx_count_after"], 2);
+    assert_eq!(w["data"]["state_verified"], true, "{w}");
+    assert_eq!(w["data"]["params_changed"], 2);
+    let after_chunk: String = lua.load("return __chunk").eval().unwrap();
+    assert!(after_chunk.contains("FXID {GUID-BBBB}"), "{after_chunk}");
+    assert!(after_chunk.contains("FXID {GUID-AAAA}"), "{after_chunk}");
+    assert!(!after_chunk.contains("DONOR-GUID"), "donor FXID must not leak into target slot: {after_chunk}");
+    assert!(after_chunk.contains("VAL 0 0.1"), "slot 0 state must remain untouched: {after_chunk}");
+    assert!(after_chunk.contains("VAL 0 0.91"), "{after_chunk}");
+
+
+    // Invalid fx_index rejected before any write.
+    let bad = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 9, "chunk": r#"BYPASS 0 0 0
+<VST x>
+>
+"#
+    }));
+    assert_eq!(bad["ok"], false);
+    assert!(bad["error"]["message"].as_str().unwrap().contains("out of range"));
+
+    // Layout mismatch protection: BYPASS count != TrackFX_GetCount
+    lua.load("reaper.TrackFX_GetCount = function() return 3 end").exec().unwrap();
+    let mismatch = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 0, "chunk": r#"BYPASS 0 0 0
+<VST "VST3: X">
+>
+"#
+    }));
+    assert_eq!(mismatch["ok"], false, "{mismatch}");
+    assert!(mismatch["error"]["message"].as_str().unwrap().contains("refusing to splice blindly"));
+}
+
+#[test]
+fn f_render_project_preserve_dirty_and_render_cfg_passthrough() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_str = temp.path().to_str().unwrap().replace('\\', "/");
+    let lua = start_lua(temp.path()).unwrap();
+    let src = r#"
+        __rcfg_num = { RENDER_SETTINGS=0, RENDER_BOUNDSFLAG=1, RENDER_STARTPOS=0, RENDER_ENDPOS=10, RENDER_ADDTOPROJ=0, RENDER_NORMALIZE=0, RENDER_DELAY=0 }
+        __rcfg_str = { RENDER_FILE="orig_dir", RENDER_PATTERN="orig_pat", RENDER_FORMAT="orig_fmt", RENDER_TARGETS="" }
+        __dirty = 0
+        __undo_do = 0
+        __cur_undo_lbl = ""
+        reaper.GetSetProjectInfo = function(_, k, v, set)
+          if set then __rcfg_num[k] = v; __dirty = 1; return 1 end
+          return __rcfg_num[k] or 0
+        end
+        reaper.GetSetProjectInfo_String = function(_, k, v, set)
+          if k == "RENDER_TARGETS" and not set then return true, __rcfg_str.RENDER_TARGETS or "" end
+          if set then __rcfg_str[k] = v; __dirty = 1; return true end
+          return true, __rcfg_str[k] or ""
+        end
+        reaper.IsProjectDirty = function() return __dirty end
+        reaper.GetProjectLength = function() return 10.0 end
+        reaper.CountTracks = function() return 0 end
+        reaper.CountMediaItems = function() return 0 end
+        reaper.Undo_BeginBlock = function() end
+        reaper.Undo_EndBlock = function(lbl) __cur_undo_lbl = lbl end
+        reaper.Undo_CanUndo2 = function() return __cur_undo_lbl end
+        reaper.Undo_DoUndo2 = function() __undo_do = __undo_do + 1; __dirty = 0; return true end
+        reaper.UpdateArrange = function() end
+        reaper.Main_OnCommand = function(cmd)
+          if cmd == 42230 then
+            __rendered_fmt = __rcfg_str.RENDER_FORMAT
+            local f = io.open("__OUT_PATH__", "wb"); if f then f:write("AUDIO"); f:close() end
+          end
+        end
+        reaper.PCM_Source_CreateFromFile = function(path) local f = io.open(path, "rb"); if not f then return nil end; f:close(); return { path = path } end
+        reaper.CalculateNormalization = function(_, _, target_db) if target_db == 0 then return 10 ^ (9 / 20) end return 0.1 end
+        reaper.PCM_Source_Destroy = function() end
+        reaper.GetMediaSourceFileName = function() return nil end
+        reaper.GetMediaSourceLength = function() return 2.0 end
+        reaper.ValidatePtr2 = function() return true end
+        reaper.GetProjectStateChangeCount = function() return 1 end
+    "#;
+    lua.load(src.replace("__OUT_PATH__", &format!("{root_str}/pd.wav")).as_str()).exec().unwrap();
+
+    let p = format!("{root_str}/pd.wav");
+    let r = call_lua(&lua, temp.path(), "render.project", json!({
+        "output_path": p, "preserve_dirty": true, "overwrite": true,
+        "render_cfg_base64": "ZXZhdyAgAQ==", "start_time": 0.0, "end_time": 2.0,
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["preserve_dirty"], true);
+    assert_eq!(r["data"]["dirty_preserved"], true, "{r}");
+    assert_eq!(r["data"]["undo_cursor_restored"], true, "{r}");
+    assert_eq!(r["data"]["dirty_after"], 0);
+    assert_eq!(lua.load("return __undo_do").eval::<i64>().unwrap(), 1);
+    assert_eq!(lua.load("return __rendered_fmt").eval::<String>().unwrap(), "ZXZhdyAgAQ==");
+    assert_eq!(lua.load("return __rcfg_str.RENDER_FORMAT").eval::<String>().unwrap(), "orig_fmt");
 }

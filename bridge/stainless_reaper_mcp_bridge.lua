@@ -779,7 +779,8 @@ local function build_fx_params(track, fx_index, max_results, opts)
   local _, fx_name = reaper.TrackFX_GetFXName(track, fx_index, "")
   local _, preset = reaper.TrackFX_GetPreset(track, fx_index, "")
   local count = reaper.TrackFX_GetNumParams(track, fx_index)
-  local params, skipped, capped = {}, 0, false
+  local params = {}
+  local filtered_out = 0
   local is_proq = fx_name:find("Pro%-Q") ~= nil
   local used_bands = {}
   local explicit_mode = opts.param_indices ~= nil or opts.name_contains ~= nil
@@ -800,20 +801,18 @@ local function build_fx_params(track, fx_index, max_results, opts)
   local min_index = opts.min_index
   local max_index = opts.max_index
   local offset = opts.offset or 0
-  local offset_left = offset
-  local matched_total = 0
+  local matched_indices = {}
   for i = 0, count - 1 do
-    if #params >= max_results then capped = true break end
     local in_window = (min_index == nil or i >= min_index) and (max_index == nil or i <= max_index)
     local idx_ok = (wanted_idx == nil) or wanted_idx[i]
     if in_window and idx_ok then
       local _, name = reaper.TrackFX_GetParamName(track, fx_index, i, "")
       name = name or ""
-      local value, pmin, pmax = reaper.TrackFX_GetParam(track, fx_index, i)
       local skip = false
       if explicit_mode then
         skip = needle ~= nil and not name:lower():find(needle, 1, true)
       else
+        local value = reaper.TrackFX_GetParam(track, fx_index, i)
         skip = name:find("MIDI CC") ~= nil
           or name == "Internal" or name == "Pitch Bend" or name == "Channel Pressure"
           or (name == "-" and value == 0) or name == "Host Bypass"
@@ -823,38 +822,50 @@ local function build_fx_params(track, fx_index, max_results, opts)
         end
       end
       if skip then
-        skipped = skipped + 1
+        filtered_out = filtered_out + 1
       else
-        if offset_left > 0 then
-          offset_left = offset_left - 1
-          skipped = skipped + 1
-        else
-          matched_total = matched_total + 1
-          local _, display = reaper.TrackFX_FormatParamValue(track, fx_index, i, value, "")
-          local norm_v = value
-          if reaper.TrackFX_GetParamNormalized then norm_v = reaper.TrackFX_GetParamNormalized(track, fx_index, i) or value end
-          params[#params + 1] = {
-            index = i, name = name,
-            value = display_roundtrip_value(display, value),
-            display = display,
-            normalized_value = norm_v,
-            raw_param_value = value,
-            param_min = pmin, param_max = pmax,
-          }
-        end
+        matched_indices[#matched_indices + 1] = i
       end
+    else
+      filtered_out = filtered_out + 1
     end
   end
+  local total_matched = #matched_indices
+  local last_page = math.min(offset + max_results, total_matched)
+  for pos = offset + 1, last_page do
+    local i = matched_indices[pos]
+    local _, name = reaper.TrackFX_GetParamName(track, fx_index, i, "")
+    name = name or ""
+    local value, pmin, pmax = reaper.TrackFX_GetParam(track, fx_index, i)
+    local _, display = reaper.TrackFX_FormatParamValue(track, fx_index, i, value, "")
+    local norm_v = value
+    if reaper.TrackFX_GetParamNormalized then norm_v = reaper.TrackFX_GetParamNormalized(track, fx_index, i) or value end
+    params[#params + 1] = {
+      index = i, name = name,
+      value = display_roundtrip_value(display, value),
+      display = display,
+      normalized_value = norm_v,
+      raw_param_value = value,
+      param_min = pmin, param_max = pmax,
+    }
+  end
+  local has_more = (offset + #params) < total_matched
+  local skipped_count = filtered_out + math.min(offset, total_matched)
   return {
     fx_name = fx_name,
     preset = preset,
     enabled = reaper.TrackFX_GetEnabled(track, fx_index),
     param_count = count,
     params_shown = #params,
-    params_skipped = skipped,
-    matched_params = matched_total,
+    params_skipped = skipped_count,
+    total_matched = total_matched,
+    matched_params = total_matched,
+    total_params = count,
+    has_more = has_more,
+    next_offset = has_more and (offset + #params) or json.null,
+    max_results = max_results,
     offset = offset,
-    truncated = capped,
+    truncated = has_more,
     value_units = "display (matches fx_set_param numeric value; use normalized_value for 0..1 position or raw_param_value with raw=true)",
     params = params,
   }
@@ -1316,10 +1327,41 @@ local function contains_ignore_case(value, fragment)
   return value:lower():find(fragment:lower(), 1, true) ~= nil
 end
 
+local build_fx_inventory_ref = nil
+
+do
+local FX_FORMAT_TOKENS = { vst3 = true, vst2 = true, vst = true, vsti = true, vst3i = true, clap = true, au = true, js = true, jsfx = true }
+
+local function normalize_fx_words(str)
+  local s0 = tostring(str or ""):gsub("(%l)(%u)", "%1 %2"):lower():gsub("[^%w]+", " ")
+  return (s0:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function remove_token_words(norm_str, tokens)
+  local out = norm_str
+  for tok in tokens:gmatch("%S+") do
+    if FX_FORMAT_TOKENS[tok] or tok ~= "" then
+      out = out:gsub("%f[%w]" .. tok .. "%f[^%w]", " ")
+    end
+  end
+  out = out:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  return out
+end
+
+local function fx_match_preferred(installed_name, preferred)
+  if contains_ignore_case(installed_name, preferred) then return true end
+  local vendor = tostring(installed_name):match("%(([^%)]*)%)%s*$") or ""
+  local strip = vendor .. " " .. normalize_fx_words(vendor)
+  local ns = remove_token_words(normalize_fx_words(installed_name), strip)
+  local np = remove_token_words(normalize_fx_words(preferred), strip)
+  if np == "" or ns == "" then return false end
+  return ns:find("%f[%w]" .. np .. "%f[^%w]") ~= nil
+end
+
 local function best_fx(category, installed)
   for _, preferred in ipairs(FX_CATEGORY_RANKINGS[category]) do
     for _, name in ipairs(installed) do
-      if contains_ignore_case(name, preferred) then return name end
+      if fx_match_preferred(name, preferred) then return name end
     end
   end
   return nil
@@ -1342,7 +1384,7 @@ local function matching_fx(category, installed)
   local matches, seen = {}, {}
   for _, preferred in ipairs(FX_CATEGORY_RANKINGS[category]) do
     for _, name in ipairs(installed) do
-      if not seen[name] and contains_ignore_case(name, preferred) then
+      if not seen[name] and fx_match_preferred(name, preferred) then
         seen[name] = true
         matches[#matches + 1] = name
       end
@@ -1365,7 +1407,7 @@ local function detect_racks(installed)
   return found
 end
 
-local function build_fx_inventory(args)
+local function build_fx_inventory_inner(args)
   local installed = {}
   if reaper.EnumInstalledFX then
     for index = 0, 20000 do
@@ -1395,7 +1437,24 @@ local function build_fx_inventory(args)
     }
   end
 
-  local result = json.object({ all_installed = installed, user_overrides = preferences })
+  local all_fx, seen_fx = {}, {}
+  local excluded_inst = 0
+  for _, name in ipairs(installed) do
+    local is_inst = name:find("^VST3i:") ~= nil or name:find("^VSTi:") ~= nil or name:find("^DXi:") ~= nil
+    if is_inst and not args.include_instruments then
+      excluded_inst = excluded_inst + 1
+    elseif not seen_fx[name] then
+      seen_fx[name] = true
+      all_fx[#all_fx + 1] = name
+    end
+  end
+
+  local result = json.object({
+    user_overrides = preferences,
+    installed_fx_count = #all_fx,
+    excluded_instrument_count = excluded_inst,
+    fx_only = not args.include_instruments,
+  })
   for _, name in ipairs(FX_CATEGORY_ORDER) do
     result["best_" .. name] = pick_fx(name, installed, preferences) or json.null
   end
@@ -1408,14 +1467,24 @@ local function build_fx_inventory(args)
       break
     end
   end
-  if not args.full_list and #installed > 150 then
-    local capped = {}
-    for index = 1, 150 do capped[index] = installed[index] end
-    result.all_installed = capped
-    result.all_installed_truncated = true
-    result.all_installed_total = #installed
+
+  if args.full_list or args.include_all_installed then
+    if args.full_list then
+      result.all_installed = all_fx
+      result.all_installed_total = #all_fx
+    else
+      local capped = {}
+      for index = 1, math.min(150, #all_fx) do capped[index] = all_fx[index] end
+      result.all_installed = capped
+      result.all_installed_total = #all_fx
+      result.all_installed_truncated = #all_fx > 150
+    end
+  else
+    result.list_omitted_note = "all_installed omitted by default to keep payload compact; pass full_list=true or include_all_installed=true (and include_instruments=true to include VSTi/VST3i/DXi instruments), or category=<name> for ranked {available, best}"
   end
   return result
+end
+  build_fx_inventory_ref = build_fx_inventory_inner
 end
 
 local METADATA_TAG_MAP = {
@@ -2293,7 +2362,7 @@ handlers["analysis.score"] = function(request)
 end
 
 handlers["fx.list_installed"] = function(request)
-  return build_fx_inventory(request.args)
+  return build_fx_inventory_ref(request.args)
 end
 
 handlers["project.get_notes"] = function(_request)
@@ -3369,6 +3438,10 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   local file = path:match("[^/\\]+$") or path
   local base = file:gsub("%.[^%.]+$", "")
   local format_code = format_code_for_output_path(path, args.format_code)
+  if type(args.render_cfg_base64) == "string" and args.render_cfg_base64 ~= "" then
+    if not args.render_cfg_base64:match("^[%w%+%/=]+$") then return nil, "render_cfg_base64 must be a base64 string" end
+    format_code = args.render_cfg_base64
+  end
   local skip_post, b_err = checked_render_bool(args, "skip_postprocessing", false)
   if b_err then return nil, b_err end
   local overwrite, o_err = checked_render_bool(args, "overwrite", false)
@@ -3388,6 +3461,9 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
       bounds_start = bounds_s,
       bounds_end = planned_bounds_end,
       format_code = format_code,
+      render_cfg_base64 = args.render_cfg_base64,
+      sample_format = args.sample_format,
+      preserve_dirty = args.preserve_dirty == true,
       overwrite = overwrite,
       skip_postprocessing = skip_post,
       tail_seconds = tail,
@@ -3407,6 +3483,15 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   local expected_targets = { path }
   local backups = nil
   local wall_total = 0.0
+  local preserve_dirty = args.preserve_dirty == true
+  local dirty_before_num = (reaper.IsProjectDirty and reaper.IsProjectDirty(0)) or 0
+  local was_clean_before = (dirty_before_num == 0 or dirty_before_num == false)
+  local temp_undo_label = "MCP: render_project preserve_dirty net-zero block"
+  local wrapped_temp_undo = false
+  if preserve_dirty and was_clean_before and reaper.Undo_BeginBlock then
+    reaper.Undo_BeginBlock()
+    wrapped_temp_undo = true
+  end
   local run_ok, run_err = pcall(function()
     local has_inc = has_val(args.track_indices)
     local has_exc = has_val(args.exclude_track_indices)
@@ -3500,6 +3585,18 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
     expected_targets = targets
   end)
   render_restore_state(saved)
+  if wrapped_temp_undo and reaper.Undo_EndBlock then
+    reaper.Undo_EndBlock(temp_undo_label, -1)
+  end
+  local undo_cursor_restored = false
+  if wrapped_temp_undo and reaper.Undo_CanUndo2 and reaper.Undo_DoUndo2 then
+    local ok_u, ulbl = pcall(reaper.Undo_CanUndo2, 0)
+    local cur_lbl = (ok_u and type(ulbl) == "string") and ulbl or ""
+    if cur_lbl ~= "" and cur_lbl:find(temp_undo_label, 1, true) then
+      local ok_d, ok_ret = pcall(reaper.Undo_DoUndo2, 0)
+      undo_cursor_restored = (ok_d and ok_ret ~= false)
+    end
+  end
   if wr_restore then pcall(wr_restore) end
   if not run_ok then
     render_finalize_backups(backups, false)
@@ -3532,6 +3629,19 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   if wr_applied ~= nil then result.workrender_override = wr_applied; result.workrender_before = wr_before end
   if files[1].peak_dbfs ~= nil then result.peak_dbfs = files[1].peak_dbfs end
   if files[1].silent ~= nil then result.silent = files[1].silent end
+  local dirty_after_num = (reaper.IsProjectDirty and reaper.IsProjectDirty(0)) or 0
+  result.dirty_before = dirty_before_num
+  result.dirty_after = dirty_after_num
+  result.preserve_dirty = preserve_dirty
+  result.dirty_preserved = (dirty_before_num == dirty_after_num)
+  result.undo_cursor_restored = undo_cursor_restored
+  if preserve_dirty then
+    if dirty_before_num == dirty_after_num then
+      result.preserve_dirty_note = "IsProjectDirty unchanged by render. Net-zero temporary undo block moved back to saved cursor (note: one consumed entry sits on redo stack)."
+    else
+      result.preserve_dirty_note = "IsProjectDirty still changed after preserve_dirty attempt (REAPER dirty tracking outside net-zero undo block; verify dirty_after)."
+    end
+  end
   return result
 end
 
@@ -8451,8 +8561,13 @@ handlers["fx.get_params"] = function(request)
   if not track then return nil, track_err end
   local fx_index, fx_err = resolve_fx(track, args)
   if not fx_index then return nil, fx_err end
-  local max_results, limit_err = checked_limit(args.max_results, 300, 2000)
-  if not max_results then return nil, limit_err end
+  local max_results, limit_err
+  if args.all == true then
+    max_results = 100000
+  else
+    max_results, limit_err = checked_limit(args.max_results, 64, 2000)
+    if not max_results then return nil, limit_err end
+  end
   local opts = {}
   if is_present(args.param_indices) then
     local list, derr = decode_array(args.param_indices, "param_indices")
@@ -9894,9 +10009,14 @@ handlers["envelope.get_points"] = function(request)
   if sa.fx_index >= 0 and sa.param_index >= 0 then
     envelope = reaper.GetFXEnvelope(track, sa.fx_index, sa.param_index, false)
     if not envelope then
-      return nil, string.format(
-        "FX param envelope not found (fx=%d, param=%d). Pass create=true to create it.",
-        sa.fx_index, sa.param_index)
+      local ti = (reaper.GetMasterTrack and reaper.GetMasterTrack(0) == track) and -1
+        or math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER") - 1)
+      return {
+        envelope_exists = false, envelope_active = false, active = false, visible = false, armed = false,
+        track_index = ti, fx_index = sa.fx_index, param_index = sa.param_index,
+        total_points = 0, returned = 0, count = 0, points = {}, truncated = false,
+        hint = "FX parameter envelope does not exist (read-only call never creates it; field create is not supported). To create automation use fx_envelope_set_points or envelope_batch_apply.",
+      }
     end
   else
     if not TRACK_ENVELOPE_NAMES[sa.envelope_name] then
@@ -9904,7 +10024,14 @@ handlers["envelope.get_points"] = function(request)
     end
     envelope = reaper.GetTrackEnvelopeByName(track, sa.envelope_name)
     if not envelope then
-      return nil, "Track envelope '" .. sa.envelope_name .. "' not found. Pass create=true to create it."
+      local ti = (reaper.GetMasterTrack and reaper.GetMasterTrack(0) == track) and -1
+        or math.floor(reaper.GetMediaTrackInfo_Value(track, "IP_TRACKNUMBER") - 1)
+      return {
+        envelope_exists = false, envelope_active = false, active = false, visible = false, armed = false,
+        track_index = ti, envelope_name = sa.envelope_name,
+        total_points = 0, returned = 0, count = 0, points = {}, truncated = false,
+        hint = "Track envelope '" .. sa.envelope_name .. "' does not exist (read-only call never creates it; field create is not supported). To create automation use fx_envelope_set_points or envelope_batch_apply.",
+      }
     end
   end
   local count = reaper.CountEnvelopePoints(envelope)
@@ -9937,6 +10064,8 @@ handlers["envelope.get_points"] = function(request)
   local returned = #points
   local env_state = envkit.state(envelope)
   return {
+    envelope_exists = true,
+    count = returned,
     total_points = count,
     returned = returned,
     truncated = (has_range and returned >= max_results) or (count > returned and not has_range),
@@ -10535,6 +10664,7 @@ function fxkit.plan_fx_param(iface, args)
 
   local plan = {
     param_index = p,
+    param = p,
     name = pname,
     display_before = before_display,
     normalized_before = round_to(before_norm, 6),
@@ -10553,6 +10683,7 @@ function fxkit.plan_fx_param(iface, args)
     end
   end
 
+  local verify_readback = args.verify_readback ~= false
   local function apply()
     -- Never extrapolate writes (target + (target - landed)): async plugins (e.g. iZotope Ozone)
     -- apply writes later, and overshoot guesses can land after an error response and corrupt state.
@@ -10560,6 +10691,26 @@ function fxkit.plan_fx_param(iface, args)
     if use_norm then okw = iface.set_norm(p, target_norm)
     else okw = iface.set_param(p, target_raw) end
     if okw == false then return nil, "REAPER rejected the parameter value for " .. pname end
+    if not verify_readback then
+      plan.written = true
+      plan.success = true
+      plan.verified = false
+      plan.readback_verified = false
+      plan.readback_skipped = true
+      plan.exact = false
+      plan.quantized = false
+      plan.attempts = 1
+      plan.pending_settle = false
+      plan.target_norm_value = target_norm
+      plan.target_raw_value = target_raw
+      plan.target_norm = target_norm and round_to(target_norm, 6) or nil
+      local ok_fmt, fmt_s = pcall(iface.format_norm, p, target_norm)
+      plan.display_target = (use_norm and ok_fmt and type(fmt_s) == "string") and fmt_s or nil
+      plan.value = plan.display_target
+      plan.verification_scope = "write_only_no_readback"
+      plan.note = "readback skipped (verify_readback=false): written once without getter comparison or settle polling; display_target uses TrackFX_FormatParamValueNormalized on requested norm (hypothetical format, not plugin state) — verify via offline render (render_project + compare_audio_files) or fx_envelope_evaluate if automated"
+      return plan
+    end
     local attempts = 1
     local landed = iface.get_norm(p)
     local after = fxkit.current_display(iface, p)
@@ -10580,6 +10731,9 @@ function fxkit.plan_fx_param(iface, args)
     plan.quantized = quantized
     plan.tolerance_norm = (target_raw == nil) and tol_used or nil
     plan.success = accepted == true
+    plan.readback_verified = accepted == true
+    plan.readback_skipped = false
+    plan.written = true
     plan.attempts = attempts
     plan.display_after = after
     plan.normalized_after = round_to(landed, 6)
@@ -11198,6 +11352,79 @@ handlers["fx.set_param"] = mutating("MCP: fx_set_param", function(request)
   out.scope = kind
   if kind == "take" then out.item_index = resolved_item_index end
   return out
+end, true, false)
+
+handlers["fx.batch_set_params_normalized"] = mutating("MCP: fx_batch_set_params_normalized", function(request)
+  local args = request.args or {}
+  if args.track_index == nil then return nil, "track_index is required (0-based or -1 for master)" end
+  local track, tidx, terr = fxkit.track(args.track_index, true)
+  if not track then return nil, terr end
+  local fx_index, ferr = fxkit.check_fx_index("track", track, args.fx_index)
+  if not fx_index then return nil, ferr end
+  local list, derr = decode_array(args.values, "values")
+  if not list then return nil, derr or "values (array of {param, normalized_value}) is required" end
+  if #list < 1 or #list > 128 then return nil, "values must contain 1..128 entries" end
+  local verify_readback = args.verify_readback == true
+  local iface = fxkit.fx_iface("track", track, fx_index)
+
+  local prepared = {}
+  for i, entry in ipairs(list) do
+    if type(entry) ~= "table" then return nil, "values[" .. (i - 1) .. "] must be an object {param, normalized_value}" end
+    local pval = entry.param
+    if pval == nil then pval = entry.param_index end
+    local nv = entry.normalized_value
+    if type(nv) ~= "number" or nv ~= nv or math.abs(nv) == math.huge or nv < 0 or nv > 1 then
+      return nil, "values[" .. (i - 1) .. "].normalized_value must be a finite number in 0..1"
+    end
+    local p, perr = fxkit.find_param(iface, pval)
+    if not p then return nil, "values[" .. (i - 1) .. "]: " .. tostring(perr) end
+    prepared[#prepared + 1] = { p = p, nv = nv }
+  end
+
+  local results = {}
+  local written_count, verified_count = 0, 0
+  for i, item in ipairs(prepared) do
+    local p, nv = item.p, item.nv
+    local okw = iface.set_norm(p, nv)
+    if okw == false then
+      return nil, string.format("TrackFX_SetParamNormalized rejected param %d at values[%d] (writes already applied: %d; undo block label applies)", p, i - 1, written_count)
+    end
+    written_count = written_count + 1
+    local ok_fmt, fmt_s = pcall(iface.format_norm, p, nv)
+    local entry_out = {
+      param = p, param_index = p, name = iface.name(p),
+      requested_norm = nv, target_normalized = round_to(nv, 6),
+      formatted_from_target = (ok_fmt and type(fmt_s) == "string") and fmt_s or nil,
+      written = true,
+    }
+    if verify_readback then
+      local landed = iface.get_norm(p)
+      local rv = (type(landed) == "number") and (math.abs(landed - nv) <= 0.01) or false
+      entry_out.readback_verified = rv
+      entry_out.verified = rv
+      entry_out.readback_skipped = false
+      entry_out.landed_normalized = type(landed) == "number" and round_to(landed, 6) or nil
+      if rv then verified_count = verified_count + 1 end
+    else
+      entry_out.readback_verified = false
+      entry_out.verified = false
+      entry_out.readback_skipped = true
+    end
+    results[#results + 1] = entry_out
+  end
+
+  return {
+    success = true, ok = true, written = true,
+    written_count = written_count, total = #results,
+    verified_count = verified_count,
+    verify_readback = verify_readback,
+    track_index = tidx, fx_index = fx_index, fx_name = iface.fx_name(),
+    undo_single_block = true,
+    results = results,
+    note = verify_readback
+      and "All writes applied in one undo block; verified=true checks landed normalized getter within 0.01 (cached-getter plugins may still report stale readback)."
+      or "All writes applied in one undo block with verify_readback=false (no getter polling). formatted_from_target uses TrackFX_FormatParamValueNormalized on the requested norm (hypothetical format, not plugin readback). Verify audibly via offline render + compare_audio_files.",
+  }
 end, true, false)
 
 handlers["fx.param_settle_poll"] = function(request)
@@ -11825,6 +12052,292 @@ handlers["fx.get_chunk"] = function(request)
       or reaper.TrackFX_GetNumParams(o.track, fx_index),
   }
 end
+
+handlers["fx.set_chunk"] = mutating("MCP: fx_set_chunk", function(request)
+  local args = request.args or {}
+  local o, oerr = fx_owner_for_chain(args)
+  if not o then return nil, oerr end
+  local fx_index, ferr = checked_integer(args.fx_index, "fx_index", 0)
+  if not fx_index then return nil, ferr end
+  local count_before = owner_fx_count(o)
+  if fx_index >= count_before then
+    return nil, "fx_index " .. fx_index .. " out of range (" .. count_before .. " FX — fx_set_chunk replaces state of an existing FX slot; use fx.add to insert new FX)"
+  end
+
+  local raw_chunk = args.chunk
+  if (type(raw_chunk) ~= "string" or raw_chunk == "") and type(args.state) == "table" then
+    if type(args.state.chunk) == "string" then raw_chunk = args.state.chunk end
+  end
+  if type(raw_chunk) ~= "string" or raw_chunk == "" then
+    return nil, "chunk must be non-empty FX block text (as returned by fx_get_chunk/fx_export_state, or inside state.chunk)"
+  end
+
+  local function split_lines_raw(txt)
+    local out = {}
+    for line in (txt .. "\n"):gmatch("([^\n]*)\n") do
+      out[#out + 1] = line:gsub("\r$", "")
+    end
+    while #out > 0 and out[#out]:match("^%s*$") do table.remove(out, #out) end
+    return out
+  end
+
+  local lines = split_lines_raw(raw_chunk)
+  while #lines > 0 and lines[1]:match("^%s*$") do table.remove(lines, 1) end
+  if #lines == 0 then return nil, "chunk has no non-empty lines" end
+
+  local tag = o.is_take and "<TAKEFX" or "<FXCHAIN"
+  local _, full_raw
+  if o.is_take then _, full_raw = reaper.GetItemStateChunk(o.item, "", false)
+  else _, full_raw = reaper.GetTrackStateChunk(o.track, "", false) end
+  local full_lines = split_lines_raw(full_raw or "")
+  if #full_lines == 0 then return nil, "Could not read owner state chunk to splice FX block" end
+
+  -- Find FXCHAIN/TAKEFX block line range preserving ALL lines (unlike fx_blocks which drops FXID).
+  local chain_start, chain_end, chain_depth = nil, nil, 0
+  local depth = 0
+  local take_seen, target_take_num = 0, (o.take_num or 0)
+  for i, ln in ipairs(full_lines) do
+    local t = ln:gsub("^%s+", ""):gsub("%s+$", "")
+    local opens = t:sub(1, 1) == "<"
+    local closes = (t == ">")
+    if not chain_start then
+      if opens then
+        depth = depth + 1
+        local is_tag = (t == tag or t:sub(1, #tag + 1) == tag .. " ")
+        if is_tag then
+          if o.is_take then
+            -- TAKEFX lives inside a TAKE block; count takes by tracking parent TAKE lines instead
+          end
+          if not o.is_take then
+            chain_start, chain_depth = i, depth
+            break
+          end
+        end
+      elseif closes then
+        depth = depth - 1
+      end
+    end
+  end
+
+  if o.is_take then
+    -- Locate TAKEFX inside target TAKE (take_num order among sibling TAKE blocks)
+    local d = 0
+    local cur_take = 0
+    local in_target_take, take_d = false, 0
+    for i, ln in ipairs(full_lines) do
+      local t = ln:gsub("^%s+", ""):gsub("%s+$", "")
+      local opens = t:sub(1, 1) == "<"
+      local closes = (t == ">")
+      if opens then
+        d = d + 1
+        if d == 2 and (t == "TAKE" or t:match("^TAKE%s")) then
+          cur_take = cur_take + 1
+          in_target_take = (cur_take - 1 == target_take_num)
+          take_d = d
+        end
+        if in_target_take and not chain_start and (t == tag or t:sub(1, #tag + 1) == tag .. " ") then
+          chain_start, chain_depth = i, d
+          take_d = nil
+        end
+      elseif closes then
+        if chain_start and d == chain_depth then
+          chain_end = i
+          break
+        end
+        if in_target_take and take_d == d and chain_start == nil then in_target_take = false end
+        d = d - 1
+      end
+    end
+  else
+    for j = chain_start + 1, #full_lines do
+      local t = full_lines[j]:gsub("^%s+", ""):gsub("%s+$", "")
+      if t == ">" then
+        depth = depth - 1
+        if depth == chain_depth - 1 then chain_end = j; break end
+      elseif t:sub(1, 1) == "<" then
+        depth = depth + 1
+      end
+    end
+  end
+
+  if not chain_start or not chain_end then
+    return nil, "FXCHAIN block not found in owner state chunk for splicing"
+  end
+
+  -- Collect BYPASS slot spans at chain_depth
+  local slots = {}
+  local cd = chain_depth
+  local cur_start = nil
+  for i = chain_start + 1, chain_end - 1 do
+    local t = full_lines[i]:gsub("^%s+", ""):gsub("%s+$", "")
+    if cd == chain_depth and t:sub(1, 6) == "BYPASS" and t:sub(1, 7) ~= "BYPASS_" then
+      if cur_start then slots[#slots + 1] = { s = cur_start, e = i - 1 } end
+      cur_start = i
+    end
+    if t:sub(1, 1) == "<" then cd = cd + 1
+    elseif t == ">" then cd = cd - 1 end
+  end
+  if cur_start then slots[#slots + 1] = { s = cur_start, e = chain_end - 1 } end
+  if #slots ~= count_before then
+    return nil, string.format("FXCHAIN layout mismatch: found %d BYPASS sections for %d FX — refusing to splice blindly", #slots, count_before)
+  end
+  local slot = slots[fx_index + 1]
+
+  -- Preserve target FXID lines (never reuse donor GUIDs from another track/slot)
+  local fxids = {}
+  for i = slot.s, slot.e do
+    local t = full_lines[i]:gsub("^%s+", ""):gsub("%s+$", "")
+    if t:match("^FXID%s") or t == "FXID" then fxids[#fxids + 1] = t end
+  end
+
+  local rep = {}
+  for _, ln in ipairs(lines) do
+    local t = ln:gsub("^%s+", ""):gsub("%s+$", "")
+    if t ~= "" and not (t:match("^FXID%s") or t == "FXID") then rep[#rep + 1] = ln end
+  end
+  local first_t = rep[1] and rep[1]:gsub("^%s+", "") or ""
+  if first_t:sub(1, 6) == "BYPASS" and first_t:sub(1, 7) ~= "BYPASS_" then
+    -- already starts with BYPASS
+  elseif first_t:sub(1, 1) == "<" then
+    table.insert(rep, 1, "BYPASS 0 0 0")
+  else
+    return nil, "chunk must start with BYPASS or an FX block opener like <VST (as returned by fx_get_chunk)"
+  end
+  for _, fxline in ipairs(fxids) do rep[#rep + 1] = fxline end
+
+  -- Verify replacement has at least one nested block open/close pair
+  local joined_rep = table.concat(rep, "\n")
+  if not joined_rep:find("<", 1, true) or not joined_rep:find(">", 1, true) then
+    return nil, "chunk does not contain an FX state block"
+  end
+
+  -- Core <VST>/<JS>/plugin block lines signature (for readback comparison)
+  local function block_core(lns)
+    local out, inside = {}, false
+    for _, l in ipairs(lns) do
+      local t = l:gsub("^%s+", ""):gsub("%s+$", "")
+      if not inside and t:sub(1, 1) == "<" and not t:match("^<FXCHAIN") then
+        inside = true
+      end
+      if inside then out[#out + 1] = t end
+      if inside and t == ">" then break end
+    end
+    return table.concat(out, "\n")
+  end
+
+  local function param_snapshot()
+    local total, sum_scaled = count_before, 0.0
+    local n = o.is_take and reaper.TakeFX_GetNumParams(o.take, fx_index) or reaper.TrackFX_GetNumParams(o.track, fx_index)
+    local vals = {}
+    for i = 0, n - 1 do
+      local v = o.is_take and reaper.TakeFX_GetParamNormalized(o.take, fx_index, i) or reaper.TrackFX_GetParamNormalized(o.track, fx_index, i)
+      vals[i + 1] = (type(v) == "number") and v or 0.0
+    end
+    return vals
+  end
+
+  local before_vals = param_snapshot()
+  local before_fx_name = owner_fx_name(o, fx_index)
+  if request.dry_run or args.dry_run == true then
+    return {
+      dry_run = true, fx_index = fx_index, fx_name = before_fx_name,
+      fx_count = count_before, fxchain_slots = #slots,
+      replace_lines = slot.e - slot.s + 1, replacement_lines = #rep,
+      would_write = true,
+    }
+  end
+
+  local new_lines = {}
+  for i = 1, slot.s - 1 do new_lines[#new_lines + 1] = full_lines[i] end
+  for _, l in ipairs(rep) do new_lines[#new_lines + 1] = l end
+  for i = slot.e + 1, #full_lines do new_lines[#new_lines + 1] = full_lines[i] end
+  local new_chunk = table.concat(new_lines, "\n") .. "\n"
+
+  local ok_set = o.is_take and reaper.SetItemStateChunk(o.item, new_chunk, false) or reaper.SetTrackStateChunk(o.track, new_chunk, false)
+  if not ok_set then
+    return nil, "SetTrackStateChunk/SetItemStateChunk returned false for fx.set_chunk"
+  end
+
+  local count_after = owner_fx_count(o)
+  if count_after ~= count_before then
+    pcall(function()
+      if o.is_take then reaper.SetItemStateChunk(o.item, table.concat(full_lines, "\n") .. "\n", false)
+      else reaper.SetTrackStateChunk(o.track, table.concat(full_lines, "\n") .. "\n", false) end
+    end)
+    return nil, string.format("fx.set_chunk changed FX count (%d -> %d); restored original owner chunk", count_before, count_after)
+  end
+
+  local after_vals = param_snapshot()
+  local changed = 0
+  local max_n = math.max(#before_vals, #after_vals)
+  for i = 1, max_n do
+    if math.abs((before_vals[i] or 0) - (after_vals[i] or 0)) > 1e-6 then changed = changed + 1 end
+  end
+
+  local _, after_raw
+  if o.is_take then _, after_raw = reaper.GetItemStateChunk(o.item, "", false)
+  else _, after_raw = reaper.GetTrackStateChunk(o.track, "", false) end
+  local after_full = after_raw or ""
+  local after_core = ""
+  if after_full ~= "" then
+    local after_lines = split_lines_raw(after_full)
+    local found_slots, as_slots = {}, {}
+    local ad = 0
+    local c_start, c_depth, c_end = nil, 0, nil
+    for i, ln in ipairs(after_lines) do
+      local t = ln:gsub("^%s+", ""):gsub("%s+$", "")
+      if not c_start then
+        if t:sub(1, 1) == "<" then
+          ad = ad + 1
+          if t == tag or t:sub(1, #tag + 1) == tag .. " " then c_start, c_depth = i, ad end
+        elseif t == ">" then ad = ad - 1 end
+      else
+        if t == ">" then
+          if ad == c_depth then c_end = i; break end
+          ad = ad - 1
+        elseif t:sub(1, 1) == "<" then
+          ad = ad + 1
+        end
+      end
+    end
+    if c_start and c_end then
+      local d2 = c_depth
+      local cs = nil
+      for i = c_start + 1, c_end - 1 do
+        local t = after_lines[i]:gsub("^%s+", ""):gsub("%s+$", "")
+        if d2 == c_depth and t:sub(1, 6) == "BYPASS" and t:sub(1, 7) ~= "BYPASS_" then
+          if cs then as_slots[#as_slots + 1] = { s = cs, e = i - 1 } end
+          cs = i
+        end
+        if t:sub(1, 1) == "<" then d2 = d2 + 1 elseif t == ">" then d2 = d2 - 1 end
+      end
+      if cs then as_slots[#as_slots + 1] = { s = cs, e = c_end - 1 } end
+      local aslot = as_slots[fx_index + 1]
+      if aslot then
+        local alines = {}
+        for k = aslot.s, aslot.e do alines[#alines + 1] = after_lines[k] end
+        after_core = block_core(alines)
+      end
+    end
+  end
+  local rep_core = block_core(rep)
+  local state_verified = (rep_core ~= "" and after_core ~= "" and rep_core == after_core)
+
+  local after_fx_name = owner_fx_name(o, fx_index)
+  local param_count_after = o.is_take and reaper.TakeFX_GetNumParams(o.take, fx_index) or reaper.TrackFX_GetNumParams(o.track, fx_index)
+  return {
+    ok = true, written = true,
+    fx_index = fx_index, fx_name_before = before_fx_name, fx_name_after = after_fx_name,
+    fx_name = after_fx_name,
+    same_fx_name = (before_fx_name == after_fx_name),
+    warning = (before_fx_name ~= after_fx_name) and "FX plugin name/type in this slot changed after chunk import" or nil,
+    fx_count_before = count_before, fx_count_after = count_after,
+    param_count_before = #before_vals, param_count_after = param_count_after,
+    params_changed_count = changed, params_changed = changed,
+    state_verified = state_verified, verified = state_verified,
+    readback_note = "state_verified compares <VST>/<...> state block text (excluding FXID) after SetTrackStateChunk; params_changed_count counts GetParamNormalized values that moved vs before (0 on some plugins if getters cached — state_verified is authoritative for chunk block text).",
+  }
+end, true, false)
 
 handlers["fx.eq_get_bands"] = function(request)
   local args = request.args
@@ -18782,12 +19295,98 @@ end)()
     return { ran = true, command_id = cmd_id, script_path = script_path, persist = persist, runner = "lua" }
   end
 
+  function fxkit.closest_api_names(bad_name, max_n)
+    max_n = max_n or 3
+    local cache = rawget(fxkit, "_api_names_cache")
+    if type(cache) ~= "table" then
+      cache = {}
+      for k, v in pairs(reaper) do
+        if type(k) == "string" and type(v) == "function" then cache[#cache + 1] = k end
+      end
+      table.sort(cache)
+      rawset(fxkit, "_api_names_cache", cache)
+    end
+    local t = tostring(bad_name or ""):lower()
+    if t == "" or #cache == 0 then return {} end
+    local function lev(a, b)
+      local la, lb = #a, #b
+      if la == 0 then return lb end
+      if lb == 0 then return la end
+      local prev = {}
+      for j = 0, lb do prev[j] = j end
+      for i = 1, la do
+        local cur = { [0] = i }
+        local ca = a:sub(i, i)
+        for j = 1, lb do
+          local cost = (ca == b:sub(j, j)) and 0 or 1
+          local m = prev[j] + 1
+          if cur[j - 1] + 1 < m then m = cur[j - 1] + 1 end
+          if prev[j - 1] + cost < m then m = prev[j - 1] + cost end
+          cur[j] = m
+        end
+        prev = cur
+      end
+      return prev[lb]
+    end
+    local scored = {}
+    local max_diff = math.max(10, math.floor(#t * 0.5))
+    for _, cand in ipairs(cache) do
+      local c = cand:lower()
+      local diff_len = math.abs(#c - #t)
+      if diff_len <= max_diff then
+        local prefix = 0
+        for i = 1, math.min(#t, #c) do
+          if t:sub(i, i) == c:sub(i, i) then prefix = i else break end
+        end
+        local d = lev(t, c)
+        local score = prefix * 8 - d * 10 - diff_len * 3
+        if c == t then score = score + 800 end
+        if c:sub(1, #t) == t or t:sub(1, #c) == c then score = score + 60 end
+        scored[#scored + 1] = { name = cand, score = score }
+      end
+    end
+    table.sort(scored, function(a, b)
+      if a.score ~= b.score then return a.score > b.score end
+      return a.name < b.name
+    end)
+    local out = {}
+    for i = 1, math.min(max_n, #scored) do out[i] = scored[i].name end
+    return out
+  end
+
+  function fxkit.nil_api_suggestions(msg)
+    local bad = msg:match("attempt to call a nil value %(field '([^']+)'%)")
+      or msg:match("attempt to call a nil value %(global '([^']+)'%)")
+      or msg:match("attempt to call a nil value %(index '([^']+)'%)")
+    if not bad then return nil, nil end
+    local known = {
+      deletemediaitem = "Real Lua API: DeleteTrackMediaItem(track, item); or domain item_delete tool.",
+      deleteitem = "Real Lua API: DeleteTrackMediaItem(track, item); or domain item_delete tool.",
+      deletetrackenvelope = "DeleteTrackEnvelope is not exported: use domain fx_envelope_delete tool.",
+      gettrackselected = "Use IsTrackSelected(track) or GetMediaTrackInfo_Value(tr, 'I_SELECTED') ~= 0.",
+      trackfx_getfxident = "No fx_ident getter: use TrackFX_GetNamedConfigParm(tr, fx, 'fx_ident').",
+    }
+    local close = fxkit.closest_api_names(bad, 2)
+    local line = "Hint: '" .. bad .. "' is not a REAPER Lua API field. "
+    if #close > 0 then line = line .. "Closest API: " .. table.concat(close, ", ") .. "." end
+    local kn = known[bad:lower()]
+    if kn then line = line .. " " .. kn end
+    if #line > 260 then line = line:sub(1, 257) .. "..." end
+    return line, close
+  end
+
   handlers["script.run"] = mutating("MCP: script_run", function(request)
     local args = request.args
+    local function pre_err(m)
+      return nil, {
+        code = "COMMAND_FAILED", message = tostring(m), retryable = false,
+        details = { partial_effects = false, pre_execution = true },
+      }
+    end
     local script_path = args.path or args.script_path
     local has_code = is_present(args.code) and type(args.code) == "string" and args.code ~= ""
     if has_code and is_present(script_path) then
-      return nil, "Provide either code (inline Lua) or path (a .lua file), not both"
+      return pre_err("Provide either code (inline Lua) or path (a .lua file), not both")
     end
     local source, chunk_name, resolved_path
     if has_code then
@@ -18795,12 +19394,12 @@ end)()
       chunk_name = "=stainless_script_run"
     else
       if type(script_path) ~= "string" or script_path == "" then
-        return nil, "Provide code (non-empty Lua source) or path/script_path (.lua file)"
+        return pre_err("Provide code (non-empty Lua source) or path/script_path (.lua file)")
       end
-      if script_path:find("[\r\n%z]") then return nil, "script path contains control characters" end
-      if script_path:sub(-4):lower() ~= ".lua" then return nil, "script path must end with .lua: " .. script_path end
+      if script_path:find("[\r\n%z]") then return pre_err("script path contains control characters") end
+      if script_path:sub(-4):lower() ~= ".lua" then return pre_err("script path must end with .lua: " .. script_path) end
       if not script_path:match("^%a:[/\\]") and not script_path:match("^[/\\]") and script_path:find("..", 1, true) then
-        return nil, "Relative script path must not contain '..' path traversal"
+        return pre_err("Relative script path must not contain '..' path traversal")
       end
       local is_abs = script_path:match("^%a:[/\\]") or script_path:match("^[/\\]")
       local candidates = {}
@@ -18814,25 +19413,25 @@ end)()
         local f = io.open(cand, "rb")
         if f then f:close() found_path = cand break end
       end
-      if not found_path then return nil, "Lua script not found: " .. script_path end
+      if not found_path then return pre_err("Lua script not found: " .. script_path) end
       resolved_path = found_path
       chunk_name = "@" .. found_path
       local f = io.open(found_path, "rb")
       source = f:read("*a")
       f:close()
-      if not source or source == "" then return nil, "Script file is empty: " .. found_path end
+      if not source or source == "" then return pre_err("Script file is empty: " .. found_path) end
     end
     local timeout = is_present(args.timeout_seconds) and args.timeout_seconds or 30
     local tv, te = checked_number(timeout, "timeout_seconds", 0.1)
-    if not tv then return nil, te end
+    if not tv then return pre_err(te) end
     if tv > 600 then tv = 600 end
     local sethook_early = debug and debug.sethook
     if type(sethook_early) ~= "function" and args.allow_no_timeout ~= true then
-      return nil, "SCRIPT_TIMEOUT_UNAVAILABLE: debug.sethook is not available in this Lua runtime, so execution timeout cannot be enforced; pass allow_no_timeout=true only if you accept a possible hang"
+      return pre_err("SCRIPT_TIMEOUT_UNAVAILABLE: debug.sethook is not available in this Lua runtime, so execution timeout cannot be enforced; pass allow_no_timeout=true only if you accept a possible hang")
     end
     if request.dry_run then
       local syntax_fn, syntax_err = load(source, chunk_name, "t", {})
-      if not syntax_fn then return nil, "Lua syntax error in script: " .. tostring(syntax_err) end
+      if not syntax_fn then return pre_err("Lua syntax error in script: " .. tostring(syntax_err)) end
       return dry_run_result(request, { would_run = true, syntax_ok = true, path = resolved_path, bytes = #source, timeout_seconds = tv })
     end
     local sethook = debug and debug.sethook
@@ -18856,6 +19455,7 @@ end)()
       [40023] = { label = "File: New project", tool = "project_new" },
     }
     local blocked_reaper = { defer = true, atexit = true, runloop = true }
+    local sandbox_raise_err = error
     local proxy = setmetatable({}, {
       __index = function(_, key)
         if blocked_reaper[key] then
@@ -18879,12 +19479,21 @@ end)()
             return reaper.Main_OnCommand(cmd, flag)
           end
         end
-        if key == "InsertMedia" and type(reaper.InsertMedia) == "function" then
+        if key == "InsertMedia" then
           return function(path, mode)
             local m = tonumber(mode) or 0
+            if (m % 4) == 0 and args.allow_unsafe_insert_media ~= true then
+              local w = "reaper.InsertMedia(path, mode=" .. tostring(m) .. ") was NOT executed (mode%4==0 targets REAPER internal last-touched track, copies files into Media/ and returns an integer, not MediaItem) — blocked before side effects; use domain item_insert_media(track_index, path, position) or AddMediaItemToTrack(tr) + PCM_Source_CreateFromFile"
+              capture("WARNING: " .. w .. "\n")
+              __sb_warnings[#__sb_warnings + 1] = w
+              sandbox_raise_err("__SRM_INSERT_MEDIA_MODE0_BLOCKED__", 0)
+            end
+            if type(reaper.InsertMedia) ~= "function" then
+              sandbox_raise_err("reaper.InsertMedia is not available in REAPER API", 0)
+            end
             local ret = reaper.InsertMedia(path, mode)
             if (m % 4) == 0 then
-              local w = "reaper.InsertMedia(path, mode=0) inserted into REAPER's internal last-touched track (which may NOT be your SetTrackSelected track) and copies files into project Media/ holding file locks — prefer domain tool item_insert_media(track_index, path, position), or Lua AddMediaItemToTrack(track) + PCM_Source_CreateFromFile on an explicit track pointer"
+              local w = "reaper.InsertMedia(path, mode=" .. tostring(m) .. ") executed under allow_unsafe_insert_media=true into REAPER's internal last-touched track (copies files into project Media/ holding file locks, returns integer status not MediaItem)"
               capture("WARNING: " .. w .. "\n")
               __sb_warnings[#__sb_warnings + 1] = w
             end
@@ -18977,12 +19586,13 @@ end)()
     setmetatable(env, { __metatable = false })
 
     local chunk, load_err = real_load(source, chunk_name, "t", env)
-    if not chunk then return nil, "Lua syntax error in script: " .. tostring(load_err) end
+    if not chunk then return pre_err("Lua syntax error in script: " .. tostring(load_err)) end
 
     started = reaper.time_precise()
     local undo_label = (type(args.undo_label) == "string" and args.undo_label ~= "") and args.undo_label
       or (request.undo_label or "MCP: script_run")
     local suppress_undo = args.suppress_undo == true
+    local change_count_before = reaper.GetProjectStateChangeCount and reaper.GetProjectStateChangeCount(0) or 0
     if not suppress_undo and reaper.Undo_BeginBlock then reaper.Undo_BeginBlock() end
     if can_hook then sethook(hook_fn, "", 10000) end
     local results = table.pack(xpcall(chunk, function(err)
@@ -18995,11 +19605,55 @@ end)()
     if not suppress_undo and reaper.Undo_EndBlock then reaper.Undo_EndBlock(undo_label, -1) end
     local elapsed_ms = (reaper.time_precise() - started) * 1000
 
-    if timed_out then
-      if suppress_undo then
-        return nil, "SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds (suppress_undo=true: changes were not grouped in an undo block; verify project state and undo manually if needed)"
+    local change_count_after = reaper.GetProjectStateChangeCount and reaper.GetProjectStateChangeCount(0) or change_count_before
+    local partial_effects = change_count_after ~= change_count_before
+    local out_full = table.concat(output)
+    local output_tail = #out_full > 1024 and out_full:sub(#out_full - 1023) or out_full
+
+    local function try_rollback_atomic()
+      if args.atomic_undo ~= true then return false, nil end
+      if suppress_undo then return false, "atomic_undo ignored: suppress_undo=true disabled undo block grouping" end
+      if type(reaper.Undo_DoUndo2) ~= "function" or type(reaper.Undo_CanUndo2) ~= "function" then
+        return false, "atomic_undo unavailable: REAPER Undo API missing"
       end
-      return nil, "SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds (any partial changes are in undo block '" .. undo_label .. "' and can be reverted via project_undo)"
+      local ok_u, lbl = pcall(reaper.Undo_CanUndo2, 0)
+      local cur_lbl = (ok_u and type(lbl) == "string") and lbl or ""
+      if cur_lbl == "" or not cur_lbl:find(undo_label, 1, true) then
+        return false, "atomic_undo skipped: current undo entry label ('" .. cur_lbl .. "') does not match script block '" .. undo_label .. "' — nothing undone to protect unrelated user history"
+      end
+      local ok_d, ok_ret = pcall(reaper.Undo_DoUndo2, 0)
+      local rolled = (ok_d and ok_ret ~= false)
+      return rolled, rolled and nil or "atomic_undo Undo_DoUndo2 failed"
+    end
+
+    local function tail_details()
+      return {
+        partial_effects = partial_effects,
+        undo_label = undo_label,
+        warnings = (#__sb_warnings > 0) and __sb_warnings or nil,
+        blocked_actions = (#__sb_blocked_actions > 0) and __sb_blocked_actions or nil,
+        output_tail = output_tail,
+        project_change_count_before = change_count_before,
+        project_change_count_after = change_count_after,
+      }
+    end
+
+    if timed_out then
+      local rolled, rb_warn = try_rollback_atomic()
+      local base_msg = "SCRIPT_TIMEOUT: script exceeded " .. tv .. " seconds"
+      local note
+      if rolled then
+        note = " Partial changes rolled back via undo (rolled_back=true; files already copied to disk are NOT removed by undo)."
+      elseif suppress_undo then
+        note = " (suppress_undo=true: changes were not grouped in an undo block; verify project state and undo manually if needed)"
+      else
+        note = " Partial changes remain in undo block '" .. undo_label .. "' (not auto-reverted) — inspect or run project_undo." .. (rb_warn and (" " .. rb_warn) or "")
+      end
+      local td = tail_details()
+      td.timeout_seconds = tv
+      td.rolled_back = rolled
+      if rb_warn then td.rollback_warning = rb_warn end
+      return nil, { code = "SCRIPT_TIMEOUT", message = base_msg .. note, retryable = false, details = td }
     end
     if not results[1] then
       local failure = results[2]
@@ -19020,21 +19674,74 @@ end)()
           msg = msg .. " (hint: integer/number parameter received boolean — check positional argument order via reaper_api_list so values land in their matching parameters)"
         end
       end
+      local rolled, rb_warn = try_rollback_atomic()
+      local partial_note
+      if rolled then
+        partial_note = "\nPartial changes rolled back via undo (rolled_back=true; files already copied into Media/ are NOT removed by undo)."
+      elseif partial_effects then
+        partial_note = "\nScript errored mid-execution; partial changes remain in project under undo block '" .. undo_label .. "' (not auto-reverted). Inspect project state or run project_undo."
+      else
+        partial_note = "\nNo project state change was recorded before the error (partial_effects=false; external file writes outside REAPER project state are not tracked)."
+      end
+      if rb_warn then partial_note = partial_note .. " (" .. rb_warn .. ")" end
+
       local bid = msg:match("__SRM_BLOCKED_ACTION__(%d+)")
       if bid then
         local bc = tonumber(bid)
         local spec = script_blocked_cmds[bc] or { label = "blocked project action", tool = "project_close" }
+        local td = tail_details()
+        td.command_id = bc
+        td.tool = spec.tool
+        td.rolled_back = rolled
+        if rb_warn then td.rollback_warning = rb_warn end
         return nil, {
           code = "ACTION_BLOCKED",
-          message = "Main_OnCommand(" .. bid .. ") is blocked inside script_run: " .. spec.label .. " cannot run synchronously inside a running ReaScript (previously silently ignored/no-op or lost response). Use the `" .. spec.tool .. "` domain tool after script_run instead.",
-          details = { command_id = bc, blocked_actions = __sb_blocked_actions, tool = spec.tool },
+          message = "Main_OnCommand(" .. bid .. ") is blocked inside script_run: " .. spec.label .. " cannot run synchronously inside a running ReaScript. Use the `" .. spec.tool .. "` domain tool after script_run instead." .. (partial_effects and partial_note or ""),
+          retryable = false,
+          details = td,
         }
       end
-      local detail = msg
-      if type(failure) == "table" and failure.traceback and failure.traceback ~= "" and not msg:find("^SCRIPT_TIMEOUT:") then
-        detail = msg .. "\n" .. failure.traceback
+
+      if msg:find("__SRM_INSERT_MEDIA_MODE0_BLOCKED__", 1, true) then
+        local td = tail_details()
+        td.tool = "item_insert_media"
+        td.rolled_back = rolled
+        local im_msg = "reaper.InsertMedia(path, mode 0) is BLOCKED inside script_run by default (mode%4==0): it targets REAPER's internal last-touched track (not your selected track), returns an integer status (not a MediaItem — so passing its return to SetMediaItemInfo_Value fails AFTER inserting an orphan item), and copies files into project Media/ holding locks. This mode-0 insert was NOT executed. Use domain item_insert_media(track_index, path, position), or non-copying Lua AddMediaItemToTrack(tr) + AddTakeToMediaItem + SetMediaItemTake_Source(PCM_Source_CreateFromFile(path)). Pass allow_unsafe_insert_media=true only to deliberately allow legacy mode 0."
+        return nil, {
+          code = "ACTION_BLOCKED",
+          message = im_msg .. (partial_effects and partial_note or ""),
+          retryable = false,
+          details = td,
+        }
       end
-      return nil, "Script execution failed: " .. detail
+
+      local hint_line, close_names = fxkit.nil_api_suggestions(msg)
+      local compact_tb = nil
+      if type(failure) == "table" and type(failure.traceback) == "string" and failure.traceback ~= "" then
+        local kept = {}
+        for ln in failure.traceback:gmatch("[^\n]+") do
+          if ln:find("stack traceback:", 1, true) or ln:find("stainless_script_run", 1, true) or #kept < 2 then
+            kept[#kept + 1] = ln
+          end
+          if #kept >= 8 then break end
+        end
+        compact_tb = table.concat(kept, "\n")
+        if #compact_tb > 900 then compact_tb = compact_tb:sub(1, 900) .. "..." end
+      end
+      local detail = msg
+      if compact_tb and not msg:find("^SCRIPT_TIMEOUT:") then
+        detail = msg .. "\n" .. compact_tb
+      end
+      if #detail > 1400 then detail = detail:sub(1, 1400) .. "..." end
+      local td = tail_details()
+      td.rolled_back = rolled
+      if hint_line then td.hint = hint_line end
+      if close_names and #close_names > 0 then td.did_you_mean = close_names end
+      if rb_warn then td.rollback_warning = rb_warn end
+      local full_message = "Script execution failed: " .. detail
+      if hint_line then full_message = full_message .. "\n" .. hint_line end
+      full_message = full_message .. partial_note
+      return nil, { code = "SCRIPT_FAILED", message = full_message, retryable = false, details = td }
     end
 
     local function safe_value(value, depth)

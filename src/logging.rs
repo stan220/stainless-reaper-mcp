@@ -381,6 +381,7 @@ pub fn operation_kind(tool: &str) -> &'static str {
         | "fx_eq_get_bands"
         | "fx_get_chain"
         | "fx_get_chunk"
+        | "fx_export_state"
         | "fx_get_instrument"
         | "fx_get_params"
         | "fx_envelope_evaluate"

@@ -1202,7 +1202,7 @@ pub struct FragmentThresholds {
     /// Max allowed |raw RMS B-A delta| in dB per fragment (default 1.5).
     #[serde(default)]
     pub rms_delta_db: Option<f64>,
-    /// Any octave band with |raw_delta_db| above this raises a band_delta flag and worst_bands entry (default 3.0).
+    /// Threshold for band flags (default 3.0): band_delta uses raw_delta_db, flags_tonal uses normalized delta_db (at this same value); only bands within 40 dB of fragment RMS and >=0.05% power share are considered.
     #[serde(default)]
     pub band_raw_delta_db: Option<f64>,
     /// Minimum Pearson correlation of short-term dB RMS envelopes (default 0.85).
@@ -1292,19 +1292,19 @@ pub struct CompareAudioFilesParams {
     /// Global time offset in seconds of B relative to A: fragment [start, end] maps to B [start+offset_b_s, end+offset_b_s] unless fragment overrides start_b/end_b (default 0).
     #[serde(default)]
     pub offset_b_s: Option<f64>,
-    /// Include full octave_bands array in each fragment entry (default true unless compact=true). worst_bands and band flags always use all bands regardless of this flag.
+    /// Include full octave_bands array per fragment (or omit in single-window mode; default true unless compact=true). worst_bands and band flags are computed from all eligible bands (within 40 dB of fragment RMS, >=0.05% power share) regardless of this flag.
     #[serde(default)]
     pub include_octave_bands: Option<bool>,
     /// Include 8 mastering stereo_bands array in each fragment entry (default false for fragments to keep payload compact; stereo_overall is always included in non-compact mode).
     #[serde(default)]
     pub include_stereo_bands: Option<bool>,
-    /// Compact fragment entries: omit full octave_bands and stereo_bands arrays and keep compact metrics, worst_bands, perceptual_zones, env_corr, spec_cos, flags, hints (default false).
+    /// Compact output: in batch mode uses compact fragment entries (omits full octave_bands/stereo_bands arrays unless explicitly re-enabled); in single-window mode omits octave_bands/stereo_bands (keeps loudness_and_dynamics, perceptual_zones, stereo_overall). Default false.
     #[serde(default)]
     pub compact: Option<bool>,
-    /// Write a native-Rust 3-panel PNG (A/B spectra + band raw_delta bars, short-term RMS curves with dropout/click markers, per-fragment RMS delta bars) to this path. Does not dirty REAPER project.
+    /// Write a native-Rust 3-panel PNG (A/B spectra + band raw_delta bars, short-term RMS curves with dropout/click markers, per-fragment RMS delta bars). Works in BOTH batch mode and single-window mode. Does not dirty REAPER project.
     #[serde(default)]
     pub output_plot_path: Option<String>,
-    /// Write a native-Rust 3-row stacked spectrogram PNG (A log-frequency, B log-frequency on shared color scale, B-A dB diverging difference map with fragment boundaries and flagged-section markers) to this path.
+    /// Write a native-Rust 3-row stacked spectrogram PNG (A, B log-frequency on shared color scale, B-A dB diverging difference map with fragment boundaries and flagged-section markers). Works in BOTH batch mode and single-window mode.
     #[serde(default)]
     pub output_spectrogram_plot_path: Option<String>,
     /// Write the FULL (non-compacted) batch JSON report to this path on disk while returning the compact/partial view in the MCP response.
@@ -2709,7 +2709,10 @@ async fn compare_audio_files_legacy(p: CompareAudioFilesParams) -> Result<Value,
             ));
         }
 
-        Ok(json!({
+        let compact = p.compact.unwrap_or(false);
+        let include_ob = p.include_octave_bands.unwrap_or(!compact);
+        let include_sb = p.include_stereo_bands.unwrap_or(!compact);
+        let mut out = json!({
             "ok": true, "engine": "rust_native_dsp",
             "path_a": path_a, "path_b": path_b,
             "normalize": normalize,
@@ -2736,11 +2739,50 @@ async fn compare_audio_files_legacy(p: CompareAudioFilesParams) -> Result<Value,
             "loudness_and_dynamics": pm["loudness_and_dynamics"],
             "perceptual_zones": pm["perceptual_zones"],
             "perceptual_zone_note": "5 perceptual zones (sub 20-120, low_mid 120-400, mid 400-2000, presence 2000-5000, air 5000-20000 Hz). For tonal deltas delta_db applies `normalize` level matching and raw_delta_db is un-normalized B-A.",
-            "octave_bands": pm["octave_bands"],
             "stereo_overall": pm["stereo_overall"],
-            "stereo_bands": pm["stereo_bands"],
-            "stereo_band_profile": "stereo8 (mastering_8): sub 20-60, bass 60-120, low_mid 120-350, mid 350-1000, upper_mid 1000-2500, presence 2500-5000, brilliance 5000-10000, air 10000-20000 Hz. Different band edges from the 5 perceptual zones — do not merge low_mid/mid/air rows across the two tables.",
-        }))
+        });
+        if let Some(obj) = out.as_object_mut() {
+            if include_ob {
+                obj.insert("octave_bands".into(), pm["octave_bands"].clone());
+            }
+            if include_sb {
+                obj.insert("stereo_bands".into(), pm["stereo_bands"].clone());
+                obj.insert("stereo_band_profile".into(), json!("stereo8 (mastering_8): sub 20-60, bass 60-120, low_mid 120-350, mid 350-1000, upper_mid 1000-2500, presence 2500-5000, brilliance 5000-10000, air 10000-20000 Hz. Different band edges from the 5 perceptual zones — do not merge low_mid/mid/air rows across the two tables."));
+            }
+        }
+        if p.output_plot_path.is_some() || p.output_spectrogram_plot_path.is_some() {
+            let rms_delta = pm["loudness_and_dynamics"]["rms_db"]["delta"]
+                .as_f64()
+                .unwrap_or(0.0);
+            let fr = vec![crate::ab_plots::PlotFragment {
+                start_frac: 0.0,
+                end_frac: 1.0,
+                name: "window".into(),
+                flagged: false,
+                clicks_flagged: false,
+                rms_delta_db: rms_delta,
+                dropout_fracs: Vec::new(),
+                click_fracs: Vec::new(),
+            }];
+            if let Some(op) = p.output_plot_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                let info = crate::ab_plots::render_overview_png(
+                    Some(&wa),
+                    &wb,
+                    pm["octave_bands"].as_array().map(|v| v.as_slice()).unwrap_or(&[]),
+                    &fr,
+                    1.5,
+                    op,
+                )?;
+                out["output_plot_path"] = json!(op);
+                out["overview_plot"] = info;
+            }
+            if let Some(sp) = p.output_spectrogram_plot_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                let info = crate::ab_plots::render_spectrograms_png(Some(&wa), &wb, &fr, sp)?;
+                out["output_spectrogram_plot_path"] = json!(sp);
+                out["spectrogram_plot"] = info;
+            }
+        }
+        Ok(out)
     })
     .await
     .map_err(|e| format!("compare_audio_files worker failed: {e}"))?
