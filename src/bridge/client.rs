@@ -661,14 +661,17 @@ impl BridgeClient {
         let claim_marker_path = inbox.join(format!("{}.json.claim", request.id));
         let cancel_marker_path = inbox.join(format!("{}.json.cancel", request.id));
         let is_eel2_target = target_root == self.eel2_root;
-        if is_eel2_target {
+        {
             static JANITOR_TICK: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
             if JANITOR_TICK
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 .is_multiple_of(4)
             {
-                janitor_eel2_inbox_markers(&inbox, Duration::from_secs(30)).await;
+                if is_eel2_target {
+                    janitor_eel2_inbox_markers(&inbox, Duration::from_secs(30)).await;
+                }
+                janitor_outbox_responses(&outbox, Duration::from_secs(60)).await;
             }
         }
         let temporary_path = inbox.join(format!(".{}.{}.tmp", request.id, std::process::id()));
@@ -878,6 +881,35 @@ async fn cleanup_completed_markers(inbox: &Path, id: Uuid, response_path: &Path)
     // Remove request first; only clear .done/.claim when removal succeeded or .json is gone.
     let json_gone = remove_json_with_retry(&inbox.join(format!("{id}.json"))).await;
     finalize_after_json_removal(inbox, id, response_path, json_gone).await;
+}
+
+async fn janitor_outbox_responses(outbox: &Path, min_age: Duration) {
+    if let Ok(mut rd) = tokio::fs::read_dir(outbox).await {
+        let now = std::time::SystemTime::now();
+        let mut scanned = 0usize;
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            scanned += 1;
+            if scanned > 1000 {
+                break;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if let Ok(modified) = meta.modified()
+                && let Ok(age) = now.duration_since(modified)
+                && age >= min_age
+            {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+        }
+    }
 }
 
 async fn janitor_eel2_inbox_markers(inbox: &Path, min_age: Duration) {
@@ -1921,4 +1953,37 @@ mod audit_eel_fix_tests {
         assert!(matches!(err, BridgeError::InvalidResponseFile { .. }), "expected InvalidResponseFile, got {err:?}");
         assert!(!root.join("outbox").join(format!("{req_id}.json")).exists(), "corrupt response file must be removed from outbox");
     }
+    #[test]
+    fn audit_eel_emit_jstr_handles_non_utf8_bytes() {
+        let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
+        assert!(eel.contains("function is_valid_utf8_eel(s)"));
+        assert!(eel.contains("u8ok = is_valid_utf8_eel(s);"));
+        assert!(eel.contains("(u8ok == 0 && c >= 128) ? ("));
+        assert!(eel.contains("kv_bool(\"chunk_non_utf8\", is_valid_utf8_eel(#chunk_buf) ? 0 : 1);"));
+        assert_eq!(eel_paren_balance(eel), 0, "whole EEL2 paren balance mismatch");
+    }
+
+    #[tokio::test]
+    async fn outbox_janitor_removes_only_stale_json_responses() {
+        use std::time::{Duration, SystemTime};
+        let temp = tempfile::tempdir().unwrap();
+        let stale = temp.path().join("stale.json");
+        let fresh = temp.path().join("fresh.json");
+        let tmp_leftover = temp.path().join("stale.json.tmp");
+        let marker = temp.path().join("stale.json.done");
+        for p in [&stale, &fresh, &tmp_leftover, &marker] {
+            std::fs::write(p, b"{}").unwrap();
+        }
+        let old_time = SystemTime::now() - Duration::from_secs(180);
+        for p in [&stale, &tmp_leftover, &marker] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(old_time)).unwrap();
+        }
+        super::janitor_outbox_responses(temp.path(), Duration::from_secs(60)).await;
+        assert!(!stale.exists(), "stale outbox response must be removed");
+        assert!(fresh.exists(), "fresh outbox response must be kept");
+        assert!(tmp_leftover.exists(), "non-.json files must be left alone");
+        assert!(marker.exists(), "marker files must be left alone");
+    }
+
 }

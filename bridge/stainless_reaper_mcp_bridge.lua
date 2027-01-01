@@ -3111,6 +3111,25 @@ handlers["project.export_audio"] = mutating("MCP: project_export_audio", functio
       selected_track_count = #targets,
     })
   end
+  local saved_strings, saved_nums, saved_sel = {}, {}, {}
+  for _, k in ipairs({ "RENDER_FILE", "RENDER_PATTERN", "RENDER_FORMAT" }) do
+    saved_strings[k] = select(2, reaper.GetSetProjectInfo_String(0, k, "", false)) or ""
+  end
+  saved_nums.RENDER_SETTINGS = reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", 0, false)
+  for i = 0, reaper.CountTracks(0) - 1 do
+    local tr = reaper.GetTrack(0, i)
+    saved_sel[#saved_sel + 1] = { tr = tr, sel = reaper.IsTrackSelected(tr) }
+  end
+  local function restore_export_settings()
+    for k, v in pairs(saved_strings) do reaper.GetSetProjectInfo_String(0, k, v, true) end
+    reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", saved_nums.RENDER_SETTINGS, true)
+    for _, e in ipairs(saved_sel) do
+      if not reaper.ValidatePtr2 or reaper.ValidatePtr2(0, e.tr, "MediaTrack*") then
+        reaper.SetTrackSelected(e.tr, e.sel)
+      end
+    end
+  end
+
   if source == "stems" then
     for index = 0, reaper.CountTracks(0) - 1 do
       reaper.SetTrackSelected(reaper.GetTrack(0, index), false)
@@ -3120,6 +3139,10 @@ handlers["project.export_audio"] = mutating("MCP: project_export_audio", functio
   reaper.GetSetProjectInfo_String(0, "RENDER_FILE", args.render_dir, true)
   reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", args.render_pattern, true)
   local format_ok = reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", args.format_code, true)
+  if format_ok == false then
+    restore_export_settings()
+    return nil, "RENDER_FORMAT write rejected by REAPER (format_ok=false) — export aborted before rendering wrong format"
+  end
   local settings = reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", 0, false)
   local source_mask = 0x0003
   settings = settings & ~source_mask
@@ -3130,11 +3153,16 @@ handlers["project.export_audio"] = mutating("MCP: project_export_audio", functio
   local _, readback_format = reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", "", false)
   local readback_settings = reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", 0, false)
   local selected_track_count = reaper.CountSelectedTracks(0)
-  reaper.Main_OnCommand(42230, 0)
+  local run_ok, run_err = pcall(reaper.Main_OnCommand, 42230, 0)
+  restore_export_settings()
+  if not run_ok then
+    return nil, "project.export_audio render failed: " .. tostring(run_err)
+  end
   return {
     rendered = true,
     source = source,
     format_ok = format_ok,
+    settings_restored = true,
     selected_track_count = selected_track_count,
     sent = {
       render_dir = args.render_dir,
@@ -3401,7 +3429,10 @@ local function render_apply_prepare(saved, folder, pattern, source_bits, start_t
   local _, targets = reaper.GetSetProjectInfo_String(0, "RENDER_TARGETS", "", false)
   local list = {}
   for t in tostring(targets or ""):gmatch("[^;]+") do list[#list + 1] = t end
-  return list, (format_ok ~= false)
+  if format_ok == false then
+    error("RENDER_FORMAT write rejected by REAPER (format_ok=false) — render aborted before rendering wrong format", 0)
+  end
+  return list, true
 end
 
 local function path_inside_dir(target, dir)
@@ -5276,11 +5307,20 @@ end
 end)()
 
 handlers["track.get_state_chunk"] = function(request)
-  local track, index, err = resolve_mutable_track(request.args)
+  local args = request.args or {}
+  local track, index, err = resolve_mutable_track(args)
   if not track then return nil, err end
   local ok, chunk = reaper.GetTrackStateChunk(track, "", false)
   if not ok then return nil, "GetTrackStateChunk failed" end
-  return { track_index = index, chunk = chunk }
+  local u8_ok = json.is_valid_utf8(chunk)
+  local out = {
+    track_index = index, chunk = chunk,
+    chunk_non_utf8 = (not u8_ok), chunk_byte_length = #chunk,
+  }
+  if not u8_ok or args.include_base64 == true then
+    out.chunk_base64 = json.b64_encode(chunk)
+  end
+  return out
 end
 
 handlers["track.template_save"] = mutating("MCP: track_template_save", function(request)
@@ -11620,6 +11660,7 @@ handlers["fx.batch_set_params"] = mutating("MCP: fx_batch_set_params", function(
     local ea = {}
     for k, v in pairs(e) do ea[k] = v end
     if ea.tolerance == nil and ea.tolerance_norm == nil and args.tolerance ~= nil then ea.tolerance = args.tolerance end
+    if ea.verify_readback == nil and args.verify_readback ~= nil then ea.verify_readback = args.verify_readback end
 
     local kind = "track"
     local owner, track_index, item_index
@@ -11716,13 +11757,17 @@ handlers["fx.batch_set_params"] = mutating("MCP: fx_batch_set_params", function(
   end
 
   local failed = #results - applied
+  local any_readback_skipped = args.verify_readback == false
+  for _, r in ipairs(results) do if r.readback_skipped then any_readback_skipped = true end end
   return {
     success = failed == 0, partial = failed > 0 and applied > 0,
     total = #results, applied = applied, failed = failed,
     exact_count = exact_count, quantized_count = quantized_count,
     results = results, entries = results, errors = errors,
     undo_grouped = true, settle_polling = false,
-    note = "One shared undo block, one direct write per entry followed by immediate readback, no per-parameter settle polling. Use fx_set_param individually for async VST parameters that need settle verification.",
+    note = any_readback_skipped
+      and "One shared undo block, one direct write per entry. verify_readback=false entries were written once with NO getter comparison (readback_skipped=true, readback_verified=false); success/verified reflect write completion, not getter readback — verify via render."
+      or "One shared undo block, one direct write per entry followed by immediate readback, no per-parameter settle polling. Use fx_set_param individually for async VST parameters that need settle verification.",
   }
 end, true, true)
 

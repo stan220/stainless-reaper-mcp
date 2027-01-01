@@ -18897,3 +18897,168 @@ fn issue35_fx_set_chunk_param_equivalence_vs_recompressed_text() {
     assert_eq!(rbad["ok"], false);
     assert!(rbad["error"]["message"].as_str().unwrap().contains("expected_params"));
 }
+
+#[test]
+fn audit_track_get_state_chunk_non_utf8_reports_flag_and_base64() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        __raw_chunk = "<TRACK\nNAME Lead\nPRESETNAME " .. string.char(177, 199, 128) .. "\n>"
+        reaper.GetTrackStateChunk = function() return true, __raw_chunk end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let res = call_lua(&lua, temp.path(), "track.get_state_chunk", json!({"track_index": 0}));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["data"]["chunk_non_utf8"], true, "{res}");
+    let expected_len: usize = lua.load("return #__raw_chunk").eval::<usize>().unwrap();
+    assert_eq!(res["data"]["chunk_byte_length"], expected_len);
+    let b64 = res["data"]["chunk_base64"].as_str().expect("chunk_base64 present");
+    assert!(!b64.is_empty());
+
+    lua.load(r#"reaper.GetTrackStateChunk = function() return true, "<TRACK\nNAME Lead\n>" end"#)
+        .exec()
+        .unwrap();
+    let clean = call_lua(
+        &lua,
+        temp.path(),
+        "track.get_state_chunk",
+        json!({"track_index": 0, "include_base64": true}),
+    );
+    assert_eq!(clean["ok"], true, "{clean}");
+    assert_eq!(clean["data"]["chunk_non_utf8"], false);
+    assert_eq!(clean["data"]["chunk"], "<TRACK\nNAME Lead\n>");
+    assert!(clean["data"]["chunk_base64"].is_string());
+}
+
+#[test]
+fn audit_fx_batch_set_params_top_level_verify_readback_false() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        __writes = 0
+        reaper.UpdateArrange = function() end
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetFXName = function() return true, "CachedGetterVST" end
+        reaper.TrackFX_GetNumParams = function() return 4 end
+        reaper.TrackFX_GetParamName = function(tr, fx, p) return true, "Param " .. p end
+        reaper.TrackFX_SetParamNormalized = function() __writes = __writes + 1; return true end
+        reaper.TrackFX_GetParamNormalized = function() return 0.11 end
+        reaper.TrackFX_GetParam = function() return 0.11, 0, 1 end
+        reaper.TrackFX_FormatParamValue = function() return true, "stale" end
+        reaper.TrackFX_FormatParamValueNormalized = function(tr, fx, p, v) return true, string.format("%.2f norm", v) end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let batch = call_lua(
+        &lua,
+        temp.path(),
+        "fx.batch_set_params",
+        json!({
+            "track_index": 0, "verify_readback": false,
+            "entries": [
+                {"fx_index": 0, "param": 1, "normalized_value": 0.33},
+                {"fx_index": 0, "param_index": 3, "normalized_value": 0.77}
+            ]
+        }),
+    );
+    assert_eq!(batch["ok"], true, "{batch}");
+    assert_eq!(batch["data"]["success"], true, "{batch}");
+    assert_eq!(batch["data"]["applied"], 2);
+    assert_eq!(batch["data"]["failed"], 0);
+    assert_eq!(batch["data"]["results"][0]["readback_skipped"], true);
+    assert_eq!(batch["data"]["results"][1]["param_index"], 3);
+    let writes: i64 = lua.globals().get("__writes").unwrap();
+    assert_eq!(writes, 2);
+}
+
+#[test]
+fn audit_render_stems_and_export_audio_abort_on_format_reject_and_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, command_log) = mutation_lua(temp.path()).unwrap();
+    lua.load(RENDER_MOCK_FOR_20).exec().unwrap();
+    lua.load(
+        r#"
+        local orig_gsps = reaper.GetSetProjectInfo_String
+        __fail_fmt_writes = 0
+        reaper.GetSetProjectInfo_String = function(proj, key, val, set)
+          if key == "RENDER_FORMAT" and set and __fail_fmt_writes > 0 then
+            __fail_fmt_writes = __fail_fmt_writes - 1
+            return false
+          end
+          return orig_gsps(proj, key, val, set)
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let folder = temp.path().join("stems_fmt_reject").to_string_lossy().into_owned();
+    lua.globals().set("__fail_fmt_writes", 1).unwrap();
+    let stems = call_lua(
+        &lua,
+        temp.path(),
+        "render.stems",
+        json!({
+            "output_folder": folder, "track_indices": [0, 1],
+            "format_code": "calf", "overwrite": true,
+        }),
+    );
+    assert_eq!(stems["ok"], false, "{stems}");
+    assert!(
+        stems["error"]["message"].as_str().unwrap_or("").contains("RENDER_FORMAT write rejected")
+            || stems.to_string().contains("RENDER_FORMAT write rejected"),
+        "{stems}"
+    );
+    assert_eq!(lua.globals().get::<i64>("__fail_fmt_writes").unwrap(), 0);
+    assert_eq!(
+        lua.globals().get::<mlua::Table>("__test_state").unwrap().get::<mlua::Table>("rcfg_str").unwrap().get::<String>("RENDER_FORMAT").unwrap(),
+        "evaw",
+        "RENDER_FORMAT must be restored after rejected write"
+    );
+    assert!(
+        !command_log.borrow().iter().any(|c| c == "render_exec"),
+        "render must NOT execute when RENDER_FORMAT write is rejected"
+    );
+
+    lua.globals().set("__fail_fmt_writes", 1).unwrap();
+    let rejected_export = call_lua(
+        &lua,
+        temp.path(),
+        "project.export_audio",
+        json!({
+            "render_dir": folder, "render_pattern": "mix.wav",
+            "format_code": "calf", "source": "master",
+        }),
+    );
+    assert_eq!(rejected_export["ok"], false, "{rejected_export}");
+    assert_eq!(lua.globals().get::<i64>("__fail_fmt_writes").unwrap(), 0);
+    let rcfg: mlua::Table = lua.globals().get::<mlua::Table>("__test_state").unwrap().get("rcfg_str").unwrap();
+    assert_eq!(rcfg.get::<String>("RENDER_FORMAT").unwrap(), "evaw");
+    assert_eq!(rcfg.get::<String>("RENDER_FILE").unwrap(), "orig_dir");
+    assert_eq!(rcfg.get::<String>("RENDER_PATTERN").unwrap(), "orig_pat");
+    assert!(!command_log.borrow().iter().any(|c| c == "render_exec"));
+
+    let ok_export = call_lua(
+        &lua,
+        temp.path(),
+        "project.export_audio",
+        json!({
+            "render_dir": folder, "render_pattern": "mix.wav",
+            "format_code": "calf", "source": "master",
+        }),
+    );
+    assert_eq!(ok_export["ok"], true, "{ok_export}");
+    assert_eq!(ok_export["data"]["settings_restored"], true);
+    assert_eq!(ok_export["data"]["readback"]["render_format"], "calf");
+    assert_eq!(rcfg.get::<String>("RENDER_FORMAT").unwrap(), "evaw");
+    assert_eq!(rcfg.get::<String>("RENDER_FILE").unwrap(), "orig_dir");
+    assert_eq!(rcfg.get::<String>("RENDER_PATTERN").unwrap(), "orig_pat");
+    assert!(command_log.borrow().iter().any(|c| c == "render_exec"));
+}

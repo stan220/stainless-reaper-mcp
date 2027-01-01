@@ -2144,12 +2144,15 @@ struct FxBatchSetParamsParams {
     /// Default track index (0-based or -1 master) for entries that omit their own track_index.
     #[serde(default)]
     track_index: Option<i64>,
-    /// Array (or JSON array string) of 1..500 entries `{track_index?, fx_index, param (index or name), value | normalized_value | formatted_value | relative, raw?, normalized?, tolerance?, item_index?}`.
+    /// Array (or JSON array string) of 1..500 entries `{track_index?, fx_index, param (index or name, or param_index), value | normalized_value | formatted_value | relative, raw?, normalized?, tolerance?, verify_readback?, item_index?}`.
     #[schemars(schema_with = "crate::any_json_schema")]
     entries: Value,
     /// Default normalized tolerance for quantized step landings in this batch (0..1, default 0.002). Per-entry tolerance overrides.
     #[serde(default)]
     tolerance: Option<f64>,
+    /// Default readback verification for entries that omit it (default true). Set false for cached-getter plugins (write once, no getter check, readback_skipped=true). Per-entry verify_readback overrides.
+    #[serde(default)]
+    verify_readback: Option<bool>,
     /// When true, invalid entries are skipped and reported in errors instead of failing the whole batch before any write. Default false validates all entries before any write.
     #[serde(default)]
     allow_partial: bool,
@@ -5441,6 +5444,39 @@ fn normalize_fx_set_param_response(raw: String) -> String {
             payload["error"] = err;
             return serde_json::to_string_pretty(&payload).unwrap_or(raw);
         }
+    }
+    raw
+}
+
+fn normalize_fx_batch_outer_success(raw: String) -> String {
+    if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+        && payload.get("success").and_then(Value::as_bool) == Some(true)
+        && payload
+            .get("data")
+            .and_then(|d| d.get("success"))
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        let data = payload.get("data").cloned().unwrap_or(json!({}));
+        let failed = data.get("failed").and_then(Value::as_u64).unwrap_or(0);
+        let total = data.get("total").and_then(Value::as_u64).unwrap_or(0);
+        let applied = data.get("applied").and_then(Value::as_u64).unwrap_or(0);
+        let first_msg = data
+            .get("errors")
+            .and_then(Value::as_array)
+            .and_then(|errs| errs.first())
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("One or more FX parameter entries failed verification");
+        payload["success"] = json!(false);
+        payload["error"] = json!({
+            "code": "BATCH_SET_PARAMS_PARTIAL_FAILURE",
+            "message": format!("{failed}/{total} FX parameter writes failed (applied={applied}): {first_msg}"),
+            "partial": data.get("partial").and_then(Value::as_bool).unwrap_or(false),
+            "retryable": false,
+            "verification_scope": "host_parameter_readback",
+        });
+        return serde_json::to_string_pretty(&payload).unwrap_or(raw);
     }
     raw
 }
@@ -9923,7 +9959,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Batched FX parameter writes in ONE bridge call and ONE undo block — ideal for ReaXComp band setups or 10-track mix passes (replaces 30-60 sequential fx_set_param roundtrips and settle sleeps). `entries` is a native array (or JSON string) of 1..500 objects `{track_index?, fx_index, param (index or name), value (display units) | normalized_value (0..1) | formatted_value, raw?, normalized?, tolerance?, item_index?}`. All entries are validated up front via pure planning — any invalid entry returns error with ZERO writes unless `allow_partial: true`. Applies direct writes with one immediate readback pass per entry (NO async settle-poll loops) and shared tolerance (default 0.002 normalized; per-entry `tolerance` overrides). Returns `{success, partial, total, applied, failed, exact_count, quantized_count, results, errors}`. For async plugins like Ozone where queued writes land later, use fx_set_param individually. Supports dry_run."#
+        description = r#"Batched FX parameter writes in ONE bridge call and ONE undo block — ideal for ReaXComp band setups or 10-track mix passes (replaces 30-60 sequential fx_set_param roundtrips and settle sleeps). `entries` is a native array (or JSON string) of 1..500 objects `{track_index?, fx_index, param (index or name, or param_index), value (display units) | normalized_value (0..1) | formatted_value, raw?, normalized?, tolerance?, verify_readback?, item_index?}`. All entries are validated up front via pure planning — any invalid entry returns error with ZERO writes unless `allow_partial: true`. Applies direct writes with one immediate readback pass per entry (NO async settle-poll loops) and shared tolerance (default 0.002 normalized; per-entry `tolerance` overrides). `verify_readback: false` (top-level default or per-entry override) writes once with no getter comparison (`readback_skipped: true`, `success: true` on write completion) — use for cached-getter VST3s (Neutron modules) and verify via render. Top-level `success` is false whenever any entry fails (`data.success` false). Returns `{success, partial, total, applied, failed, exact_count, quantized_count, results, errors}`. For async plugins like Ozone where queued writes land later, use fx_set_param individually. Supports dry_run."#
     )]
     async fn fx_batch_set_params(&self, Parameters(params): Parameters<FxBatchSetParamsParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1) {
@@ -9937,16 +9973,19 @@ impl ReaperUnifiedServer {
         {
             return command_error("VALUE_OUT_OF_RANGE", "entries must contain 1..500 parameter edits");
         }
-        self.execute_mutation(
-            "fx.batch_set_params",
-            json!({
-                "track_index": params.track_index, "entries": params.entries,
-                "tolerance": params.tolerance, "allow_partial": params.allow_partial,
-                "dry_run": params.dry_run,
-            }),
-            "fx_batch_set_params",
-        )
-        .await
+        let raw = self
+            .execute_mutation(
+                "fx.batch_set_params",
+                json!({
+                    "track_index": params.track_index, "entries": params.entries,
+                    "tolerance": params.tolerance, "allow_partial": params.allow_partial,
+                    "verify_readback": params.verify_readback,
+                    "dry_run": params.dry_run,
+                }),
+                "fx_batch_set_params",
+            )
+            .await;
+        normalize_fx_batch_outer_success(raw)
     }
 
     #[tool(
@@ -13517,6 +13556,38 @@ impl Default for ReaperUnifiedServer {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn normalize_fx_batch_outer_success_aligns_envelope_with_data() {
+        let failed_raw = serde_json::json!({
+            "ok": true, "success": true,
+            "data": {
+                "success": false, "partial": true, "total": 2, "applied": 1, "failed": 1,
+                "errors": [{"entry_index": 1, "message": "readback mismatch"}]
+            }
+        }).to_string();
+        let fixed: Value = serde_json::from_str(&normalize_fx_batch_outer_success(failed_raw)).unwrap();
+        assert_eq!(fixed["success"], false);
+        assert_eq!(fixed["data"]["success"], false);
+        assert_eq!(fixed["error"]["code"], "BATCH_SET_PARAMS_PARTIAL_FAILURE");
+        assert_eq!(fixed["error"]["partial"], true);
+
+        let ok_raw = serde_json::json!({
+            "ok": true, "success": true,
+            "data": {"success": true, "total": 2, "applied": 2, "failed": 0}
+        }).to_string();
+        let ok_out: Value = serde_json::from_str(&normalize_fx_batch_outer_success(ok_raw)).unwrap();
+        assert_eq!(ok_out["success"], true);
+        assert!(ok_out.get("error").is_none());
+
+        let skipped_raw = serde_json::json!({
+            "ok": true, "success": true,
+            "data": {"success": true, "total": 1, "applied": 1, "failed": 0, "results": [{"readback_skipped": true}]}
+        }).to_string();
+        let skip_out: Value = serde_json::from_str(&normalize_fx_batch_outer_success(skipped_raw)).unwrap();
+        assert_eq!(skip_out["success"], true);
+    }
+
     use super::*;
 
     #[test]

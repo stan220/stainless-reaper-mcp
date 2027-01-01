@@ -508,22 +508,60 @@ function emit_bool(b)
   b != 0 ? ( emit_lit("true") ) : ( emit_lit("false") );
 );
 
-function emit_jstr(s)
-local(i n c)
+function is_valid_utf8_eel(s)
+local(i n b b2 b3 b4 ok)
 (
+  i = 0; n = strlen(s); ok = 1;
+  while (i < n && ok) (
+    b = str_getchar(s, i, 'cu');
+    (b < 128) ? ( i += 1 )
+    : (b >= 194 && b <= 223) ? (
+        b2 = (i+1 < n) ? str_getchar(s, i+1, 'cu') : -1;
+        (b2 >= 128 && b2 <= 191) ? ( i += 2 ) : ( ok = 0 );
+      )
+    : (b >= 224 && b <= 239) ? (
+        b2 = (i+1 < n) ? str_getchar(s, i+1, 'cu') : -1;
+        b3 = (i+2 < n) ? str_getchar(s, i+2, 'cu') : -1;
+        ok = (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191) ? 1 : 0;
+        (b == 224 && b2 >= 0 && b2 < 160) ? ( ok = 0 ) : (0);
+        (b == 237 && b2 >= 160) ? ( ok = 0 ) : (0);
+        ok ? ( i += 3 ) : (0);
+      )
+    : (b >= 240 && b <= 244) ? (
+        b2 = (i+1 < n) ? str_getchar(s, i+1, 'cu') : -1;
+        b3 = (i+2 < n) ? str_getchar(s, i+2, 'cu') : -1;
+        b4 = (i+3 < n) ? str_getchar(s, i+3, 'cu') : -1;
+        ok = (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 && b4 >= 128 && b4 <= 191) ? 1 : 0;
+        (b == 240 && b2 >= 0 && b2 < 144) ? ( ok = 0 ) : (0);
+        (b == 244 && b2 >= 144) ? ( ok = 0 ) : (0);
+        ok ? ( i += 4 ) : (0);
+      )
+    : ( ok = 0 );
+  );
+  ok;
+);
+
+function emit_jstr(s)
+local(i n c u8ok)
+(
+  u8ok = is_valid_utf8_eel(s);
   emit_lit("\"");
   i = 0;
   n = strlen(s);
   while (i < n) (
     c = str_getchar(s, i, 'cu');
-    c == 34 ? ( emit_lit("\\\"") )
-    : c == 92 ? ( emit_lit("\\\\") )
-    : c == 10 ? ( emit_lit("\\n") )
-    : c == 13 ? ( emit_lit("\\r") )
-    : c == 9 ? ( emit_lit("\\t") )
-    : c == 8 ? ( emit_lit("\\b") )
-    : c == 12 ? ( emit_lit("\\f") )
-    : ( c < 32 ? ( fprintf(g_out_fp, "%s%04x", "\\u", c) ) : ( fprintf(g_out_fp, "%c", c) ) );
+    (u8ok == 0 && c >= 128) ? (
+      fprintf(g_out_fp, "%s%04x", "\\u", c)
+    ) : (
+      c == 34 ? ( emit_lit("\\\"") )
+      : c == 92 ? ( emit_lit("\\\\") )
+      : c == 10 ? ( emit_lit("\\n") )
+      : c == 13 ? ( emit_lit("\\r") )
+      : c == 9 ? ( emit_lit("\\t") )
+      : c == 8 ? ( emit_lit("\\b") )
+      : c == 12 ? ( emit_lit("\\f") )
+      : ( c < 32 ? ( fprintf(g_out_fp, "%s%04x", "\\u", c) ) : ( fprintf(g_out_fp, "%c", c) ) );
+    );
     i += 1;
   );
   emit_lit("\"");
@@ -27675,6 +27713,8 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
 (
 obj_begin();
 kv_int("track_index", g_tr_idx); kv_str("chunk", #chunk_buf);
+kv_bool("chunk_non_utf8", is_valid_utf8_eel(#chunk_buf) ? 0 : 1);
+kv_int("chunk_byte_length", strlen(#chunk_buf));
 obj_end();
 );
 
