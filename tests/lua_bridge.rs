@@ -11545,6 +11545,77 @@ fn lua_stamped_heartbeat_reports_build_identity_and_stop_flag_exits_loop_cleanly
 }
 
 #[test]
+fn lua_stop_flag_owner_scoped_and_non_owner_never_consumes_it() {
+    use stainless_reaper_mcp::bridge_identity::stamped_lua_bridge;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = mock_lua(root).unwrap();
+    // A stop.flag already on disk must NOT be deleted by bridge script startup.
+    fs::write(root.join("stop.flag"), b"stop:old-gone-owner:preexisting\n").unwrap();
+    lua.load(stamped_lua_bridge())
+        .set_name("@stainless_reaper_mcp_bridge_stamped.lua")
+        .exec()
+        .unwrap();
+    assert!(
+        root.join("stop.flag").exists(),
+        "bridge startup must not disarm an existing stop.flag"
+    );
+
+    // A leftover stop.flag targeted at a different owner must NOT be consumed by this live lock owner.
+    fs::write(root.join("stop.flag"), b"stop:some-other-owner:123\n").unwrap();
+    lua.load("for i = 1, 20 do reaper.time_precise() end").exec().unwrap();
+    let deferred: Function = lua.globals().get("__unified_test_deferred").unwrap();
+    lua.globals().set("__unified_test_deferred", mlua::Value::Nil).unwrap();
+    deferred.call::<()>(()).unwrap();
+    assert!(
+        root.join("stop.flag").exists(),
+        "bridge must not consume another owner's stop.flag"
+    );
+    assert!(
+        !lua.globals().get::<mlua::Value>("__unified_test_deferred").unwrap().is_nil(),
+        "lock owner must keep running when stop.flag targets another owner"
+    );
+
+    // Our own owner-scoped token stops this loop and cleans lock + flag.
+    let lock_raw = fs::read_to_string(root.join("bridge.lock")).unwrap();
+    let lock_v: Value = serde_json::from_str(&lock_raw).unwrap();
+    let our_owner = lock_v["owner"].as_str().unwrap().to_string();
+    fs::write(root.join("stop.flag"), format!("stop:{our_owner}:uuid-1\n")).unwrap();
+    lua.load("for i = 1, 20 do reaper.time_precise() end").exec().unwrap();
+    let deferred: Function = lua.globals().get("__unified_test_deferred").unwrap();
+    lua.globals().set("__unified_test_deferred", mlua::Value::Nil).unwrap();
+    deferred.call::<()>(()).unwrap();
+    assert!(!root.join("stop.flag").exists(), "own stop.flag consumed on exit");
+    assert!(!root.join("bridge.lock").exists(), "own bridge.lock removed on exit");
+    assert!(lua.globals().get::<mlua::Value>("__unified_test_deferred").unwrap().is_nil());
+}
+
+#[test]
+fn lua_non_owner_loop_exits_without_deleting_stop_flag() {
+    use stainless_reaper_mcp::bridge_identity::stamped_lua_bridge;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lua = mock_lua(root).unwrap();
+    lua.load(stamped_lua_bridge())
+        .set_name("@stainless_reaper_mcp_bridge_stamped.lua")
+        .exec()
+        .unwrap();
+
+    // Simulate another owner having taken bridge.lock; loop must exit via BRIDGE_LOCK_LOST without touching stop.flag.
+    fs::write(root.join("bridge.lock"), b"{\"owner\":\"other-live-owner\",\"alive_at_unix_ms\":1}\n").unwrap();
+    fs::write(root.join("stop.flag"), b"stop:third-owner:777\n").unwrap();
+    lua.load("for i = 1, 20 do reaper.time_precise() end").exec().unwrap();
+    let deferred: Function = lua.globals().get("__unified_test_deferred").unwrap();
+    lua.globals().set("__unified_test_deferred", mlua::Value::Nil).unwrap();
+    deferred.call::<()>(()).unwrap();
+    assert!(root.join("stop.flag").exists(), "non-owner must never consume stop.flag");
+    assert!(root.join("bridge.lock").exists(), "non-owner must not delete another owner's lock");
+    assert!(lua.globals().get::<mlua::Value>("__unified_test_deferred").unwrap().is_nil());
+}
+
+#[test]
 fn lua_fixed_lanes_official_api_fields_and_master_peak() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

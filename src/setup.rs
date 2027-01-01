@@ -45,10 +45,26 @@ fn setup_lock() -> &'static Mutex<()> {
     SETUP_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-static RELOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+fn bootstrap_lock_wait_timeout(opts: &SetupOptions) -> Duration {
+    #[cfg(test)]
+    {
+        opts.wait_timeout
+    }
+    #[cfg(not(test))]
+    {
+        opts.wait_timeout.max(Duration::from_secs(30))
+    }
+}
 
-fn reload_lock() -> &'static Mutex<()> {
-    RELOAD_LOCK.get_or_init(|| Mutex::new(()))
+fn final_health_poll_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(40)
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_secs(10)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -234,7 +250,11 @@ fn stop_lua_bridge_cooperative(
     fs::create_dir_all(bridge_root).map_err(|e| format!("creating bridge root: {e}"))?;
     let owner_before = read_lock_owner(bridge_root);
     let _ = fs::remove_file(&stop_path);
-    let token = format!("stop:{}\n", uuid::Uuid::new_v4());
+    // Owner-scoped token: only the bridge generation owning bridge.lock obeys this stop signal.
+    let token = match owner_before.as_deref() {
+        Some(ob) => format!("stop:{ob}:{}\n", uuid::Uuid::new_v4()),
+        None => format!("stop:{}\n", uuid::Uuid::new_v4()),
+    };
     fs::write(&stop_path, token.as_bytes()).map_err(|e| format!("writing stop.flag: {e}"))?;
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -794,6 +814,15 @@ fn run_inner(
         }
     }
 
+    // Tolerate transition right after bootstrap/reload: poll briefly before reporting false liveness.
+    let health_poll_deadline = Instant::now() + final_health_poll_timeout();
+    while Instant::now() < health_poll_deadline {
+        if heartbeat_fresh(&bridge_root) && heartbeat_fresh(&eel2_root) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 200 }));
+    }
+
     let lua_now = heartbeat_fresh(&bridge_root);
     let eel_now = heartbeat_fresh(&eel2_root);
     let (now_ls, now_es) = stale_alive_flags(&bridge_root);
@@ -921,6 +950,7 @@ fn cross_lock_is_stale(lock_path: &Path, stale_after: Duration) -> bool {
     false
 }
 
+#[cfg(test)]
 fn acquire_cross_process_lock(bridge_root: &Path) -> io::Result<Option<CrossProcessLock>> {
     acquire_named_cross_process_lock(
         bridge_root,
@@ -1060,22 +1090,16 @@ fn busy_lock_report(bridge_root: &Path, lock_name: &str, opts: &SetupOptions) ->
     let eel_alive = heartbeat_fresh(&bridge_root.join("adapters").join("eel2"));
     let stale_here = stale_alive_flags(bridge_root);
     let restart_required = stale_here.0 || stale_here.1;
-    let msg = if lock_name == "auto_setup.lock" {
-        format!(
-            "Another process holds the cross-process auto-setup lock ({lock_name}, path={}); skipped spawning REAPER or bootstrap to avoid duplicate instances. Lock contents: {}",
-            lock_path.display(),
-            holder_raw.trim()
-        )
-    } else {
-        format!(
-            "Another process holds the bridge reload lock ({lock_name}, path={}); skipped concurrent bridge reload. Lock contents: {}",
-            lock_path.display(),
-            holder_raw.trim()
-        )
-    };
+    let msg = format!(
+        "Another process holds the shared cross-process setup/bootstrap lock ({lock_name}, path={}); skipped spawning REAPER or bootstrap to avoid duplicate bridge loops. Lock contents: {}",
+        lock_path.display(),
+        holder_raw.trim()
+    );
+    let eel_root = bridge_root.join("adapters").join("eel2");
+    let both_expected = bridge_running_expected(bridge_root) && bridge_running_expected(&eel_root);
     SetupReport {
         ok: if opts.reload_stale_bridges {
-            false
+            both_expected
         } else {
             lua_alive && eel_alive
         },
@@ -1102,56 +1126,59 @@ fn busy_lock_report(bridge_root: &Path, lock_name: &str, opts: &SetupOptions) ->
     }
 }
 
+fn write_last_setup_report(bridge_root: &Path, report: &SetupReport) {
+    let dir = bridge_root.join("logs");
+    if fs::create_dir_all(&dir).is_ok()
+        && let Ok(bytes) = serde_json::to_vec_pretty(report)
+    {
+        let _ = fs::write(dir.join("last_setup_report.json"), bytes);
+    }
+}
+
+fn settled_busy_lock_report(bridge_root: &Path, opts: &SetupOptions) -> SetupReport {
+    let eel_root = bridge_root.join("adapters").join("eel2");
+    let deadline = Instant::now() + final_health_poll_timeout();
+    while Instant::now() < deadline {
+        if heartbeat_fresh(bridge_root) && heartbeat_fresh(&eel_root) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 200 }));
+    }
+    busy_lock_report(bridge_root, "auto_setup.lock", opts)
+}
+
 pub fn run_auto_setup(opts: &SetupOptions) -> Result<SetupReport> {
-    if opts.reload_stale_bridges && !opts.dry_run {
-        let _guard = reload_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut reload_opts = opts.clone();
-        reload_opts.launch_reaper = false;
-        let bridge_root = bridge_root_for_opts(&reload_opts);
-        let cross_lock = acquire_named_cross_process_lock(
-            &bridge_root,
-            "bridge_reload.lock",
-            Duration::from_secs(3),
-            Duration::from_secs(60),
-        )?;
-        if cross_lock.is_none() {
-            return Ok(busy_lock_report(
-                &bridge_root,
-                "bridge_reload.lock",
-                &reload_opts,
-            ));
-        }
-        let report = run_inner(&reload_opts, &real_spawn, &reaper_process_running)?;
-        drop(cross_lock);
-        let dir = bridge_root.join("logs");
-        if fs::create_dir_all(&dir).is_ok()
-            && let Ok(bytes) = serde_json::to_vec_pretty(&report)
-        {
-            let _ = fs::write(dir.join("last_setup_report.json"), bytes);
-        }
+    // Serialize every setup/bootstrap/reload path on one in-process mutex and one cross-process lock
+    // (auto_setup.lock) so reload vs normal setup can never race on bootstrap_start_bridges.lua or stop.flag.
+    let _guard = setup_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut effective_opts = opts.clone();
+    if opts.reload_stale_bridges {
+        effective_opts.launch_reaper = false;
+    }
+    let bridge_root = bridge_root_for_opts(&effective_opts);
+    if opts.dry_run {
+        let report = if effective_opts.reload_stale_bridges {
+            run_inner(&effective_opts, &real_spawn, &reaper_process_running)?
+        } else {
+            run_auto_setup_inner(&effective_opts, &bridge_root)?
+        };
         return Ok(report);
     }
 
-    let _guard = setup_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let bridge_root = bridge_root_for_opts(opts);
-    let cross_lock = if opts.dry_run {
-        None
-    } else {
-        acquire_cross_process_lock(&bridge_root)?
-    };
-    if !opts.dry_run && cross_lock.is_none() {
-        return Ok(busy_lock_report(&bridge_root, "auto_setup.lock", opts));
+    let cross_lock = acquire_named_cross_process_lock(
+        &bridge_root,
+        "auto_setup.lock",
+        bootstrap_lock_wait_timeout(&effective_opts),
+        Duration::from_secs(120),
+    )?;
+    if cross_lock.is_none() {
+        let report = settled_busy_lock_report(&bridge_root, &effective_opts);
+        write_last_setup_report(&bridge_root, &report);
+        return Ok(report);
     }
-    let report = run_auto_setup_inner(opts, &bridge_root)?;
+    let report = run_auto_setup_inner(&effective_opts, &bridge_root)?;
     drop(cross_lock);
-    if !opts.dry_run {
-        let dir = bridge_root.join("logs");
-        if fs::create_dir_all(&dir).is_ok()
-            && let Ok(bytes) = serde_json::to_vec_pretty(&report)
-        {
-            let _ = fs::write(dir.join("last_setup_report.json"), bytes);
-        }
-    }
+    write_last_setup_report(&bridge_root, &report);
     Ok(report)
 }
 
@@ -1816,25 +1843,52 @@ mod tests {
     }
 
     #[test]
-    fn reload_lock_is_independent_of_auto_setup_lock() {
+    fn reload_and_auto_setup_share_single_cross_process_lock() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("bridge_data");
-        let setup_guard = acquire_cross_process_lock(&root).unwrap().unwrap();
-        let t0 = Instant::now();
-        let reload_guard = acquire_named_cross_process_lock(
-            &root,
-            "bridge_reload.lock",
-            Duration::from_secs(3),
-            Duration::from_secs(60),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(t0.elapsed() < Duration::from_secs(1));
-        assert!(root.join("bridge_reload.lock").exists());
-        drop(reload_guard);
+        let scripts = tmp.path().join("Scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let root = scripts.join("reaper_unified_bridge_data");
+        fs::create_dir_all(&root).unwrap();
+        let reaper_exe = tmp.path().join("reaper.exe");
+        fs::write(&reaper_exe, b"dummy").unwrap();
+        write_fresh_heartbeat_for_test(&root);
+        write_fresh_heartbeat_for_test(&root.join("adapters/eel2"));
+
+        // Hold the shared cross-process lock; reload_stale_bridges=true must not bypass it on a separate lock.
+        let held = acquire_cross_process_lock(&root).unwrap().unwrap();
         assert!(root.join("auto_setup.lock").exists());
-        drop(setup_guard);
+        let reload_opts = SetupOptions {
+            scripts_dir: Some(scripts.clone()),
+            bridge_root: Some(root.clone()),
+            reaper_exe: Some(reaper_exe.clone()),
+            reload_stale_bridges: true,
+            wait_timeout: Duration::from_millis(80),
+            ..Default::default()
+        };
+        let r_reload = run_auto_setup(&reload_opts).unwrap();
+        assert!(!r_reload.lua_bridge_started && !r_reload.eel2_bridge_started);
+        assert!(!root.join("bridge_reload.lock").exists(), "reload must not use a separate lock");
+        assert!(!root.join("bootstrap_start_bridges.lua").exists(), "contended reload must not delegate bootstrap");
+
+        // Normal setup path must also respect the same held cross-process lock.
+        let normal_opts = SetupOptions {
+            scripts_dir: Some(scripts.clone()),
+            bridge_root: Some(root.clone()),
+            reaper_exe: Some(reaper_exe),
+            reload_stale_bridges: false,
+            launch_reaper: false,
+            wait_timeout: Duration::from_millis(80),
+            ..Default::default()
+        };
+        let r_normal = run_auto_setup(&normal_opts).unwrap();
+        assert!(!r_normal.lua_bridge_started && !r_normal.eel2_bridge_started);
+        assert!(!root.join("bootstrap_start_bridges.lua").exists());
+
+        // Once released, both paths acquire the same lock and complete without contention errors.
+        drop(held);
         assert!(!root.join("auto_setup.lock").exists());
+        let r_after = run_auto_setup(&normal_opts).unwrap();
+        assert!(r_after.ok, "after lock release setup should see live bridges: {r_after:?}");
     }
 
     #[test]

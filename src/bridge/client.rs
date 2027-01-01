@@ -1982,6 +1982,33 @@ mod audit_eel_fix_tests {
         assert_eq!(eel_paren_balance(eel), 0, "whole EEL2 paren balance mismatch");
     }
 
+    #[test]
+    fn eel2_display_parser_accepts_decimal_comma() {
+        let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
+        let s = eel.find("function emit_display_value_roundtrip(").unwrap();
+        let e = eel[s + 30..].find("\nfunction ").map(|o| s + 30 + o).unwrap_or(eel.len());
+        let sub = &eel[s..e];
+        assert!(sub.contains("ch2 == 44 || ch2 == 46"), "EEL2 display parser must accept comma token chars");
+        assert!(sub.contains("lc > ld"), "EEL2 display parser must pick rightmost decimal separator");
+        assert!(sub.contains("? 44 : 46"), "EEL2 display parser must support comma decimal separator");
+        assert_eq!(eel_paren_balance(eel), 0, "whole EEL2 paren balance mismatch");
+    }
+
+    #[test]
+    fn eel2_lock_ownership_grace_and_transient_read_tolerance() {
+        let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
+        let s = eel.find("function eel2_other_owner_fresh(").unwrap();
+        let e = eel[s + 30..].find("\nfunction ").map(|o| s + 30 + o).unwrap_or(eel.len());
+        assert!(eel[s..e].contains("age < 30000"), "EEL2 lock ownership grace must be 30s for render blocks");
+        assert!(eel.contains("function eel2_self_lock_state()"));
+        let l = eel.find("function eel2_main_loop()").unwrap();
+        let le = eel[l + 25..].find("\nfunction ").map(|o| l + 25 + o).unwrap_or(eel.len());
+        let loop_src = &eel[l..le];
+        assert!(loop_src.contains("eel2_self_lock_state()"), "EEL2 loop must check lock ownership every stop tick");
+        assert!(loop_src.contains("now - lock_bad_since >= 10.0"), "EEL2 loop must tolerate transient unreadable lock reads");
+        assert_eq!(eel_paren_balance(eel), 0, "whole EEL2 paren balance mismatch");
+    }
+
     #[tokio::test]
     async fn outbox_janitor_removes_only_stale_json_responses() {
         use std::time::{Duration, SystemTime};

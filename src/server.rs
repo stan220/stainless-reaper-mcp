@@ -5617,6 +5617,113 @@ fn hoist_error_details(v: &mut Value) {
     }
 }
 
+fn normalize_decimal_token_rust(tok: &str) -> Option<f64> {
+    let mut s = tok.replace(['\u{2212}', '\u{2013}'], "-");
+    let has_comma = s.contains(',');
+    let has_dot = s.contains('.');
+    if has_comma && has_dot {
+        let lc = s.rfind(',').unwrap_or(0);
+        let ld = s.rfind('.').unwrap_or(0);
+        if lc > ld {
+            s = s.replace('.', "").replace(',', ".");
+        } else {
+            s = s.replace(',', "");
+        }
+    } else if has_comma {
+        s = s.replace(',', ".");
+    }
+    let trimmed = s.trim_end_matches(['.', ',']);
+    let n: f64 = trimmed.parse().ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn parse_locale_number_rust(lower: &str) -> Option<f64> {
+    let b = lower.as_bytes();
+    let n = b.len();
+    for i in 0..n {
+        let c = b[i];
+        let is_digit = c.is_ascii_digit();
+        let is_sign_num = (c == b'-' || c == b'+')
+            && i + 1 < n
+            && b[i + 1].is_ascii_digit();
+        if is_digit || is_sign_num {
+            let tok_s = i;
+            let mut e = if c == b'-' || c == b'+' { i + 1 } else { i };
+            while e < n && (b[e].is_ascii_digit() || b[e] == b'.' || b[e] == b',') {
+                e += 1;
+            }
+            return normalize_decimal_token_rust(&lower[tok_s..e]);
+        }
+    }
+    for i in 0..n {
+        let c = b[i];
+        let plain_sep = (c == b'.' || c == b',')
+            && i + 1 < n
+            && b[i + 1].is_ascii_digit();
+        let sign_sep = (c == b'-' || c == b'+')
+            && i + 2 < n
+            && (b[i + 1] == b'.' || b[i + 1] == b',')
+            && b[i + 2].is_ascii_digit();
+        if plain_sep || sign_sep {
+            let tok_s = i;
+            let mut e = if c == b'-' || c == b'+' { i + 2 } else { i + 1 };
+            while e < n && b[e].is_ascii_digit() {
+                e += 1;
+            }
+            return normalize_decimal_token_rust(&lower[tok_s..e]);
+        }
+    }
+    None
+}
+
+fn display_roundtrip_value_rust(display: &str, raw_fallback: &Value) -> Value {
+    let lower = display
+        .replace(['\u{2212}', '\u{2013}'], "-")
+        .to_lowercase();
+    if lower.contains("inf") {
+        return Value::String(display.to_owned());
+    }
+    if let Some(n) = parse_locale_number_rust(&lower) {
+        return json!(n);
+    }
+    if !display.is_empty() {
+        Value::String(display.to_owned())
+    } else {
+        raw_fallback.clone()
+    }
+}
+
+/// Ensure `value` in fx.get_params / fx.get_instrument matches display units on both adapters,
+/// even when an older running EEL2 bridge parsed locale comma displays incorrectly (#39).
+fn normalize_fx_display_values(command: &str, payload: &mut Value) {
+    if command != "fx.get_params" && command != "fx.get_instrument" {
+        return;
+    }
+    if payload.get("success").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let Some(params) = payload
+        .get_mut("data")
+        .and_then(|d| d.get_mut("params"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for item in params.iter_mut() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let Some(display) = obj.get("display").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        if !obj.contains_key("value") {
+            continue;
+        }
+        let fallback = obj.get("value").cloned().unwrap_or(Value::Null);
+        obj.insert("value".into(), display_roundtrip_value_rust(&display, &fallback));
+    }
+}
+
 fn encode_base64_std(bytes: &[u8]) -> String {
     const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -6545,7 +6652,7 @@ impl ReaperUnifiedServer {
             Some(timeout) => self.bridge.execute_with_timeout(request, timeout).await,
             None => self.bridge.execute(request).await,
         };
-        let payload = match result {
+        let mut payload = match result {
             Ok(response) => {
                 let engine = response.engine.clone().unwrap_or_else(|| "lua".into());
                 if response.ok {
@@ -6641,6 +6748,7 @@ impl ReaperUnifiedServer {
                 }
             }
         };
+        normalize_fx_display_values(command, &mut payload);
         serde_json::to_string_pretty(&payload)
             .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#))
     }
@@ -12290,7 +12398,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Ensure REAPER bridges are installed, registered for REAPER startup and running with current build. Safe on already-running REAPER: delegates a tiny heartbeat-checking bootstrap script without restarting REAPER or touching project tracks, after a short startup grace window so concurrent __startup.lua starts are not duplicated. Detects stale running bridge builds via heartbeat script hashes; when stale and reload_stale_bridges is false (default), returns restart_required=true with instructions instead of silently claiming everything is fine. Pass reload_stale_bridges=true to cooperatively stop stale bridge loops and reload updated scripts in place (uses a separate bridge_reload.lock with a 3s wait, skips auto-setup rate-limit and never launches or restarts REAPER; stale/dead/0-byte auto_setup.lock files are reclaimed automatically). If Lua bridge is dead and reload via spawn fails, bridge_run_script_file can also launch scripts through the surviving bridge. allow_reaper_restart defaults false and full REAPER process restarts are never forced. Also runs automatically in the background on server start."#
+        description = r#"Ensure REAPER bridges are installed, registered for REAPER startup and running with current build. Safe on already-running REAPER: delegates a tiny heartbeat-checking bootstrap script without restarting REAPER or touching project tracks, after a short startup grace window so concurrent __startup.lua starts are not duplicated. Detects stale running bridge builds via heartbeat script hashes; when stale and reload_stale_bridges is false (default), returns restart_required=true with instructions instead of silently claiming everything is fine. Pass reload_stale_bridges=true to cooperatively stop stale bridge loops and reload updated scripts in place (serializes with all other setup/bootstrap calls on the shared cross-process auto_setup.lock, skips auto-setup rate-limit and never launches or restarts REAPER; stale/dead/0-byte lock files are reclaimed automatically). If Lua bridge is dead and reload via spawn fails, bridge_run_script_file can also launch scripts through the surviving bridge. allow_reaper_restart defaults false and full REAPER process restarts are never forced. Also runs automatically in the background on server start."#
     )]
     async fn reaper_setup(&self, Parameters(params): Parameters<ReaperSetupParams>) -> String {
         let opts = setup::SetupOptions {
@@ -17302,5 +17410,60 @@ mod issue36_38_and_audit_tests {
         let ok_raw = json!({"success": true, "data": {"success": true, "verified": true}}).to_string();
         let ok_out: Value = serde_json::from_str(&normalize_verified_false_outer_success(ok_raw, "X")).unwrap();
         assert_eq!(ok_out["success"], true);
+    }
+
+    #[test]
+    fn fx_display_locale_value_parses_comma_and_dot_like_lua() {
+        let raw = json!(0);
+        for (display, expected) in [
+            ("1,50 dB", 1.5),
+            ("0,85", 0.85),
+            ("0,90", 0.9),
+            ("0,71", 0.71),
+            ("-1,25 dB", -1.25),
+            ("12,00", 12.0),
+            ("1.50 dB", 1.5),
+            ("−0,71 dB", -0.71),
+            ("1,234.56 Hz", 1234.56),
+            ("1.234,56 dB", 1234.56),
+            // Lua tries [-+]?%d[...]* over the whole string first, so leading-separator inputs match bare digit:
+            (",5", 5.0),
+            (".5 dB", 5.0),
+            ("Gain: +3,25 dB", 3.25),
+        ] {
+            let v = display_roundtrip_value_rust(display, &raw);
+            assert_eq!(v, json!(expected), "display={display} got={v}");
+        }
+        assert_eq!(display_roundtrip_value_rust("0,90", &json!(7)), json!(0.9));
+        assert_eq!(display_roundtrip_value_rust("inf", &raw), json!("inf"));
+        assert_eq!(display_roundtrip_value_rust("-inf dB", &raw), json!("-inf dB"));
+        assert_eq!(display_roundtrip_value_rust("Off", &raw), json!("Off"));
+        assert_eq!(display_roundtrip_value_rust("", &json!(0.42)), json!(0.42));
+    }
+
+    #[test]
+    fn normalize_fx_display_values_fixes_stale_eel2_output() {
+        let mut payload = json!({
+            "success": true,
+            "engine": "eel2",
+            "data": {"params": [
+                {"index": 19, "display": "0,90", "value": 0},
+                {"index": 12, "display": "1,50 dB", "value": 1},
+                {"index": 22, "display": "0,71", "value": 0.71},
+            ]}
+        });
+        normalize_fx_display_values("fx.get_params", &mut payload);
+        let ps = payload["data"]["params"].as_array().unwrap();
+        assert_eq!(ps[0]["value"], json!(0.9));
+        assert_eq!(ps[1]["value"], json!(1.5));
+        assert_eq!(ps[2]["value"], json!(0.71));
+
+        let mut inst = json!({"success": true, "data": {"params": [{"display": "0,85", "value": 0}]}});
+        normalize_fx_display_values("fx.get_instrument", &mut inst);
+        assert_eq!(inst["data"]["params"][0]["value"], json!(0.85));
+
+        let mut other = json!({"success": true, "data": {"params": [{"display": "0,85", "value": 0}]}});
+        normalize_fx_display_values("track.get_info", &mut other);
+        assert_eq!(other["data"]["params"][0]["value"], json!(0));
     }
 }

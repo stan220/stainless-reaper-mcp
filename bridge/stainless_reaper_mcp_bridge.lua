@@ -405,7 +405,8 @@ local BRIDGE_BUILD_VERSION = "__BRIDGE_BUILD_VERSION__"
 local BRIDGE_SCRIPT_SHA256 = "__BRIDGE_SCRIPT_SHA256__"
 local HEARTBEAT_INTERVAL = 0.5
 local LOCK_CONFIRM_DELAY = 0.75
-local LOCK_STALE_MS = 5000
+-- Ownership grace (30s) exceeds main-thread render modal blocks so a duplicate bootstrap cannot steal a live loop's lock.
+local LOCK_STALE_MS = 30000
 local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
 local SEP = package.config:sub(1, 1)
 
@@ -562,8 +563,6 @@ local function write_heartbeat()
   })
   write_lock()
 end
-
-os.remove(paths.stop)
 
 -- Canonical read-only state builders.
 local function db_from_vol(vol)
@@ -27922,13 +27921,23 @@ local function loop()
   local now = reaper.time_precise()
   if now - last_stop_check >= 0.1 then
     last_stop_check = now
-    local stop_handle = io.open(paths.stop, "rb")
-    if stop_handle then
-      stop_handle:close()
+    local stop_text = read_file(paths.stop)
+    if stop_text ~= nil then
       local held = read_json(paths.lock)
-      if not (held and held.owner and held.owner ~= OWNER) then os.remove(paths.lock) end
-      os.remove(paths.stop)
-      return
+      local is_lock_owner = (held and held.owner == OWNER) and true or false
+      local stop_owner = tostring(stop_text):match("^stop:([^:\r\n]+):")
+      local obey_stop = false
+      if stop_owner ~= nil then
+        obey_stop = (stop_owner == OWNER and is_lock_owner)
+      else
+        -- Legacy unscoped token (plain text / stop:<uuid>): honor only for the current lock owner.
+        obey_stop = is_lock_owner
+      end
+      if obey_stop then
+        os.remove(paths.lock)
+        os.remove(paths.stop)
+        return
+      end
     end
     local held = read_json(paths.lock)
     if held and held.owner and held.owner ~= OWNER then

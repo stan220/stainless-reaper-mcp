@@ -18,6 +18,8 @@ import os
 import re
 import shutil
 import struct
+import subprocess
+import threading
 import time
 import uuid
 import wave
@@ -1373,3 +1375,209 @@ def run_vst_plugin_regressions(e2e: Any, c: Any, fx_name_filters: list[str]) -> 
         return {"plugins": per_plugin, "count": len(per_plugin)}
     finally:
         safe_delete_tracks(e2e, c, "E2E VST ")
+
+
+def _extract_eel_function(source: str, name: str) -> str:
+    marker = f"function {name}("
+    start = source.find(marker)
+    require(start >= 0, f"EEL2 function {name} not found in bridge source")
+    nxt = source.find("\nfunction ", start + len(marker))
+    body = source[start:nxt if nxt > 0 else len(source)]
+    return body.strip()
+
+
+def run_eel2_locale_display_regression(e2e: Any, c: Any) -> dict[str, Any]:
+    """#39 run the REAL EEL2 emit_display_value_roundtrip source on REAPER's EEL2 VM with decimal-comma strings."""
+    eel_src = Path(e2e.eel_script).read_text(encoding="utf-8")
+    blocks = [
+        _extract_eel_function(eel_src, "norm_minus_str"),
+        _extract_eel_function(eel_src, "str_lower_ascii"),
+        _extract_eel_function(eel_src, "contains_plain"),
+        _extract_eel_function(eel_src, "emit_display_value_roundtrip"),
+    ]
+    cases: list[tuple[str, Any]] = [
+        ("1,50 dB", 1.5), ("0,85", 0.85), ("0,90", 0.9), ("0,71", 0.71),
+        ("-1,25 dB", -1.25), ("12,00", 12.0), ("1.50 dB", 1.5),
+        ("1,234.56 Hz", 1234.56), ("1.234,56 dB", 1234.56),
+        ("-inf", "-inf"), ("Off", "Off"),
+    ]
+    out_file = e2e.work / "eel_comma_parser_out.txt"
+    script_path = e2e.work / "eel_comma_parser_test.eel"
+    driver = []
+    for disp, _ in cases:
+        driver.append(f'strcpy(31010, "{disp}"); emit_display_value_roundtrip(0.0, 31010);')
+    script_text = "\n".join([
+        "// Standalone live test harness running bridge EEL2 display parser source verbatim.",
+        "fp_disp_norm = 0; fp_disp_lc = 0; g_test_fp = 0;",
+        f'g_test_fp = fopen("{out_file.as_posix()}", "wb");',
+        'function kv_num(k v) ( fprintf(g_test_fp, "N:%.10f\\n", v); );',
+        'function kv_str(k s) ( fprintf(g_test_fp, "S:%s\\n", s); );',
+        *blocks,
+        *driver,
+        "fclose(g_test_fp);",
+        "return;",
+    ]) + "\n"
+    script_path.write_text(script_text, encoding="utf-8")
+
+    run_lua_res = e2e.run_lua(c, f"""
+    local p = [[{script_path.as_posix()}]]
+    local id = reaper.AddRemoveReaScript(true, 0, p, false)
+    if not id or id <= 0 then return {{ok = false, id = id}} end
+    reaper.Main_OnCommand(id, 0)
+    reaper.AddRemoveReaScript(false, 0, p, false)
+    return {{ok = true, id = id}}
+    """)
+    require(run_lua_res.get("ok") is True, f"failed to execute EEL2 comma parser test script: {run_lua_res}")
+    require(out_file.is_file(), "EEL2 comma parser test wrote no output file")
+    lines = out_file.read_text(encoding="utf-8").splitlines()
+    require(len(lines) == len(cases), f"expected {len(cases)} parser output lines, got {len(lines)}: {lines[:5]}")
+
+    mismatches = []
+    for (disp, expected), line in zip(cases, lines):
+        tag, _, rest = line.partition(":")
+        if isinstance(expected, str):
+            if tag != "S" or rest != expected:
+                mismatches.append({"display": disp, "expected": expected, "got": line})
+        else:
+            got = float(rest) if tag == "N" and rest else None
+            if got is None or abs(got - expected) > 1e-6:
+                mismatches.append({"display": disp, "expected": expected, "got": line})
+    require(not mismatches, f"#39 EEL2 decimal-comma display parser mismatches: {mismatches}")
+    return {"cases_passed": len(cases), "sample": {d: e for d, e in cases[:5]}}
+
+
+def run_setup_race_regression(e2e: Any, c: Any) -> dict[str, Any]:
+    """#40 concurrent setup/reload processes + owner-scoped Lua stop.flag + lock grace during main-thread stall."""
+    import concurrent.futures
+
+    def bridge_status() -> dict[str, Any]:
+        st, _ = e2e.call_meta(c, "bridge_get_status", {}, timeout=30)
+        return st.get("data", st) if isinstance(st, dict) else {}
+
+    def bridges_healthy_and_matched(sd: dict[str, Any]) -> bool:
+        return (
+            sd.get("lua_adapter_alive") is True
+            and sd.get("eel2_adapter_alive") is True
+            and sd.get("lua_bridge_identity") == "matched"
+            and sd.get("eel2_bridge_identity") == "matched"
+        )
+
+    def wait_healthy(seconds: float = 25.0) -> dict[str, Any]:
+        deadline = time.time() + seconds
+        last: dict[str, Any] = {}
+        while time.time() < deadline:
+            try:
+                last = bridge_status()
+                if bridges_healthy_and_matched(last):
+                    return last
+            except Exception:
+                pass
+            time.sleep(0.5)
+        return last
+
+    require(bridges_healthy_and_matched(wait_healthy()), "precondition: both bridges must start healthy")
+
+    def cli_setup(reload_flag: bool) -> dict[str, Any]:
+        args = [
+            str(e2e.binary), "setup", "--no-launch", "--no-autostart", "--json",
+            "--scripts-dir", str(e2e.scripts),
+        ]
+        if reload_flag:
+            args.append("--reload-stale-bridges")
+        env = e2e.child_env()
+        env["REAPER_UNIFIED_BRIDGE_DIR"] = str(e2e.bridge_root)
+        res = subprocess.run(args, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        require(res.returncode == 0, f"CLI setup failed rc={res.returncode}: {res.stderr[-400:]}")
+        return json.loads(res.stdout)
+
+    # 1. 4 concurrent plain setups, then 4 concurrent mixed setup + reload setups across processes.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        plain_reports = list(pool.map(lambda _: cli_setup(False), range(4)))
+    require(all(isinstance(r, dict) for r in plain_reports), "plain CLI setup returned non-JSON reports")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(cli_setup, i % 2 == 1) for i in range(4)]
+        mixed_reports = [f.result() for f in futs]
+    sd_after_cli = wait_healthy()
+    require(bridges_healthy_and_matched(sd_after_cli), f"bridges unhealthy/mismatched after concurrent CLI setups: {sd_after_cli}")
+
+    # 2. Concurrent explicit reaper_setup MCP calls from 3 separate MCP stdio clients.
+    extra_clients = [e2e.client(), e2e.client()]
+    try:
+        def mcp_setup(cl: Any) -> dict[str, Any]:
+            body, _ = cl.call("reaper_setup", {"launch_reaper": False, "ensure_autostart": False, "dry_run": False}, timeout=120)
+            return body
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            mcp_reports = list(pool.map(mcp_setup, [c, *extra_clients]))
+        sd_after_mcp = wait_healthy()
+        require(bridges_healthy_and_matched(sd_after_mcp), f"bridges unhealthy after concurrent MCP reaper_setup: {sd_after_mcp}")
+
+        # 3. Lua stop.flag owner scoping live: a stop.flag for another owner must not stop Lua or be consumed.
+        lock_path = e2e.bridge_root / "bridge.lock"
+        stop_path = e2e.bridge_root / "stop.flag"
+        lock_owner_before = json.loads(lock_path.read_text(encoding="utf-8"))["owner"]
+        stop_path.write_text("stop:other-lua-generation-owner:12345\n", encoding="utf-8")
+        try:
+            time.sleep(1.5)
+            lhb = e2e.bridge_root / "heartbeat.json"
+            hb_age = time.time() - lhb.stat().st_mtime
+            require(hb_age < 3.0, f"Lua heartbeat stalled after foreign stop.flag: age={hb_age}")
+            require(stop_path.exists(), "Lua bridge consumed a stop.flag targeted at another owner")
+            lock_owner_after = json.loads(lock_path.read_text(encoding="utf-8"))["owner"]
+            require(lock_owner_after == lock_owner_before, "Lua bridge.lock owner changed under foreign stop.flag")
+        finally:
+            stop_path.unlink(missing_ok=True)
+
+        # 4. Main-thread stall (6.5s) exceeding 5s heartbeat staleness must NOT cause lock steal / BRIDGE_LOCK_LOST.
+        log_path = e2e.bridge_root / "bridge.log"
+        def count_lock_lost() -> int:
+            if not log_path.exists():
+                return 0
+            return log_path.read_text(encoding="utf-8", errors="replace").count("BRIDGE_LOCK_LOST")
+
+        lost_before = count_lock_lost()
+        stall_holder: dict[str, Any] = {}
+
+        def stall_main_thread() -> None:
+            stall_holder["result"] = e2e.call_meta(c, "script_run", {
+                "code": "local t = reaper.time_precise(); while reaper.time_precise() - t < 6.5 do end; return true",
+                "suppress_undo": True, "timeout_seconds": 15,
+            }, timeout=30)
+
+        t_stall = threading.Thread(target=stall_main_thread)
+        t_stall.start()
+        time.sleep(5.3)  # inside main-thread stall: heartbeat age now exceeds old 5s lock freshness window
+        setup_during_stall = e2e.call_meta(
+            extra_clients[0], "reaper_setup",
+            {"launch_reaper": False, "ensure_autostart": False, "dry_run": False}, timeout=90,
+        )[0]
+        t_stall.join(timeout=30)
+        require(not t_stall.is_alive(), "main-thread stall script_run did not finish")
+        sd_after_stall = wait_healthy(seconds=25.0)
+        lost_after = count_lock_lost()
+        require(bridges_healthy_and_matched(sd_after_stall),
+                f"bridges unhealthy after main-thread stall + concurrent setup: {sd_after_stall}")
+        require(lost_after == lost_before,
+                f"concurrent setup during main-thread stall triggered lock steal ({lost_before} -> {lost_after} BRIDGE_LOCK_LOST)")
+
+        hb1 = (e2e.bridge_root / "heartbeat.json").stat().st_mtime_ns
+        ehb1 = (e2e.eel_root / "heartbeat.json").stat().st_mtime_ns
+        time.sleep(1.5)
+        hb2 = (e2e.bridge_root / "heartbeat.json").stat().st_mtime_ns
+        ehb2 = (e2e.eel_root / "heartbeat.json").stat().st_mtime_ns
+        require(hb2 > hb1 and ehb2 > ehb1, "heartbeat mtimes not advancing after concurrency checks")
+
+        return {
+            "parallel_cli_reports": len(plain_reports) + len(mixed_reports),
+            "parallel_mcp_reaper_setup_reports": len(mcp_reports),
+            "foreign_stop_flag_ignored": True,
+            "main_thread_stall_no_lock_steal": True,
+            "both_bridges_matched_and_ticking": True,
+            "setup_during_stall_ok": bool(setup_during_stall.get("ok") or (setup_during_stall.get("data") or {}).get("ok")),
+        }
+    finally:
+        for extra in extra_clients:
+            try:
+                extra.close()
+            except Exception:
+                pass
