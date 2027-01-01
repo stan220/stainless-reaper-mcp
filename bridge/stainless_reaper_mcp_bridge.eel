@@ -698,6 +698,7 @@ local(i total found ok isr ps re nm cl)
 function emit_marker_info_idx(idx with_total)
 local(ok isr pos rend num col)
 (
+  isr = 0; pos = 0; rend = 0; num = 0; col = 0;
   ok = EnumProjectMarkers3(0, idx, isr, pos, rend, #mk_name, num, col);
   emit_lit("{\"index\":");
   emit_int(idx);
@@ -1733,7 +1734,8 @@ local(pi, tp)
 (
   TrackFX_GetPreset(tr, fx, #fp_pr_b);
   TrackFX_GetFXName(tr, fx, #fp_nm_b);
-  TrackFX_GetPresetIndex(tr, fx, pi, tp);
+  pi = 0; tp = 0;
+  pi = TrackFX_GetPresetIndex(tr, fx, tp);
   obj_begin();
   kv_str("fx_name", #fp_nm_b);
   kv_str("preset", #fp_pr_b);
@@ -29898,7 +29900,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     kv_int("fx_index", g_fx_res); kv_str("requested_preset", #s_pnm);
   ) : (
     kv_str("fx_name", #s_fx_name_rb); kv_str("preset", #active_pr);
-    pi_p = 0; tp_p = 0; TrackFX_GetPresetIndex(g_tr_res, g_fx_res, pi_p, tp_p);
+    pi_p = 0; tp_p = 0; pi_p = TrackFX_GetPresetIndex(g_tr_res, g_fx_res, tp_p);
     kv_int("preset_index", floor(pi_p)); kv_int("total_presets", floor(tp_p));
   );
   finish_obj();
@@ -29931,7 +29933,7 @@ local(v v1 v2 v3 v4 v5 v6 v7 i j n cnt idx idx2 pos len pos2 p1 p2 p3 tmp tmp2 i
     kv_int("fx_index", g_fx_res); kv_int("direction", g_s_i1);
   ) : (
     kv_str("fx_name", #s_fx_name_rb); kv_str("preset", #active_pr);
-    pi_p = 0; tp_p = 0; TrackFX_GetPresetIndex(g_tr_res, g_fx_res, pi_p, tp_p);
+    pi_p = 0; tp_p = 0; pi_p = TrackFX_GetPresetIndex(g_tr_res, g_fx_res, tp_p);
     kv_int("preset_index", floor(pi_p)); kv_int("total_presets", floor(tp_p));
   );
   finish_obj();

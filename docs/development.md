@@ -36,7 +36,23 @@ It verifies:
 - `reaper_tool_call` `dry_run` guards (`DRY_RUN_UNSUPPORTED`, `DESCRIBE_REQUIRED`) and `transport_control` dry-run;
 - `script.run` timeout and bridge recovery, legacy tool aliases and `reaper_setup` on live bridges;
 - EEL2 cooperative stop (`stop.flag` + owner-bound `stop_ack.txt`) and `.cancel` tombstone at-most-once behavior after timeout and bridge restart;
-- official fixed-lane fields (`fixed_lanes` summary from `I_FREEMODE`/`C_LANEPLAYS:N`).
+- official fixed-lane fields (`fixed_lanes` summary from `I_FREEMODE`/`C_LANEPLAYS:N`);
+- structure/batch/freeze lifecycle and feature roadmap checks (`project_get_structure`, `send_batch_*`, `item_batch_apply`, `track_freeze` sync/async, `compare_audio_files`, `fx_tune_multi`, `verify_audio`);
+- **extended suites** in `tests/live/reaper_extended_suites.py` (stdlib only, run inside the same REAPER instance, strategy and rationale in [Testing strategy](testing-strategy.md)):
+  - `lua_eel2_native_command_parity_matrix` — 100 of 103 `EEL2_NATIVE_COMMANDS` executed on both Lua and EEL2 adapters from identical A/B `.rpp` reloads, comparing normalized bridge responses and native-Lua post-state snapshots (3 documented skips; anti-drift partition check against `EEL2_NATIVE_COMMANDS`);
+  - stock-REAPER field regressions (#34/#37 render format + stem parity + `preserve_dirty` verified via on-disk RIFF headers and sample peaks, #24 send-fed return track non-silent + mute/solo restoration, #33/#35 non-UTF-8 JSON transport + `chunk_base64`/`state` round-trips with zero `outbox` orphans, #29 `script_run` mode-0 block + warnings/`output_tail` preservation + `atomic_undo` rollback, #25/#21/#38 ReaEQ band count + non-linear FX envelope PT + `envelope_evaluate` domain);
+  - three agent journeys (FX + Volume envelope → ~6 dB rendered peak change; save → close tab → reopen → param/envelope persistence → freeze/unfreeze; `.mid` insert → ReaSynth VSTi → non-silent stem render).
+
+Opt-in commercial VST checks (`--include-vst`, never enabled in CI because of licenses) run the field regressions on user-installed plugins on a workstation with licenses:
+
+```powershell
+python tests/live/reaper_windows_e2e.py `
+  --binary target/release/stainless-reaper-mcp.exe `
+  --reaper-exe "C:/path/to/reaper.exe" `
+  --include-vst --vst-fx-name "Ozone 9,Neutron 5"
+```
+
+`--vst-fx-name` defaults to `Ozone` (env `REAPER_E2E_VST_FX`). See [docs/testing-strategy.md](testing-strategy.md) for the manual Ozone/Neutron pre-release checklist and the rules for adding new parity or regression cases.
 
 Probes for formerly open issues (EEL2 `item.set_fade` fractional `-0.5` validation parity and leftover `stop.flag` killing a new EEL2 instance) are gated with `--strict-known-issues` in the workflow so any regression fails CI; both are expected to pass now. The workflow also passes `--include-hang-probe` to verify live that the script hang scenario now times out cleanly instead of hanging REAPER's main thread (the probe only force-kills isolated REAPER if it actually hangs). Nothing is saved to `.rpp` and the temp directory is deleted on exit.
 

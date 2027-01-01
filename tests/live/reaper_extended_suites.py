@@ -1,0 +1,1373 @@
+#!/usr/bin/env python3
+"""Extended live REAPER suites for stainless-reaper-mcp (stdlib Python 3 only).
+
+Called by tests/live/reaper_windows_e2e.py inside the SAME running isolated REAPER instance:
+  1. EEL2 <-> Lua native command parity matrix (bridge protocol v4 direct inbox/outbox calls);
+  2. Field-bug regression groups for stock REAPER plugins/renderers (no commercial VST required);
+  3. End-to-end agent journeys (MCP domain tools -> FX/envelopes/render, save/close/reopen/freeze, MIDI -> VSTi stem);
+  4. Opt-in commercial VST field checks (--include-vst, local runs with plugin licenses).
+
+Strategy and rationale: docs/testing-strategy.md.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import time
+import uuid
+import wave
+from pathlib import Path
+from typing import Any
+
+
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def as_list(value: Any) -> list[Any]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        if all(str(i) in value for i in range(1, len(value) + 1)):
+            return [value[str(i)] for i in range(1, len(value) + 1)]
+        return list(value.values())
+    return [value]
+
+
+def describe_tools(client: Any, names: list[str]) -> None:
+    # reaper_tool_describe accepts at most 20 names per call.
+    for off in range(0, len(names), 20):
+        client.call("reaper_tool_describe", {"names": names[off:off + 20]})
+
+
+def delete_tracks_by_prefix(e2e: Any, c: Any, prefix: str) -> int:
+    removed = e2e.run_lua(c, f"""
+    local removed = 0
+    for i = reaper.CountTracks(0) - 1, 0, -1 do
+      local tr = reaper.GetTrack(0, i)
+      local _, nm = reaper.GetTrackName(tr)
+      if nm and nm:sub(1, #"{prefix}") == "{prefix}" then
+        reaper.DeleteTrack(tr)
+        removed = removed + 1
+      end
+    end
+    return removed
+    """, timeout=40)
+    return int(removed or 0)
+
+
+def safe_delete_tracks(e2e: Any, c: Any, prefix: str) -> None:
+    try:
+        delete_tracks_by_prefix(e2e, c, prefix)
+    except Exception:
+        pass  # never mask an assertion failure with a cleanup timeout
+
+
+def write_tone_wav(path: Path, seconds: float = 2.0, freq: float = 220.0, gain: float = 0.4,
+                   sr: int = 44100, stereo: bool = True) -> None:
+    n = int(sr * seconds)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2 if stereo else 1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        frames = bytearray()
+        for i in range(n):
+            v = gain * math.sin(2.0 * math.pi * freq * (i / sr))
+            s = int(max(-32767, min(32767, v * 32767)))
+            frames += struct.pack("<hh", s, s) if stereo else struct.pack("<h", s)
+        wf.writeframes(bytes(frames))
+
+
+def write_midi_file(path: Path) -> None:
+    def vlq(n: int) -> bytes:
+        b = [n & 0x7F]
+        n >>= 7
+        while n:
+            b.insert(0, 0x80 | (n & 0x7F))
+            n >>= 7
+        return bytes(b)
+
+    evs: list[tuple[int, bytes]] = []
+    for t, p, v in [(0, 60, 110), (240, 64, 110), (480, 67, 110), (720, 72, 110)]:
+        evs.append((t, bytes([0x90, p, v])))
+        evs.append((t + 210, bytes([0x80, p, 0])))
+    evs.sort(key=lambda x: x[0])
+    events = bytearray()
+    last = 0
+    for t, msg in evs:
+        events += vlq(t - last) + msg
+        last = t
+    events += vlq(0) + b"\xff\x2f\x00"
+    track = b"MTrk" + struct.pack(">I", len(events)) + bytes(events)
+    path.write_bytes(b"MThd" + struct.pack(">IHHH", 6, 0, 1, 480) + track)
+
+
+def wav_info(path: str | Path) -> dict[str, Any]:
+    """Read RIFF/WAVE header and compute actual sample peak from PCM/float payload (not tool reports)."""
+    raw = Path(path).read_bytes()
+    require(len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE", f"{path} is not RIFF/WAVE")
+    pos = 12
+    tag: int | None = None
+    ch = sr = bits = 0
+    data: bytes | None = None
+    while pos + 8 <= len(raw):
+        cid = raw[pos:pos + 4]
+        sz = struct.unpack_from("<I", raw, pos + 4)[0]
+        body = raw[pos + 8:pos + 8 + sz]
+        if cid == b"fmt " and len(body) >= 16:
+            tag, ch, sr, _, _, bits = struct.unpack_from("<HHIIHH", body[:16])
+            if tag == 0xFFFE and len(body) >= 26:  # WAVE_FORMAT_EXTENSIBLE -> SubFormat GUID first uint16
+                tag = struct.unpack_from("<H", body, 24)[0]
+        elif cid == b"data":
+            data = body
+        pos += 8 + sz + (sz & 1)
+    require(tag is not None and data is not None, f"missing fmt/data chunks in {path}")
+    peak = 0.0
+    if tag == 1 and bits == 16:
+        for (v,) in struct.iter_unpack("<h", data[:len(data) // 2 * 2]):
+            peak = max(peak, abs(v / 32768.0))
+    elif tag == 1 and bits == 24:
+        for i in range(0, len(data) - 2, 3):
+            peak = max(peak, abs(int.from_bytes(data[i:i + 3], "little", signed=True) / 8388608.0))
+    elif tag == 1 and bits == 32:
+        for (v,) in struct.iter_unpack("<i", data[:len(data) // 4 * 4]):
+            peak = max(peak, abs(v / 2147483648.0))
+    elif tag == 3 and bits == 32:
+        for (v,) in struct.iter_unpack("<f", data[:len(data) // 4 * 4]):
+            if math.isfinite(v):
+                peak = max(peak, abs(v))
+    peak_db = 20.0 * math.log10(peak) if peak > 0 else -400.0
+    return {
+        "tag": tag, "bits": bits, "channels": ch, "sample_rate": sr, "data_bytes": len(data),
+        "peak_linear": peak, "peak_dbfs": round(peak_db, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Direct bridge protocol v4 calls (one command, exact adapter root)
+# ---------------------------------------------------------------------------
+
+def bridge_direct_call(e2e: Any, adapter: str, command: str, args: dict[str, Any],
+                       timeout: float = 20.0) -> dict[str, Any]:
+    """Send one BridgeRequest v4 straight to Lua or EEL2 inbox and clean up inbox/outbox markers.
+
+    Direct root addressing removes domain-tool parameter translation noise so the matrix compares
+    the Lua and EEL2 bridge handlers themselves, including on native commands without an MCP tool.
+    """
+    require(adapter in ("lua", "eel2"), f"unknown bridge adapter {adapter}")
+    root = e2e.bridge_root if adapter == "lua" else e2e.eel_root
+    rid = str(uuid.uuid4())
+    inbox = root / "inbox"
+    outbox = root / "outbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    outbox.mkdir(parents=True, exist_ok=True)
+    req_path = inbox / f"{rid}.json"
+    tmp_path = inbox / f".{rid}.{os.getpid()}.tmp"
+    resp_path = outbox / f"{rid}.json"
+    payload: dict[str, Any] = {
+        "version": 4, "id": rid, "command": command, "args": args, "dry_run": False,
+    }
+    if command.startswith(("track.", "item.", "send.", "fx.", "midi.", "marker.", "selection.", "take_fx.")):
+        payload["undo_label"] = f"E2E parity {command}"
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, req_path)
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            if resp_path.exists():
+                try:
+                    txt = resp_path.read_text(encoding="utf-8")
+                    if txt.strip():
+                        parsed = json.loads(txt)
+                        if isinstance(parsed, dict):
+                            return parsed
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    time.sleep(0.02)  # tolerate a partially flushed write for a few polls
+            time.sleep(0.03)
+        raise TimeoutError(f"{adapter}:{command} produced no valid UTF-8 response within {timeout}s")
+    finally:
+        for p in (
+            req_path, tmp_path, resp_path,
+            inbox / f"{rid}.json.done", inbox / f"{rid}.json.claim", inbox / f"{rid}.json.cancel",
+        ):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Pure normalization/diff helpers for parity matrix (offline unit-testable)
+# ---------------------------------------------------------------------------
+
+GLOBAL_PARITY_IGNORE = frozenset({"elapsed_ms", "latency_ms", "duration_ms", "request_id", "id"})
+
+
+def normalize_parity(value: Any, ignore: frozenset[str] | set[str] = frozenset()) -> Any:
+    """Canonicalize bridge JSON for Lua/EEL2 comparison.
+
+    Normalizes representation-only differences (GUID case, sample_filenames basename vs full path,
+    optional null fields vs omitted keys); caller passes ignore/optional for documented extras.
+    """
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if k in ignore or k in GLOBAL_PARITY_IGNORE or v is None:
+                continue
+            if k in ("guid", "item_guid") and isinstance(v, str):
+                out[k] = v.lower()
+            elif k == "sample_filenames" and isinstance(v, list):
+                out[k] = [str(p).replace("\\", "/").split("/")[-1] for p in v]
+            else:
+                out[k] = normalize_parity(v, ignore)
+        return out
+    if isinstance(value, list):
+        return [normalize_parity(x, ignore) for x in value]
+    return value
+
+
+def diff_values(a: Any, b: Any, path: str = "$", out: list[str] | None = None,
+                max_diffs: int = 8, tol: float = 1e-4,
+                optional: frozenset[str] | set[str] = frozenset()) -> list[str]:
+    """Return human-readable diffs. `optional` keys may be absent on one side but are compared if both have them."""
+    if out is None:
+        out = []
+    if len(out) >= max_diffs:
+        return out
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted((set(a) ^ set(b)) - optional):
+            only_a = k in a
+            val = a[k] if only_a else b[k]
+            out.append(f"{path}.{k}: only in {'A' if only_a else 'B'} ({str(val)[:60]})")
+        for k in sorted(set(a) & set(b)):
+            if len(out) >= max_diffs:
+                break
+            diff_values(a[k], b[k], f"{path}.{k}", out, max_diffs, tol, optional)
+    elif isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            out.append(f"{path}: length {len(a)} != {len(b)}")
+        else:
+            for i, (x, y) in enumerate(zip(a, b)):
+                if len(out) >= max_diffs:
+                    break
+                diff_values(x, y, f"{path}[{i}]", out, max_diffs, tol, optional)
+    elif isinstance(a, bool) or isinstance(b, bool):
+        if a is not b:
+            out.append(f"{path}: {a!r} != {b!r}")
+    elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if abs(float(a) - float(b)) > tol:
+            out.append(f"{path}: {a} != {b}")
+    elif a != b:
+        out.append(f"{path}: {str(a)[:80]!r} != {str(b)[:80]!r}")
+    return out
+
+
+NATIVE_103_FALLBACK = [
+    "bridge.ping", "project.get_info", "project.get_change_count", "transport.get_state",
+    "marker.get_all", "tempo.list_markers", "transport.set_position", "transport.set_bpm",
+    "marker.add", "marker.delete", "bridge.capabilities", "track.get_all", "track.set_volume",
+    "track.get_info", "track.get_peak", "track.get_state_chunk", "track.rename", "track.set_pan",
+    "track.set_mute", "track.set_solo", "track.set_record_arm", "track.set_color", "track.select",
+    "track.set_input", "track.set_master_send", "track.set_phase", "track.set_channels",
+    "track.set_width", "track.set_automation_mode", "track.set_folder", "track.clear_peak_indicators",
+    "selection.get_selected_tracks", "selection.get_selected_items", "selection.select_all_tracks",
+    "selection.deselect_all_tracks", "selection.select_all_items", "selection.deselect_all_items",
+    "selection.get_time", "selection.set_time", "selection.set_loop", "transport.play",
+    "transport.pause", "transport.stop", "transport.record", "transport.set_playrate",
+    "transport.set_time_signature", "project.get_notes", "item.get_all", "item.get_info",
+    "item.set_volume", "item.set_mute", "item.set_fade", "item.set_length", "item.move",
+    "item.delete", "item.select", "item.take_list", "item.take_set_active", "send.get_all",
+    "send.remove", "send.set_volume", "send.set_mute", "send.set_pan", "send.set_midi_channel",
+    "send.set_channels", "fx.get_chain", "fx.get_params", "fx.get_preset", "fx.get_instrument",
+    "fx.enable", "fx.disable", "fx.show_ui", "fx.navigate_preset", "fx.move", "fx.rename",
+    "midi.get_notes", "midi.count_events", "midi.get_note_names", "midi.list_inputs",
+    "midi.insert_note", "midi.insert_cc", "midi.set_note", "midi.delete_note", "midi.select_notes",
+    "midi.delete_all_notes", "midi.sort", "midi.insert_program_change", "marker.go_to",
+    "view.zoom", "item.split", "item.move_to_track", "track.get_instruments", "take_fx.get_list",
+    "take_fx.get_params", "take_fx.add", "take_fx.remove", "take_fx.set_enabled",
+    "take_fx.set_param", "reaper.api_list", "reaper.api_call", "config.list_keys",
+    "config.backups", "script.run_top_level",
+]
+
+
+def native_eel2_commands() -> set[str]:
+    client_rs = Path(__file__).resolve().parents[2] / "src" / "bridge" / "client.rs"
+    if client_rs.is_file():
+        txt = client_rs.read_text(encoding="utf-8")
+        m = re.search(r"EEL2_NATIVE_COMMANDS:\s*&\[&str\]\s*=\s*&\[(.*?)\];", txt, re.S)
+        if m:
+            cmds = set(re.findall(r'"([^"]+)"', m.group(1)))
+            if cmds:
+                return cmds
+    return set(NATIVE_103_FALLBACK)
+
+
+# Explicitly excluded from bridge-handler parity matrix (all must be justified here; anti-drift partition check below).
+PARITY_SKIPS = {
+    "transport.record": "requires a working audio input device and writes recording media; modal error risk on headless CI",
+    "fx.show_ui": "opens a floating plugin UI window on the main thread and steals focus; window-open side effect",
+    "script.run_top_level": "async Main_OnCommand top-level script registration; covered live by bridge_run_script_file_top_level_and_reload_lock",
+}
+
+
+# Documented response extras (missing on one adapter today): keys are compared by value whenever BOTH emit them.
+PARITY_OPTIONAL_KEYS = {
+    "freeze_count", "recmon", "total_params", "take_fx_count", "view_start", "view_end",
+    "dest_channels", "mode", "mono", "phase_inverted", "src_channels",
+    # fixed_lanes sub-object extras emitted by Lua build_track_info:
+    "lanesolo_raw", "soloed_lane_indices",
+}
+
+
+def _parity_cases(t0: int, a_item: int, m_item: int) -> list[tuple[str, dict[str, Any], bool, dict[str, Any]]]:
+    # (bridge_command, args, mutating, opts)
+    return [
+        ("bridge.ping", {}, False, {"ignore": [
+            "script_sha256_prefix", "bridge_version", "build_version", "adapter", "pid", "project_name", "source",
+        ]}),
+        ("bridge.capabilities", {}, False, {"mode": "capabilities"}),
+        ("project.get_info", {}, False, {"ignore": ["file_path", "name"]}),
+        ("project.get_change_count", {}, False, {"mode": "nonempty"}),
+        ("transport.get_state", {}, False, {}),
+        ("marker.get_all", {}, False, {}),
+        ("tempo.list_markers", {}, False, {}),
+        ("transport.set_position", {"seconds": 2.5}, True, {}),
+        ("transport.set_bpm", {"bpm": 133.0}, True, {}),
+        ("marker.add", {"position": 2.25, "name": "ParityNew", "is_region": False}, True, {}),
+        ("marker.delete", {"marker_index": 0}, True, {}),
+        ("track.get_all", {}, False, {}),
+        ("track.set_volume", {"track_index": t0, "volume_db": -5.5}, True, {}),
+        ("track.get_info", {"track_index": t0}, False, {}),
+        ("track.get_peak", {"track_index": t0}, False, {}),
+        ("track.get_state_chunk", {"track_index": t0}, False, {}),
+        ("track.rename", {"track_index": t0, "name": "Parity Renamed"}, True, {}),
+        ("track.set_pan", {"track_index": t0, "pan": 0.4}, True, {}),
+        ("track.set_mute", {"track_index": t0, "mute": True}, True, {}),
+        ("track.set_solo", {"track_index": t0, "solo": True}, True, {}),
+        ("track.set_record_arm", {"track_index": t0, "arm": True}, True, {}),
+        ("track.set_color", {"track_index": t0, "r": 10, "g": 200, "b": 30}, True, {}),
+        ("track.select", {"track_index": t0, "selected": True, "exclusive": True}, True, {}),
+        ("track.set_input", {"track_index": t0, "input_index": 2}, True, {}),
+        ("track.set_master_send", {"track_index": t0, "enabled": False}, True, {}),
+        ("track.set_phase", {"track_index": t0, "invert": True}, True, {}),
+        ("track.set_channels", {"track_index": t0, "channels": 4}, True, {}),
+        ("track.set_width", {"track_index": t0, "width": 0.5}, True, {}),
+        ("track.set_automation_mode", {"track_index": t0, "mode": 2}, True, {}),
+        ("track.set_folder", {"track_index": t0, "folder_depth": 1}, True, {}),
+        ("track.clear_peak_indicators", {}, True, {}),
+        ("selection.get_selected_tracks", {}, False, {}),
+        ("selection.get_selected_items", {}, False, {}),
+        ("selection.select_all_tracks", {}, True, {}),
+        ("selection.deselect_all_tracks", {}, True, {}),
+        ("selection.select_all_items", {}, True, {}),
+        ("selection.deselect_all_items", {}, True, {}),
+        ("selection.get_time", {}, False, {}),
+        ("selection.set_time", {"start": 1.0, "end": 2.2}, True, {}),
+        ("selection.set_loop", {"start": 1.5, "end": 3.5}, True, {}),
+        ("transport.play", {}, True, {"ignore": ["position", "cursor_position", "play_position"]}),
+        ("transport.pause", {}, True, {"ignore": ["position", "cursor_position"]}),
+        ("transport.stop", {}, True, {}),
+        ("transport.set_playrate", {"rate": 1.25}, True, {}),
+        ("transport.set_time_signature", {"numerator": 3, "denominator": 4}, True, {}),
+        ("project.get_notes", {}, False, {}),
+        ("item.get_all", {"track_index": -1, "max_results": 50}, False, {}),
+        ("item.get_info", {"item_index": a_item}, False, {}),
+        ("item.set_volume", {"item_index": a_item, "volume_db": -2.5}, True, {}),
+        ("item.set_mute", {"item_index": a_item, "mute": True}, True, {}),
+        ("item.set_fade", {"item_index": a_item, "fade_in": 0.05, "fade_out": 0.08}, True, {}),
+        ("item.set_length", {"item_index": a_item, "length": 1.5}, True, {}),
+        ("item.move", {"item_index": a_item, "new_position": 2.75}, True, {}),
+        ("item.delete", {"item_index": a_item}, True, {}),
+        ("item.select", {"item_index": a_item, "selected": True, "exclusive": True}, True, {}),
+        ("item.take_list", {"item_index": a_item}, False, {}),
+        ("item.take_set_active", {"item_index": a_item, "take_index": 1}, True, {}),
+        ("send.get_all", {"track_index": t0}, False, {}),
+        ("send.remove", {"track_index": t0, "send_index": 0}, True, {}),
+        ("send.set_volume", {"track_index": t0, "send_index": 0, "volume_db": -9.0}, True, {}),
+        ("send.set_mute", {"track_index": t0, "send_index": 0, "mute": True}, True, {}),
+        ("send.set_pan", {"track_index": t0, "send_index": 0, "pan": -0.3}, True, {}),
+        ("send.set_midi_channel", {
+            "track_index": t0, "send_index": 0, "midi_source_channel": 1, "midi_dest_channel": 2,
+        }, True, {}),
+        ("send.set_channels", {"track_index": t0, "send_index": 0, "src_chan": 0, "dest_chan": 2}, True, {}),
+        ("fx.get_chain", {"track_index": t0}, False, {}),
+        ("fx.get_params", {"track_index": t0, "fx_index": 0, "max_results": 8}, False, {}),
+        ("fx.get_preset", {"track_index": t0, "fx_index": 0}, False, {}),
+        ("fx.get_instrument", {"track_index": t0 + 3}, False, {}),
+        ("fx.enable", {"track_index": t0, "fx_index": 0}, True, {}),
+        ("fx.disable", {"track_index": t0, "fx_index": 0}, True, {}),
+        ("fx.navigate_preset", {"track_index": t0, "fx_index": 0, "direction": 1}, True, {}),
+        ("fx.move", {"track_index": t0, "fx_index": 0, "new_index": 1}, True, {}),
+        ("fx.rename", {"track_index": t0, "fx_index": 0, "new_name": "ParityFXName"}, True, {}),
+        ("midi.get_notes", {"item_index": m_item, "max_results": 50}, False, {}),
+        ("midi.count_events", {"item_index": m_item}, False, {}),
+        ("midi.get_note_names", {"item_index": m_item}, False, {}),
+        ("midi.list_inputs", {}, False, {}),
+        ("midi.insert_note", {
+            "item_index": m_item, "track_index": t0 + 3, "channel": 0, "pitch": 70, "velocity": 90,
+            "start_position": 3.2, "end_position": 3.45,
+        }, True, {}),
+        ("midi.insert_cc", {
+            "item_index": m_item, "track_index": t0 + 3, "channel": 0, "cc_number": 10,
+            "cc_value": 64, "position": 1.4,
+        }, True, {}),
+        ("midi.set_note", {
+            "item_index": m_item, "track_index": t0 + 3, "note_index": 0, "velocity": 111, "pitch": 61,
+        }, True, {}),
+        ("midi.delete_note", {"item_index": m_item, "track_index": t0 + 3, "note_index": 0}, True, {}),
+        ("midi.select_notes", {"item_index": m_item, "select_all": True}, True, {}),
+        ("midi.delete_all_notes", {"item_index": m_item, "track_index": t0 + 3}, True, {}),
+        ("midi.sort", {"item_index": m_item, "track_index": t0 + 3}, True, {}),
+        ("midi.insert_program_change", {
+            "item_index": m_item, "track_index": t0 + 3, "channel": 0, "program": 12, "position": 0.8,
+        }, True, {}),
+        ("marker.go_to", {"marker_index": 0}, True, {}),
+        ("view.zoom", {"mode": "project"}, True, {}),
+        ("item.split", {"item_index": a_item, "position": 1.8}, True, {"ignore": ["guid"]}),
+        ("item.move_to_track", {"item_index": a_item, "dest_track_index": t0 + 1}, True, {}),
+        ("track.get_instruments", {}, False, {}),
+        ("take_fx.get_list", {"item_index": a_item}, False, {}),
+        ("take_fx.get_params", {"item_index": a_item, "fx_index": 0, "max_results": 6}, False, {}),
+        ("take_fx.add", {"item_index": a_item, "fx_name": "ReaGate"}, True, {}),
+        ("take_fx.remove", {"item_index": a_item, "fx_index": 1}, True, {}),
+        ("take_fx.set_enabled", {"item_index": a_item, "fx_index": 0, "enabled": False}, True, {}),
+        ("take_fx.set_param", {
+            "item_index": a_item, "fx_index": 0, "param_index": 0, "value": 0.4,
+        }, True, {"ignore": ["fx_index", "index"]}),
+        ("reaper.api_list", {"method": "GetPlayState", "limit": 2}, False, {}),
+        ("reaper.api_call", {"method": "GetPlayState", "args": []}, False, {}),
+        ("config.list_keys", {"search": "splash", "limit": 5, "include_current": True}, False, {}),
+        ("config.backups", {"limit": 3}, False, {}),
+    ]
+
+
+PARITY_STATE_LUA = r"""
+local tracks = {}
+for i = 0, reaper.CountTracks(0) - 1 do
+  local tr = reaper.GetTrack(0, i)
+  local _, name = reaper.GetTrackName(tr)
+  tracks[#tracks+1] = {
+    n = name, v = reaper.GetMediaTrackInfo_Value(tr, "D_VOL"),
+    p = reaper.GetMediaTrackInfo_Value(tr, "D_PAN"), m = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE"),
+    s = reaper.GetMediaTrackInfo_Value(tr, "I_SOLO"), a = reaper.GetMediaTrackInfo_Value(tr, "I_RECARM"),
+    col = reaper.GetMediaTrackInfo_Value(tr, "I_COLOR"), ch = reaper.GetMediaTrackInfo_Value(tr, "I_NCHAN"),
+    f = reaper.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH"), w = reaper.GetMediaTrackInfo_Value(tr, "I_WIDTH"),
+    ph = reaper.GetMediaTrackInfo_Value(tr, "B_PHASE"), inp = reaper.GetMediaTrackInfo_Value(tr, "I_INPUT"),
+    ms = reaper.GetMediaTrackInfo_Value(tr, "B_MAINSEND"), au = reaper.GetMediaTrackInfo_Value(tr, "I_AUTOMODE"),
+    sel = reaper.IsTrackSelected(tr), fx = reaper.TrackFX_GetCount(tr),
+  }
+end
+local items = {}
+for i = 0, reaper.CountMediaItems(0) - 1 do
+  local it = reaper.GetMediaItem(0, i)
+  local tk = reaper.GetActiveTake(it)
+  items[#items+1] = {
+    pos = reaper.GetMediaItemInfo_Value(it, "D_POSITION"), len = reaper.GetMediaItemInfo_Value(it, "D_LENGTH"),
+    m = reaper.GetMediaItemInfo_Value(it, "B_MUTE"), v = reaper.GetMediaItemInfo_Value(it, "D_VOL"),
+    fi = reaper.GetMediaItemInfo_Value(it, "D_FADEINLEN"), fo = reaper.GetMediaItemInfo_Value(it, "D_FADEOUTLEN"),
+    sel = reaper.IsMediaItemSelected(it),
+    ti = reaper.GetMediaTrackInfo_Value(reaper.GetMediaItemTrack(it), "IP_TRACKNUMBER") - 1,
+    nt = reaper.CountTakes(it), at = tk and reaper.GetMediaItemTakeInfo_Value(tk, "IP_TAKENUMBER") or -1,
+    tfx = tk and reaper.TakeFX_GetCount(tk) or 0, tp = tk and reaper.GetMediaItemTakeInfo_Value(tk, "D_PITCH") or 0,
+  }
+end
+local markers = {}
+for i = 0, reaper.CountProjectMarkers(0) - 1 do
+  local _, isrgn, pos, rgnend, name, num = reaper.EnumProjectMarkers3(0, i)
+  markers[#markers+1] = {r = isrgn and 1 or 0, p = pos, e = rgnend, n = name, num = num}
+end
+local sends = {}
+local tr0 = reaper.GetTrack(0, %d)
+if tr0 then
+  for i = 0, reaper.GetTrackNumSends(tr0, 0) - 1 do
+    sends[#sends+1] = {
+      v = reaper.GetTrackSendInfo_Value(tr0, 0, i, "D_VOL"), p = reaper.GetTrackSendInfo_Value(tr0, 0, i, "D_PAN"),
+      m = reaper.GetTrackSendInfo_Value(tr0, 0, i, "B_MUTE"), sc = reaper.GetTrackSendInfo_Value(tr0, 0, i, "I_SRCCHAN"),
+      dc = reaper.GetTrackSendInfo_Value(tr0, 0, i, "I_DSTCHAN"), mc = reaper.GetTrackSendInfo_Value(tr0, 0, i, "I_MIDIFLAGS"),
+    }
+  end
+end
+local midi_hash = 0
+for i = 0, reaper.CountMediaItems(0) - 1 do
+  local tk = reaper.GetActiveTake(reaper.GetMediaItem(0, i))
+  if tk and reaper.TakeIsMIDI(tk) then
+    local _, cnt, cc, sy = reaper.MIDI_CountEvts(tk)
+    local nsum = 0
+    for n = 0, cnt - 1 do
+      local _, _, _, sp, ep, _, pi, ve = reaper.MIDI_GetNote(tk, n)
+      nsum = nsum + pi * 3 + math.floor(sp) + math.floor(ep) + ve
+    end
+    midi_hash = midi_hash + cnt * 100000 + cc * 1000 + sy * 10 + nsum
+  end
+end
+local _, play_state = reaper.GetPlayState()
+return { tracks = tracks, items = items, markers = markers, sends = sends, midi_hash = midi_hash,
+  bpm = reaper.Master_GetTempo(), playrate = reaper.Master_GetPlayRate(0), ps = play_state }
+"""
+
+
+def run_eel2_lua_parity(e2e: Any, c: Any) -> dict[str, Any]:
+    """Run 100 native EEL2 commands on BOTH adapters from identical saved .rpp snapshots and compare results + state."""
+    describe_tools(c, ["project_save_as", "script_run"])
+    tone_wav = e2e.work / "parity_tone.wav"
+    write_tone_wav(tone_wav, seconds=3.0, freq=220.0, gain=0.32, stereo=True)
+
+    setup_lua = f"""
+    local sr_wav = [[{tone_wav.as_posix()}]]
+    local base = reaper.CountTracks(0)
+    for k = 0, 3 do reaper.InsertTrackAtIndex(base + k, true) end
+    local tr0, tr1, tr2, tr3 = reaper.GetTrack(0, base), reaper.GetTrack(0, base+1), reaper.GetTrack(0, base+2), reaper.GetTrack(0, base+3)
+    reaper.GetSetMediaTrackInfo_String(tr0, "P_NAME", "Parity Src", true)
+    reaper.GetSetMediaTrackInfo_String(tr1, "P_NAME", "Parity Dest", true)
+    reaper.GetSetMediaTrackInfo_String(tr2, "P_NAME", "Parity Bus", true)
+    reaper.GetSetMediaTrackInfo_String(tr3, "P_NAME", "Parity MIDI", true)
+    reaper.SetMediaTrackInfo_Value(tr0, "D_VOL", 0.70794578)
+    reaper.SetMediaTrackInfo_Value(tr0, "D_PAN", -0.25)
+    reaper.SetMediaTrackInfo_Value(tr0, "I_COLOR", reaper.ColorToNative(120, 80, 40) | 16777216)
+    local item = reaper.AddMediaItemToTrack(tr0)
+    local tk1 = reaper.AddTakeToMediaItem(item)
+    reaper.SetMediaItemTake_Source(tk1, reaper.PCM_Source_CreateFromFile(sr_wav))
+    reaper.SetMediaItemInfo_Value(item, "D_POSITION", 1.0)
+    reaper.SetMediaItemInfo_Value(item, "D_LENGTH", 2.0)
+    local tk2 = reaper.AddTakeToMediaItem(item)
+    reaper.SetMediaItemTake_Source(tk2, reaper.PCM_Source_CreateFromFile(sr_wav))
+    reaper.GetSetMediaItemTakeInfo_String(tk1, "P_NAME", "Take One", true)
+    reaper.GetSetMediaItemTakeInfo_String(tk2, "P_NAME", "Take Two", true)
+    reaper.SetActiveTake(tk1)
+    local tfx1 = reaper.TakeFX_AddByName(tk1, "VST: ReaEQ (Cockos)", -1)
+    local tfx2 = reaper.TakeFX_AddByName(tk1, "VST: ReaDelay (Cockos)", -1)
+    local trfx1 = reaper.TrackFX_AddByName(tr0, "VST: ReaEQ (Cockos)", false, -1)
+    local trfx2 = reaper.TrackFX_AddByName(tr0, "VST: ReaComp (Cockos)", false, -1)
+    local send_idx = reaper.CreateTrackSend(tr0, tr2)
+    reaper.SetTrackSendInfo_Value(tr0, 0, send_idx, "D_VOL", 0.5)
+    local inst_name = ""
+    for _, nm in ipairs({{"VSTi: ReaSynth (Cockos)", "ReaSynth", "VST: ReaSynth (Cockos)"}}) do
+      local idx = reaper.TrackFX_AddByName(tr3, nm, false, -1)
+      if idx >= 0 then inst_name = nm break end
+    end
+    local mitem = reaper.CreateNewMIDIItemInProj(tr3, 0.5, 4.5, false)
+    local mtake = reaper.GetActiveTake(mitem)
+    for n, p in ipairs({{60, 64, 67, 72}}) do
+      local ppq1 = reaper.MIDI_GetPPQPosFromProjTime(mtake, 0.5 + n * 0.4)
+      local ppq2 = reaper.MIDI_GetPPQPosFromProjTime(mtake, 0.5 + n * 0.4 + 0.25)
+      reaper.MIDI_InsertNote(mtake, false, false, ppq1, ppq2, 0, p, 100, false)
+    end
+    local pcc = reaper.MIDI_GetPPQPosFromProjTime(mtake, 0.5)
+    reaper.MIDI_InsertCC(mtake, false, false, pcc, 176, 0, 7, 100)
+    reaper.AddProjectMarker2(0, false, 0.5, 0, "MarkA", 1, 0)
+    reaper.AddProjectMarker2(0, false, 3.0, 0, "MarkB", 2, 0)
+    reaper.AddProjectMarker2(0, true, 4.0, 6.0, "RegA", 3, 0)
+    reaper.SetCurrentBPM(0, 120, false)
+    reaper.GetSet_LoopTimeRange(true, false, 0.25, 1.75, false)
+    reaper.GetSet_LoopTimeRange(true, true, 0.5, 2.5, false)
+    reaper.SetEditCurPos(1.25, false, false)
+    reaper.GetSetProjectNotes(0, true, "E2E parity notes")
+    local audio_gi, midi_gi = -1, -1
+    for i = 0, reaper.CountMediaItems(0) - 1 do
+      local it = reaper.GetMediaItem(0, i)
+      if it == item then audio_gi = i end
+      if it == mitem then midi_gi = i end
+    end
+    return {{base = base, audio_gi = audio_gi, midi_gi = midi_gi, tfx1 = tfx1, tfx2 = tfx2, trfx1 = trfx1, trfx2 = trfx2, inst_name = inst_name}}
+    """
+    info = e2e.run_lua(c, setup_lua)
+    require(isinstance(info, dict) and info.get("audio_gi", -1) >= 0 and info.get("midi_gi", -1) >= 0,
+            f"parity fixture setup failed: {info}")
+    base = int(info["base"])
+    t0 = base
+    a_item = int(info["audio_gi"])
+    m_item = int(info["midi_gi"])
+
+    rpp_a = (e2e.work / "parity_fixture_a.rpp").as_posix()
+    rpp_b = (e2e.work / "parity_fixture_b.rpp").as_posix()
+    sv, _ = e2e.call_meta(c, "project_save_as", {"path": rpp_a})
+    require(sv.get("success") is True, f"parity fixture save failed: {sv}")
+    shutil.copyfile(rpp_a, rpp_b)
+    rel_paths = [rpp_a, rpp_b]
+    rel_idx = [0]
+
+    def state() -> Any:
+        return e2e.run_lua(c, PARITY_STATE_LUA % base, timeout=40)
+
+    baseline: list[Any] = [None]
+
+    def reload_fixture() -> None:
+        # Main_openProject on the ALREADY active file path only activates its tab in REAPER without
+        # re-reading from disk; alternating two byte-identical .rpp files forces a real disk reload.
+        # Open is also verified against the baseline oracle snapshot before returning.
+        last_err: Any = None
+        for attempt in range(4):
+            rel_idx[0] ^= 1
+            target = rel_paths[rel_idx[0]]
+            tname = target.split("/")[-1]
+            body, _ = e2e.call_meta(c, "script_run", {
+                "code": f'reaper.Main_OnCommand(1016, 0); reaper.Main_openProject("noprompt:{target}"); return true',
+                "suppress_undo": True, "timeout_seconds": 30,
+            }, timeout=45)
+            require(body.get("success") is True, f"fixture reload script_run failed: {body}")
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                st = state()
+                cur_fn = e2e.run_lua(c, 'local _, fn = reaper.EnumProjects(-1, ""); return tostring(fn or "")', timeout=20)
+                if str(cur_fn).lower().replace("\\", "/").endswith(tname.lower()):
+                    if baseline[0] is None or not diff_values(st, baseline[0]):
+                        if baseline[0] is None:
+                            baseline[0] = st
+                        return
+                    last_err = diff_values(st, baseline[0])
+                time.sleep(0.1)
+        raise RuntimeError(f"fixture reload did not settle to baseline after 4 attempts: {last_err}")
+
+    cases = _parity_cases(t0, a_item, m_item)
+    case_cmds = [row[0] for row in cases]
+    require(len(case_cmds) == len(set(case_cmds)), f"duplicate bridge commands in parity cases: {len(case_cmds) - len(set(case_cmds))}")
+    native_set = native_eel2_commands()
+    tested_set = set(case_cmds)
+    skip_set = set(PARITY_SKIPS)
+    require(not (tested_set & skip_set), f"commands both tested and skipped: {tested_set & skip_set}")
+    require(tested_set | skip_set == native_set,
+            f"parity matrix partition mismatch vs EEL2_NATIVE_COMMANDS: missing={sorted(native_set - (tested_set | skip_set))} unknown={sorted((tested_set | skip_set) - native_set)}")
+    require(len(tested_set) >= 100, f"expected at least 100 native EEL2 commands in parity matrix, got {len(tested_set)}")
+
+    mismatches: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    matched = 0
+    t_start = time.time()
+    try:
+        reload_fixture()
+        for cmd, args, mutating, opts in cases:
+            try:
+                ignore = set(opts.get("ignore", []))
+                optional = set(PARITY_OPTIONAL_KEYS) | set(opts.get("optional", []))
+                reload_fixture()
+                rl = bridge_direct_call(e2e, "lua", cmd, args, timeout=25)
+                st_l = state() if mutating else None
+                reload_fixture()
+                re_ = bridge_direct_call(e2e, "eel2", cmd, args, timeout=25)
+                st_e = state() if mutating else None
+                if cmd in ("transport.play", "transport.pause"):
+                    bridge_direct_call(e2e, "lua", "transport.stop", {})
+                    bridge_direct_call(e2e, "eel2", "transport.stop", {})
+                if not rl.get("ok"):
+                    failures.append({"command": cmd, "side": "lua", "error": rl.get("error")})
+                    continue
+                if not re_.get("ok"):
+                    failures.append({"command": cmd, "side": "eel2", "error": re_.get("error")})
+                    continue
+                eng_l, eng_e = rl.get("engine"), re_.get("engine")
+                pair_diffs: list[str] = []
+                if eng_l not in (None, "lua") or eng_e not in (None, "eel2"):
+                    pair_diffs.append(f"bridge engine field mismatch: lua_resp={eng_l} eel2_resp={eng_e}")
+                mode = opts.get("mode")
+                if mode == "capabilities":
+                    for side, r in (("lua", rl), ("eel2", re_)):
+                        d = r.get("data") or {}
+                        cmds_list = d.get("commands") or []
+                        require(isinstance(cmds_list, list) and len(cmds_list) > 0 and int(d.get("command_count", 0)) > 0,
+                                f"bridge.capabilities returned empty commands on {side}: {str(d)[:200]}")
+                elif mode == "nonempty":
+                    require(rl.get("data") is not None and re_.get("data") is not None,
+                            f"{cmd} returned null data")
+                else:
+                    d_l = normalize_parity(rl.get("data"), ignore)
+                    d_e = normalize_parity(re_.get("data"), ignore)
+                    pair_diffs.extend(diff_values(d_l, d_e, optional=optional))
+                if mutating:
+                    pair_diffs.extend(diff_values(st_l, st_e, path="$.state"))
+                if pair_diffs:
+                    mismatches.append({"command": cmd, "diffs": pair_diffs[:8]})
+                else:
+                    matched += 1
+            except Exception as exc:
+                failures.append({"command": cmd, "side": "harness", "error": str(exc)[:600]})
+        require(
+            not failures and not mismatches,
+            f"Lua/EEL2 parity failed: matched={matched}/{len(cases)}; failures={json.dumps(failures[:6], ensure_ascii=False)}; mismatches={json.dumps(mismatches[:8], ensure_ascii=False)}",
+        )
+        return {
+            "native_commands_total": len(native_set),
+            "tested_parity_commands": len(cases),
+            "exact_matches": matched,
+            "documented_skips": PARITY_SKIPS,
+            "elapsed_seconds": round(time.time() - t_start, 1),
+        }
+    finally:
+        try:
+            bridge_direct_call(e2e, "lua", "transport.stop", {}, timeout=5)
+        except Exception:
+            pass
+        safe_delete_tracks(e2e, c, "Parity ")
+        # Leave active project clean and unplaying for subsequent checks.
+        try:
+            e2e.run_lua(c, "reaper.Main_OnCommand(1016, 0); return true", timeout=15)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Field-bug regression groups on stock REAPER (no commercial VST required)
+# ---------------------------------------------------------------------------
+
+REG_RENDER_TOOLS = [
+    "item_insert_media", "render_project", "render_stems", "project_save_as",
+]
+
+
+def run_render_format_regressions(e2e: Any, c: Any) -> dict[str, Any]:
+    """#34 render_project format overrides & #37 render_stems parity verified against on-disk RIFF headers and peaks."""
+    describe_tools(c, REG_RENDER_TOOLS)
+    wav_in = e2e.work / "reg_tone.wav"
+    write_tone_wav(wav_in, seconds=2.0, gain=0.5)
+    ti = int(e2e.run_lua(c, f"""
+    local base = reaper.CountTracks(0)
+    reaper.InsertTrackAtIndex(base, true)
+    local tr = reaper.GetTrack(0, base)
+    reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E Reg R Source", true)
+    local src = reaper.PCM_Source_CreateFromFile([[{wav_in.as_posix()}]])
+    local it = reaper.AddMediaItemToTrack(tr)
+    local tk = reaper.AddTakeToMediaItem(it)
+    reaper.SetMediaItemTake_Source(tk, src)
+    reaper.SetMediaItemInfo_Value(it, "D_POSITION", 0.0)
+    reaper.SetMediaItemInfo_Value(it, "D_LENGTH", reaper.GetMediaSourceLength(src))
+    return base
+    """))
+    try:
+        masters: dict[str, Any] = {}
+        # int24 first, then float32: float32 must switch away from non-float project render config (#34).
+        for label, extra, etag, ebits in [
+            ("int24", {"sample_format": "int24", "bit_depth": 24}, 1, 24),
+            ("int16", {"sample_format": "int16", "bit_depth": 16}, 1, 16),
+            ("float32", {"sample_format": "float32"}, 3, 32),
+        ]:
+            out_p = e2e.work / f"reg_master_{label}.wav"
+            body, err = e2e.call_meta(c, "render_project", {
+                "output_path": out_p.as_posix(), "start_time": 0.0, "end_time": 1.2,
+                "format": "wav", "overwrite": True, "preserve_dirty": False, **extra,
+            }, timeout=120)
+            require(not err and body.get("success") is True, f"render_project {label} failed: {str(body)[:600]}")
+            info = wav_info(out_p)
+            require(info["tag"] == etag and info["bits"] == ebits,
+                    f"#34 render_project {label} RIFF mismatch: {info} (want tag={etag} bits={ebits})")
+            require(info["peak_linear"] > 0.1, f"render_project {label} rendered silence: {info}")
+            require((body.get("data") or {}).get("format_matches_requested") is True,
+                    f"render_project {label} format_matches_requested false: {body.get('data')}")
+            masters[label] = {"riff_tag_bits": [info["tag"], info["bits"]], "peak_dbfs": info["peak_dbfs"]}
+
+        stems_info: dict[str, Any] = {}
+        for label, extra, etag, ebits in [
+            ("float32", {"sample_format": "float32"}, 3, 32),
+            ("int24", {"sample_format": "int24", "bit_depth": 24}, 1, 24),
+        ]:
+            sdir = e2e.work / f"reg_stems_{label}"
+            sb, serr = e2e.call_meta(c, "render_stems", {
+                "output_folder": sdir.as_posix(), "track_indices": [ti], "start_time": 0.0, "end_time": 1.0,
+                "format": "wav", "overwrite": True, **extra,
+            }, timeout=120)
+            require(not serr and sb.get("success") is True, f"#37 render_stems {label} failed: {str(sb)[:600]}")
+            sd = sb.get("data") or {}
+            files = sd.get("files") or sd.get("stems") or []
+            require(len(files) >= 1 and files[0].get("file"), f"render_stems {label} missing files: {sd}")
+            sinfo = wav_info(files[0]["file"])
+            require(sinfo["tag"] == etag and sinfo["bits"] == ebits and sinfo["peak_linear"] > 0.05,
+                    f"#37 render_stems {label} on-disk RIFF mismatch: {sinfo}")
+            require(sd.get("render_format_effective"), f"#37 render_stems missing render_format_effective: {list(sd.keys())}")
+            if "format_matches_requested" in sd:
+                require(sd["format_matches_requested"] is True, f"render_stems {label} format_matches_requested false: {sd.get('render_format_effective')}")
+            stems_info[label] = {"riff_tag_bits": [sinfo["tag"], sinfo["bits"]], "peak_dbfs": sinfo["peak_dbfs"]}
+
+        saved, serr = e2e.call_meta(c, "project_save_as", {"path": (e2e.work / "reg_pd.rpp").as_posix()})
+        require(saved.get("success") is True, f"project_save_as before preserve_dirty failed: {saved}")
+        pd, _ = e2e.call_meta(c, "render_project", {
+            "output_path": (e2e.work / "reg_master_pd.wav").as_posix(), "start_time": 0.0, "end_time": 0.5,
+            "format": "wav", "sample_format": "int24", "overwrite": True, "preserve_dirty": True,
+        }, timeout=120)
+        require(pd.get("success") is True, f"preserve_dirty render failed: {pd}")
+        live_dirty = int(e2e.run_lua(c, "return reaper.IsProjectDirty(0)"))
+        require((pd.get("data") or {}).get("dirty_after") == 0 and live_dirty == 0,
+                f"preserve_dirty from clean state left project dirty: reported={(pd.get('data') or {}).get('dirty_after')} live={live_dirty}")
+
+        return {"track_index": ti, "masters": masters, "stems": stems_info, "preserve_dirty_clean": True}
+    finally:
+        safe_delete_tracks(e2e, c, "E2E Reg R")
+
+
+def run_return_render_regression(e2e: Any, c: Any) -> dict[str, Any]:
+    """#24 render_project(track_indices=[send-fed return track]) must keep send feed alive (Solo-In-Place) and restore mutes/solos."""
+    describe_tools(c, ["render_project"])
+    wav_in = e2e.work / "reg_return_feed.wav"
+    write_tone_wav(wav_in, seconds=2.0, freq=330.0, gain=0.5)
+    info = e2e.run_lua(c, f"""
+    local base = reaper.CountTracks(0)
+    reaper.InsertTrackAtIndex(base, true)
+    local feeder = reaper.GetTrack(0, base)
+    reaper.GetSetMediaTrackInfo_String(feeder, "P_NAME", "E2E Reg Return Feeder", true)
+    local it = reaper.AddMediaItemToTrack(feeder)
+    local tk = reaper.AddTakeToMediaItem(it)
+    reaper.SetMediaItemTake_Source(tk, reaper.PCM_Source_CreateFromFile([[{wav_in.as_posix()}]]))
+    reaper.SetMediaItemInfo_Value(it, "D_POSITION", 0.0)
+    reaper.SetMediaItemInfo_Value(it, "D_LENGTH", 1.5)
+    reaper.SetMediaTrackInfo_Value(feeder, "B_MAINSEND", 0)
+    reaper.InsertTrackAtIndex(base + 1, true)
+    local bus = reaper.GetTrack(0, base + 1)
+    reaper.GetSetMediaTrackInfo_String(bus, "P_NAME", "E2E Reg Return Bus", true)
+    local si = reaper.CreateTrackSend(feeder, bus)
+    reaper.SetTrackSendInfo_Value(feeder, 0, si, "D_VOL", 1.0)
+    reaper.InsertTrackAtIndex(base + 2, true)
+    local other = reaper.GetTrack(0, base + 2)
+    reaper.GetSetMediaTrackInfo_String(other, "P_NAME", "E2E Reg Return Other", true)
+    reaper.SetMediaTrackInfo_Value(other, "B_MUTE", 1)
+    local before = {{}}
+    for i = 0, reaper.CountTracks(0) - 1 do
+      local t = reaper.GetTrack(0, i)
+      before[tostring(i)] = {{m = reaper.GetMediaTrackInfo_Value(t, "B_MUTE"), s = reaper.GetMediaTrackInfo_Value(t, "I_SOLO")}}
+    end
+    return {{feeder = base, bus = base + 1, before = before}}
+    """)
+    try:
+        bus_ti = int(info["bus"])
+        out_p = e2e.work / "reg_return_only.wav"
+        rr, rr_err = e2e.call_meta(c, "render_project", {
+            "track_indices": [bus_ti], "start_time": 0.0, "end_time": 1.5,
+            "output_path": out_p.as_posix(), "format": "wav", "sample_format": "float32", "overwrite": True,
+        }, timeout=120)
+        require(not rr_err and rr.get("success") is True, f"return render failed: {str(rr)[:600]}")
+        rinfo = wav_info(out_p)
+        require(rinfo["peak_linear"] > 0.05 and (rr.get("data") or {}).get("silent") is not True,
+                f"#24 regression: return render silent or peak mismatch: file={rinfo} reported_silent={(rr.get('data') or {}).get('silent')}")
+        after = e2e.run_lua(c, """
+        local out = {}
+        for i = 0, reaper.CountTracks(0) - 1 do
+          local t = reaper.GetTrack(0, i)
+          out[tostring(i)] = {m = reaper.GetMediaTrackInfo_Value(t, "B_MUTE"), s = reaper.GetMediaTrackInfo_Value(t, "I_SOLO")}
+        end
+        return out
+        """)
+        require(after == info["before"], f"mute/solo states not restored after track_indices render: before={info['before']} after={after}")
+        return {"return_peak_dbfs": rinfo["peak_dbfs"], "mutes_and_solos_restored": True}
+    finally:
+        safe_delete_tracks(e2e, c, "E2E Reg Return")
+
+
+def run_chunk_utf8_regressions(e2e: Any, c: Any) -> dict[str, Any]:
+    """#33 non-UTF-8 bytes never break bridge JSON transport (no outbox orphans/timeouts) + #35 chunk/state round-trip."""
+    describe_tools(c, ["fx_export_state", "fx_import_state", "fx_set_chunk", "script_run"])
+    ti = int(e2e.run_lua(c, """
+    local base = reaper.CountTracks(0)
+    reaper.InsertTrackAtIndex(base, true)
+    local tr = reaper.GetTrack(0, base)
+    reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E Reg Chunk Track", true)
+    local fi = reaper.TrackFX_AddByName(tr, "VST: ReaEQ (Cockos)", false, -1)
+    reaper.TrackFX_SetParamNormalized(tr, fi, 0, 0.73)
+    reaper.TrackFX_SetParamNormalized(tr, fi, 1, 0.61)
+    return base
+    """))
+    try:
+        # Non-UTF-8 raw Lua bytes returned through bridge JSON response (exact transport mechanism of #33).
+        u8_b, u8_err = e2e.call_meta(c, "script_run", {
+            "code": "return {bin = string.char(0xB1, 0xC7, 0x80, 0xFE, 0x41)}", "timeout_seconds": 10,
+        }, timeout=20)
+        require(not u8_err and u8_b.get("success") is True,
+                f"#33 non-UTF-8 script return caused bridge transport failure: {str(u8_b)[:500]}")
+
+        exp_b, exp_err = e2e.call_meta(c, "fx_export_state", {"track_index": ti, "fx_index": 0}, timeout=30)
+        require(not exp_err and exp_b.get("success") is True, f"fx_export_state failed/timed out: {str(exp_b)[:500]}")
+        ed = exp_b.get("data") or {}
+        require(isinstance(ed.get("param_values"), list) and len(ed["param_values"]) > 0 and isinstance(ed.get("chunk"), str),
+                f"fx_export_state missing chunk/param_values: {list(ed.keys())}")
+
+        # Round-trip via state object on fx_import_state.
+        e2e.run_lua(c, f"local tr = reaper.GetTrack(0, {ti}); reaper.TrackFX_SetParamNormalized(tr, 0, 0, 0.11); return true")
+        imp1, _ = e2e.call_meta(c, "fx_import_state", {
+            "track_index": ti, "fx_index": 0, "state": ed, "verify_mode": "auto",
+        }, timeout=60)
+        require(imp1.get("success") is True and (imp1.get("data") or {}).get("verified") is True,
+                f"fx_import_state(state) failed verification: {str(imp1)[:600]}")
+
+        # Byte-exact base64 path via fx_set_chunk after perturbing params again.
+        b64 = base64.b64encode(ed["chunk"].encode("utf-8")).decode("ascii")
+        e2e.run_lua(c, f"local tr = reaper.GetTrack(0, {ti}); reaper.TrackFX_SetParamNormalized(tr, 0, 0, 0.22); return true")
+        set_c, _ = e2e.call_meta(c, "fx_set_chunk", {
+            "track_index": ti, "fx_index": 0, "chunk_base64": b64, "expected_params": ed["param_values"],
+        }, timeout=60)
+        scd = set_c.get("data") or {}
+        require(set_c.get("success") is True and scd.get("verified") is True and scd.get("params_mismatched_count") == 0,
+                f"fx_set_chunk(chunk_base64) failed param verification: {str(set_c)[:600]}")
+
+        norm_now = e2e.run_lua(c, f"local tr = reaper.GetTrack(0, {ti}); return {{reaper.TrackFX_GetParamNormalized(tr, 0, 0), reaper.TrackFX_GetParamNormalized(tr, 0, 1)}}")
+        require(abs(float(norm_now[0]) - 0.73) < 0.02 and abs(float(norm_now[1]) - 0.61) < 0.02,
+                f"chunk round-trip did not restore FX params: {norm_now}")
+        outbox_leftovers = list((e2e.bridge_root / "outbox").glob("*.json"))
+        require(len(outbox_leftovers) == 0, f"orphan response files left in bridge outbox after chunk/non-UTF-8 calls: {len(outbox_leftovers)}")
+        return {
+            "non_utf8_string_transport_ok": True, "state_verified": True,
+            "chunk_base64_params_mismatched": scd.get("params_mismatched_count"),
+            "restored_normalized_params": norm_now, "outbox_orphans": 0,
+        }
+    finally:
+        safe_delete_tracks(e2e, c, "E2E Reg Chunk")
+
+
+def run_script_run_failure_regressions(e2e: Any, c: Any) -> dict[str, Any]:
+    """#29 script_run failure safety: mode-0 InsertMedia blocked pre-effect, warnings/output preserved on error, atomic_undo rollback."""
+    describe_tools(c, ["script_run"])
+    wav_in = e2e.work / "reg_srun_tone.wav"
+    write_tone_wav(wav_in, seconds=0.5, gain=0.3, stereo=False)
+    try:
+        srun_ti = int(e2e.run_lua(c, """
+        local base = reaper.CountTracks(0)
+        reaper.InsertTrackAtIndex(base, true)
+        local tr = reaper.GetTrack(0, base)
+        reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E Reg SRun Track", true)
+        return base
+        """))
+        ic0 = int(e2e.run_lua(c, "return reaper.CountMediaItems(0)"))
+
+        blk_b, _ = e2e.call_meta(c, "script_run", {
+            "code": f'reaper.SetOnlyTrackSelected(reaper.GetTrack(0, {srun_ti})); local r = reaper.InsertMedia([[{wav_in.as_posix()}]], 0); reaper.SetMediaItemInfo_Value(r, "D_POSITION", 0.0); return r',
+            "atomic_undo": True, "timeout_seconds": 20,
+        }, timeout=40)
+        blk_err = blk_b.get("error") or {}
+        ic_after_block = int(e2e.run_lua(c, "return reaper.CountMediaItems(0)"))
+        require(blk_b.get("success") is False and blk_err.get("code") == "ACTION_BLOCKED",
+                f"InsertMedia mode 0 must fail with ACTION_BLOCKED: {str(blk_b)[:500]}")
+        require(ic_after_block == ic0, f"blocked InsertMedia left orphan items: {ic0} -> {ic_after_block}")
+
+        mb, _ = e2e.call_meta(c, "script_run", {
+            "code": "reaper.Main_OnCommand(40860, 0)", "timeout_seconds": 20,
+        }, timeout=40)
+        me = mb.get("error") or {}
+        md = me.get("details") or {}
+        warnings = md.get("warnings") or me.get("warnings") or []
+        blocked = md.get("blocked_actions") or me.get("blocked_actions") or []
+        require(mb.get("success") is False and me.get("code") == "ACTION_BLOCKED" and len(warnings) >= 1 and len(blocked) >= 1,
+                f"ACTION_BLOCKED error dropped warnings/blocked_actions (#29): code={me.get('code')} details_keys={list(md.keys())}")
+
+        # Atomic rollback on runtime error mid-edit: inserted track + item rolled back, output kept, no bogus rollback warning.
+        tc_before = int(e2e.run_lua(c, "return reaper.CountTracks(0)"))
+        ic_before = int(e2e.run_lua(c, "return reaper.CountMediaItems(0)"))
+        fb, _ = e2e.call_meta(c, "script_run", {
+            "code": f'print("E2E_ATOMIC_STEP_OUTPUT"); local tr = reaper.GetTrack(0, {srun_ti}); reaper.AddMediaItemToTrack(tr); reaper.InsertTrackAtIndex({tc_before}, true); error("E2E boom after insert", 0)',
+            "atomic_undo": True, "timeout_seconds": 20,
+        }, timeout=40)
+        fe = fb.get("error") or {}
+        fd = fe.get("details") or {}
+        rolled = fe.get("rolled_back", fd.get("rolled_back"))
+        rb_warn = fe.get("rollback_warning", fd.get("rollback_warning"))
+        tc_after = int(e2e.run_lua(c, "return reaper.CountTracks(0)"))
+        ic_after = int(e2e.run_lua(c, "return reaper.CountMediaItems(0)"))
+        require(fb.get("success") is False and rolled is True, f"atomic_undo did not report rolled_back=true: {str(fb)[:500]}")
+        require(tc_after == tc_before and ic_after == ic_before,
+                f"atomic_undo did not restore track/item counts: tracks {tc_before}->{tc_after} items {ic_before}->{ic_after}")
+        require(rb_warn is None,
+                f"successful atomic_undo produced bogus rollback_warning: {rb_warn!r}")
+        out_tail = str(fd.get("output_tail") or fe.get("output_tail") or "")
+        require("E2E_ATOMIC_STEP_OUTPUT" in out_tail,
+                f"script_run error dropped captured output (#29): output_tail={out_tail!r} details_keys={list(fd.keys())}")
+
+        pb, _ = e2e.call_meta(c, "script_run", {
+            "code": 'print("E2E_NONATOMIC_OUT"); error("E2E non-atomic", 0)', "timeout_seconds": 20,
+        }, timeout=40)
+        pe = pb.get("error") or {}
+        pd = pe.get("details") or {}
+        require(pb.get("success") is False and ("partial_effects" in pd or "partial_effects" in pe),
+                f"non-atomic script_run failure must report partial_effects: {str(pb)[:500]}")
+
+        return {
+            "insert_media_mode0_blocked_action": blk_err.get("code"),
+            "warnings_preserved_count": len(warnings),
+            "blocked_actions_preserved": len(blocked),
+            "atomic_rollback_restored_counts": True,
+            "atomic_rollback_warning_absent": True,
+            "output_tail_preserved": True,
+        }
+    finally:
+        safe_delete_tracks(e2e, c, "E2E Reg SRun")
+
+
+def run_fx_band_and_envelope_regressions(e2e: Any, c: Any) -> dict[str, Any]:
+    """#25 fx_eq_set_band band_index=0 no extra band; #21 non-linear FX envelope PT; #38 envelope_evaluate PT domain."""
+    describe_tools(c, [
+        "fx_eq_set_band", "fx_envelope_set_points", "fx_envelope_evaluate",
+        "envelope_batch_apply", "envelope_get_points", "envelope_evaluate",
+    ])
+    ti = int(e2e.run_lua(c, """
+    local base = reaper.CountTracks(0)
+    reaper.InsertTrackAtIndex(base, true)
+    local tr = reaper.GetTrack(0, base)
+    reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E Reg EQ Env Track", true)
+    local fi = reaper.TrackFX_AddByName(tr, "VST: ReaEQ (Cockos)", false, -1)
+    return base
+    """))
+
+    def eq_snapshot() -> dict[str, Any]:
+        return e2e.run_lua(c, f"""
+        local tr = reaper.GetTrack(0, {ti})
+        local nparam = reaper.TrackFX_GetNumParams(tr, 0)
+        local enabled = 0
+        local en_list = {{}}
+        for i = 0, 7 do
+          local ok, v = reaper.TrackFX_GetNamedConfigParm(tr, 0, "BANDENABLED" .. i)
+          if ok and v == "1" then enabled = enabled + 1 end
+          en_list[#en_list+1] = tostring(ok and v or "?")
+        end
+        return {{nparam = nparam, enabled = enabled, en_list = en_list}}
+        """)
+
+    try:
+        before_eq = eq_snapshot()
+        require(before_eq["nparam"] >= 19, f"expected ReaEQ default param layout (>=19 params), got {before_eq}")
+        for selector_key in ("band_index", "band"):
+            eq_b, eq_err = e2e.call_meta(c, "fx_eq_set_band", {
+                "track_index": ti, "fx_index": 0, selector_key: 0, "band_type": "High Shelf",
+                "freq_hz": 6500.0, "gain_db": 2.5, "bw_octaves": 0.8, "enabled": True,
+            }, timeout=40)
+            require(not eq_err and eq_b.get("success") is True, f"fx_eq_set_band ({selector_key}=0) failed: {str(eq_b)[:500]}")
+            after_eq = eq_snapshot()
+            require(after_eq["nparam"] == before_eq["nparam"] and after_eq["enabled"] == before_eq["enabled"]
+                    and after_eq["en_list"][5] == before_eq["en_list"][5],
+                    f"#25 fx_eq_set_band ({selector_key}=0) changed band count/params: before={before_eq} after={after_eq}")
+
+        # #21: ReaEQ param 4 (band gain) has nonlinear PT (norm 0.5 -> raw PT 0.25, not min+0.5*(max-min)).
+        native_raw = e2e.run_lua(c, f"""
+        local tr = reaper.GetTrack(0, {ti})
+        reaper.TrackFX_SetParamNormalized(tr, 0, 4, 0.5)
+        local raw_v = reaper.TrackFX_GetParam(tr, 0, 4)
+        return {{raw = raw_v}}
+        """)
+        native_pt = float(native_raw["raw"])
+        fes, _ = e2e.call_meta(c, "fx_envelope_set_points", {
+            "track_index": ti, "fx_index": 0, "param": 4,
+            "points": [{"time": 0.0, "normalized_value": 0.5}, {"time": 2.0, "normalized_value": 0.5}],
+            "replace_in_range": True, "active": True,
+        }, timeout=60)
+        require(fes.get("success") is True and (fes.get("data") or {}).get("verified") is True,
+                f"#21 fx_envelope_set_points failed/non-verified: {str(fes)[:700]}")
+        fee, _ = e2e.call_meta(c, "fx_envelope_evaluate", {
+            "track_index": ti, "fx_index": 0, "param": 4, "times": [0.0, 1.0, 2.0],
+        }, timeout=40)
+        fee_vals = (fee.get("data") or {}).get("values") or []
+        require(fee.get("success") is True and len(fee_vals) == 3, f"fx_envelope_evaluate failed: {fee}")
+        pts = [float(v["pt_value"]) for v in fee_vals]
+        require(abs(pts[0] - native_pt) < 1e-3 and max(pts) - min(pts) < 1e-3,
+                f"#21 envelope PT differs from native nonlinear PT at norm 0.5: env_pts={pts} native_pt={native_pt}")
+        require(str(fee_vals[0].get("formatted_value") or "").strip() != "",
+                f"fx_envelope_evaluate missing formatted_value: {fee_vals[0]}")
+
+        # #38: Volume track envelope evaluate returns same PT linear-amplitude domain as write/read (not 663x scaled).
+        target_amp = 0.84139514
+        env_b, _ = e2e.call_meta(c, "envelope_batch_apply", {
+            "writes": [{"track_index": ti, "envelope_name": "Volume", "points": [
+                {"time": 0.0, "value": target_amp}, {"time": 2.0, "value": target_amp},
+            ]}],
+        }, timeout=40)
+        require(env_b.get("success") is True, f"envelope_batch_apply failed: {env_b}")
+        egp, _ = e2e.call_meta(c, "envelope_get_points", {
+            "track_index": ti, "envelope_name": "Volume", "max_results": 20,
+        })
+        gp_pts = (egp.get("data") or {}).get("points") or []
+        require(len(gp_pts) >= 2 and abs(float(gp_pts[0]["value"]) - target_amp) < 1e-4,
+                f"envelope_get_points value mismatch: {egp}")
+        ev_b, _ = e2e.call_meta(c, "envelope_evaluate", {
+            "track_index": ti, "envelope_name": "Volume", "times": [0.0, 1.0, 2.0],
+        }, timeout=40)
+        ev_d = ev_b.get("data") or {}
+        ev_vals = ev_d.get("values") or []
+        expected_db = 20.0 * math.log10(target_amp)
+        require(ev_b.get("success") is True and len(ev_vals) == 3, f"envelope_evaluate failed: {ev_b}")
+        for row in ev_vals:
+            require(abs(float(row["value"]) - target_amp) < 0.005 and abs(float(row["value_db"]) - expected_db) < 0.1,
+                    f"#38 envelope_evaluate value not in PT domain: {row} (expected ~{target_amp} / {expected_db:.2f} dB)")
+
+        return {
+            "fx_eq_extra_band_regression_absent": True,
+            "fx_env_norm05_native_pt": native_pt, "fx_env_norm05_eval_pt": pts[0],
+            "track_env_eval_value": ev_vals[0]["value"], "track_env_eval_value_db": ev_vals[0]["value_db"],
+            "track_env_scaling_mode": ev_d.get("scaling_mode"),
+        }
+    finally:
+        safe_delete_tracks(e2e, c, "E2E Reg EQ Env")
+
+
+# ---------------------------------------------------------------------------
+# End-to-end agent journeys (MCP domain tools only for workflow steps)
+# ---------------------------------------------------------------------------
+
+def run_journey_mix_fx_envelope_render(e2e: Any, c: Any) -> dict[str, Any]:
+    """Journey 1: create track -> insert media -> add/tune EQ -> write volume envelope -> render proves envelope audio effect."""
+    describe_tools(c, [
+        "track_create", "item_insert_media", "fx_add", "fx_eq_set_band",
+        "envelope_batch_apply", "envelope_evaluate", "render_project",
+    ])
+    wav1 = e2e.work / "j1_tone.wav"
+    write_tone_wav(wav1, seconds=2.0, freq=330.0, gain=0.5)
+    try:
+        b1, _ = e2e.call_meta(c, "track_create", {"name": "E2E J1 Mix", "index": -1})
+        require(b1.get("success") is True, f"J1 track_create failed: {b1}")
+        ti1 = int(b1["data"]["index"])
+        ib, _ = e2e.call_meta(c, "item_insert_media", {"track_index": ti1, "path": wav1.as_posix(), "position": 0.0})
+        require(ib.get("success") is True, f"J1 item_insert_media failed: {ib}")
+        fa, _ = e2e.call_meta(c, "fx_add", {"track_index": ti1, "fx_name": "ReaEQ"})
+        require(fa.get("success") is True, f"J1 fx_add ReaEQ failed: {fa}")
+        eb, _ = e2e.call_meta(c, "fx_eq_set_band", {"track_index": ti1, "fx_index": 0, "band": 1, "gain_db": 2.0})
+        require(eb.get("success") is True, f"J1 fx_eq_set_band failed: {eb}")
+
+        env1, _ = e2e.call_meta(c, "envelope_batch_apply", {
+            "writes": [{"track_index": ti1, "envelope_name": "Volume", "points": [{"time": 0.0, "value": 1.0}, {"time": 2.0, "value": 1.0}]}],
+        })
+        require(env1.get("success") is True, f"J1 baseline envelope failed: {env1}")
+        p_base = e2e.work / "j1_env1.wav"
+        r1, _ = e2e.call_meta(c, "render_project", {
+            "output_path": p_base.as_posix(), "track_indices": [ti1], "start_time": 0.0, "end_time": 1.5,
+            "format": "wav", "sample_format": "float32", "overwrite": True,
+        }, timeout=120)
+        require(r1.get("success") is True, f"J1 baseline render failed: {r1}")
+        w1 = wav_info(p_base)
+
+        env2, _ = e2e.call_meta(c, "envelope_batch_apply", {
+            "writes": [{"track_index": ti1, "envelope_name": "Volume", "clear_existing_in_range": True,
+                        "points": [{"time": 0.0, "value": 0.5}, {"time": 2.0, "value": 0.5}]}],
+        })
+        require(env2.get("success") is True, f"J1 half-gain envelope failed: {env2}")
+        ev_b, _ = e2e.call_meta(c, "envelope_evaluate", {"track_index": ti1, "envelope_name": "Volume", "times": [0.25, 0.75]})
+        ev_vals = (ev_b.get("data") or {}).get("values") or []
+        require(len(ev_vals) == 2 and all(abs(float(v["value"]) - 0.5) < 1e-3 for v in ev_vals),
+                f"J1 envelope_evaluate mismatch: {ev_b}")
+
+        p_half = e2e.work / "j1_env05.wav"
+        r2, _ = e2e.call_meta(c, "render_project", {
+            "output_path": p_half.as_posix(), "track_indices": [ti1], "start_time": 0.0, "end_time": 1.5,
+            "format": "wav", "sample_format": "float32", "overwrite": True,
+        }, timeout=120)
+        require(r2.get("success") is True, f"J1 half-gain render failed: {r2}")
+        w2 = wav_info(p_half)
+        drop_db = float(w1["peak_dbfs"]) - float(w2["peak_dbfs"])
+        require(abs(drop_db - 6.0206) < 0.8,
+                f"J1 expected ~6.02 dB render peak drop from 0.5 envelope, got {drop_db}: {w1} -> {w2}")
+        return {"track_index": ti1, "peak_dbfs_before": w1["peak_dbfs"], "peak_dbfs_half_env": w2["peak_dbfs"], "drop_db": round(drop_db, 2)}
+    finally:
+        safe_delete_tracks(e2e, c, "E2E J1")
+
+
+def run_journey_save_close_reopen_freeze(e2e: Any, c: Any) -> dict[str, Any]:
+    """Journey 2: build track/FX/param/envelope -> save .rpp -> close tab -> reopen -> readback all -> freeze/unfreeze."""
+    describe_tools(c, [
+        "track_create", "track_read", "item_insert_media", "fx_add", "fx_get_params", "fx_set_param",
+        "envelope_batch_apply", "envelope_get_points", "project_save_as", "project_close",
+        "project_open", "track_freeze", "track_unfreeze",
+    ])
+    wav1 = e2e.work / "j2_tone.wav"
+    write_tone_wav(wav1, seconds=2.0, freq=260.0, gain=0.5)
+    try:
+        b2, _ = e2e.call_meta(c, "track_create", {"name": "E2E J2 Persist", "index": -1})
+        require(b2.get("success") is True, f"J2 track_create failed: {b2}")
+        ti2 = int(b2["data"]["index"])
+        ib2, _ = e2e.call_meta(c, "item_insert_media", {"track_index": ti2, "path": wav1.as_posix(), "position": 1.0})
+        require(ib2.get("success") is True, f"J2 item insert failed: {ib2}")
+        fa2, _ = e2e.call_meta(c, "fx_add", {"track_index": ti2, "fx_name": "ReaComp"})
+        require(fa2.get("success") is True, f"J2 fx_add ReaComp failed: {fa2}")
+        gp, _ = e2e.call_meta(c, "fx_get_params", {"track_index": ti2, "fx_index": 0, "max_results": 40})
+        plist = (gp.get("data") or {}).get("params") or []
+        require(len(plist) > 0, f"J2 ReaComp params empty: {gp}")
+        p_idx = int(plist[0]["index"])
+        cur_n = float(plist[0]["normalized_value"])
+        target_n = round(min(0.95, cur_n + 0.17), 4)
+        sp, _ = e2e.call_meta(c, "fx_set_param", {
+            "track_index": ti2, "fx_index": 0, "param": p_idx, "normalized_value": target_n,
+        })
+        require(sp.get("success") is True, f"J2 fx_set_param failed: {sp}")
+        e2 = e2e.call_meta(c, "envelope_batch_apply", {
+            "writes": [{"track_index": ti2, "envelope_name": "Volume", "points": [{"time": 0.0, "value": 0.7}, {"time": 3.0, "value": 0.7}]}],
+        })[0]
+        require(e2.get("success") is True, f"J2 envelope write failed: {e2}")
+
+        rpp2 = (e2e.work / "j2_persist.rpp").as_posix()
+        sv2, _ = e2e.call_meta(c, "project_save_as", {"path": rpp2})
+        require(sv2.get("success") is True, f"J2 project_save_as failed: {sv2}")
+
+        # Mutate live state after saving so successful reload from disk must restore saved values.
+        e2e.run_lua(c, f"local tr = reaper.GetTrack(0, {ti2}); reaper.SetMediaTrackInfo_Value(tr, 'D_VOL', 0.1); reaper.TrackFX_SetParamNormalized(tr, 0, {p_idx}, 0.05); return true")
+        tab_idx = int(e2e.run_lua(c, "local act = reaper.EnumProjects(-1, ''); for i = 0, 63 do local p = reaper.EnumProjects(i, ''); if not p then break end; if p == act then return i end end; return -1"))
+        require(tab_idx >= 0, "could not resolve active project tab_index for project_close")
+        cl, _ = e2e.call_meta(c, "project_close", {"tab_index": tab_idx, "on_unsaved_changes": "discard"}, timeout=60)
+        require(cl.get("success") is True, f"J2 project_close failed: {cl}")
+        # Last-tab close is scheduled deferred by design; give it a tick and confirm bridges still respond.
+        time.sleep(0.8)
+        e2e.run_lua(c, "return true", timeout=20)
+
+        op, _ = e2e.call_meta(c, "project_open", {"path": rpp2, "on_unsaved_changes": "discard"}, timeout=90)
+        require(op.get("success") is True, f"J2 project_open failed: {op}")
+
+        tl, _ = e2e.call_meta(c, "track_read", {"action": "list"})
+        tlist = (tl.get("data") or {}).get("tracks") or []
+        found = [t for t in tlist if t.get("name") == "E2E J2 Persist"]
+        require(len(found) == 1, f"reopened project missing persisted track 'E2E J2 Persist': {len(tlist)} tracks")
+        ri = int(found[0].get("index", found[0].get("track_index")))
+        items_r = int(e2e.run_lua(c, f"return reaper.CountTrackMediaItems(reaper.GetTrack(0, {ri}))"))
+        gp_after, _ = e2e.call_meta(c, "fx_get_params", {"track_index": ri, "fx_index": 0, "param": p_idx})
+        params_a = (gp_after.get("data") or {}).get("params") or []
+        got_n = float(params_a[0]["normalized_value"]) if params_a else None
+        egp, _ = e2e.call_meta(c, "envelope_get_points", {"track_index": ri, "envelope_name": "Volume", "max_results": 20})
+        pts = (egp.get("data") or {}).get("points") or []
+        require(items_r == 1, f"reopened item count mismatch: {items_r}")
+        require(got_n is not None and abs(got_n - target_n) < 0.01,
+                f"reopened FX param mismatch: expected {target_n} got {got_n}")
+        require(len(pts) >= 2 and abs(float(pts[0]["value"]) - 0.7) < 1e-3, f"reopened envelope points mismatch: {egp}")
+
+        frz, _ = e2e.call_meta(c, "track_freeze", {"track_index": ri, "allow_disk_write": True}, timeout=180)
+        require(frz.get("success") is True and (frz.get("data") or {}).get("verified") is True,
+                f"J2 freeze after reopen failed: {str(frz)[:600]}")
+        unf, _ = e2e.call_meta(c, "track_unfreeze", {"track_index": ri}, timeout=120)
+        require(unf.get("success") is True, f"J2 unfreeze after reopen failed: {str(unf)[:400]}")
+        fc_end = int(e2e.run_lua(c, f"return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, {ri}), 'I_FREEZECOUNT')"))
+        require(fc_end == 0, f"I_FREEZECOUNT not 0 after unfreeze: {fc_end}")
+        return {"reopened_track_index": ri, "fx_param_restored": round(got_n, 4), "envelope_points": len(pts), "freeze_unfreeze_verified": True}
+    finally:
+        # Track indices changed after reopen; match by prefix across all tracks.
+        safe_delete_tracks(e2e, c, "E2E J2")
+
+
+def run_journey_midi_vsti_stem_render(e2e: Any, c: Any) -> dict[str, Any]:
+    """Journey 3: MIDI .mid file -> domain insert -> notes readback -> ReaSynth VSTi -> stem render produces non-silent audio."""
+    describe_tools(c, ["track_create", "item_insert_midi_file", "midi_get_notes", "fx_add", "render_stems"])
+    mid_path = e2e.work / "j3_notes.mid"
+    write_midi_file(mid_path)
+    try:
+        b3, _ = e2e.call_meta(c, "track_create", {"name": "E2E J3 Synth", "index": -1})
+        require(b3.get("success") is True, f"J3 track_create failed: {b3}")
+        ti3 = int(b3["data"]["index"])
+        im_b, _ = e2e.call_meta(c, "item_insert_midi_file", {
+            "track_index": ti3, "midi_path": mid_path.as_posix(), "position": 0.0, "length": 2.0,
+        }, timeout=60)
+        require(im_b.get("success") is True, f"J3 item_insert_midi_file failed: {im_b}")
+        imd = im_b.get("data") or {}
+        gi3 = imd.get("item_index")
+        if gi3 is None:
+            gi3 = int(e2e.run_lua(c, f"local tr = reaper.GetTrack(0, {ti3}); local it = reaper.GetTrackMediaItem(tr, 0); for i = 0, reaper.CountMediaItems(0) - 1 do if reaper.GetMediaItem(0, i) == it then return i end end; return -1"))
+        notes_b, _ = e2e.call_meta(c, "midi_get_notes", {"item_index": int(gi3), "max_results": 50})
+        nd = notes_b.get("data") or {}
+        notes = nd.get("notes") or []
+        note_cnt = len(notes) if notes else int(nd.get("count", 0))
+        require(notes_b.get("success") is True and note_cnt == 4, f"J3 expected 4 MIDI notes back, got {str(notes_b)[:600]}")
+
+        inst_b, _ = e2e.call_meta(c, "fx_add", {"track_index": ti3, "fx_name": "ReaSynth"})
+        require(inst_b.get("success") is True, f"J3 fx_add ReaSynth failed: {inst_b}")
+        st3_b, _ = e2e.call_meta(c, "render_stems", {
+            "output_folder": (e2e.work / "j3_stems").as_posix(), "track_indices": [ti3],
+            "start_time": 0.0, "end_time": 1.5, "sample_format": "float32", "format": "wav", "overwrite": True,
+        }, timeout=120)
+        require(st3_b.get("success") is True, f"J3 render_stems synth failed: {str(st3_b)[:600]}")
+        sfiles = (st3_b.get("data") or {}).get("files") or []
+        require(len(sfiles) >= 1 and sfiles[0].get("file"), f"J3 no stem files: {st3_b}")
+        w3 = wav_info(sfiles[0]["file"])
+        require(w3["peak_linear"] > 0.01, f"J3 ReaSynth rendered silence from MIDI: {w3} stem_info={sfiles[0]}")
+        return {"midi_notes_readback": note_cnt, "vsti_fx_name": (inst_b.get("data") or {}).get("fx_name"), "stem_peak_dbfs": w3["peak_dbfs"]}
+    finally:
+        safe_delete_tracks(e2e, c, "E2E J3")
+
+
+# ---------------------------------------------------------------------------
+# Opt-in commercial VST field regressions (--include-vst on a machine with plugins)
+# ---------------------------------------------------------------------------
+
+def run_vst_plugin_regressions(e2e: Any, c: Any, fx_name_filters: list[str]) -> dict[str, Any]:
+    """Run field regressions (#19/#30/#33/#35/#36 param round-trip, UTF-8/base64 chunk, envelope lifecycle) on requested FX plugins."""
+    describe_tools(c, [
+        "item_insert_media", "fx_add", "fx_get_params", "fx_set_param",
+        "fx_export_state", "fx_import_state", "fx_envelope_set_points",
+        "fx_envelope_evaluate", "fx_envelope_delete",
+    ])
+    wav_in = e2e.work / "vst_check_tone.wav"
+    write_tone_wav(wav_in, seconds=2.0, gain=0.4)
+    per_plugin: dict[str, Any] = {}
+    try:
+        for flt in fx_name_filters:
+            flt_clean = flt.strip()
+            require(bool(flt_clean), "empty FX name filter passed to --vst-fx-name")
+            c_alias = int(e2e.run_lua(c, """
+            local base = reaper.CountTracks(0)
+            reaper.InsertTrackAtIndex(base, true)
+            local tr = reaper.GetTrack(0, base)
+            reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E VST " .. tostring(base), true)
+            return base
+            """))
+            try:
+                ib, _ = e2e.call_meta(c, "item_insert_media", {"track_index": c_alias, "path": wav_in.as_posix(), "position": 0.0})
+                require(ib.get("success") is True, f"[{flt_clean}] item_insert_media failed: {str(ib)[:400]}")
+                fa, _ = e2e.call_meta(c, "fx_add", {"track_index": c_alias, "fx_name": flt_clean}, timeout=120)
+                require(fa.get("success") is True and (fa.get("data") or {}).get("fx_index") is not None,
+                        f"[{flt_clean}] fx_add failed (is the VST installed and licensed in this REAPER install?): {str(fa)[:600]}")
+                fx_index = int(fa["data"]["fx_index"])
+                fx_full_name = (fa.get("data") or {}).get("fx_name") or flt_clean
+
+                gp, _ = e2e.call_meta(c, "fx_get_params", {"track_index": c_alias, "fx_index": fx_index, "max_results": 120}, timeout=60)
+                params = (gp.get("data") or {}).get("params") or []
+                candidates = [p for p in params if isinstance(p.get("normalized_value"), (int, float))]
+                require(candidates, f"[{flt_clean}] fx_get_params returned no numeric normalized params: {str(gp)[:400]}")
+                preferred = [p for p in candidates if any(k in str(p.get("name", "")).lower() for k in ("gain", "threshold", "mix"))]
+                chosen = preferred[0] if preferred else candidates[0]
+                p_idx = int(chosen["index"])
+                norm0 = float(chosen["normalized_value"])
+                target_n = round(min(0.95, norm0 + 0.08) if norm0 < 0.85 else max(0.05, norm0 - 0.08), 4)
+
+                sp, _ = e2e.call_meta(c, "fx_set_param", {
+                    "track_index": c_alias, "fx_index": fx_index, "param": p_idx, "normalized_value": target_n,
+                }, timeout=120)
+                require(sp.get("success") is True and (sp.get("data") or {}).get("verified") is True,
+                        f"[{flt_clean}] fx_set_param round-trip not verified (#19/#30/#36): {str(sp)[:600]}")
+
+                exp, _ = e2e.call_meta(c, "fx_export_state", {"track_index": c_alias, "fx_index": fx_index}, timeout=30)
+                require(exp.get("success") is True, f"[{flt_clean}] fx_export_state timed out or failed (#33): {str(exp)[:500]}")
+                ed = exp.get("data") or {}
+                if ed.get("chunk_non_utf8"):
+                    cb64 = ed.get("chunk_base64")
+                    require(isinstance(cb64, str) and len(cb64) > 20 and base64.b64decode(cb64),
+                            f"[{flt_clean}] chunk_non_utf8=true but chunk_base64 missing/undecodable")
+
+                # Perturb parameter, then restore full state via export object.
+                pert = round(0.05 if target_n > 0.5 else 0.95, 4)
+                e2e.call_meta(c, "fx_set_param", {
+                    "track_index": c_alias, "fx_index": fx_index, "param": p_idx,
+                    "normalized_value": pert, "verify_readback": False,
+                }, timeout=60)
+                imp, _ = e2e.call_meta(c, "fx_import_state", {
+                    "track_index": c_alias, "fx_index": fx_index, "state": ed, "verify_mode": "auto",
+                }, timeout=120)
+                require(imp.get("success") is True and (imp.get("data") or {}).get("verified") is True,
+                        f"[{flt_clean}] fx_import_state(state) did not verify (#33/#35): {str(imp)[:600]}")
+
+                fes, _ = e2e.call_meta(c, "fx_envelope_set_points", {
+                    "track_index": c_alias, "fx_index": fx_index, "param": p_idx,
+                    "points": [{"time": 0.0, "normalized_value": target_n}, {"time": 1.0, "normalized_value": target_n}],
+                    "replace_in_range": True, "active": True, "verify_audio": False,
+                }, timeout=60)
+                require(fes.get("success") is True, f"[{flt_clean}] fx_envelope_set_points failed: {str(fes)[:500]}")
+                fee, _ = e2e.call_meta(c, "fx_envelope_evaluate", {
+                    "track_index": c_alias, "fx_index": fx_index, "param": p_idx, "times": [0.0, 0.5, 1.0],
+                }, timeout=60)
+                require(fee.get("success") is True and len((fee.get("data") or {}).get("values") or []) == 3,
+                        f"[{flt_clean}] fx_envelope_evaluate failed: {str(fee)[:500]}")
+                fed, _ = e2e.call_meta(c, "fx_envelope_delete", {
+                    "track_index": c_alias, "fx_index": fx_index, "param": p_idx,
+                }, timeout=60)
+                require(fed.get("success") is True, f"[{flt_clean}] fx_envelope_delete cleanup failed: {str(fed)[:500]}")
+
+                outbox_leftovers = list((e2e.bridge_root / "outbox").glob("*.json"))
+                require(len(outbox_leftovers) == 0, f"[{flt_clean}] orphan outbox files after chunk calls: {len(outbox_leftovers)}")
+                per_plugin[flt_clean] = {
+                    "resolved_fx_name": fx_full_name, "tested_param_index": p_idx,
+                    "param_name": chosen.get("name"), "set_param_verified": True,
+                    "import_state_verified": True, "chunk_non_utf8": bool(ed.get("chunk_non_utf8")),
+                    "envelope_lifecycle_ok": True,
+                }
+            except Exception:
+                safe_delete_tracks(e2e, c, "E2E VST ")
+                raise
+        return {"plugins": per_plugin, "count": len(per_plugin)}
+    finally:
+        safe_delete_tracks(e2e, c, "E2E VST ")

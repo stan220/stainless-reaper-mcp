@@ -18493,12 +18493,28 @@ fn e_script_run_partial_effects_warnings_fuzzy_and_atomic_undo() {
     lua.load(r#"
         __cc = 100
         __undo_calls = 0
+        __cur_pos = 0
+        __entry_labels = {}
+        __no_undo_block = false
+        __force_undo_zero = false
         reaper.GetProjectStateChangeCount = function() return __cc end
         reaper.SetTrackName = function() __cc = __cc + 1 end
         reaper.TrackFX_GetNumParams = function() return 4 end
         reaper.TrackFX_GetNumParameters_alias_unused = function() return 4 end
-        reaper.Undo_CanUndo2 = function() return __undo_label_now or "MCP: script_run" end
-        reaper.Undo_DoUndo2 = function() __undo_calls = __undo_calls + 1; return true end
+        reaper.Undo_GetCurEntry = function() return __cur_pos end
+        reaper.Undo_EndBlock = function(lbl)
+          if not __no_undo_block then
+            __cur_pos = __cur_pos + 1
+            __entry_labels[__cur_pos] = lbl or "MCP: script_run"
+          end
+        end
+        reaper.Undo_CanUndo2 = function() return __undo_label_now or __entry_labels[__cur_pos] or "MCP: script_run" end
+        reaper.Undo_DoUndo2 = function()
+          __undo_calls = __undo_calls + 1
+          if __force_undo_zero then return 0 end -- real REAPER Undo_DoUndo2 returns integer 0 on failure
+          __cur_pos = math.max(0, __cur_pos - 1)
+          return 1
+        end
     "#).exec().unwrap();
 
     // 1. Mid-execution error after mutation: partial_effects=true, warnings/undo_label preserved, fuzzy hint present.
@@ -18526,7 +18542,31 @@ fn e_script_run_partial_effects_warnings_fuzzy_and_atomic_undo() {
     }));
     assert_eq!(r_atomic["ok"], false);
     assert_eq!(r_atomic["error"]["details"]["rolled_back"], true, "{r_atomic}");
+    assert_eq!(r_atomic["error"]["details"]["rollback_warning"], Value::Null, "{r_atomic}");
+    assert!(!r_atomic["error"]["message"].as_str().unwrap_or("").contains("atomic_undo Undo_DoUndo2 failed"), "{r_atomic}");
     assert_eq!(lua.load("return __undo_calls").eval::<i64>().unwrap(), 1);
+    assert_eq!(lua.load("return __cur_pos").eval::<i64>().unwrap(), 1);
+
+    // 2b. Undo_DoUndo2 integer 0 failure reports rolled_back=false WITH explicit rollback_warning (never ok_ret ~= false).
+    lua.load("__force_undo_zero = true").exec().unwrap();
+    let r_ufail = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.SetTrackName(nil, 'u'); reaper.TrackFX_GetNumParameters(nil, 0)",
+        "timeout_seconds": 5, "atomic_undo": true,
+    }));
+    assert_eq!(r_ufail["error"]["details"]["rolled_back"], false, "{r_ufail}");
+    assert_eq!(r_ufail["error"]["details"]["rollback_warning"], "atomic_undo Undo_DoUndo2 failed", "{r_ufail}");
+    lua.load("__force_undo_zero = false").exec().unwrap();
+    let calls_before_noop: i64 = lua.load("return __undo_calls").eval::<i64>().unwrap();
+
+    // 3b. Script added NO new undo entry but previous entry has the SAME label -> must NEVER undo prior entry.
+    lua.load("__no_undo_block = true; __undo_label_now = nil").exec().unwrap();
+    let r_noop = call_lua(&lua, temp.path(), "script.run", json!({
+        "code": "reaper.SetTrackName(nil, 'noop'); error('after selection/no undo entry', 0)",
+        "timeout_seconds": 5, "atomic_undo": true,
+    }));
+    assert_eq!(r_noop["error"]["details"]["rolled_back"], false, "{r_noop}");
+    assert_eq!(lua.load("return __undo_calls").eval::<i64>().unwrap(), calls_before_noop, "must not undo a previous same-label script_run: {r_noop}");
+    lua.load("__no_undo_block = false").exec().unwrap();
 
     // 3. atomic_undo protection: unrelated current undo label -> never undo user history.
     lua.load("__undo_label_now = 'user unrelated previous edit'").exec().unwrap();
@@ -18535,7 +18575,7 @@ fn e_script_run_partial_effects_warnings_fuzzy_and_atomic_undo() {
         "timeout_seconds": 5, "atomic_undo": true,
     }));
     assert_eq!(r_protect["error"]["details"]["rolled_back"], false, "{r_protect}");
-    assert_eq!(lua.load("return __undo_calls").eval::<i64>().unwrap(), 1);
+    assert_eq!(lua.load("return __undo_calls").eval::<i64>().unwrap(), calls_before_noop);
 
     // 4. Read-only script failing before any mutation: partial_effects=false.
     lua.load("__undo_label_now = nil").exec().unwrap();

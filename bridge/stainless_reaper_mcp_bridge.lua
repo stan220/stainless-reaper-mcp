@@ -20018,6 +20018,7 @@ end)()
       or (request.undo_label or "MCP: script_run")
     local suppress_undo = args.suppress_undo == true
     local change_count_before = reaper.GetProjectStateChangeCount and reaper.GetProjectStateChangeCount(0) or 0
+    local script_undo_cur_before = (reaper.Undo_GetCurEntry and reaper.Undo_GetCurEntry(0)) or nil
     if not suppress_undo and reaper.Undo_BeginBlock then reaper.Undo_BeginBlock() end
     if can_hook then sethook(hook_fn, "", 10000) end
     local results = table.pack(xpcall(chunk, function(err)
@@ -20041,14 +20042,44 @@ end)()
       if type(reaper.Undo_DoUndo2) ~= "function" or type(reaper.Undo_CanUndo2) ~= "function" then
         return false, "atomic_undo unavailable: REAPER Undo API missing"
       end
+      local cur_pos = reaper.Undo_GetCurEntry and reaper.Undo_GetCurEntry(0) or nil
+      if type(script_undo_cur_before) == "number" and type(cur_pos) == "number" then
+        if cur_pos <= script_undo_cur_before then
+          return false, "atomic_undo skipped: script added no undo entries past pre-script cursor — nothing undone to protect prior history"
+        end
+        local pos = cur_pos
+        local guard = 0
+        while pos > script_undo_cur_before and guard < 32 do
+          guard = guard + 1
+          local ok_u, lbl = pcall(reaper.Undo_CanUndo2, 0)
+          local cur_lbl = (ok_u and type(lbl) == "string") and lbl or ""
+          if cur_lbl == "" or not cur_lbl:find(undo_label, 1, true) then
+            return false, "atomic_undo stopped: current undo entry label ('" .. cur_lbl .. "') does not match script block '" .. undo_label .. "' — unrelated entries left untouched"
+          end
+          local ok_d, ok_ret = pcall(reaper.Undo_DoUndo2, 0)
+          if not ok_d or ok_ret == false or ok_ret == 0 then
+            return false, "atomic_undo Undo_DoUndo2 failed"
+          end
+          local nxt = reaper.Undo_GetCurEntry(0)
+          if type(nxt) ~= "number" or nxt >= pos then
+            return false, "atomic_undo Undo_DoUndo2 failed"
+          end
+          pos = nxt
+        end
+        if pos ~= script_undo_cur_before then
+          return false, "atomic_undo stopped before restoring pre-script undo position"
+        end
+        return true, nil
+      end
       local ok_u, lbl = pcall(reaper.Undo_CanUndo2, 0)
       local cur_lbl = (ok_u and type(lbl) == "string") and lbl or ""
       if cur_lbl == "" or not cur_lbl:find(undo_label, 1, true) then
         return false, "atomic_undo skipped: current undo entry label ('" .. cur_lbl .. "') does not match script block '" .. undo_label .. "' — nothing undone to protect unrelated user history"
       end
       local ok_d, ok_ret = pcall(reaper.Undo_DoUndo2, 0)
-      local rolled = (ok_d and ok_ret ~= false)
-      return rolled, rolled and nil or "atomic_undo Undo_DoUndo2 failed"
+      local rolled = (ok_d and (ok_ret == true or (type(ok_ret) == "number" and ok_ret > 0)))
+      if rolled then return true, nil end
+      return false, "atomic_undo Undo_DoUndo2 failed"
     end
 
     local function tail_details()

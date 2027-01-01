@@ -27,6 +27,12 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+try:
+    import reaper_extended_suites as extended_suites
+except ImportError:  # imported by path without tests/live on sys.path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import reaper_extended_suites as extended_suites
+
 
 def require(cond: bool, msg: str) -> None:
     if not cond:
@@ -1391,6 +1397,21 @@ reaper.defer(tick)
 
         self.check("issue4_feature_roadmap_live", t_issue4_feature_roadmap_live)
 
+        # Extended ROI suites (strategy in docs/testing-strategy.md): reuse this same REAPER instance,
+        # clean up their own tracks in finally. VST checks are opt-in via --include-vst.
+        self.check("lua_eel2_native_command_parity_matrix", lambda: extended_suites.run_eel2_lua_parity(self, c))
+        self.check("field_regression_render_formats_and_stems_parity", lambda: extended_suites.run_render_format_regressions(self, c))
+        self.check("field_regression_return_track_track_indices_non_silent", lambda: extended_suites.run_return_render_regression(self, c))
+        self.check("field_regression_chunk_utf8_and_base64_roundtrip", lambda: extended_suites.run_chunk_utf8_regressions(self, c))
+        self.check("field_regression_script_run_failure_atomic_undo", lambda: extended_suites.run_script_run_failure_regressions(self, c))
+        self.check("field_regression_fx_eq_band_and_envelope_domains", lambda: extended_suites.run_fx_band_and_envelope_regressions(self, c))
+        self.check("agent_journey_mix_fx_envelope_to_render", lambda: extended_suites.run_journey_mix_fx_envelope_render(self, c))
+        self.check("agent_journey_save_close_reopen_freeze", lambda: extended_suites.run_journey_save_close_reopen_freeze(self, c))
+        self.check("agent_journey_midi_vsti_stem_render", lambda: extended_suites.run_journey_midi_vsti_stem_render(self, c))
+        if self.args.include_vst:
+            vst_names = [s.strip() for s in str(getattr(self.args, "vst_fx_name", "") or "Ozone").split(",") if s.strip()]
+            self.check("opt_in_vst_plugin_field_regressions", lambda: extended_suites.run_vst_plugin_regressions(self, c, vst_names))
+
         # ---------------- Non-gating known-issue probes ----------------
         def p_item_set_fade_frac() -> dict[str, Any]:
             c.call("reaper_tool_describe", {"name": "item_set_fade"})
@@ -1527,6 +1548,8 @@ def main() -> None:
     parser.add_argument("--keep-workdir", action="store_true")
     parser.add_argument("--include-hang-probe", action="store_true", help="Also run the main-thread hang probe at the very end (force-kills isolated REAPER).")
     parser.add_argument("--strict-known-issues", action="store_true")
+    parser.add_argument("--include-vst", action="store_true", help="Opt-in field regressions on user-installed/commercial VST plugins (never enabled in CI; requires plugin licenses on this machine).")
+    parser.add_argument("--vst-fx-name", default=os.environ.get("REAPER_E2E_VST_FX", "Ozone"), help="Comma-separated FX name filters for --include-vst (default 'Ozone', e.g. 'Ozone 9,Neutron 5').")
     args = parser.parse_args()
 
     e2e = E2E(args)

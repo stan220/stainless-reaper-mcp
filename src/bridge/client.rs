@@ -1963,6 +1963,25 @@ mod audit_eel_fix_tests {
         assert_eq!(eel_paren_balance(eel), 0, "whole EEL2 paren balance mismatch");
     }
 
+    #[test]
+    fn eel2_preset_index_and_marker_region_end_parity_fixes() {
+        let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
+        assert!(eel.contains("pi = TrackFX_GetPresetIndex(tr, fx, tp);"));
+        assert!(!eel.contains("TrackFX_GetPresetIndex(tr, fx, pi, tp);"));
+        assert_eq!(
+            eel.matches("pi_p = TrackFX_GetPresetIndex(g_tr_res, g_fx_res, tp_p);").count(),
+            2,
+            "both fx.set_preset and fx.navigate_preset EEL2 handlers must capture preset index return"
+        );
+        assert!(!eel.contains("TrackFX_GetPresetIndex(g_tr_res, g_fx_res, pi_p, tp_p);"));
+        let m = eel.find("function emit_marker_info_idx(").unwrap();
+        let sub = &eel[m..m + 500];
+        let init_pos = sub.find("rend = 0;").expect("region_end local must be zeroed for point markers");
+        let enum_pos = sub.find("EnumProjectMarkers3(").unwrap();
+        assert!(init_pos < enum_pos, "rend = 0 initialization must precede EnumProjectMarkers3");
+        assert_eq!(eel_paren_balance(eel), 0, "whole EEL2 paren balance mismatch");
+    }
+
     #[tokio::test]
     async fn outbox_janitor_removes_only_stale_json_responses() {
         use std::time::{Duration, SystemTime};

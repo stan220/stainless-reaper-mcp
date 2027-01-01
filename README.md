@@ -86,6 +86,7 @@ That's it — `reaper_guide` is also available to the AI with the full REAPER wo
 | [Tools & safety](docs/tools.md) | Full tool categories, global Preferences (`config_*`) reference, undo/dry-run model, audio analysis notes |
 | [Architecture & diagnostics](docs/architecture.md) | EEL2/Lua bridge routing, environment variables, logs and log rotation, agent bug-reporting workflow |
 | [Development](docs/development.md) | Building from source, running tests, CI builds and release workflow |
+| [Testing strategy](docs/testing-strategy.md) | Test pyramid trade-offs, EEL2↔Lua native parity matrix, field-bug regression groups, opt-in commercial VST checks |
 
 ## Bug reports and support
 
