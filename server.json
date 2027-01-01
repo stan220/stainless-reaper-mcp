@@ -3,7 +3,7 @@
   "name": "io.github.stan220/stainless-reaper-mcp",
   "title": "Stainless REAPER MCP",
   "description": "Fast Rust MCP server for REAPER with full ReaScript API access and native audio analysis",
-  "version": "1.4.18",
+  "version": "1.4.19",
   "repository": {
     "url": "https://github.com/stan220/stainless-reaper-mcp",
     "source": "github"
@@ -11,24 +11,24 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.4.18/stainless-reaper-mcp-linux-x86_64.mcpb",
-      "fileSha256": "6603be699919ddda9b06a47420bbcbdd93834c2c6c69f32f3a83fa88a0ce1bd0",
+      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.4.19/stainless-reaper-mcp-linux-x86_64.mcpb",
+      "fileSha256": "afeeeba83c465bdbb749761b3d69e1c2a65b93a0b4654a0a18d49f32b999a250",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.4.18/stainless-reaper-mcp-windows-x86_64.mcpb",
-      "fileSha256": "330810353ad8992ed58bc4d4dfd6fcb9fdfca678c1d82e128c15c883a3acb6d9",
+      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.4.19/stainless-reaper-mcp-windows-x86_64.mcpb",
+      "fileSha256": "6746a3db051fd4132d2b4a89f08ca320139cc26f6008be85a8a79df315f24678",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.4.18/stainless-reaper-mcp-macos.mcpb",
-      "fileSha256": "2e24abf0b253f209559bd682e2079ad5e7b04d446727ebf27ea73fdabaf20c4e",
+      "identifier": "https://github.com/stan220/stainless-reaper-mcp/releases/download/v1.4.19/stainless-reaper-mcp-macos.mcpb",
+      "fileSha256": "fbb3817a1d418e4881c6174e5c3ac8e2db96b3a3788e4dd10b3e7576363c3784",
       "transport": {
         "type": "stdio"
       }
