@@ -18715,4 +18715,185 @@ fn f_render_project_preserve_dirty_and_render_cfg_passthrough() {
     assert_eq!(lua.load("return __undo_do").eval::<i64>().unwrap(), 1);
     assert_eq!(lua.load("return __rendered_fmt").eval::<String>().unwrap(), "ZXZhdyAgAQ==");
     assert_eq!(lua.load("return __rcfg_str.RENDER_FORMAT").eval::<String>().unwrap(), "orig_fmt");
+    // Undo cursor index branch (coalesced net-zero block -> cursor already at start): undo_cursor_restored=true without Undo_DoUndo2.
+    lua.load("__cur_entry = 7; reaper.Undo_GetCurEntry = function() return __cur_entry end; reaper.Undo_EndBlock = function(lbl) __cur_undo_lbl = lbl; __dirty = 0 end; __undo_do = 0").exec().unwrap();
+    let r2 = call_lua(&lua, temp.path(), "render.project", json!({
+        "output_path": p.clone(), "preserve_dirty": true, "overwrite": true,
+        "start_time": 0.0, "end_time": 2.0,
+    }));
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["data"]["dirty_preserved"], true, "{r2}");
+    assert_eq!(r2["data"]["undo_cursor_restored"], true, "{r2}");
+    assert_eq!(lua.load("return __undo_do").eval::<i64>().unwrap(), 0);
+    assert!(r2["data"]["preserve_dirty_note"].as_str().unwrap().contains("undo_cursor_restored=true"));
+
+    // Rejected RENDER_FORMAT write -> abort before render (Main_OnCommand 42230 never called).
+    lua.load(r#"
+        __render_called = 0
+        __orig_fmt_fn = reaper.GetSetProjectInfo_String
+        reaper.GetSetProjectInfo_String = function(proj, k, v, set)
+          if k == "RENDER_FORMAT" and set then return false end
+          return __orig_fmt_fn(proj, k, v, set)
+        end
+        local orig_main = reaper.Main_OnCommand
+        reaper.Main_OnCommand = function(cmd)
+          if cmd == 42230 then __render_called = __render_called + 1 end
+          return orig_main(cmd)
+        end
+    "#).exec().unwrap();
+    let r3 = call_lua(&lua, temp.path(), "render.project", json!({
+        "output_path": format!("{root_str}/pd3.wav"), "overwrite": true,
+        "start_time": 0.0, "end_time": 2.0,
+    }));
+    assert_eq!(r3["ok"], false, "{r3}");
+    assert!(r3["error"]["message"].as_str().unwrap().contains("RENDER_FORMAT write rejected"), "{r3}");
+    assert_eq!(lua.load("return __render_called").eval::<i64>().unwrap(), 0);
+}
+
+
+
+#[test]
+fn issue33_binary_chunk_valid_utf8_json_and_base64_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(r#"
+        __bin_seq = string.char(177, 199, 1, 2, 34, 92)
+        __orig_track_chunk = table.concat({
+          "<TRACK",
+          "  <FXCHAIN",
+          "    BYPASS 0 0 0",
+          "    <VST \"VST3: Ozone Mock\"",
+          "      VAL 0 0.5",
+          "    >",
+          "MULTIFXLINK 0",
+          "PRESETNAME " .. __bin_seq,
+          "    FXID {ORIG-GUID}",
+          "  >",
+          ">",
+        }, "\n") .. "\n"
+        __applied_chunk = nil
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetFXName = function() return true, "VST3: Ozone Mock" end
+        reaper.TrackFX_GetNumParams = function() return 2 end
+        reaper.TrackFX_GetParamNormalized = function(tr, fx, p) return p == 0 and 0.25 or 0.75 end
+        reaper.GetTrackStateChunk = function() return true, __orig_track_chunk end
+        reaper.SetTrackStateChunk = function(tr, c) __applied_chunk = c; return true end
+        reaper.GetProjectStateChangeCount = function() return 5 end
+    "#).exec().unwrap();
+
+    // fx.get_chunk on binary PRESETNAME must succeed and emit valid UTF-8 JSON outbox (call_lua parses with Rust serde_json).
+    let g = call_lua(&lua, temp.path(), "fx.get_chunk", json!({
+        "track_index": 0, "fx_index": 0, "include_params": true,
+    }));
+    assert_eq!(g["ok"], true, "{g}");
+    assert_eq!(g["data"]["chunk_non_utf8"], true, "{g}");
+    assert!(g["data"]["chunk_base64"].as_str().unwrap().len() > 100);
+    assert_eq!(g["data"]["param_values"], json!([0.25, 0.75]));
+    assert!(g["data"]["chunk_byte_length"].as_u64().unwrap() > 50);
+
+    // Byte-exact round-trip via chunk_base64 into fx.set_chunk: raw binary bytes preserved 1:1 in SetTrackStateChunk.
+    let b64 = g["data"]["chunk_base64"].clone();
+    let s = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 0, "chunk_base64": b64,
+        "verify_mode": "chunk_text", "state": {"param_values": [0.25, 0.75]},
+    }));
+    assert_eq!(s["ok"], true, "{s}");
+    let preserved: bool = lua.load("return __applied_chunk ~= nil and __applied_chunk:find(__bin_seq, 1, true) ~= nil").eval().unwrap();
+    assert!(preserved, "binary PRESETNAME bytes must survive chunk_base64 -> splice -> SetTrackStateChunk byte-exactly");
+}
+
+#[test]
+fn issue35_fx_set_chunk_param_equivalence_vs_recompressed_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(r#"
+        __norms = { [0] = 0.10, [1] = 0.20 }
+        __chunk = table.concat({
+          "<TRACK", "  <FXCHAIN", "    BYPASS 0 0 0",
+          [[    <VST "VST3: Ozone 9"]],
+          "      VAL 0 0.10",
+          "      VAL 1 0.20",
+          "    >", "    FXID {G-1}", "  >", ">",
+        }, "\n") .. "\n"
+        reaper.TrackFX_GetCount = function() return 1 end
+        reaper.TrackFX_GetFXName = function() return true, "VST3: Ozone 9 (iZotope)" end
+        reaper.TrackFX_GetNumParams = function() return 2 end
+        reaper.TrackFX_GetParamNormalized = function(tr, fx, p) return __norms[p] end
+        reaper.GetTrackStateChunk = function() return true, __chunk end
+        reaper.SetTrackStateChunk = function(tr, c)
+          for ln in (c .. "\n"):gmatch("([^\n]*)\n") do
+            local a, b = ln:match("^%s*VAL (%d+) ([%d%.]+)")
+            if a then __norms[tonumber(a)] = tonumber(b) end
+          end
+          __chunk = table.concat({
+            "<TRACK", "  <FXCHAIN", "    BYPASS 0 0 0",
+            [[    <VST "VST3: Ozone 9"]],
+            "      VAL 0 " .. string.format("%.6f", __norms[0]),
+            "      VAL 1 " .. string.format("%.6f", __norms[1]),
+            "      RECOMPRESSED_BLOB line-different-base64-bytes",
+            "    >", "    FXID {G-1}", "  >", ">",
+          }, "\n") .. "\n"
+          return true
+        end
+        reaper.GetProjectStateChangeCount = function() return 1 end
+        reaper.Undo_OnStateChangeEx2 = function() end
+    "#).exec().unwrap();
+
+    // Expected params matching what we import -> verified=true in auto mode even though <VST> text differs.
+    let r = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 0,
+        "chunk": r#"BYPASS 0 0 0
+    <VST "VST3: Ozone 9">
+      VAL 0 0.55
+      VAL 1 0.66
+    >
+"#,
+        "expected_params": [0.55, 0.66],
+    }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["state_text_exact"], false, "simulated recompression must differ in text: {r}");
+    assert_eq!(r["data"]["params_mismatched_count"], 0, "{r}");
+    assert_eq!(r["data"]["params_compared"], 2);
+    assert_eq!(r["data"]["verified"], true, "auto mode with expected_params must verify=true: {r}");
+
+    // verify_mode='chunk_text' reports text equality (false here).
+    let rt = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 0, "verify_mode": "chunk_text",
+        "chunk": r#"BYPASS 0 0 0
+    <VST "VST3: Ozone 9">
+      VAL 0 0.55
+      VAL 1 0.66
+    >
+"#,
+    }));
+    assert_eq!(rt["data"]["verified"], false);
+
+    // verify_mode='params' via state.param_values from export works without passing expected_params explicitly.
+    let rs = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 0, "verify_mode": "params",
+        "state": {
+            "chunk": "BYPASS 0 0 0\n    <VST \"VST3: Ozone 9\">\n      VAL 0 0.33\n      VAL 1 0.44\n    >\n",
+            "param_values": [0.33, 0.44]
+        },
+    }));
+    assert_eq!(rs["ok"], true, "{rs}");
+    assert_eq!(rs["data"]["verified"], true, "{rs}");
+    assert_eq!(rs["data"]["params_mismatched_count"], 0);
+
+    // Wrong expected_params -> verified=false and params_mismatched_count > 0.
+    let rw = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 0,
+        "chunk": "BYPASS 0 0 0\n    <VST \"VST3: Ozone 9\">\n      VAL 0 0.20\n    >\n",
+        "expected_params": [0.95, 0.95],
+    }));
+    assert_eq!(rw["data"]["verified"], false, "{rw}");
+    assert!(rw["data"]["params_mismatched_count"].as_u64().unwrap() >= 1);
+
+    // verify_mode='params' without expected_params fails before writing.
+    let rbad = call_lua(&lua, temp.path(), "fx.set_chunk", json!({
+        "track_index": 0, "fx_index": 0, "verify_mode": "params",
+        "chunk": "BYPASS 0 0 0\n    <VST \"VST3: Ozone 9\">\n      VAL 0 0.99\n    >\n",
+    }));
+    assert_eq!(rbad["ok"], false);
+    assert!(rbad["error"]["message"].as_str().unwrap().contains("expected_params"));
 }

@@ -2428,28 +2428,69 @@ struct FxSetPreferencesParams {
     preferences: BTreeMap<String, String>,
 }
 
-fn resolve_chunk_arg(
-    chunk: Option<&str>,
-    state: Option<&Value>,
-) -> Result<String, String> {
-    if let Some(c) = chunk
-        && !c.trim().is_empty()
+fn fx_chunk_bridge_args(params: &FxSetChunkParams) -> Result<Value, String> {
+    if let Some(vm) = &params.verify_mode
+        && !matches!(vm.as_str(), "auto" | "params" | "chunk_text")
     {
-        return Ok(c.to_string());
+        return Err("verify_mode must be auto, params or chunk_text".into());
     }
-    if let Some(st) = state {
-        if let Some(c) = st.get("chunk").and_then(Value::as_str)
-            && !c.trim().is_empty()
-        {
-            return Ok(c.to_string());
-        }
-        if let Some(data_c) = st.get("data").and_then(|d| d.get("chunk")).and_then(Value::as_str)
-            && !data_c.trim().is_empty()
-        {
-            return Ok(data_c.to_string());
-        }
+    if let Some(pt) = params.param_tolerance
+        && (!pt.is_finite() || !(0.0..=0.1).contains(&pt))
+    {
+        return Err("param_tolerance must be a finite number in 0..0.1".into());
     }
-    Err("Provide non-empty `chunk` string (from fx_get_chunk/fx_export_state) or `state` object containing chunk (or full MCP envelope {data: {chunk}})".into())
+    let chunk_text = params
+        .chunk
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            params
+                .state
+                .as_ref()
+                .and_then(|st| st.get("chunk").and_then(Value::as_str))
+                .filter(|c| !c.trim().is_empty())
+                .map(str::to_string)
+        });
+    let chunk_b64 = params
+        .chunk_base64
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            params
+                .state
+                .as_ref()
+                .and_then(|st| st.get("chunk_base64").and_then(Value::as_str))
+                .filter(|c| !c.trim().is_empty())
+                .map(str::to_string)
+        });
+    if chunk_text.is_none() && chunk_b64.is_none() {
+        return Err("Provide non-empty `chunk`, `chunk_base64`, or `state` object containing chunk/chunk_base64".into());
+    }
+    let expected_params: Option<Value> = params
+        .expected_params
+        .as_ref()
+        .map(|v| json!(v))
+        .or_else(|| {
+            params
+                .state
+                .as_ref()
+                .and_then(|st| st.get("param_values").cloned())
+                .filter(|v| v.is_array() && !v.as_array().is_none_or(|a| a.is_empty()))
+        });
+
+    Ok(json!({
+        "track_index": params.track_index, "fx_index": params.fx_index,
+        "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
+        "take_index": params.take_index,
+        "chunk": chunk_text, "chunk_base64": chunk_b64,
+        "prefer_base64": params.chunk_base64.is_some() || (chunk_text.is_none() && chunk_b64.is_some()),
+        "expected_params": expected_params,
+        "param_tolerance": params.param_tolerance,
+        "verify_mode": params.verify_mode,
+        "dry_run": params.dry_run,
+    }))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2474,10 +2515,22 @@ struct FxSetChunkParams {
     /// FX block text starting with BYPASS or <VST (as returned by fx_get_chunk `data.chunk` or fx_export_state `chunk`). Alternatively pass `state`.
     #[serde(default)]
     chunk: Option<String>,
-    /// Alternative to `chunk`: export object returned by fx_export_state (containing `.chunk` or `.data.chunk`).
+    /// Alternative to `chunk`: export object returned by fx_export_state (containing `.chunk`, `.chunk_base64` and `.param_values`).
     #[serde(default)]
     #[schemars(schema_with = "crate::any_json_schema")]
     state: Option<Value>,
+    /// Base64 of exact raw FX block bytes (byte-lossless for binary PRESETNAME non-UTF-8 bytes). Takes precedence over `chunk` when supplied; `state.chunk_base64` also used automatically.
+    #[serde(default)]
+    chunk_base64: Option<String>,
+    /// Expected post-write normalized parameter values (GetParamNormalized snapshot) to verify against after import (or from `state.param_values` / `fx_export_state`). Enables `verified` by param equivalence even when plugin recompresses `<VST>` payload on load.
+    #[serde(default)]
+    expected_params: Option<Vec<f64>>,
+    /// Max allowed |actual - expected| normalized diff per parameter (default 0.0001, range 0..0.1).
+    #[serde(default)]
+    param_tolerance: Option<f64>,
+    /// Verification mode for `verified`: "auto" (default: param equivalence when expected_params/state.param_values available, else `<VST>` text match), "params" (require expected params; `params_mismatched_count == 0`), or "chunk_text" (exact `<VST>` block text equality).
+    #[serde(default)]
+    verify_mode: Option<String>,
     /// When true, validate and return splice preview without writing chunk or dirtying project.
     #[serde(default)]
     dry_run: bool,
@@ -4812,10 +4865,10 @@ struct RenderProjectParams {
     /// Temporary workrender 0..255 override (in-memory, restored after).
     #[serde(default)]
     workrender: Option<i64>,
-    /// WAV sample format: "float32" (avoids clipping >0 dBFS peaks on int WAV), "int16", "int24" or "int32" (WAV only).
+    /// WAV sample format: "float32" (32-bit, avoids clipping >0 dBFS peaks), "int16" or "int24" (WAV only, header-verified).
     #[serde(default)]
     sample_format: Option<String>,
-    /// WAV bit depth 16, 24 or 32 (32 without sample_format = float32); verified in result bit_depth/channels.
+    /// WAV bit depth 16, 24 or 32 (32 = float32); verified in result bit_depth/channels.
     #[serde(default)]
     bit_depth: Option<u32>,
     /// Base64 render sink config passthrough overriding default WAV/config (mutually exclusive with sample_format).
@@ -5510,31 +5563,39 @@ fn wav_header_sample_info(path: &str) -> Option<(u32, u16, String)> {
 fn resolve_wav_sample_format(
     sample_format: Option<&str>,
     bit_depth: Option<u32>,
-) -> Result<Option<(String, u8, u8, u32)>, String> {
-    let mut out: Option<(String, u8, u8, u32)> = None;
+) -> Result<Option<(String, [u8; 3], u32)>, String> {
+    let mut out: Option<(String, [u8; 3], u32)> = None;
     if let Some(sf_raw) = sample_format {
         let sf = sf_raw.trim().to_lowercase();
         let parsed = match sf.as_str() {
-            "float32" | "f32" | "32f" | "float" => ("float32".to_string(), 32u8, 1u8, 32u32),
-            "int16" | "pcm16" | "s16" | "16" => ("int16".to_string(), 16u8, 0u8, 16u32),
-            "int24" | "pcm24" | "s24" | "24" => ("int24".to_string(), 24u8, 0u8, 24u32),
-            "int32" | "pcm32" | "s32" => ("int32".to_string(), 32u8, 0u8, 32u32),
-            _ => return Err(format!("sample_format must be float32, int16, int24 or int32, got '{sf_raw}'")),
+            "float32" | "f32" | "32f" | "float" => ("float32".to_string(), [32u8, 0, 1], 32u32),
+            "int16" | "pcm16" | "s16" | "16" => ("int16".to_string(), [16u8, 0, 1], 16u32),
+            "int24" | "pcm24" | "s24" | "24" => ("int24".to_string(), [24u8, 0, 1], 24u32),
+            _ => {
+                return Err(format!(
+                    "sample_format must be float32, int16 or int24, got '{sf_raw}' (32-bit is float32; for 32-bit integer PCM pass calibrated render_cfg_base64)"
+                ));
+            }
         };
         out = Some(parsed);
     }
     if let Some(bd) = bit_depth {
         let parsed = match bd {
-            16 => ("int16".to_string(), 16u8, 0u8, 16u32),
-            24 => ("int24".to_string(), 24u8, 0u8, 24u32),
+            16 => ("int16".to_string(), [16u8, 0, 1], 16u32),
+            24 => ("int24".to_string(), [24u8, 0, 1], 24u32),
             32 => match sample_format.map(str::trim).map(str::to_lowercase).as_deref() {
-                Some("int32") | Some("pcm32") | Some("s32") => ("int32".to_string(), 32u8, 0u8, 32u32),
-                _ => ("float32".to_string(), 32u8, 1u8, 32u32),
+                Some("int16") | Some("int24") => {
+                    return Err(format!(
+                        "sample_format ({}) conflicts with bit_depth (32)",
+                        sample_format.unwrap_or("")
+                    ));
+                }
+                _ => ("float32".to_string(), [32u8, 0, 1], 32u32),
             },
-            _ => return Err(format!("bit_depth must be 16, 24 or 32, got {bd}")),
+            _ => return Err(format!("bit_depth must be 16, 24 or 32 (32 = float32), got {bd}")),
         };
         if let Some(ref prev) = out
-            && (prev.1 != parsed.1 || prev.2 != parsed.2)
+            && prev.1 != parsed.1
         {
             return Err(format!("sample_format ({}) conflicts with bit_depth ({bd})", prev.0));
         }
@@ -6366,14 +6427,24 @@ impl ReaperUnifiedServer {
                 }
             }
             Err(error) => {
+                let is_invalid_file = matches!(
+                    &error,
+                    crate::bridge::client::BridgeError::InvalidResponseFile { .. }
+                );
                 let outcome_unknown = !read_only_op
-                    && matches!(
-                        &error,
-                        crate::bridge::client::BridgeError::Timeout {
-                            outcome_unknown: true,
-                            ..
-                        }
-                    );
+                    && (is_invalid_file
+                        || matches!(
+                            &error,
+                            crate::bridge::client::BridgeError::Timeout {
+                                outcome_unknown: true,
+                                ..
+                            }
+                        ));
+                let transport_code = if is_invalid_file {
+                    "BRIDGE_RESPONSE_ENCODING_ERROR"
+                } else {
+                    "BRIDGE_TRANSPORT_ERROR"
+                };
                 let msg = error.to_string();
                 let modal = crate::win32::find_reaper_modal_dialogs();
                 if !modal.is_empty() {
@@ -6396,7 +6467,7 @@ impl ReaperUnifiedServer {
                     json!({
                         "success": false,
                         "error": {
-                            "code": "BRIDGE_TRANSPORT_ERROR",
+                            "code": transport_code,
                             "message": msg,
                             "retryable": false,
                             "outcome_unknown": outcome_unknown,
@@ -7956,7 +8027,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Render master mix to file (wav/mp3/ogg/flac/aiff). Bounds: project default, exact `start_time`+`end_time` together (RENDER_BOUNDSFLAG=0; no `time_range` field) or time_selection. `track_indices` uses I_SOLO=2 keeping send buses fed (#24); also exclude/solo/mute_tracks. WAV `sample_format` (`float32` prevents clipping >0 dBFS peaks; int16/24/32) or `bit_depth` (32=float32 unless sample_format=int32) verified in result `bit_depth`/`channels`/`sample_format`; or `render_cfg_base64`. `preserve_dirty: true` restores clean IsProjectDirty via net-zero undo block (never saves .rpp; moves 1 entry to redo stack). `async: true` -> job_id (poll track_job_status). `workrender` 0..255. Returns speed + PCM-verified peak_dbfs/silent; marks dirty by default."#
+        description = r#"Render master mix to file (wav/mp3/ogg/flac/aiff). Bounds: project default, exact `start_time`+`end_time` together (RENDER_BOUNDSFLAG=0; no `time_range` field) or time_selection. `track_indices` uses I_SOLO=2 keeping send buses fed (#24); also exclude/solo/mute_tracks. WAV `sample_format` (`float32` prevents clipping >0 dBFS peaks; int16/24) or `bit_depth` (32=float32) verified in result `bit_depth`/`channels`/`sample_format`; or `render_cfg_base64`. `preserve_dirty: true` restores clean IsProjectDirty via net-zero undo block (never saves .rpp; moves 1 entry to redo stack). `async: true` -> job_id (poll track_job_status). `workrender` 0..255. Returns speed + PCM-verified peak_dbfs/silent; marks dirty by default."#
     )]
     async fn render_project(&self, Parameters(params): Parameters<RenderProjectParams>) -> String {
         let path = match host::safe_path(&params.output_path) {
@@ -8061,10 +8132,12 @@ impl ReaperUnifiedServer {
             }
             Some(cf.trim().to_string())
         } else {
-            resolved_sf.as_ref().map(|(_, b5, b6, _)| encode_base64_std(&[101, 118, 97, 119, 32, *b5, *b6]))
+            resolved_sf.as_ref().map(|(_, tail, _)| {
+                encode_base64_std(&[101, 118, 97, 119, tail[0], tail[1], tail[2]])
+            })
         };
         let expected_sf_label = resolved_sf.as_ref().map(|x| x.0.clone());
-        let expected_sf_bits = resolved_sf.as_ref().map(|x| x.3);
+        let expected_sf_bits = resolved_sf.as_ref().map(|x| x.2);
         if params.run_async {
             let render_args = json!({
                 "output_path": path,
@@ -10104,7 +10177,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_export_state",
-        description = "Export one FX slot's full state as a self-contained RPP FX block chunk (BYPASS..VST state..) plus plugin name and param_count — pair with fx_import_state or fx_set_chunk for atomic cross-DAW preset/state cloning (e.g. Sonar -> REAPER Ozone state without touching 646 parameters individually or relying on flaky SetParamNormalized). Round-trips via plain JSON string (chunk field). Read-only."
+        description = "Export one FX slot's state for cross-DAW cloning: RPP `chunk` text, `param_values` (all GetParamNormalized snapshot values for param verification on fx_set_chunk), and `chunk_base64` automatically when `chunk` contains non-UTF-8 binary bytes (e.g. Ozone binary PRESETNAME) so JSON transport never breaks UTF-8 or byte lengths; `chunk_non_utf8` flag indicates use of `chunk_base64`. Pass whole result via `state` to fx_import_state/fx_set_chunk (it auto-uses param_values and chunk_base64) or pass `chunk_base64` directly. Read-only."
     )]
     async fn fx_export_state(&self, Parameters(params): Parameters<FxGetChunkParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1)
@@ -10119,7 +10192,7 @@ impl ReaperUnifiedServer {
         let raw = self
             .execute_read_only(
                 "fx.get_chunk",
-                json!({"track_index": params.track_index, "fx_index": params.fx_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "take_index": params.take_index}),
+                json!({"track_index": params.track_index, "fx_index": params.fx_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "take_index": params.take_index, "include_params": true}),
             )
             .await;
         if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
@@ -10138,7 +10211,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_set_chunk",
-        description = "Write an FX RPP state block into an EXISTING FX slot on a track (or take FX via item_index/item_guid) by splicing only that FX's block inside the owner <FXCHAIN>/<TAKEFX> state chunk via SetTrackStateChunk/SetItemStateChunk, preserving the target slot's FXID GUID (so track parameter envelopes stay bound to the slot) and leaving all other chunks/lines untouched. Input `chunk` (or `state` object from fx_export_state with .chunk) must start with BYPASS or a <VST/<...> block (as returned by fx_get_chunk/fx_export_state). Pre-checks slot layout and refuses if BYPASS section count != FX count; post-checks FX count invariant (auto-restores original chunk if FX count changed) and verifies <VST> block text readback plus per-param GetParamNormalized diff (params_changed_count). One named undo point. dry_run=true previews without writing. For cross-DAW Ozone preset cloning where Lua SetParam fails, extract the state block and import it here. Works on cached-getter plugins because verification uses state chunk block text, not just getters."
+        description = "Write an FX RPP state block into an EXISTING FX slot on a track (or take FX via item_index/item_guid) by splicing only that FX's block inside <FXCHAIN>/<TAKEFX> via SetTrackStateChunk/SetItemStateChunk, preserving target FXID GUID (envelopes stay bound) and all other lines. Input: `chunk` (BYPASS or <VST text) OR `chunk_base64` (exact raw bytes — byte-lossless for binary non-UTF-8 PRESETNAME; preferred with base64 from fx_export_state) OR `state` object from fx_export_state. Refuses if BYPASS count != FX count; auto-restores original chunk if FX count changes. Verification: `verify_mode` 'auto' (default: if expected_params or state.param_values supplied, `verified` = params_mismatched_count==0 vs GetParamNormalized within param_tolerance; else exact <VST> text), 'params' (requires expected params) or 'chunk_text' (exact `<VST>` block text). Reports `verified`, `state_text_exact` (also mirrored as legacy `state_verified`), `params_compared`, `params_mismatched_count`, `params_verified`, `verification_note` — use param mode/`state` for Ozone/VST3s that recompress their binary state on load (block text differs while all 649 params match). dry_run supported."
     )]
     async fn fx_set_chunk(&self, Parameters(params): Parameters<FxSetChunkParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1)
@@ -10150,20 +10223,11 @@ impl ReaperUnifiedServer {
                 "track_index >= -1, fx_index >= 0 and item_index >= 0 required",
             );
         }
-        let chunk_text = match resolve_chunk_arg(params.chunk.as_deref(), params.state.as_ref()) {
-            Ok(c) => c,
+        let args = match fx_chunk_bridge_args(&params) {
+            Ok(a) => a,
             Err(e) => return command_error("INVALID_PARAMETER", e),
         };
-        self.execute_mutation(
-            "fx.set_chunk",
-            json!({
-                "track_index": params.track_index, "fx_index": params.fx_index,
-                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
-                "take_index": params.take_index, "chunk": chunk_text, "dry_run": params.dry_run,
-            }),
-            "fx_set_chunk",
-        )
-        .await
+        self.execute_mutation("fx.set_chunk", args, "fx_set_chunk").await
     }
 
     #[tool(
@@ -10180,20 +10244,11 @@ impl ReaperUnifiedServer {
                 "track_index >= -1, fx_index >= 0 and item_index >= 0 required",
             );
         }
-        let chunk_text = match resolve_chunk_arg(params.chunk.as_deref(), params.state.as_ref()) {
-            Ok(c) => c,
+        let args = match fx_chunk_bridge_args(&params) {
+            Ok(a) => a,
             Err(e) => return command_error("INVALID_PARAMETER", e),
         };
-        self.execute_mutation(
-            "fx.set_chunk",
-            json!({
-                "track_index": params.track_index, "fx_index": params.fx_index,
-                "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()),
-                "take_index": params.take_index, "chunk": chunk_text, "dry_run": params.dry_run,
-            }),
-            "fx_import_state",
-        )
-        .await
+        self.execute_mutation("fx.set_chunk", args, "fx_import_state").await
     }
 
     #[tool(
@@ -14836,11 +14891,20 @@ mod surface_handler_tests {
         assert_eq!(out_skip["success"], true, "readback_skipped must not be marked failure: {out_skip}");
         assert!(out_skip.get("error").is_none());
 
-        // resolve_chunk_arg supports raw chunk, state.chunk and full MCP envelope state.data.chunk.
-        assert_eq!(resolve_chunk_arg(Some("BYPASS 0 0 0\n"), None).unwrap(), "BYPASS 0 0 0\n");
-        assert_eq!(resolve_chunk_arg(None, Some(&json!({"chunk": "BYPASS"}))).unwrap(), "BYPASS");
-        assert_eq!(resolve_chunk_arg(None, Some(&json!({"data": {"chunk": "V"}}))).unwrap(), "V");
-        assert!(resolve_chunk_arg(None, None).is_err());
+        // fx_chunk_bridge_args resolves chunk, chunk_base64 and state.param_values.
+        let p_txt: FxSetChunkParams = serde_json::from_value(json!({"track_index": 0, "fx_index": 0, "chunk": "BYPASS 0 0 0"})).unwrap();
+        let a_txt = fx_chunk_bridge_args(&p_txt).unwrap();
+        assert_eq!(a_txt["chunk"], "BYPASS 0 0 0");
+        assert!(a_txt.get("chunk_base64").map(|v| v.is_null()).unwrap_or(true));
+        let p_st: FxSetChunkParams = serde_json::from_value(json!({
+            "track_index": 0, "fx_index": 0,
+            "state": {"chunk_base64": "QlkiU1RT", "param_values": [0.5, 0.25], "chunk_non_utf8": true}
+        })).unwrap();
+        let a_st = fx_chunk_bridge_args(&p_st).unwrap();
+        assert_eq!(a_st["chunk_base64"], "QlkiU1RT");
+        assert_eq!(a_st["expected_params"][0], 0.5);
+        let p_bad: FxSetChunkParams = serde_json::from_value(json!({"track_index": 0, "fx_index": 0, "verify_mode": "wrong", "chunk": "x"})).unwrap();
+        assert!(fx_chunk_bridge_args(&p_bad).is_err());
     }
 
     #[test]
@@ -16507,18 +16571,22 @@ mod issue19_20_rust_tests {
 
     #[test]
     fn package_f_base64_wav_header_and_sample_format_mapping() {
-        assert_eq!(encode_base64_std(&[101, 118, 97, 119, 32, 16, 0]), "ZXZhdyAQAA==");
-        assert_eq!(encode_base64_std(&[101, 118, 97, 119, 32, 24, 0]), "ZXZhdyAYAA==");
-        assert_eq!(encode_base64_std(&[101, 118, 97, 119, 32, 32, 1]), "ZXZhdyAgAQ==");
-        assert_eq!(encode_base64_std(&[101, 118, 97, 119, 32, 32, 0]), "ZXZhdyAgAA==");
+        // Calibrated on REAPER 7.86: [101,118,97,119, depth_byte, 0, 1] -> exact known base64 strings
+        assert_eq!(encode_base64_std(&[101, 118, 97, 119, 16, 0, 1]), "ZXZhdxAAAQ==");
+        assert_eq!(encode_base64_std(&[101, 118, 97, 119, 24, 0, 1]), "ZXZhdxgAAQ==");
+        assert_eq!(encode_base64_std(&[101, 118, 97, 119, 32, 0, 1]), "ZXZhdyAAAQ==");
 
-        let (name32f, b4_32, flag1, bits32) = resolve_wav_sample_format(Some("float32"), None).unwrap().unwrap();
-        assert_eq!((name32f.as_str(), b4_32, flag1, bits32), ("float32", 32, 1, 32));
+        let (name32f, tail32, bits32) = resolve_wav_sample_format(Some("float32"), None).unwrap().unwrap();
+        assert_eq!((name32f.as_str(), tail32, bits32), ("float32", [32, 0, 1], 32));
+        assert_eq!(encode_base64_std(&[101, 118, 97, 119, tail32[0], tail32[1], tail32[2]]), "ZXZhdyAAAQ==");
+        let (_, tail16, _) = resolve_wav_sample_format(None, Some(16)).unwrap().unwrap();
+        assert_eq!(encode_base64_std(&[101, 118, 97, 119, tail16[0], tail16[1], tail16[2]]), "ZXZhdxAAAQ==");
+        let (_, tail24, _) = resolve_wav_sample_format(Some("int24"), None).unwrap().unwrap();
+        assert_eq!(encode_base64_std(&[101, 118, 97, 119, tail24[0], tail24[1], tail24[2]]), "ZXZhdxgAAQ==");
         assert!(resolve_wav_sample_format(Some("int24"), Some(16)).is_err());
+        assert!(resolve_wav_sample_format(Some("int32"), None).is_err());
         assert!(resolve_wav_sample_format(Some("bad"), None).is_err());
         assert!(resolve_wav_sample_format(None, Some(48)).is_err());
-        let int32_ok = resolve_wav_sample_format(Some("int32"), Some(32)).unwrap().unwrap();
-        assert_eq!(int32_ok.0, "int32");
 
         // Build tiny float32 stereo WAV header and verify header reader
         let dir = tempfile::tempdir().unwrap();

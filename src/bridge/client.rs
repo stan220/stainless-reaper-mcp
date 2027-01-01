@@ -195,6 +195,8 @@ pub enum BridgeError {
     ProtocolMismatch { expected: u16, received: u16 },
     #[error("bridge command {id} timed out; outcome unknown: {outcome_unknown}")]
     Timeout { id: Uuid, outcome_unknown: bool },
+    #[error("bridge response file is corrupt / invalid UTF-8 JSON (removed from outbox): {detail}")]
+    InvalidResponseFile { detail: String },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -676,6 +678,8 @@ impl BridgeClient {
 
         let response_path = outbox.join(format!("{}.json", request.id));
         let deadline = tokio::time::Instant::now() + request_timeout;
+        let mut invalid_since: Option<tokio::time::Instant> = None;
+        let mut invalid_size: usize = 0;
         loop {
             match tokio::fs::read(&response_path).await {
                 Ok(bytes) => {
@@ -704,9 +708,34 @@ impl BridgeClient {
                         cleanup_completed_markers(&inbox, request.id, &response_path).await;
                         return Ok(response);
                     }
-                    // Mid-write without rename: keep polling until the deadline.
+                    // Mid-write without rename may be incomplete briefly; only fail fast when the
+                    // invalid file content size stays unchanged for 250 ms (stable corrupt output).
+                    // Remove corrupt file so it never accumulates in outbox or causes blind 5s retries.
+                    let now = tokio::time::Instant::now();
+                    let corrupt_stable = match invalid_since {
+                        Some(prev) if bytes.len() == invalid_size => {
+                            now.duration_since(prev).as_millis() >= 250
+                        }
+                        _ => false,
+                    };
+                    if corrupt_stable {
+                        let len_now = bytes.len();
+                        let _ = tokio::fs::remove_file(&response_path).await;
+                        return Err(BridgeError::InvalidResponseFile {
+                            detail: format!(
+                                "request {} outbox response ({} bytes) failed UTF-8/JSON parse unchanged for 250ms; removed file (check Lua non-UTF-8 strings or bridge write errors)",
+                                request.id, len_now
+                            ),
+                        });
+                    }
+                    if invalid_since.is_none() || bytes.len() != invalid_size {
+                        invalid_since = Some(now);
+                        invalid_size = bytes.len();
+                    }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    invalid_since = None;
+                }
                 // Transient sharing/permission errors on Windows must not abort polling early.
                 Err(_) => {}
             }
@@ -1847,5 +1876,49 @@ mod audit_eel_fix_tests {
         assert_eq!(lua_mut_count, 275, "unexpected Lua mutating=true count");
         assert_eq!(eel_mut_count, lua_mut_count, "EEL2 vs Lua mutating count mismatch");
         assert_eq!(meta_mut_count, lua_mut_count, "meta json vs Lua mutating count mismatch");
+    }
+
+    #[tokio::test]
+    async fn corrupt_non_utf8_outbox_response_removed_and_fails_fast() {
+        use std::time::Duration;
+        use serde_json::json;
+        use super::{BridgeClient, BridgeError, BridgeRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let client = BridgeClient::with_root(root.clone());
+        let req = BridgeRequest::new("fx.get_chunk", json!({"track_index": 0, "fx_index": 0}));
+        let req_id = req.id;
+        let sim_root = root.clone();
+        let sim = tokio::spawn(async move {
+            let inbox_file = sim_root.join("inbox").join(format!("{req_id}.json"));
+            let proc_dir = sim_root.join("processing");
+            tokio::fs::create_dir_all(&proc_dir).await.unwrap();
+            loop {
+                let dst = proc_dir.join(format!("{req_id}.json"));
+                if tokio::fs::rename(&inbox_file, &dst).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let outbox_dir = sim_root.join("outbox");
+            tokio::fs::create_dir_all(&outbox_dir).await.unwrap();
+            let mut bad_json = b"{\"version\":4,\"id\":\"".to_vec();
+            bad_json.extend_from_slice(req_id.to_string().as_bytes());
+            bad_json.extend_from_slice(b"\",\"ok\":true,\"data\":\"");
+            bad_json.push(0xb1); // raw non-UTF-8 byte like binary PRESETNAME
+            bad_json.extend_from_slice(b"\"}");
+            tokio::fs::write(outbox_dir.join(format!("{req_id}.json")), &bad_json).await.unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let err = client
+            .execute_on_root(&req, &root, Duration::from_secs(5))
+            .await
+            .expect_err("corrupt non-UTF-8 response must error, not silently time out");
+        let elapsed = started.elapsed();
+        sim.await.unwrap();
+        assert!(elapsed < Duration::from_secs(2), "must fail fast instead of 5s timeout, took {elapsed:?}: {err:?}");
+        assert!(matches!(err, BridgeError::InvalidResponseFile { .. }), "expected InvalidResponseFile, got {err:?}");
+        assert!(!root.join("outbox").join(format!("{req_id}.json")).exists(), "corrupt response file must be removed from outbox");
     }
 }

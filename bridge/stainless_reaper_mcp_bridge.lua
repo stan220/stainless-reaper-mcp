@@ -36,14 +36,121 @@ function json.object(value)
   return setmetatable(value or {}, OBJECT_METATABLE)
 end
 
+function json.is_valid_utf8(s)
+  local i, n = 1, #s
+  while i <= n do
+    local b = s:byte(i)
+    if b < 0x80 then
+      i = i + 1
+    elseif b >= 0xC2 and b <= 0xDF then
+      local b2 = s:byte(i + 1)
+      if not b2 or b2 < 0x80 or b2 > 0xBF then return false end
+      i = i + 2
+    elseif b >= 0xE0 and b <= 0xEF then
+      local b2, b3 = s:byte(i + 1), s:byte(i + 2)
+      if not b2 or not b3 or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF then return false end
+      if b == 0xE0 and b2 < 0xA0 then return false end
+      if b == 0xED and b2 >= 0xA0 then return false end
+      i = i + 3
+    elseif b >= 0xF0 and b <= 0xF4 then
+      local b2, b3, b4 = s:byte(i + 1), s:byte(i + 2), s:byte(i + 3)
+      if not b2 or not b3 or not b4 then return false end
+      if b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF or b4 < 0x80 or b4 > 0xBF then return false end
+      if b == 0xF0 and b2 < 0x90 then return false end
+      if b == 0xF4 and b2 >= 0x90 then return false end
+      i = i + 4
+    else
+      return false
+    end
+  end
+  return true
+end
+
+json._b64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+function json.b64_encode(data)
+  local out = {}
+  local n = #data
+  local i = 1
+  while i <= n do
+    local AB = json._b64_alphabet
+    local a = data:byte(i)
+    local b = i + 1 <= n and data:byte(i + 1) or nil
+    local c = i + 2 <= n and data:byte(i + 2) or nil
+    local v = (a * 65536) + ((b or 0) * 256) + (c or 0)
+    local i1 = math.floor(v / 262144) % 64
+    local i2 = math.floor(v / 4096) % 64
+    local i3 = math.floor(v / 64) % 64
+    local i4 = v % 64
+    out[#out + 1] = AB:sub(i1 + 1, i1 + 1) .. AB:sub(i2 + 1, i2 + 1)
+      .. (b and AB:sub(i3 + 1, i3 + 1) or "=")
+      .. (c and AB:sub(i4 + 1, i4 + 1) or "=")
+    i = i + 3
+  end
+  return table.concat(out)
+end
+
+function json.b64_decode(str)
+  if type(str) ~= "string" then return nil, "base64 input must be a string" end
+  local s = str:gsub("%s+", "")
+  if s == "" then return "" end
+  if #s % 4 ~= 0 or not s:match("^[A-Za-z0-9%+/=]*$") then
+    return nil, "invalid base64 string"
+  end
+  local out = {}
+  local n = #s
+  for i = 1, n, 4 do
+    local c1, c2, c3, c4 = s:sub(i, i), s:sub(i + 1, i + 1), s:sub(i + 2, i + 2), s:sub(i + 3, i + 3)
+    local v1 = json._b64_alphabet:find(c1, 1, true)
+    local v2 = json._b64_alphabet:find(c2, 1, true)
+    if not v1 or not v2 then return nil, "invalid base64 padding/characters" end
+    v1, v2 = v1 - 1, v2 - 1
+    local b1 = v1 * 4 + math.floor(v2 / 16)
+    out[#out + 1] = string.char(b1 % 256)
+    if c3 ~= "=" then
+      local v3 = json._b64_alphabet:find(c3, 1, true)
+      if not v3 then return nil, "invalid base64 character" end
+      v3 = v3 - 1
+      out[#out + 1] = string.char(((v2 % 16) * 16 + math.floor(v3 / 4)) % 256)
+      if c4 ~= "=" then
+        local v4 = json._b64_alphabet:find(c4, 1, true)
+        if not v4 then return nil, "invalid base64 character" end
+        out[#out + 1] = string.char((((v3 % 4) * 64) + (v4 - 1)) % 256)
+      elseif s:sub(i + 4, i + 4) ~= "" then
+        return nil, "base64 padding only allowed at end"
+      end
+    else
+      if c4 ~= "=" then return nil, "invalid base64 padding" end
+      if s:sub(i + 4, i + 4) ~= "" then return nil, "base64 padding only allowed at end" end
+    end
+  end
+  return table.concat(out)
+end
+
+json._esc_map = {
+  ['"'] = '\\"', ["\\"] = "\\\\", ["\b"] = "\\b", ["\f"] = "\\f",
+  ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t",
+}
+-- Stored on json table so main chunk gains zero extra top-level locals.
+
 local function escape_string(value)
-  local replacements = {
-    ['"'] = '\\"', ["\\"] = "\\\\", ["\b"] = "\\b", ["\f"] = "\\f",
-    ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t",
-  }
-  return '"' .. tostring(value):gsub('[%z\1-\31\\"]', function(char)
-    return replacements[char] or string.format("\\u%04x", char:byte())
-  end) .. '"'
+  local s = tostring(value)
+  if json.is_valid_utf8(s) then
+    return '"' .. s:gsub('[%z\1-\31\\"]', function(char)
+      return json._esc_map[char] or string.format("\\u%04x", char:byte())
+    end) .. '"'
+  end
+  -- Binary/non-UTF-8 bytes: emit pure ASCII JSON with \u00XX escapes so the transport file is ALWAYS valid UTF-8.
+  local out = {}
+  for i = 1, #s do
+    local b = s:byte(i)
+    local ch = s:sub(i, i)
+    if ch == '"' then out[#out + 1] = '\\"'
+    elseif ch == "\\" then out[#out + 1] = "\\\\"
+    elseif b >= 32 and b <= 126 then out[#out + 1] = ch
+    else out[#out + 1] = string.format("\\u%04x", b) end
+  end
+  return '"' .. table.concat(out) .. '"'
 end
 
 local function is_array(value)
@@ -3278,7 +3385,7 @@ local RENDER_POST_OFF = 4 << 16
 local function render_apply_prepare(saved, folder, pattern, source_bits, start_t, end_t, format_code, skip_post)
   reaper.GetSetProjectInfo_String(0, "RENDER_FILE", folder, true)
   reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", pattern, true)
-  reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", format_code, true)
+  local format_ok = reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", format_code, true)
   local prev = math.floor(saved.values.RENDER_SETTINGS or 0)
   reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", (prev & RENDER_USERS_OPTIONS) | source_bits, true)
   reaper.GetSetProjectInfo(0, "RENDER_ADDTOPROJ", math.floor(saved.values.RENDER_ADDTOPROJ or 0) & ~3, true)
@@ -3294,7 +3401,7 @@ local function render_apply_prepare(saved, folder, pattern, source_bits, start_t
   local _, targets = reaper.GetSetProjectInfo_String(0, "RENDER_TARGETS", "", false)
   local list = {}
   for t in tostring(targets or ""):gmatch("[^;]+") do list[#list + 1] = t end
-  return list
+  return list, (format_ok ~= false)
 end
 
 local function path_inside_dir(target, dir)
@@ -3488,10 +3595,12 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   local was_clean_before = (dirty_before_num == 0 or dirty_before_num == false)
   local temp_undo_label = "MCP: render_project preserve_dirty net-zero block"
   local wrapped_temp_undo = false
+  local undo_cur_before = (reaper.Undo_GetCurEntry and reaper.Undo_GetCurEntry(0)) or -1
   if preserve_dirty and was_clean_before and reaper.Undo_BeginBlock then
     reaper.Undo_BeginBlock()
     wrapped_temp_undo = true
   end
+  local render_format_readback = nil
   local run_ok, run_err = pcall(function()
     local has_inc = has_val(args.track_indices)
     local has_exc = has_val(args.exclude_track_indices)
@@ -3566,7 +3675,12 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
         for _, ti in ipairs(args.mute_tracks) do apply_mute(ti, true) end
       end
     end
-    render_apply_prepare(saved, dir, base, 0, bounds_s, planned_bounds_end, format_code, skip_post)
+    local _, fmt_write_ok = render_apply_prepare(saved, dir, base, 0, bounds_s, planned_bounds_end, format_code, skip_post)
+    if fmt_write_ok == false then
+      error("RENDER_FORMAT write rejected by REAPER (format_ok=false) — render aborted before producing a file in the wrong format")
+    end
+    local _, fmt_rb = reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", "", false)
+    render_format_readback = fmt_rb
     local _, targets_raw = reaper.GetSetProjectInfo_String(0, "RENDER_TARGETS", "", false)
     local targets = {}
     if targets_raw and targets_raw ~= "" and not targets_raw:find(";", 1, true) then
@@ -3589,12 +3703,26 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
     reaper.Undo_EndBlock(temp_undo_label, -1)
   end
   local undo_cursor_restored = false
-  if wrapped_temp_undo and reaper.Undo_CanUndo2 and reaper.Undo_DoUndo2 then
-    local ok_u, ulbl = pcall(reaper.Undo_CanUndo2, 0)
-    local cur_lbl = (ok_u and type(ulbl) == "string") and ulbl or ""
-    if cur_lbl ~= "" and cur_lbl:find(temp_undo_label, 1, true) then
-      local ok_d, ok_ret = pcall(reaper.Undo_DoUndo2, 0)
-      undo_cursor_restored = (ok_d and ok_ret ~= false)
+  if wrapped_temp_undo then
+    if undo_cur_before >= 0 and reaper.Undo_GetCurEntry and reaper.Undo_DoUndo2 then
+      local cur_now = reaper.Undo_GetCurEntry(0)
+      local guard = 0
+      while cur_now > undo_cur_before and guard < 8 do
+        guard = guard + 1
+        local ok_d = pcall(reaper.Undo_DoUndo2, 0)
+        if not ok_d then break end
+        local nxt = reaper.Undo_GetCurEntry(0)
+        if type(nxt) ~= "number" or nxt >= cur_now then break end
+        cur_now = nxt
+      end
+      undo_cursor_restored = (reaper.Undo_GetCurEntry(0) == undo_cur_before)
+    elseif reaper.Undo_CanUndo2 and reaper.Undo_DoUndo2 then
+      local ok_u, ulbl = pcall(reaper.Undo_CanUndo2, 0)
+      local cur_lbl = (ok_u and type(ulbl) == "string") and ulbl or ""
+      if cur_lbl ~= "" and cur_lbl:find(temp_undo_label, 1, true) then
+        local ok_d, ok_ret = pcall(reaper.Undo_DoUndo2, 0)
+        undo_cursor_restored = (ok_d and ok_ret ~= false)
+      end
     end
   end
   if wr_restore then pcall(wr_restore) end
@@ -3635,11 +3763,14 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   result.preserve_dirty = preserve_dirty
   result.dirty_preserved = (dirty_before_num == dirty_after_num)
   result.undo_cursor_restored = undo_cursor_restored
+  result.render_format_effective = render_format_readback
   if preserve_dirty then
-    if dirty_before_num == dirty_after_num then
-      result.preserve_dirty_note = "IsProjectDirty unchanged by render. Net-zero temporary undo block moved back to saved cursor (note: one consumed entry sits on redo stack)."
+    if dirty_before_num == dirty_after_num and undo_cursor_restored then
+      result.preserve_dirty_note = string.format("IsProjectDirty unchanged (%d -> %d) and undo cursor at pre-render position (undo_cursor_restored=true; if a net-zero block was created, one entry sits on redo stack).", dirty_before_num, dirty_after_num)
+    elseif dirty_before_num == dirty_after_num then
+      result.preserve_dirty_note = string.format("IsProjectDirty unchanged (%d -> %d, dirty_preserved=true) but undo cursor position not confirmed restored (undo_cursor_restored=false).", dirty_before_num, dirty_after_num)
     else
-      result.preserve_dirty_note = "IsProjectDirty still changed after preserve_dirty attempt (REAPER dirty tracking outside net-zero undo block; verify dirty_after)."
+      result.preserve_dirty_note = string.format("IsProjectDirty changed from %d to %d despite preserve_dirty (dirty_preserved=false, undo_cursor_restored=%s).", dirty_before_num, dirty_after_num, tostring(undo_cursor_restored))
     end
   end
   return result
@@ -12045,12 +12176,31 @@ handlers["fx.get_chunk"] = function(request)
   local blocks = fxkit.fx_blocks(chunk, o.is_take and "<TAKEFX" or "<FXCHAIN", o.is_take and o.take_num or nil)
   local block = blocks[fx_index + 1]
   if not block then return nil, "FX chunk block not found for fx_index " .. fx_index end
-  return {
+  local chunk_str = table.concat(block, "\n")
+  local param_count = o.is_take
+    and reaper.TakeFX_GetNumParams(o.take, fx_index)
+    or reaper.TrackFX_GetNumParams(o.track, fx_index)
+  local u8_ok = json.is_valid_utf8(chunk_str)
+  local out = {
     fx_index = fx_index, name = owner_fx_name(o, fx_index),
-    chunk = table.concat(block, "\n"), param_count = o.is_take
-      and reaper.TakeFX_GetNumParams(o.take, fx_index)
-      or reaper.TrackFX_GetNumParams(o.track, fx_index),
+    chunk = chunk_str, param_count = param_count,
+    chunk_non_utf8 = (not u8_ok), chunk_byte_length = #chunk_str,
   }
+  if not u8_ok or args.include_base64 == true then
+    out.chunk_base64 = json.b64_encode(chunk_str)
+  end
+  if not u8_ok then
+    out.chunk_encoding_note = "chunk contains non-UTF-8 binary bytes (e.g. binary PRESETNAME): chunk text is UTF-8-safe view only; use chunk_base64 for byte-exact round-trip via fx_set_chunk/fx_import_state"
+  end
+  if args.include_params == true then
+    local pv = {}
+    for i = 0, param_count - 1 do
+      local v = o.is_take and reaper.TakeFX_GetParamNormalized(o.take, fx_index, i) or reaper.TrackFX_GetParamNormalized(o.track, fx_index, i)
+      pv[i + 1] = (type(v) == "number") and math.floor(v * 1e6 + 0.5) / 1e6 or 0
+    end
+    out.param_values = pv
+  end
+  return out
 end
 
 handlers["fx.set_chunk"] = mutating("MCP: fx_set_chunk", function(request)
@@ -12064,12 +12214,49 @@ handlers["fx.set_chunk"] = mutating("MCP: fx_set_chunk", function(request)
     return nil, "fx_index " .. fx_index .. " out of range (" .. count_before .. " FX — fx_set_chunk replaces state of an existing FX slot; use fx.add to insert new FX)"
   end
 
-  local raw_chunk = args.chunk
+  local raw_chunk = (type(args.chunk) == "string") and args.chunk or nil
+  local b64_in = args.chunk_base64
+  if (type(b64_in) ~= "string" or b64_in == "") and type(args.state) == "table" and type(args.state.chunk_base64) == "string" then
+    if type(args.chunk) ~= "string" or args.chunk == "" or args.state.chunk_non_utf8 == true or args.prefer_base64 == true then
+      b64_in = args.state.chunk_base64
+    end
+  end
+  if type(b64_in) == "string" and b64_in ~= "" then
+    local dec, derr = json.b64_decode(b64_in)
+    if not dec then return nil, "chunk_base64 invalid: " .. tostring(derr) end
+    raw_chunk = dec
+  end
   if (type(raw_chunk) ~= "string" or raw_chunk == "") and type(args.state) == "table" then
     if type(args.state.chunk) == "string" then raw_chunk = args.state.chunk end
   end
   if type(raw_chunk) ~= "string" or raw_chunk == "" then
-    return nil, "chunk must be non-empty FX block text (as returned by fx_get_chunk/fx_export_state, or inside state.chunk)"
+    return nil, "Provide non-empty chunk or chunk_base64 (FX block from fx_get_chunk/fx_export_state, or inside state.chunk / state.chunk_base64)"
+  end
+
+  local verify_mode = args.verify_mode or "auto"
+  if verify_mode ~= "auto" and verify_mode ~= "params" and verify_mode ~= "chunk_text" then
+    return nil, "verify_mode must be auto, params or chunk_text"
+  end
+  local expected_params = nil
+  local ep_raw = args.expected_params
+  if ep_raw == nil and type(args.state) == "table" then ep_raw = args.state.param_values end
+  if ep_raw ~= nil and ep_raw ~= json.null then
+    local ep_list, ep_err = decode_array(ep_raw, "expected_params")
+    if not ep_list then return nil, tostring(ep_err or "expected_params must be an array of normalized numbers") end
+    expected_params = {}
+    for i, v in ipairs(ep_list) do
+      if type(v) ~= "number" or v ~= v or math.abs(v) == math.huge then
+        return nil, "expected_params entries must be finite numbers"
+      end
+      expected_params[i] = v
+    end
+  end
+  if verify_mode == "params" and (not expected_params or #expected_params == 0) then
+    return nil, "verify_mode='params' requires expected_params or state.param_values (pass `state` object or `chunk_base64` from fx_export_state, which include param_values)"
+  end
+  local param_tol = tonumber(args.param_tolerance) or 0.0001
+  if param_tol ~= param_tol or param_tol < 0 or param_tol > 0.1 then
+    return nil, "param_tolerance must be a finite number in 0..0.1 (default 0.0001)"
   end
 
   local function split_lines_raw(txt)
@@ -12241,6 +12428,7 @@ handlers["fx.set_chunk"] = mutating("MCP: fx_set_chunk", function(request)
   if request.dry_run or args.dry_run == true then
     return {
       dry_run = true, fx_index = fx_index, fx_name = before_fx_name,
+      verify_mode = verify_mode, expected_params_count = expected_params and #expected_params or 0,
       fx_count = count_before, fxchain_slots = #slots,
       replace_lines = slot.e - slot.s + 1, replacement_lines = #rep,
       would_write = true,
@@ -12321,7 +12509,40 @@ handlers["fx.set_chunk"] = mutating("MCP: fx_set_chunk", function(request)
     end
   end
   local rep_core = block_core(rep)
-  local state_verified = (rep_core ~= "" and after_core ~= "" and rep_core == after_core)
+  local state_text_exact = (rep_core ~= "" and after_core ~= "" and rep_core == after_core)
+
+  local params_compared, params_mismatched, params_verified = 0, json.null, json.null
+  if expected_params then
+    params_compared = math.max(#expected_params, #after_vals)
+    local mm = 0
+    for i = 1, params_compared do
+      local a = after_vals[i]
+      local e = expected_params[i]
+      if a == nil or e == nil or math.abs(a - e) > param_tol then mm = mm + 1 end
+    end
+    params_mismatched = mm
+    params_verified = (mm == 0)
+  end
+
+  local verified = false
+  local verification_note
+  if verify_mode == "chunk_text" then
+    verified = state_text_exact
+    verification_note = "verify_mode='chunk_text': verified = exact <VST> block text equality (plugins that recompress state on load like Ozone may report false even for identical parameters)."
+  elseif verify_mode == "params" then
+    verified = (params_verified == true)
+    verification_note = "verify_mode='params': verified = params_mismatched_count == 0 against expected_params (GetParamNormalized within param_tolerance)."
+  else
+    if expected_params then
+      verified = (params_verified == true)
+      verification_note = "verify_mode='auto' with expected_params: verified uses parameter equivalence (params_mismatched_count == 0); state_text_exact is informational only because VST3s like Ozone recompress their binary state on load."
+    else
+      verified = state_text_exact
+      verification_note = state_text_exact
+        and "verify_mode='auto': exact <VST> state block text matched on readback."
+        or "verify_mode='auto' without expected_params: <VST> block text differs (plugin may recompress state on load — pass `state` from fx_export_state or expected_params/param_values to verify by parameter values)."
+    end
+  end
 
   local after_fx_name = owner_fx_name(o, fx_index)
   local param_count_after = o.is_take and reaper.TakeFX_GetNumParams(o.take, fx_index) or reaper.TrackFX_GetNumParams(o.track, fx_index)
@@ -12334,8 +12555,15 @@ handlers["fx.set_chunk"] = mutating("MCP: fx_set_chunk", function(request)
     fx_count_before = count_before, fx_count_after = count_after,
     param_count_before = #before_vals, param_count_after = param_count_after,
     params_changed_count = changed, params_changed = changed,
-    state_verified = state_verified, verified = state_verified,
-    readback_note = "state_verified compares <VST>/<...> state block text (excluding FXID) after SetTrackStateChunk; params_changed_count counts GetParamNormalized values that moved vs before (0 on some plugins if getters cached — state_verified is authoritative for chunk block text).",
+    verify_mode = verify_mode,
+    verified = verified,
+    state_text_exact = state_text_exact,
+    state_verified = state_text_exact,
+    params_compared = params_compared,
+    params_mismatched_count = params_mismatched,
+    params_verified = params_verified,
+    param_tolerance = param_tol,
+    verification_note = verification_note,
   }
 end, true, false)
 
