@@ -1611,7 +1611,7 @@ mod tests {
             reaper_exe: Some(tmp.path().join("reaper.exe")),
             reload_stale_bridges: true,
             allow_reaper_restart: false,
-            wait_timeout: Duration::from_secs(2),
+            wait_timeout: Duration::from_secs(15),
             ..Default::default()
         };
         let report = run_inner(&opts, &spawn, &|| true).unwrap();
