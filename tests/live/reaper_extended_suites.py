@@ -224,6 +224,8 @@ def normalize_parity(value: Any, ignore: frozenset[str] | set[str] = frozenset()
                 out[k] = v.lower()
             elif k == "sample_filenames" and isinstance(v, list):
                 out[k] = [str(p).replace("\\", "/").split("/")[-1] for p in v]
+            elif isinstance(v, str) and (k.endswith("_dir") or k in ("path", "file_path", "output_folder")):
+                out[k] = v.replace("\\", "/")
             else:
                 out[k] = normalize_parity(v, ignore)
         return out
