@@ -3,7 +3,7 @@ use rmcp::{ServiceExt, transport::stdio};
 use stainless_reaper_mcp::{install, server::ReaperUnifiedServer, setup, surface::SurfaceConfig};
 use tracing_subscriber::{self, EnvFilter};
 
-async fn run_mcp_server(cfg: SurfaceConfig) -> Result<()> {
+async fn run_mcp_server(cfg: SurfaceConfig, startup_auto_setup_disabled: bool) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -13,11 +13,12 @@ async fn run_mcp_server(cfg: SurfaceConfig) -> Result<()> {
         .init();
 
     tracing::info!(surface = %surface_summary(&cfg), "Starting stainless-reaper-mcp");
-    if setup::auto_setup_enabled_from_env() {
+    if !startup_auto_setup_disabled && setup::auto_setup_enabled_from_env() {
         // Non-blocking: initialize/tools/list answer immediately while bridges bootstrap in background.
         tokio::task::spawn_blocking(|| {
             let opts = setup::SetupOptions {
                 min_interval_seconds: 120,
+                automatic: true,
                 ..Default::default()
             };
             match setup::run_auto_setup(&opts) {
@@ -51,7 +52,8 @@ fn surface_summary(cfg: &SurfaceConfig) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args_all: Vec<String> = std::env::args().skip(1).collect();
+    let (no_startup_auto_setup, raw_args) = setup::extract_no_startup_auto_setup(&raw_args_all);
     match raw_args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
             println!("stainless-reaper-mcp {}", env!("CARGO_PKG_VERSION"));
@@ -89,7 +91,7 @@ async fn main() -> Result<()> {
     let args = stainless_reaper_mcp::surface::apply_cli_args(&mut cfg, &raw_args)
         .map_err(|e| anyhow::anyhow!(e))?;
     match args.first().map(String::as_str) {
-        None => run_mcp_server(cfg).await,
+        None => run_mcp_server(cfg, no_startup_auto_setup).await,
         Some("--version") | Some("-V") => {
             println!("stainless-reaper-mcp {}", env!("CARGO_PKG_VERSION"));
             Ok(())

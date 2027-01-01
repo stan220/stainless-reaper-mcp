@@ -146,12 +146,14 @@ Client config paths, CLI commands and snippets:
 
 Once the client launches the binary as an MCP server (no arguments), setup is automatic:
 
-- At startup a background task checks bridge heartbeats (`STAINLESS_REAPER_MCP_AUTO_SETUP=false` or `0` disables this). `initialize` and `tools/list` answer immediately.
-- Already-live bridges are never restarted; a running REAPER is never relaunched or restarted with `-new`.
-- If bridges are missing or down, embedded bridges are installed into REAPER Scripts, the `__startup.lua` block is ensured, and:
-  - **if REAPER is already open**, a tiny one-shot Lua bootstrap script is delegated into the **running REAPER process** (`reaper.exe <bootstrap.lua>` — no `-new`, no project change, no track/item edits). After a short grace window (up to 6s, letting `__startup.lua` start bridges first) it re-checks `heartbeat.json` and only calls `AddRemoveReaScript(..., persist=false)` + `Main_OnCommand` for bridges that are still not alive;
+- At startup a background task checks bridge heartbeats (`STAINLESS_REAPER_MCP_AUTO_SETUP=false` or `0`, `REAPER_UNIFIED_DISABLE_STARTUP_AUTO_SETUP=1` or `--no-startup-auto-setup` disables it completely). Automatic startup setup is rate-limited to at most once per 120 s and never runs during an active render/job or blocking render/modal dialog. `initialize` and `tools/list` answer immediately.
+- Already-live bridges are never restarted; a running REAPER is never relaunched, never restarted with `-new`, and a second `reaper.exe` is NEVER spawned just to pass a script path when REAPER is already running (that used to steal `bridge.lock` and open an empty `Untitled` project).
+- If bridges are missing or down, embedded bridges are installed into REAPER Scripts, the `__startup.lua` block is ensured (skipped during active render/job/modal), and:
+  - **if REAPER is already open** and a bridge loop is alive, `bootstrap_start_bridges.lua` is delegated **through the surviving bridge** (`script.run_top_level` — no new process, no `-new`, no project change). Sequential stale reloads go Lua then EEL2, one adapter at a time. If no bridge loop survives to delegate through, `reaper_setup` reports `{ok:false, skipped:true, reason:"bridge_unreachable_while_reaper_running", restart_required:true}` without touching `stop.flag` or spawning a second process.
+  - **Render/job/modal guard**: when a render/job is active or a blocking modal is open, `reaper_setup` and background auto-setup skip cleanly with `{ok:false, skipped:true, reason:"render_or_job_in_progress"|"modal_dialog_blocking_reaper", active_job_ids:[...], success:true}` (NOT an MCP `isError`).
+  - **Bridge lock standby instead of suicide**: if a bridge starts or finds another fresh owner in `adapters/<engine>/bridge.lock` (120 s lock grace), it enters a non-destructive standby (probes every 2 s, never touches inbox/heartbeat/lock) and reclaims the lock once stale (or after 5 s from an unsaved `Untitled` owner when we have a saved project). Requests also carry `expected_project_file`; a bridge serving a different project answers `PROJECT_MISMATCH` (`retryable:true`) instead of running side effects on the wrong project.
   - **In-place reload of stale bridges** (`reaper_setup` with `reload_stale_bridges: true`) serializes with all other setup/bootstrap calls on one shared cross-process `auto_setup.lock` (never races on a separate reload lock), skips the auto-setup rate limit and never launches or restarts REAPER. Stale lock files from dead PIDs or 0-byte leftovers are reclaimed automatically. If another process holds the lock past the wait window, setup re-polls bridge health briefly before reporting so concurrent sessions do not trigger blind retries.
-  - **if REAPER is closed** (`launch_reaper` enabled), REAPER is launched normally and the bootstrap script is delegated after startup.
+  - **if REAPER is closed** (`launch_reaper` enabled), REAPER is launched normally (once) and the bootstrap script is delegated after startup if `__startup.lua` did not start the bridges.
 - Explicit MCP tool: **`reaper_setup`** (`launch_reaper` default `true`, `ensure_autostart` default `true`, `dry_run` default `false`). CLI equivalent: `stainless-reaper-mcp setup` (flags: `--no-launch`, `--dry-run`, `--no-autostart`, `--scripts-dir <dir>`, `--json`).
 
 #### 4. Verify installation inside the agent
@@ -453,7 +455,7 @@ Both tools read local files directly from Rust and **never send a command to REA
   - Per bridge: `heartbeat` (`alive`, `age_ms`, project/track/item counts), `lock_owner`, `queue.inbox_pending` (queued commands not yet picked up, with command name and age), `queue.processing_commands` (commands the bridge moved into `processing/` — either executing right now or stranded from a crashed run) and `outbox_unread_files` (leftover responses from timed-out callers are harmless).
   - **Modal block signature**: `processing_commands` is non-empty AND `heartbeat.age_ms` grows/stale (>4s, `suspected_blocker_hint` set) → bridge is likely stuck inside the listed `command` waiting on a modal dialog in REAPER. Check REAPER window and dismiss dialog on the machine rather than sending more tool calls.
   - `last_auto_setup_report` shows the latest automatic bridge setup result/errors (written after non-dry auto-setup runs).
-- **Log rotation and 1 GiB cap:** active `operations.jsonl` rotates at `max_file_bytes` (default 64 MiB) into `operations-<timestamp>-<n>.jsonl` inside `<bridge_root>/logs/`. Oldest rotated segments are deleted automatically so all `operations*.jsonl` files stay within `max_total_bytes` (default **1 GiB = 1,073,741,824 bytes**), including a startup sweep when the server starts. `bridge_get_operation_log` also works while rotation archives accumulate (reads active segment tail). Configure via `REAPER_UNIFIED_LOG_MAX_FILE_BYTES` and `REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES`.
+- **Log rotation and 256 MiB cap:** active `operations.jsonl` rotates at `max_file_bytes` (default 64 MiB) into `operations-<timestamp>-<n>.jsonl` inside `<bridge_root>/logs/`. Oldest rotated segments are deleted automatically so all `operations*.jsonl` files stay within `max_total_bytes` (default **256 MiB**), including a startup sweep when the server starts. `operations.jsonl` holds ONLY `operation_started`/`operation_finished` — `server_started` lifecycle events go to `logs/server_lifecycle.jsonl` (still surfaced in `bridge_get_operation_log` `recent_server_events`). Large opaque arguments (`chunk`/`chunk_base64`/`state`/`data_base64`, `code` >2 KB, large `notes`/`events`/`commands` arrays) are redacted to `{omitted_bytes, sha256, preview}` / `{count, preview_first}` capped at ~8 KB per `arguments` object; opaque FX chunk results log `result_blob_summary` + `result_sha256` instead of a 64 KB blob `result_excerpt`, and non-blob excerpts default to `max_result_bytes` = **8192** (configurable via `config_get`/`config_set` key `srm.log.max_result_bytes` or `REAPER_UNIFIED_LOG_MAX_RESULT_BYTES`; total/file caps via `REAPER_UNIFIED_LOG_MAX_FILE_BYTES` and `REAPER_UNIFIED_LOG_MAX_TOTAL_BYTES`).
 
 ## 10. Reporting bugs and suspected tool errors
 
@@ -526,9 +528,19 @@ pub fn guide_for_topic(topic: &str) -> Option<String> {
             if matches!(t.as_str(), "overview" | "compact") {
                 let safety = extract_heading_section(REAPER_USAGE_GUIDE, "## 5. Safety rules")?;
                 let units = extract_heading_section(REAPER_USAGE_GUIDE, "## 3. Units")?;
+                let batch = concat!(
+                    "## Fast batches & token-saving calls\n\n",
+                    "- Prefer ONE `reaper_tool_call` with `calls` per mixing stage instead of N sequential calls: one shared undo group, up-front schema validation and `atomic` rollback on failure:\n",
+                    "```json\n",
+                    "{\"calls\":[{\"name\":\"track_write\",\"arguments\":{\"track_index\":2,\"action\":\"volume\",\"volume_db\":-3}},{\"name\":\"fx_set_param\",\"arguments\":{\"track_index\":2,\"fx_index\":0,\"param\":0,\"normalized_value\":0.5}}],\"atomic\":true,\"confirm\":true,\"undo_label\":\"Batch tweak\"}\n",
+                    "```\n",
+                    "- Describe up to 20 tools in ONE `reaper_tool_describe` call with `names`: `{\"names\":[\"track_read\",\"fx_set_param\"]}` (or `reaper_tool_search` to find names).\n",
+                    "- Trim big getter payloads: `fields` (dotted allowlist, e.g. `[\"tracks.name\",\"tracks.volume_db\"]`) / `exclude_fields` on any tool's arguments (and per-step inside `calls`), and `compact: true` on `track_read`/`send_get_all` (`track_indices` batch too)/`item_get_all`/`fx_get_params`/`compare_audio_files` (`diff_only: true`). Keep 100 KB VST chunks out of context with `fx_get_chunk(output_path=...)` + `fx_set_chunk(chunk_path=...)` or `fx_import_state(state_path=...)`. For async renders poll `track_job_status(wait=true)` — a normal poll timeout returns `success:true, wait_timed_out:true` (keep polling, never re-render).\n"
+                );
                 return Some(format!(
-                    "# Stainless REAPER MCP quick guide (overview)\n\nPass `topic` to `reaper_guide` for one section ({}) or omit `topic` for the full guide.\n\n{}\n\n{}\n",
+                    "# Stainless REAPER MCP quick guide (overview)\n\nPass `topic` to `reaper_guide` for one section ({}) or omit `topic` for the full guide.\n\n{}\n\n{}\n\n{}\n",
                     GUIDE_TOPIC_KEYS.join(", "),
+                    batch,
                     safety,
                     units
                 ));
@@ -541,6 +553,36 @@ pub fn guide_for_topic(topic: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overview_promotes_calls_batch_and_names_describe_and_projection() {
+        let ov = super::guide_for_topic("overview").unwrap();
+        assert!(ov.contains("calls"), "overview must promote calls batch");
+        assert!(
+            ov.contains("atomic") && ov.contains("undo_label"),
+            "overview calls example with atomic + undo_label"
+        );
+        assert!(
+            ov.contains("action") && ov.contains("volume"),
+            "valid track_write example includes action=volume"
+        );
+        assert!(
+            ov.contains("names"),
+            "overview promotes reaper_tool_describe names batch"
+        );
+        assert!(
+            ov.contains("reaper_tool_describe"),
+            "mentions reaper_tool_describe by name"
+        );
+        assert!(ov.contains("## Fast batches & token-saving calls"));
+        let start = ov.find("## Fast batches & token-saving calls").unwrap();
+        let tail = &ov[start..];
+        let end = tail[4..].find("\n## ").map(|i| i + 4).unwrap_or(tail.len());
+        assert!(
+            end < 3_500,
+            "new batch/projection overview block must stay compact: {end}"
+        );
+    }
+
     #[test]
     fn instructions_and_guide_are_non_empty_and_cover_core_safety() {
         assert!(super::MCP_SERVER_INSTRUCTIONS.contains("REAPER"));

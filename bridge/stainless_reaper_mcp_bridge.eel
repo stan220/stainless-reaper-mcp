@@ -32419,6 +32419,31 @@ function stage2(hid args)
 // === END GENERATED EEL2 EXT ===
 
 
+function norm_path_char_eel(c is_last)
+(
+  (is_last == 1 && c == 47) ? ( c = -1; ) : (0);
+  (c == 92) ? ( c = 47; ) : (0);
+  (c >= 65 && c <= 90) ? ( c = c + 32; ) : (0);
+  c;
+);
+
+function norm_path_match_eel(a b)
+local(la lb i n ca cb ok)
+(
+  la = strlen(a); lb = strlen(b);
+  n = la > lb ? la : lb;
+  ok = 1; i = 0;
+  while (i < n && ok == 1) (
+    ca = (i < la) ? str_getchar(a, i, 'cu') : -1;
+    cb = (i < lb) ? str_getchar(b, i, 'cu') : -1;
+    ca = norm_path_char_eel(ca, (i == la - 1) ? 1 : 0);
+    cb = norm_path_char_eel(cb, (i == lb - 1) ? 1 : 0);
+    ca != cb ? ( ok = 0; ) : (0);
+    i += 1;
+  );
+  ok;
+);
+
 function write_lock_eel()
 local(fp saved n_w)
 (
@@ -32428,8 +32453,11 @@ local(fp saved n_w)
     fp != 0 ? (
       saved = g_out_fp;
       g_out_fp = fp;
+      EnumProjects(-1, #lk_pf);
       emit_lit("{\"owner\":");
       emit_jstr(#owner_s);
+      emit_lit(",\"project_file_path\":");
+      emit_jstr(#lk_pf);
       emit_lit(",\"protocol_version\":4,\"alive_at_unix_ms\":");
       emit_num(time() * 1000);
       emit_lit("}");
@@ -32446,7 +32474,9 @@ local(fp saved)
   fp != 0 ? (
     saved = g_out_fp;
     g_out_fp = fp;
-    emit_lit("{\"adapter\":\"eel2\",\"alive_at_unix_ms\":");
+    emit_lit("{\"adapter\":\"eel2\",\"owner\":");
+    emit_jstr(#owner_s);
+    emit_lit(",\"alive_at_unix_ms\":");
     emit_num(time() * 1000);
     emit_lit(",\"protocol_version\":4,\"bridge_version\":\"0.1.0\"");
     emit_lit(",\"build_version\":\"__BRIDGE_BUILD_VERSION__\",\"script_sha256_prefix\":\"__BRIDGE_SCRIPT_SHA256__\"");
@@ -32509,8 +32539,11 @@ function inbox_request_is_fresh(fn_name)
 );
 
 function process_one_file_eel(fn_ptr)
-local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node fp_c)
+local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node fp_c ep_n mm_flag)
 (
+  mm_flag = 0;
+  strcpy(#mm_exp_s, "");
+  strcpy(#mm_act_s, "");
   strcpy(#fn_copy, fn_ptr);
   strcpy(#in_path, #inbox_p);
   strcat(#in_path, "/");
@@ -32559,11 +32592,26 @@ local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node 
           g_has_undo == 1 ? ( strcpy(#undo_lbl, node_str(ul_node)); );
           strcpy(#err_code, "COMMAND_FAILED");
           strcpy(#err_msg, "Command failed");
-          hid = handler_id_for(node_str(cmd_n));
-          hid == 0 ? (
-            set_err_code("UNKNOWN_COMMAND", "Command is not implemented natively in EEL2 adapter");
+          mm_flag = 0;
+          ep_n = json_get(root_n, "expected_project_file");
+          (ep_n != 0 && node_type(ep_n) == 5) ? ( strcpy(#mm_exp_s, node_str(ep_n)); ) : ( strcpy(#mm_exp_s, ""); );
+          (strlen(#mm_exp_s) > 0 && strcmp(#req_cmd, "bridge.ping") != 0 && strcmp(#req_cmd, "bridge.capabilities") != 0) ? (
+            EnumProjects(-1, #mm_act_s);
+            norm_path_match_eel(#mm_exp_s, #mm_act_s) == 0 ? (
+              mm_flag = 1;
+              set_err_code("PROJECT_MISMATCH", "Command not executed: bridge active project does not match expected_project_file");
+            ) : (0);
+          ) : (0);
+          mm_flag == 1 ? (
+            hid = 0;
+            run_ok = 0;
           ) : (
-            run_ok = stage1(hid, args_n);
+            hid = handler_id_for(node_str(cmd_n));
+            hid == 0 ? (
+              set_err_code("UNKNOWN_COMMAND", "Command is not implemented natively in EEL2 adapter");
+            ) : (
+              run_ok = stage1(hid, args_n);
+            )
           );
         );
       ) : (
@@ -32591,10 +32639,17 @@ local(n root_n v_n id_n cmd_n args_n hid run_ok out_fp saved_fp dr_node ul_node 
         emit_jstr(#err_code);
         emit_lit(",\"message\":");
         emit_jstr(#err_msg);
-        emit_lit(",\"retryable\":false");
+        (strcmp(#err_code, "PROJECT_MISMATCH") == 0) ? (
+          emit_lit(",\"retryable\":true")
+        ) : (
+          emit_lit(",\"retryable\":false")
+        );
         (strcmp(#err_code, "STALE_MIDI_REVISION") == 0 && strlen(#rev_exp_b) > 0) ? (
           emit_lit(",\"details\":{\"expected_hash\":"); emit_jstr(#rev_exp_b);
           emit_lit(",\"current_hash\":"); emit_jstr(#rev_cur_b); emit_lit("}");
+        ) : (strcmp(#err_code, "PROJECT_MISMATCH") == 0) ? (
+          emit_lit(",\"details\":{\"expected\":"); emit_jstr(#mm_exp_s);
+          emit_lit(",\"actual\":"); emit_jstr(#mm_act_s); emit_lit("}");
         ) : (0);
         emit_lit("}}");
       );
@@ -32631,40 +32686,81 @@ local(fp st_l)
   ) : (0);
 );
 
+function eel2_foreign_lock_reclaimable()
+local(n_lock root_n ts_n pf_n age our_pf_ok)
+(
+  n_lock = read_text_to_slot(#lock_p, 31001);
+  our_pf_ok = 0;
+  EnumProjects(-1, #lk_our_pf);
+  strlen(#lk_our_pf) > 0 ? ( our_pf_ok = 1; ) : (0);
+  (n_lock > 0) ? (
+    root_n = parse_json_root();
+    (root_n != 0 && node_type(root_n) == 7) ? (
+      ts_n = json_get(root_n, "alive_at_unix_ms");
+      pf_n = json_get(root_n, "project_file_path");
+      (ts_n != 0 && node_type(ts_n) == 4) ? (
+        age = (time() * 1000) - node_num(ts_n);
+        (age >= 120000 || age < -60000) ? ( 1 ) : (
+          (pf_n != 0 && node_type(pf_n) == 5 && strlen(node_str(pf_n)) == 0 && our_pf_ok == 1 && age >= 5000 && age >= -2000) ? ( 1 ) : ( 0 )
+        );
+      ) : ( 1 );
+    ) : ( 0 );
+  ) : ( 0 );
+);
+
 function eel2_main_loop()
-local(now keep_running n_lock idx n_files j t0 flen fp_s n_sf lstate)
+local(now keep_running n_lock idx n_files j t0 flen fp_s n_sf lstate is_owner_now)
 (
   now = time_precise();
   keep_running = 1;
-  now - last_stop_t >= 0.1 ? (
-    last_stop_t = now;
-    file_exists(#stop_flag_p) == 1 ? (
-      n_sf = read_text_to_slot(#stop_flag_p, 31011);
-      (n_sf > 0 && contains_substr(31011, #owner_stop_tag) == 1) ? (
-        fp_s = fopen(#stop_ack_p, "wb");
-        fp_s != 0 ? ( fprintf(fp_s, "%s", #owner_s); fclose(fp_s); );
-        keep_running = 0;
-        on_exit_cleanup_eel();
-      ) : (0);
-    ) : (0);
-    keep_running == 1 ? (
-      lstate = eel2_self_lock_state();
-      (lstate == 1) ? (
-        lock_bad_since = -1; keep_running = 1;
-      ) : (lstate == 0) ? (
-        lock_bad_since = -1;
-        keep_running = 0;
-        on_exit_cleanup_eel();
-      ) : (
-        (lock_bad_since < 0) ? (lock_bad_since = now) : (0);
-        (now - lock_bad_since >= 10.0) ? (
+  is_owner_now = (eel2_standby_t > 0) ? 0 : 1;
+  (eel2_standby_t == 0 || now >= eel2_standby_t) ? (
+    now - last_stop_t >= 0.1 ? (
+      last_stop_t = now;
+      file_exists(#stop_flag_p) == 1 ? (
+        n_sf = read_text_to_slot(#stop_flag_p, 31011);
+        (n_sf > 0 && contains_substr(31011, #owner_stop_tag) == 1) ? (
+          fp_s = fopen(#stop_ack_p, "wb");
+          fp_s != 0 ? ( fprintf(fp_s, "%s", #owner_s); fclose(fp_s); );
           keep_running = 0;
           on_exit_cleanup_eel();
-        ) : (keep_running = 1);
-      );
+        ) : (0);
+      ) : (0);
+      keep_running == 1 ? (
+        lstate = eel2_self_lock_state();
+        (lstate == 1) ? (
+          lock_bad_since = -1;
+          is_owner_now = 1;
+          eel2_standby_t = 0;
+        ) : (lstate == 0) ? (
+          lock_bad_since = -1;
+          (eel2_foreign_lock_reclaimable() == 1) ? (
+            g_initial_lock_write = 1;
+            write_lock_eel();
+            g_initial_lock_write = 0;
+            (eel2_self_lock_state() == 1) ? (
+              is_owner_now = 1;
+              last_hb = 0;
+              eel2_standby_t = 0;
+            ) : (
+              is_owner_now = 0;
+              eel2_standby_t = now + 2.0;
+            );
+          ) : (
+            is_owner_now = 0;
+            eel2_standby_t = now + 2.0;
+          );
+        ) : (
+          (lock_bad_since < 0) ? (lock_bad_since = now) : (0);
+          (now - lock_bad_since >= 10.0) ? (
+            keep_running = 0;
+            on_exit_cleanup_eel();
+          ) : (is_owner_now = 1);
+        );
+      ) : (0);
     ) : (0);
-  );
-  keep_running == 1 ? (
+  ) : (0);
+  (keep_running == 1 && is_owner_now == 1) ? (
     now - last_hb >= 0.4 ? (
       write_heartbeat_eel();
       last_hb = now;
@@ -32692,8 +32788,10 @@ local(now keep_running n_lock idx n_files j t0 flen fp_s n_sf lstate)
       process_one_file_eel(31200 + j);
       j += 1;
     );
+  ) : (0);
+  keep_running == 1 ? (
     defer("eel2_main_loop()");
-  );
+  ) : (0);
 );
 
 function eel2_other_owner_fresh()
@@ -32709,7 +32807,7 @@ local(n_lock root_n owner_n ts_n age)
       (owner_n != 0 && node_type(owner_n) == 5 && ts_n != 0 && node_type(ts_n) == 4) ? (
         (strcmp(node_str(owner_n), #owner_s) != 0) ? (
           age = (time() * 1000) - node_num(ts_n);
-          (age >= -2000 && age < 30000) ? ( 1 ) : ( 0 );
+          (age >= -2000 && age < 120000) ? ( 1 ) : ( 0 );
         ) : ( 0 );
       ) : ( 0 );
     ) : ( 0 );
@@ -32746,6 +32844,7 @@ strcat(#owner_stop_tag, ":");
 last_hb = 0;
 last_stop_t = 0;
 lock_bad_since = -1;
+eel2_standby_t = 0;
 eel2_other_owner_fresh() == 0 ? (
   g_initial_lock_write = 1;
   write_heartbeat_eel();

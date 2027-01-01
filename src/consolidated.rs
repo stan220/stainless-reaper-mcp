@@ -48,6 +48,9 @@ pub struct TrackReadParams {
     /// Zero-based track index (or -1 for master on action="get" and "peak"). Required for action="get" and "peak".
     #[serde(default)]
     pub track_index: Option<i64>,
+    /// Compact flat rows.
+    #[serde(default)]
+    pub compact: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]

@@ -10,9 +10,13 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const DEFAULT_MAX_RESULT_BYTES: usize = 65_536;
+const DEFAULT_MAX_RESULT_BYTES: usize = 8_192; // 8 KiB default excerpt cap (was 64 KiB — dumped huge blobs into journal)
 const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB per active segment before rotation
-const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB (~1 GB) total across all journal segments
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB total across all operations.jsonl segments
+const MAX_LOG_ARGUMENTS_BYTES: usize = 8_192;
+const CODE_INLINE_MAX_BYTES: usize = 2_048;
+const LIFECYCLE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub const SRM_LOG_MAX_RESULT_KEY: &str = "srm.log.max_result_bytes";
 
 #[derive(Debug)]
 struct LoggerState {
@@ -25,8 +29,11 @@ struct LoggerState {
 #[derive(Debug)]
 pub struct OperationLogger {
     path: PathBuf,
+    lifecycle_path: PathBuf,
+    settings_path: PathBuf,
     state: Mutex<LoggerState>,
-    max_result_bytes: usize,
+    lifecycle_lock: Mutex<()>,
+    max_result_bytes: std::sync::atomic::AtomicUsize,
     max_file_bytes: u64,
     max_total_bytes: u64,
 }
@@ -47,6 +54,7 @@ impl OperationLogger {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| (1024..=10_485_760).contains(value))
+            .or_else(|| read_srm_max_result_bytes(&path))
             .unwrap_or(DEFAULT_MAX_RESULT_BYTES);
         let max_file_env = std::env::var("REAPER_UNIFIED_LOG_MAX_FILE_BYTES")
             .ok()
@@ -74,13 +82,21 @@ impl OperationLogger {
             .min(max_total_bytes / 4);
 
         let (active_len, total_bytes) = scan_journal_state(&path);
+        let lifecycle_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("server_lifecycle.jsonl");
+        let settings_path = srm_settings_file(&path);
         let logger = Self {
             path,
+            lifecycle_path,
+            settings_path,
             state: Mutex::new(LoggerState {
                 active_len,
                 total_bytes,
             }),
-            max_result_bytes,
+            lifecycle_lock: Mutex::new(()),
+            max_result_bytes: std::sync::atomic::AtomicUsize::new(max_result_bytes),
             max_file_bytes,
             max_total_bytes,
         };
@@ -94,13 +110,21 @@ impl OperationLogger {
         let max_total = max_total_bytes.max(1024);
         let max_file = max_file_bytes.max(256).min(max_total / 4);
         let (active_len, total_bytes) = scan_journal_state(&path);
+        let lifecycle_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("server_lifecycle.jsonl");
+        let settings_path = srm_settings_file(&path);
         let logger = Self {
             path,
+            lifecycle_path,
+            settings_path,
             state: Mutex::new(LoggerState {
                 active_len,
                 total_bytes,
             }),
-            max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
+            lifecycle_lock: Mutex::new(()),
+            max_result_bytes: std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_RESULT_BYTES),
             max_file_bytes: max_file,
             max_total_bytes: max_total,
         };
@@ -112,16 +136,52 @@ impl OperationLogger {
         &self.path
     }
 
+    pub fn max_result_bytes(&self) -> usize {
+        self.max_result_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_max_result_bytes(&self, value: usize) -> io::Result<()> {
+        if !(1024..=10_485_760).contains(&value) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_result_bytes must be in 1024..10485760",
+            ));
+        }
+        let mut map = std::fs::read_to_string(&self.settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        map.insert("log.max_result_bytes".into(), json!(value));
+        if let Some(parent) = self.settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = self
+            .settings_path
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec_pretty(&Value::Object(map))?)?;
+        if fs::rename(&tmp, &self.settings_path).is_err() {
+            let _ = fs::remove_file(&self.settings_path);
+            fs::rename(&tmp, &self.settings_path)?;
+        }
+        self.max_result_bytes
+            .store(value, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     pub fn describe(&self) -> Value {
         json!({
             "path": self.path.to_string_lossy(),
+            "lifecycle_path": self.lifecycle_path.to_string_lossy(),
+            "settings_path": self.settings_path.to_string_lossy(),
             "format": "jsonl",
             "events": ["operation_started", "operation_finished"],
-            "max_result_bytes": self.max_result_bytes,
+            "max_result_bytes": self.max_result_bytes(),
             "max_file_bytes": self.max_file_bytes,
             "max_total_bytes": self.max_total_bytes,
-            "rotation": "Active operations.jsonl rotates to operations-<timestamp>-<n>.jsonl when exceeding max_file_bytes; oldest rotated segments are deleted to keep all operations*.jsonl files <= max_total_bytes (startup sweep also runs).",
-            "note": "Arguments and project snapshots are recorded for every tools/call; oversized results are stored as UTF-8 excerpts. Read logs via MCP tools get_operation_log and get_bridge_logs.",
+            "rotation": "Active operations.jsonl rotates to operations-<timestamp>-<n>.jsonl when exceeding max_file_bytes; oldest rotated segments are deleted to keep all operations*.jsonl files <= max_total_bytes (startup sweep also runs). server_started lifecycle records are written separately to server_lifecycle.jsonl.",
+            "note": "Arguments and project snapshots are recorded for every tools/call with field-aware redaction of large chunk/state/code/base64 blobs and large arrays (cap ~8 KiB). Opaque blob results log result_bytes, result_sha256 and result_blob_summary instead of raw result_excerpt; other oversized results log UTF-8 excerpts capped at max_result_bytes (config_get/config_set key srm.log.max_result_bytes or REAPER_UNIFIED_LOG_MAX_RESULT_BYTES).",
         })
     }
 
@@ -160,7 +220,7 @@ impl OperationLogger {
     }
 
     pub fn server_event(&self, event: &str, details: Value) {
-        self.append(json!({
+        let record = json!({
             "schema_version": 1,
             "event": event,
             "timestamp": timestamp(),
@@ -169,7 +229,38 @@ impl OperationLogger {
             "server": "stainless-reaper-mcp",
             "server_version": env!("CARGO_PKG_VERSION"),
             "details": details,
-        }));
+        });
+        let res = (|| -> io::Result<()> {
+            let mut encoded = serde_json::to_vec(&record)?;
+            encoded.push(b'\n');
+            let _guard = self
+                .lifecycle_lock
+                .lock()
+                .map_err(|_| io::Error::other("lifecycle log mutex poisoned"))?;
+            if let Some(parent) = self.lifecycle_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let cur_len = fs::metadata(&self.lifecycle_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if cur_len > 0 && cur_len.saturating_add(encoded.len() as u64) > LIFECYCLE_MAX_BYTES {
+                let rotated = self
+                    .lifecycle_path
+                    .with_file_name("server_lifecycle.1.jsonl");
+                let _ = fs::remove_file(&rotated);
+                let _ = fs::rename(&self.lifecycle_path, &rotated);
+            }
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.lifecycle_path)?;
+            f.write_all(&encoded)?;
+            f.flush()?;
+            Ok(())
+        })();
+        if let Err(error) = res {
+            tracing::warn!(path = %self.lifecycle_path.display(), %error, "Could not append server lifecycle log");
+        }
     }
 
     pub fn begin(
@@ -202,7 +293,7 @@ impl OperationLogger {
             "server_version": env!("CARGO_PKG_VERSION"),
             "tool": tool,
             "operation_kind": operation_kind(tool),
-            "arguments": arguments,
+            "arguments": redact_arguments_for_log(&arguments),
             "request_meta": request_meta,
             "project_before": project_before,
         }));
@@ -212,9 +303,16 @@ impl OperationLogger {
     pub fn finish(&self, start: OperationStart, project_after: Value, outcome: Value) {
         let success = outcome_success(&outcome);
         let duration_ms = start.started_instant.elapsed().as_secs_f64() * 1000.0;
-        let result_bytes = serde_json::to_vec(&outcome)
-            .map(|bytes| bytes.len())
-            .unwrap_or_default();
+        let encoded = serde_json::to_string(&outcome)
+            .unwrap_or_else(|error| format!(r#"{{"result_serialization_error":"{error}"}}"#));
+        let result_bytes = encoded.len();
+        let result_sha = sha256_hex(encoded.as_bytes());
+        let max_result = self.max_result_bytes();
+        let blob_summary = if result_bytes > max_result {
+            blob_result_summary(&outcome, &start.tool)
+        } else {
+            None
+        };
         let mut event = json!({
             "schema_version": 1,
             "event": "operation_finished",
@@ -232,17 +330,20 @@ impl OperationLogger {
             "success": success,
             "project_after": project_after,
             "result_bytes": result_bytes,
+            "result_sha256": result_sha,
             "result_truncated": false,
         });
-        if result_bytes > self.max_result_bytes {
-            let encoded = serde_json::to_string(&outcome)
-                .unwrap_or_else(|error| format!(r#"{{"result_serialization_error":"{error}"}}"#));
-            let mut end = self.max_result_bytes.min(encoded.len());
-            while !encoded.is_char_boundary(end) {
-                end -= 1;
-            }
-            event["result_excerpt"] = Value::String(encoded[..end].to_owned());
+        if result_bytes > max_result {
             event["result_truncated"] = Value::Bool(true);
+            if let Some(summary) = blob_summary {
+                event["result_blob_summary"] = summary;
+            } else {
+                let mut end = max_result.min(encoded.len());
+                while !encoded.is_char_boundary(end) {
+                    end -= 1;
+                }
+                event["result_excerpt"] = Value::String(encoded[..end].to_owned());
+            }
         } else {
             event["result"] = outcome;
         }
@@ -327,6 +428,149 @@ impl OperationLogger {
     }
 }
 
+pub fn srm_settings_file(log_path: &Path) -> PathBuf {
+    log_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("srm_server_settings.json")
+}
+
+pub fn read_srm_max_result_bytes(log_path: &Path) -> Option<usize> {
+    let raw = fs::read_to_string(srm_settings_file(log_path)).ok()?;
+    let v = serde_json::from_str::<Value>(&raw).ok()?;
+    v.get("log.max_result_bytes")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1024..=10_485_760).contains(n))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn omitted_value(s: &str) -> Value {
+    json!({
+        "omitted_bytes": s.len(),
+        "sha256": sha256_hex(s.as_bytes()),
+        "preview": s.chars().take(160).collect::<String>(),
+    })
+}
+
+fn redact_log_inner(value: &Value, key: Option<&str>, depth: usize) -> Value {
+    if depth > 24 {
+        return json!({"omitted_deep_nesting": true});
+    }
+    match value {
+        Value::String(s) => {
+            let k = key.unwrap_or("");
+            let opaque_key = matches!(k, "chunk" | "chunk_base64" | "data_base64" | "state");
+            let redact = (opaque_key && s.len() > 64)
+                || (k == "code" && s.len() > CODE_INLINE_MAX_BYTES)
+                || s.len() > 32_768;
+            if redact {
+                omitted_value(s)
+            } else {
+                value.clone()
+            }
+        }
+        Value::Array(arr) => {
+            let array_key = matches!(
+                key,
+                Some("notes" | "events" | "commands" | "entries" | "calls")
+            );
+            if array_key && arr.len() > 32 {
+                let preview: Vec<Value> = arr
+                    .iter()
+                    .take(2)
+                    .map(|x| redact_log_inner(x, None, depth + 1))
+                    .collect();
+                json!({"count": arr.len(), "preview_first": preview})
+            } else {
+                Value::Array(
+                    arr.iter()
+                        .map(|x| redact_log_inner(x, None, depth + 1))
+                        .collect(),
+                )
+            }
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_log_inner(v, Some(k.as_str()), depth + 1)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn redact_arguments_for_log(arguments: &Value) -> Value {
+    let redacted = redact_log_inner(arguments, None, 0);
+    let encoded = serde_json::to_string(&redacted).unwrap_or_default();
+    if encoded.len() <= MAX_LOG_ARGUMENTS_BYTES {
+        return redacted;
+    }
+    let mut prefix: String = encoded.chars().take(6_000).collect();
+    loop {
+        let candidate = json!({
+            "__truncated__": true,
+            "redacted_json_bytes": encoded.len(),
+            "sha256": sha256_hex(encoded.as_bytes()),
+            "preview_json_prefix": prefix,
+        });
+        let size = serde_json::to_vec(&candidate)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if size <= MAX_LOG_ARGUMENTS_BYTES || prefix.is_empty() {
+            return candidate;
+        }
+        let half = prefix.chars().count() / 2;
+        prefix = prefix.chars().take(half).collect();
+    }
+}
+
+fn blob_result_summary(outcome: &Value, tool: &str) -> Option<Value> {
+    let text = outcome
+        .get("content")?
+        .as_array()?
+        .first()?
+        .get("text")?
+        .as_str()?;
+    let inner: Value = serde_json::from_str(text).ok()?;
+    let d = inner.get("data");
+    let chunk_str = d.and_then(|x| x.get("chunk")).and_then(Value::as_str);
+    let b64_str = d
+        .and_then(|x| x.get("chunk_base64"))
+        .and_then(Value::as_str);
+    let has_large_chunk = chunk_str.or(b64_str).is_some_and(|s| s.len() > 4096);
+    let blob_tool = matches!(
+        tool,
+        "fx_get_chunk" | "fx_export_state" | "fx_set_chunk" | "fx_import_state" | "fx_set_state"
+    );
+    if !blob_tool && !has_large_chunk {
+        return None;
+    }
+    let bytes = d
+        .and_then(|x| x.get("chunk_byte_length"))
+        .and_then(Value::as_u64)
+        .or_else(|| d.and_then(|x| x.get("bytes")).and_then(Value::as_u64))
+        .or_else(|| chunk_str.map(|s| s.len() as u64))
+        .or_else(|| b64_str.map(|s| s.len() as u64))
+        .unwrap_or(0);
+    Some(json!({
+        "fx_name": d.and_then(|x| x.get("fx_name").or_else(|| x.get("name"))).cloned().unwrap_or(Value::Null),
+        "track_index": d.and_then(|x| x.get("track_index")).cloned().unwrap_or(Value::Null),
+        "fx_index": d.and_then(|x| x.get("fx_index")).cloned().unwrap_or(Value::Null),
+        "bytes": bytes,
+        "chunk_sha256": chunk_str.or(b64_str).map(|s| sha256_hex(s.as_bytes())),
+        "omitted_raw_chunk_excerpt": true,
+    }))
+}
+
 pub(crate) fn is_journal_segment_name(name: &str) -> bool {
     let Some(inner) = name
         .strip_prefix("operations-")
@@ -361,6 +605,7 @@ pub fn operation_kind(tool: &str) -> &'static str {
         "bridge_ping" | "bridge_get_status" => "diagnostic",
         "action_list"
         | "compare_audio_files"
+        | "mix_stems_offline"
         | "analyze_chop_set"
         | "analyze_file"
         | "analyze_profile_track"
@@ -637,8 +882,11 @@ fn outcome_success(outcome: &Value) -> bool {
     let Ok(payload) = serde_json::from_str::<Value>(text) else {
         return true;
     };
-    payload.get("success").and_then(Value::as_bool) != Some(false)
-        && payload.get("ok").and_then(Value::as_bool) != Some(false)
+    let clean_skip = payload.get("skipped").and_then(Value::as_bool) == Some(true)
+        && payload.get("success").and_then(Value::as_bool) == Some(true);
+    clean_skip
+        || (payload.get("success").and_then(Value::as_bool) != Some(false)
+            && payload.get("ok").and_then(Value::as_bool) != Some(false))
 }
 
 fn timestamp() -> String {
@@ -823,12 +1071,127 @@ mod tests {
     }
 
     #[test]
-    fn default_total_limit_is_one_gib() {
+    fn default_total_limit_is_256_mib() {
         let temp = tempfile::tempdir().unwrap();
         let logger = OperationLogger::new(temp.path().join("logs/operations.jsonl"));
-        assert_eq!(logger.max_total_bytes, 1024 * 1024 * 1024);
+        assert_eq!(logger.max_total_bytes, 256 * 1024 * 1024);
         assert!(logger.max_file_bytes <= logger.max_total_bytes / 4);
-        assert!(logger.describe()["max_total_bytes"] == json!(1024 * 1024 * 1024));
+        assert!(logger.describe()["max_total_bytes"] == json!(256 * 1024 * 1024));
+    }
+
+    #[test]
+    fn blob_results_and_large_arguments_are_redacted_and_lifecycle_separate() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("logs").join("operations.jsonl");
+        let logger = OperationLogger::new(path.clone());
+
+        logger.server_event("server_started", json!({"pid": 1234}));
+        let huge_b64 = "A".repeat(120_000);
+        let big_code = "print('hello')\n".repeat(3000);
+        let notes: Vec<Value> = (0..500)
+            .map(|i| json!({"pitch": 60 + (i % 12), "velocity": 100, "start": i}))
+            .collect();
+        let start = logger.begin(
+            "fx_set_chunk",
+            json!({"track_index": 3, "fx_index": 0, "chunk_base64": huge_b64, "code": big_code, "notes": notes}),
+            Value::Null, json!(1), json!({}),
+        );
+        let chunk_txt = format!("<VST test>\n{}", "Z".repeat(110_000));
+        let outcome = json!({
+            "content": [{"type": "text", "text": json!({"success": true, "data": {"fx_name": "VST3i: Addictive Drums 2", "track_index": 3, "fx_index": 0, "chunk_byte_length": 110_100, "chunk": chunk_txt}}).to_string()}],
+            "isError": false,
+        });
+        logger.finish(start, json!({}), outcome);
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "operations.jsonl must contain ONLY operation_started/finished (server_started separated): {lines:?}"
+        );
+        assert!(lines.iter().all(|l| matches!(
+            l["event"].as_str(),
+            Some("operation_started" | "operation_finished")
+        )));
+
+        let started = &lines[0];
+        assert_eq!(started["arguments"]["track_index"], json!(3));
+        assert!(
+            started["arguments"]["chunk_base64"].is_object(),
+            "chunk_base64 must be redacted to summary object: {}",
+            started["arguments"]["chunk_base64"]
+                .as_str()
+                .map(|s| s.len())
+                .unwrap_or(0)
+        );
+        assert_eq!(
+            started["arguments"]["chunk_base64"]["omitted_bytes"],
+            json!(120_000)
+        );
+        assert!(
+            started["arguments"]["chunk_base64"]["sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64)
+        );
+        assert!(
+            started["arguments"]["code"].is_object(),
+            "code > 2 KB must be redacted"
+        );
+        assert_eq!(started["arguments"]["notes"]["count"], json!(500));
+        assert_eq!(
+            started["arguments"]["notes"]["preview_first"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert!(serde_json::to_vec(&started["arguments"]).unwrap().len() <= 8192);
+
+        let fin = &lines[1];
+        assert!(
+            fin.get("result_excerpt").is_none(),
+            "fx chunk result must not dump raw chunk excerpt: len={}",
+            fin["result_excerpt"].as_str().map(str::len).unwrap_or(0)
+        );
+        assert!(fin.get("result").is_none());
+        assert!(fin["result_sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert_eq!(fin["result_blob_summary"]["fx_index"], json!(0));
+        assert_eq!(fin["result_blob_summary"]["track_index"], json!(3));
+        assert!(fin["result_blob_summary"]["bytes"].as_u64().is_some());
+        assert!(
+            serde_json::to_vec(fin).unwrap().len() < 4096,
+            "finish line for 110KB chunk must be tiny"
+        );
+
+        // Short code stays readable as plain string.
+        let s2 = logger.begin(
+            "script_run",
+            json!({"code": "return 1"}),
+            Value::Null,
+            json!(2),
+            json!({}),
+        );
+        logger.finish(
+            s2,
+            json!({}),
+            json!({"content":[{"type":"text","text":"{\"success\":true}"}],"isError":false}),
+        );
+        let raw2 = fs::read_to_string(&path).unwrap();
+        let last_op: Value = serde_json::from_str(raw2.lines().nth(2).unwrap()).unwrap();
+        assert_eq!(last_op["arguments"]["code"], json!("return 1"));
+
+        // Lifecycle file exists and query_operation_log still surfaces server_started in recent_server_events.
+        let lifecycle = path.parent().unwrap().join("server_lifecycle.jsonl");
+        assert!(lifecycle.exists(), "server_lifecycle.jsonl must exist");
+        let q = crate::logs::query_operation_log(&path, &crate::logs::OperationLogQuery::default());
+        let se = q["recent_server_events"].as_array().unwrap();
+        assert!(
+            se.iter().any(|e| e["event"] == json!("server_started")),
+            "recent_server_events must merge server_lifecycle.jsonl: {se:?}"
+        );
     }
 }
 

@@ -16,8 +16,10 @@ pub mod logging;
 pub mod logs;
 pub mod mastering_dsp;
 pub mod music_theory;
+pub mod render_cli;
 pub mod server;
 pub mod setup;
+pub mod stem_mix;
 pub mod surface;
 pub mod win32;
 

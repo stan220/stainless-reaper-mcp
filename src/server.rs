@@ -33,6 +33,19 @@ struct TrackInfoParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct SendGetAllParams {
+    /// Zero-based track index to read sends for (required unless track_indices is given).
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Batch of track indices to read sends for in ONE call (grouped in data.tracks by track_index).
+    #[serde(default)]
+    track_indices: Option<Vec<i64>>,
+    /// Return flat compact send rows {src_track, send_index, dest_track, volume_db, pan, mute, src_chan, dst_chan} instead of nested audio/send_mode objects.
+    #[serde(default)]
+    compact: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct GuideParams {
     /// Optional section topic to return only a small slice of the guide instead of the full text: overview (compact quick guide), safety, conventions, concepts, tools, adapters, api, config, workflows, troubleshooting, logs, reporting, install. Omit for full guide.
     #[serde(default)]
@@ -65,6 +78,15 @@ struct TrackFreezeParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct TrackJobCancelParams {
+    /// Job id of a render_via_cli out-of-process job (1-64 chars of [A-Za-z0-9_-]).
+    job_id: String,
+    /// Max seconds to wait for terminal job state after cancel signal (default 10, clamp 0.5..120).
+    #[serde(default)]
+    wait_seconds: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct TrackJobStatusParams {
     /// Job id returned by track_freeze/track_freeze_batch with async=true or render_project/render_stems with async=true (1-64 chars of [A-Za-z0-9_-]).
     job_id: String,
@@ -77,6 +99,9 @@ struct TrackJobStatusParams {
     /// For wait=true only: close a Render Error modal window via Win32 WM_CLOSE if one appears (never closes windows without this explicit flag and never blind-retries the freeze). Default false.
     #[serde(default)]
     close_modal_on_error: bool,
+    /// Optional slow-render ratio threshold override: slow_render=true when render_wall_seconds > max(20.0, audio_seconds * slow_render_ratio) (default 3.0).
+    #[serde(default)]
+    slow_render_ratio: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -643,6 +668,9 @@ struct ItemListParams {
     /// Maximum items to return, from 1 to 2000.
     #[serde(default = "default_item_limit")]
     max_results: i64,
+    /// Compact flat item rows.
+    #[serde(default)]
+    compact: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1356,6 +1384,12 @@ struct FxParamsParams {
     /// Maximum parameter index (inclusive) to include.
     #[serde(default)]
     max_index: Option<i64>,
+    /// Columnar {fields, rows} output instead of per-param objects (4-5x smaller).
+    #[serde(default)]
+    compact: Option<bool>,
+    /// Include raw_param_value in rows (default false omits it).
+    #[serde(default)]
+    raw: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2518,7 +2552,7 @@ fn fx_chunk_bridge_args(params: &FxSetChunkParams) -> Result<Value, String> {
     }))
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 struct FxSetChunkParams {
     /// Target track index (0-based) or -1 for master (or item target for take FX).
     #[serde(default)]
@@ -2547,6 +2581,12 @@ struct FxSetChunkParams {
     /// Base64 of exact raw FX block bytes (byte-lossless for binary PRESETNAME non-UTF-8 bytes). Takes precedence over `chunk` when supplied; `state.chunk_base64` also used automatically.
     #[serde(default)]
     chunk_base64: Option<String>,
+    /// Read exact raw FX chunk bytes from this absolute file on disk server-side (byte-lossless, avoids passing chunk/base64 through LLM context).
+    #[serde(default)]
+    chunk_path: Option<String>,
+    /// Read FX state from file on disk: either full fx_export_state JSON file (with chunk/chunk_base64 and param_values) or a raw chunk file (also auto-loads `<path>.export.json` sidecar param_values when present).
+    #[serde(default)]
+    state_path: Option<String>,
     /// Expected post-write normalized parameter values (GetParamNormalized snapshot) to verify against after import (or from `state.param_values` / `fx_export_state`). Enables `verified` by param equivalence even when plugin recompresses `<VST>` payload on load.
     #[serde(default)]
     expected_params: Option<Vec<f64>>,
@@ -2568,6 +2608,12 @@ struct FxGetChunkParams {
     track_index: Option<i64>,
     /// FX index (0-based).
     fx_index: i64,
+    /// Write exact raw chunk bytes to this absolute file path server-side and return only compact {path, bytes, sha256, fx_name, ...} metadata instead of inline chunk text.
+    #[serde(default)]
+    output_path: Option<String>,
+    /// Return only {bytes, sha256, fx_name, preview (first ~8 lines), ...} without inline chunk or base64.
+    #[serde(default)]
+    summary_only: Option<bool>,
     /// Optional global item index to read take FX chunk instead.
     #[serde(default)]
     item_index: Option<i64>,
@@ -3053,10 +3099,43 @@ struct TrackConfigEntry {
     master_send: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct TrackAppendEntry {
+    /// Track name for the appended track (omit to keep REAPER default name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// Volume/fader gain in dB (0 dB = unity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_db: Option<f64>,
+    /// Pan -1.0..1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pan: Option<f64>,
+    /// Mute state for appended track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mute: Option<bool>,
+    /// Solo state for appended track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    solo: Option<bool>,
+    /// Track color RGB array [r,g,b] or #RRGGBB hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::any_json_schema")]
+    color: Option<Value>,
+    /// Folder depth offset (-1 closes folder, 0 normal, 1 opens folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_depth: Option<i64>,
+    /// Master/parent send enabled (default true in REAPER).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master_send: Option<bool>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TracksConfigureParams {
-    /// Track property specs with full build_track_info readback.
-    tracks: Vec<TrackConfigEntry>,
+    /// Track property specs with explicit track_index (omit when using `append` alone).
+    #[serde(default)]
+    tracks: Option<Vec<TrackConfigEntry>>,
+    /// Append new tracks at the END of the project in order (no track_index needed; no filler tracks created) and return their exact `created_track_indices` in order.
+    #[serde(default)]
+    append: Option<Vec<TrackAppendEntry>>,
     /// Create tracks up to max track_index when missing (default false: missing tracks are rejected before any write).
     #[serde(default)]
     create_missing: bool,
@@ -4843,6 +4922,15 @@ fn check_finite_min(value: Option<f64>, name: &str, minimum: f64) -> Result<(), 
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RenderProjectParams {
+    /// Render in child reaper -renderproject process (live bridge free).
+    #[serde(default)]
+    render_via_cli: bool,
+    /// CLI timeout seconds (default 600, alias timeout_seconds).
+    #[serde(default, alias = "timeout_seconds")]
+    cli_timeout_seconds: Option<f64>,
+    /// Sync CLI failure fallback to bridge (default true).
+    #[serde(default)]
+    fallback_to_bridge: Option<bool>,
     /// Absolute output file path (its extension selects format unless format is given).
     output_path: String,
     /// Start time in project seconds (>= 0; give together with end_time for exact RENDER_BOUNDSFLAG=0 range).
@@ -4902,10 +4990,25 @@ struct RenderProjectParams {
     /// Restore clean IsProjectDirty via net-zero undo block (never saves .rpp; see dirty_before/dirty_after).
     #[serde(default)]
     preserve_dirty: Option<bool>,
+    /// slow_render ratio threshold (default 3.0; slow when wall > max(20s, audio_s*ratio)).
+    #[serde(default)]
+    slow_render_ratio: Option<f64>,
+    /// Include plan in async start (default false).
+    #[serde(default)]
+    include_plan: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RenderStemsParams {
+    /// Render stems out-of-process via child `reaper -renderproject` on temp snapshot (through_master=false).
+    #[serde(default)]
+    render_via_cli: bool,
+    /// CLI child render timeout seconds (default 600, alias timeout_seconds).
+    #[serde(default, alias = "timeout_seconds")]
+    cli_timeout_seconds: Option<f64>,
+    /// Sync render_via_cli: fall back to live bridge render if CLI fails (default true; never on cancel).
+    #[serde(default)]
+    fallback_to_bridge: Option<bool>,
     /// Absolute output folder path (created if needed).
     #[serde(alias = "output_dir")]
     output_folder: String,
@@ -4951,10 +5054,19 @@ struct RenderStemsParams {
     /// Base64 render sink config passthrough overriding default WAV/config (mutually exclusive with sample_format/bit_depth).
     #[serde(default)]
     render_cfg_base64: Option<String>,
+    /// slow_render ratio threshold (default 3.0; slow when wall > max(20s, audio_s*ratio)).
+    #[serde(default)]
+    slow_render_ratio: Option<f64>,
+    /// Include plan in async start (default false).
+    #[serde(default)]
+    include_plan: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RenderFxChainToFileParams {
+    /// Include full dry_run plan in async job start response (default false omits it).
+    #[serde(default)]
+    include_plan: Option<bool>,
     /// Input audio file path (e.g. a cached pre-master WAV mix or stem group). Must exist on disk.
     input_path: String,
     /// Absolute output audio file path (extension selects format unless format is given).
@@ -5598,10 +5710,22 @@ fn hoist_error_details(v: &mut Value) {
         .and_then(Value::as_object)
         .map(|d| {
             [
-                "partial_effects", "pre_execution", "warnings", "blocked_actions",
-                "output_tail", "undo_label", "rolled_back", "rollback_warning", "hint",
-                "did_you_mean", "project_change_count_before", "project_change_count_after",
-                "tool", "command_id",
+                "partial_effects",
+                "pre_execution",
+                "warnings",
+                "blocked_actions",
+                "output_tail",
+                "undo_label",
+                "rolled_back",
+                "rollback_warning",
+                "hint",
+                "did_you_mean",
+                "project_change_count_before",
+                "project_change_count_after",
+                "tool",
+                "command_id",
+                "reascript_signature",
+                "argument_hint",
             ]
             .iter()
             .filter_map(|k| d.get(*k).map(|val| ((*k).to_string(), val.clone())))
@@ -5863,6 +5987,29 @@ fn apply_format_match_check(
 }
 
 fn enhance_render_result_json(raw: String) -> String {
+    enhance_render_result_json_with(raw, None)
+}
+
+fn copy_render_summary_fields(res_v: &Value, target: &mut serde_json::Map<String, Value>) {
+    for k in [
+        "silent",
+        "peak_dbfs",
+        "render_wall_seconds",
+        "render_speed_ratio",
+        "audio_seconds",
+        "slow_render",
+        "slow_render_warning",
+        "retry_advice",
+    ] {
+        if let Some(v) = res_v.get(k) {
+            target.insert(k.to_string(), v.clone());
+        } else if matches!(k, "slow_render_warning" | "retry_advice") {
+            target.remove(k);
+        }
+    }
+}
+
+fn enhance_render_result_json_with(raw: String, slow_render_ratio: Option<f64>) -> String {
     let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else {
         return raw;
     };
@@ -5957,6 +6104,47 @@ fn enhance_render_result_json(raw: String) -> String {
             };
             apply_format_match_check(data, &req_sf, exp_bits);
         }
+        for tk in ["render_wall_seconds", "render_speed_ratio", "audio_seconds"] {
+            if data.get(tk).is_none()
+                && let Some(v) = data.get("result").and_then(|r| r.get(tk)).cloned()
+            {
+                data.insert(tk.to_string(), v);
+            }
+        }
+        let wall = data
+            .get("render_wall_seconds")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite());
+        if let Some(w) = wall {
+            let audio = data
+                .get("audio_seconds")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let mult = slow_render_ratio
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(3.0);
+            let threshold = 20.0_f64.max(audio * mult);
+            let is_slow = w > threshold;
+            data.insert("slow_render".into(), json!(is_slow));
+            if is_slow {
+                let ratio = data
+                    .get("render_speed_ratio")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| if w > 0.0 { audio / w } else { 0.0 });
+                data.insert(
+                    "slow_render_warning".into(),
+                    json!(format!("Rendered {audio:.2}s of audio in {w:.2}s wall time ({ratio:.2}x realtime) — abnormally slow render pass (threshold {threshold:.2}s).")),
+                );
+                data.insert(
+                    "retry_advice".into(),
+                    json!("Do NOT blind-retry with identical settings. Check for extra running reaper.exe/reaper processes (multi-server auto-setup interference, see #41), modal dialogs, ASIO device contention or heavy FX offline re-init. Render results on disk may already be valid (peak_dbfs/silent fields checked)."),
+                );
+            } else {
+                data.remove("slow_render_warning");
+                data.remove("retry_advice");
+            }
+        }
     }
     serde_json::to_string_pretty(&payload).unwrap_or(raw)
 }
@@ -5988,6 +6176,887 @@ fn enhance_fx_chain_result_json(raw: String) -> String {
     serde_json::to_string_pretty(&payload).unwrap_or(enriched)
 }
 
+fn parse_string_list_value(v: &Value) -> Option<Vec<String>> {
+    if let Some(arr) = v.as_array() {
+        let out: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if out.len() == arr.len() {
+            return Some(out);
+        }
+        return None;
+    }
+    if let Some(s) = v.as_str() {
+        let dec: Value = serde_json::from_str(s).ok()?;
+        return parse_string_list_value(&dec);
+    }
+    None
+}
+
+fn parse_entries_value(v: &Value) -> Option<Vec<Value>> {
+    if let Some(arr) = v.as_array() {
+        return Some(arr.clone());
+    }
+    if let Some(s) = v.as_str() {
+        let dec: Value = serde_json::from_str(s).ok()?;
+        return parse_entries_value(&dec);
+    }
+    None
+}
+
+fn decode_base64_std(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Result<u32, String> {
+        match b {
+            b'A'..=b'Z' => Ok((b - b'A') as u32),
+            b'a'..=b'z' => Ok((b - b'a') as u32 + 26),
+            b'0'..=b'9' => Ok((b - b'0') as u32 + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("invalid base64 byte {b:#x}")),
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let first_eq = bytes.iter().position(|&b| b == b'=').unwrap_or(bytes.len());
+    if bytes[first_eq..].iter().any(|&b| b != b'=') || bytes.len() - first_eq > 2 {
+        return Err("invalid base64 padding".into());
+    }
+    let body = &bytes[..first_eq];
+    if body.len() % 4 == 1 {
+        return Err("invalid base64 length".into());
+    }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    for chunk in body.chunks(4) {
+        let b0 = val(chunk[0])?;
+        let b1 = val(*chunk.get(1).ok_or("truncated base64 group")?)?;
+        let n = (b0 << 18)
+            | (b1 << 12)
+            | (chunk.get(2).map(|&c| val(c)).transpose()?.unwrap_or(0) << 6)
+            | (chunk.get(3).map(|&c| val(c)).transpose()?.unwrap_or(0));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn parse_field_list_value(v: &Value) -> Option<Vec<String>> {
+    if let Some(arr) = v.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for x in arr {
+            out.push(x.as_str()?.to_string());
+        }
+        return Some(out);
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.starts_with('[')
+            && let Ok(dec) = serde_json::from_str::<Value>(trimmed)
+        {
+            return parse_field_list_value(&dec);
+        }
+        if trimmed.contains(',') {
+            return Some(
+                trimmed
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect(),
+            );
+        }
+        if !trimmed.is_empty() {
+            return Some(vec![trimmed.to_string()]);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default)]
+struct FieldProjection {
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+}
+
+fn schema_has_prop(tool: &Tool, key: &str) -> bool {
+    tool.input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(key))
+}
+
+fn extract_projection_from_map_flags(
+    map: &mut serde_json::Map<String, Value>,
+    allow_fields: bool,
+    allow_excl: bool,
+) -> FieldProjection {
+    let mut out = FieldProjection::default();
+    if allow_fields
+        && let Some(v) = map.get("fields")
+        && !v.is_null()
+        && let Some(list) = parse_field_list_value(v)
+        && !list.is_empty()
+    {
+        out.include = Some(list);
+        map.remove("fields");
+    }
+    if allow_excl
+        && let Some(v) = map.get("exclude_fields")
+        && !v.is_null()
+        && let Some(list) = parse_field_list_value(v)
+        && !list.is_empty()
+    {
+        out.exclude = Some(list);
+        map.remove("exclude_fields");
+    }
+    out
+}
+
+fn extract_projection_for_tool(
+    map: &mut serde_json::Map<String, Value>,
+    tool: &Tool,
+) -> Option<FieldProjection> {
+    let p = extract_projection_from_map_flags(
+        map,
+        !schema_has_prop(tool, "fields"),
+        !schema_has_prop(tool, "exclude_fields"),
+    );
+    if p.is_empty() { None } else { Some(p) }
+}
+
+fn project_allow_value(val: &Value, parts: &[&str]) -> Option<Value> {
+    if parts.is_empty() {
+        return Some(val.clone());
+    }
+    if let Value::Array(arr) = val {
+        let rows: Vec<Value> = arr
+            .iter()
+            .filter_map(|el| project_allow_value(el, parts))
+            .collect();
+        return Some(Value::Array(rows));
+    }
+    if let Value::Object(map) = val {
+        let child = map.get(parts[0])?;
+        let projected = project_allow_value(child, &parts[1..])?;
+        let mut m = serde_json::Map::new();
+        m.insert(parts[0].to_string(), projected);
+        return Some(Value::Object(m));
+    }
+    None
+}
+
+fn merge_projected(dst: &mut Value, src: Value) {
+    match (dst, src) {
+        (Value::Object(dm), Value::Object(sm)) => {
+            for (k, v) in sm {
+                if let Some(existing) = dm.get_mut(&k) {
+                    merge_projected(existing, v);
+                } else {
+                    dm.insert(k, v);
+                }
+            }
+        }
+        (Value::Array(da), Value::Array(sa)) => {
+            for (i, v) in sa.into_iter().enumerate() {
+                if i < da.len() {
+                    merge_projected(&mut da[i], v);
+                } else {
+                    da.push(v);
+                }
+            }
+        }
+        (slot, s) => *slot = s,
+    }
+}
+
+fn project_allowlist(target: &Value, paths: &[String]) -> Value {
+    if let Value::Array(arr) = target {
+        return Value::Array(arr.iter().map(|el| project_allowlist(el, paths)).collect());
+    }
+    let mut out = Value::Object(serde_json::Map::new());
+    for p in paths {
+        let clean = p.strip_prefix("data.").unwrap_or(p.as_str());
+        let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if let Some(piece) = project_allow_value(target, &parts) {
+            merge_projected(&mut out, piece);
+        }
+    }
+    out
+}
+
+fn remove_key_recursive(val: &mut Value, key: &str) {
+    match val {
+        Value::Object(map) => {
+            map.remove(key);
+            for v in map.values_mut() {
+                remove_key_recursive(v, key);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                remove_key_recursive(v, key);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remove_dotted_path(val: &mut Value, parts: &[&str]) {
+    if parts.is_empty() {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if parts.len() == 1 {
+                map.remove(parts[0]);
+            } else if let Some(child) = map.get_mut(parts[0]) {
+                remove_dotted_path(child, &parts[1..]);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                remove_dotted_path(v, parts);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl FieldProjection {
+    fn is_empty(&self) -> bool {
+        self.include.is_none() && self.exclude.is_none()
+    }
+
+    fn apply(&self, body: &mut Value) {
+        let has_data = body
+            .get("data")
+            .is_some_and(|d| d.is_object() || d.is_array());
+        let target = if has_data {
+            body.get_mut("data").expect("data checked above")
+        } else {
+            body
+        };
+        if let Some(inc) = &self.include
+            && !inc.is_empty()
+        {
+            let projected = project_allowlist(target, inc);
+            *target = projected;
+        }
+        if let Some(excl) = &self.exclude {
+            for pat in excl {
+                if pat.contains('.') {
+                    let clean = pat.strip_prefix("data.").unwrap_or(pat.as_str());
+                    let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+                    if !parts.is_empty() {
+                        remove_dotted_path(target, &parts);
+                    }
+                } else {
+                    remove_key_recursive(target, pat);
+                }
+            }
+        }
+    }
+}
+
+fn postprocess_fx_chunk_disk_result(
+    raw: String,
+    output_path: Option<&str>,
+    summary_only: bool,
+    is_export: bool,
+) -> String {
+    if output_path.is_none() && !summary_only {
+        return raw;
+    }
+    let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else {
+        return raw;
+    };
+    if payload.get("success").and_then(Value::as_bool) != Some(true) {
+        return raw;
+    }
+    let Some(d) = payload.get("data").and_then(Value::as_object).cloned() else {
+        return raw;
+    };
+    let chunk_str = d.get("chunk").and_then(Value::as_str);
+    let b64_str = d.get("chunk_base64").and_then(Value::as_str);
+    let non_utf8 = d
+        .get("chunk_non_utf8")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let raw_bytes = if non_utf8 {
+        match b64_str.map(decode_base64_std).transpose() {
+            Ok(Some(b)) => b,
+            Ok(None) => chunk_str.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
+            Err(e) => {
+                return command_error(
+                    "CHUNK_DECODE_ERROR",
+                    format!("Failed to decode bridge chunk_base64: {e}"),
+                );
+            }
+        }
+    } else if let Some(cs) = chunk_str {
+        cs.as_bytes().to_vec()
+    } else if let Some(b64) = b64_str {
+        match decode_base64_std(b64) {
+            Ok(b) => b,
+            Err(e) => {
+                return command_error(
+                    "CHUNK_DECODE_ERROR",
+                    format!("Invalid chunk_base64 from bridge: {e}"),
+                );
+            }
+        }
+    } else {
+        return command_error(
+            "FX_CHUNK_EMPTY",
+            "Bridge fx.get_chunk returned no chunk or chunk_base64 bytes",
+        );
+    };
+
+    let sha = sha256_hex_bytes(&raw_bytes);
+    let mut new_data = serde_json::Map::new();
+    new_data.insert("bytes".into(), json!(raw_bytes.len()));
+    new_data.insert("sha256".into(), json!(sha));
+    new_data.insert(
+        "fx_name".into(),
+        d.get("fx_name")
+            .or_else(|| d.get("name"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    new_data.insert(
+        "fx_index".into(),
+        d.get("fx_index").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(pc) = d.get("param_count").cloned() {
+        new_data.insert("param_count".into(), pc);
+    }
+    if non_utf8 {
+        new_data.insert("chunk_non_utf8".into(), json!(true));
+    }
+
+    if let Some(out_p) = output_path {
+        let path = match host::safe_path(out_p) {
+            Ok(p) => p,
+            Err(e) => return command_error("INVALID_PARAMETER", format!("output_path: {e}")),
+        };
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return command_error(
+                "FILE_WRITE_ERROR",
+                format!("Cannot create parent directory for {}: {e}", path.display()),
+            );
+        }
+        if let Err(e) = std::fs::write(&path, &raw_bytes) {
+            return command_error(
+                "FILE_WRITE_ERROR",
+                format!("Cannot write FX chunk to {}: {e}", path.display()),
+            );
+        }
+        new_data.insert("path".into(), json!(path.to_string_lossy()));
+        if is_export {
+            let sidecar_path =
+                std::path::PathBuf::from(format!("{}.export.json", path.to_string_lossy()));
+            let mut export_obj = d.clone();
+            export_obj.insert("state_format".into(), json!("rpp_fx_block"));
+            export_obj.insert("export_version".into(), json!(1));
+            let sidecar_str = serde_json::to_string(&Value::Object(export_obj)).unwrap_or_default();
+            if let Err(e) = std::fs::write(&sidecar_path, sidecar_str.as_bytes()) {
+                return command_error(
+                    "FILE_WRITE_ERROR",
+                    format!(
+                        "Cannot write sidecar state JSON {}: {e}",
+                        sidecar_path.display()
+                    ),
+                );
+            }
+            new_data.insert(
+                "state_json_path".into(),
+                json!(sidecar_path.to_string_lossy()),
+            );
+        }
+        new_data.insert(
+            "import_hint".into(),
+            json!("Use fx_set_chunk(chunk_path=...) or fx_import_state(state_path=...) on this file to apply without inline chunk."),
+        );
+    }
+    if summary_only {
+        let text_view = chunk_str
+            .map(str::to_string)
+            .unwrap_or_else(|| String::from_utf8_lossy(&raw_bytes).into_owned());
+        let mut preview_lines: Vec<String> = Vec::new();
+        for line in text_view.lines().take(8) {
+            let clean: String = line
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\t')
+                .take(160)
+                .collect();
+            preview_lines.push(clean);
+        }
+        let mut preview = preview_lines.join("\n");
+        if preview.chars().count() > 512 {
+            preview = preview.chars().take(512).collect();
+        }
+        new_data.insert("preview".into(), json!(preview));
+    }
+
+    if let Some(obj) = payload.get_mut("data").and_then(Value::as_object_mut) {
+        obj.clear();
+        obj.extend(new_data);
+    }
+    serde_json::to_string_pretty(&payload).unwrap_or(raw)
+}
+
+fn read_chunk_file_limited(path_str: &str) -> Result<Vec<u8>, String> {
+    const MAX_CHUNK_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let p = host::safe_path(path_str)?;
+    let md =
+        std::fs::metadata(&p).map_err(|e| format!("Cannot access file {}: {e}", p.display()))?;
+    if !md.is_file() {
+        return Err(format!("Path is not a regular file: {}", p.display()));
+    }
+    if md.len() > MAX_CHUNK_FILE_BYTES {
+        return Err(format!(
+            "File {} exceeds 64 MiB chunk file limit",
+            p.display()
+        ));
+    }
+    std::fs::read(&p).map_err(|e| format!("Cannot read file {}: {e}", p.display()))
+}
+
+fn sidecar_expected_params(file_path_str: &str) -> Option<Vec<f64>> {
+    let sidecar = format!("{file_path_str}.export.json");
+    let raw = std::fs::read_to_string(sidecar).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let arr = v.get("param_values")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    arr.iter().map(Value::as_f64).collect()
+}
+
+fn fx_chunk_bridge_args_with_files(params: &FxSetChunkParams) -> Result<Value, String> {
+    let mut p2 = params.clone();
+    if let Some(sp) = params
+        .state_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = read_chunk_file_limited(sp)?;
+        let as_json = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| {
+                v.is_object()
+                    && (v
+                        .get("chunk")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                        || v.get("chunk_base64")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty()))
+            });
+        if let Some(state_json) = as_json {
+            if p2.state.is_none() {
+                p2.state = Some(state_json);
+            }
+        } else {
+            if p2.chunk_base64.is_none() {
+                p2.chunk_base64 = Some(encode_base64_std(&raw));
+            }
+            if p2.expected_params.is_none()
+                && p2.state.is_none()
+                && let Some(ep) = sidecar_expected_params(sp)
+            {
+                p2.expected_params = Some(ep);
+            }
+        }
+    }
+    if let Some(cp) = params
+        .chunk_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = read_chunk_file_limited(cp)?;
+        if p2.chunk_base64.is_none() {
+            p2.chunk_base64 = Some(encode_base64_std(&raw));
+        }
+        if p2.expected_params.is_none()
+            && p2.state.is_none()
+            && let Some(ep) = sidecar_expected_params(cp)
+        {
+            p2.expected_params = Some(ep);
+        }
+    }
+    fx_chunk_bridge_args(&p2)
+}
+
+fn compact_track_row(t: &Value) -> Value {
+    json!({
+        "track_index": t.get("track_index").or_else(|| t.get("index")).cloned().unwrap_or(Value::Null),
+        "name": t.get("name").cloned().unwrap_or(Value::Null),
+        "volume_db": t.get("volume_db").cloned().unwrap_or(Value::Null),
+        "pan": t.get("pan").cloned().unwrap_or(Value::Null),
+        "mute": t.get("mute").cloned().unwrap_or(Value::Null),
+        "solo": t.get("solo").cloned().unwrap_or(Value::Null),
+        "folder_depth": t.get("folder_depth").cloned().unwrap_or(Value::Null),
+        "master_send": t.get("master_send").cloned().unwrap_or(Value::Null),
+        "fx_count": t.get("fx_count").cloned().unwrap_or(Value::Null),
+        "item_count": t.get("item_count").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn compact_send_row(src_track: i64, s: &Value) -> Value {
+    json!({
+        "src_track": src_track,
+        "send_index": s.get("index").cloned().unwrap_or(Value::Null),
+        "dest_track": s.get("dest_track_index").cloned().unwrap_or(Value::Null),
+        "volume_db": s.get("volume_db").cloned().unwrap_or(Value::Null),
+        "pan": s.get("pan").cloned().unwrap_or(Value::Null),
+        "mute": s.get("mute").cloned().unwrap_or(Value::Null),
+        "src_chan": s.pointer("/audio/source_channel_raw").cloned().unwrap_or(Value::Null),
+        "dst_chan": s.pointer("/audio/destination_channel_raw").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn compact_send_data(src_track: i64, data: &Value, compact: bool) -> Value {
+    if !compact {
+        return data.clone();
+    }
+    let sends: Vec<Value> = data
+        .get("sends")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(|s| compact_send_row(src_track, s)).collect())
+        .unwrap_or_default();
+    json!({
+        "send_count": data.get("send_count").and_then(Value::as_i64).unwrap_or(sends.len() as i64),
+        "receive_count": data.get("receive_count").and_then(Value::as_i64).unwrap_or(0),
+        "master_send": data.get("master_send").cloned().unwrap_or(Value::Null),
+        "sends": sends,
+    })
+}
+
+fn num_or_int(v: Option<&Value>, default: f64) -> Value {
+    if let Some(v) = v
+        && let Some(f) = v.as_f64()
+        && f.is_finite()
+    {
+        if f.fract() == 0.0 {
+            return json!(f as i64);
+        }
+        return json!(f);
+    }
+    if default.fract() == 0.0 {
+        json!(default as i64)
+    } else {
+        json!(default)
+    }
+}
+
+fn build_tracks_configure_args(params: &TracksConfigureParams) -> Result<Value, String> {
+    let t_non_empty = params.tracks.as_ref().filter(|v| !v.is_empty());
+    let a_non_empty = params.append.as_ref().filter(|v| !v.is_empty());
+    if t_non_empty.is_none() && a_non_empty.is_none() {
+        return Err("Provide non-empty `tracks` (explicit track_index specs) or `append` (entries appended at the end of the project).".into());
+    }
+    let t_count = t_non_empty.map(Vec::len).unwrap_or(0);
+    let a_count = a_non_empty.map(Vec::len).unwrap_or(0);
+    if t_count + a_count > 200 {
+        return Err("tracks + append must contain at most 200 entries total".into());
+    }
+    if let Some(tl) = t_non_empty {
+        for (i, t) in tl.iter().enumerate() {
+            if t.track_index < 0 {
+                return Err(format!(
+                    "tracks[{i}].track_index must be >= 0 (use `append` to append at the end)"
+                ));
+            }
+            if t.volume_db.is_some_and(|v| !v.is_finite()) || t.pan.is_some_and(|v| !v.is_finite())
+            {
+                return Err(format!("tracks[{i}] volume_db/pan must be finite"));
+            }
+        }
+    }
+    if let Some(al) = a_non_empty {
+        for (i, a) in al.iter().enumerate() {
+            if a.volume_db.is_some_and(|v| !v.is_finite()) || a.pan.is_some_and(|v| !v.is_finite())
+            {
+                return Err(format!("append[{i}] volume_db/pan must be finite"));
+            }
+        }
+    }
+    Ok(json!({
+        "tracks": t_non_empty.map(|v| serde_json::to_value(v).unwrap_or_else(|_| json!([]))).unwrap_or_else(|| json!([])),
+        "append": a_non_empty.map(|v| serde_json::to_value(v).unwrap_or_else(|_| json!([]))),
+        "create_missing": params.create_missing,
+        "dry_run": params.dry_run,
+    }))
+}
+
+fn bridge_handler_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut out = std::collections::HashSet::new();
+        let src = include_str!("../bridge/stainless_reaper_mcp_bridge.lua");
+        let marker = "handlers[\"";
+        let mut pos = 0usize;
+        while let Some(rel) = src[pos..].find(marker) {
+            let start = pos + rel + marker.len();
+            if let Some(end_rel) = src[start..].find("\"]") {
+                let name = &src[start..start + end_rel];
+                if !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+                {
+                    out.insert(name.to_string());
+                }
+                pos = start + end_rel + 2;
+            } else {
+                break;
+            }
+        }
+        out
+    })
+}
+
+fn resolve_non_dot_batch_command(cmd: &str) -> Option<String> {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    let known = bridge_handler_names();
+    if known.contains(cmd) {
+        return Some(cmd.to_string());
+    }
+    if let Some(alias) = crate::legacy_aliases::find_legacy_alias(cmd)
+        && let Some(direct) = alias.direct_bridge_command
+        && known.contains(direct)
+    {
+        return Some(direct.to_string());
+    }
+    const OVERRIDES: &[(&str, &str)] = &[
+        ("track_batch_configure", "tracks.configure"),
+        ("item_batch_apply", "item.apply_batch"),
+        ("marker_batch_apply", "marker.apply_batch"),
+        ("tempo_batch_apply", "tempo.apply_batch"),
+        ("envelope_batch_apply", "automation.apply"),
+        ("fx_batch_set_params", "fx.batch_set_params"),
+        (
+            "fx_batch_set_params_normalized",
+            "fx.batch_set_params_normalized",
+        ),
+        ("track_create", "track.create"),
+    ];
+    for (from, to) in OVERRIDES {
+        if *from == cmd && known.contains(*to) {
+            return Some((*to).to_string());
+        }
+    }
+
+    let positions: Vec<usize> = cmd
+        .bytes()
+        .enumerate()
+        .filter(|(_, b)| *b == b'_')
+        .map(|(i, _)| i)
+        .collect();
+    if positions.is_empty() || positions.len() > 10 {
+        return None;
+    }
+    let bytes = cmd.as_bytes();
+    let mut candidates: Vec<String> = Vec::new();
+    let combos = 1usize << positions.len();
+    for mask in 1usize..combos {
+        let mut b = bytes.to_vec();
+        for (bit, &pos) in positions.iter().enumerate() {
+            if (mask >> bit) & 1 == 1 {
+                b[pos] = b'.';
+            }
+        }
+        if let Ok(cand) = String::from_utf8(b)
+            && known.contains(&cand)
+            && cand != "batch.execute"
+            && !candidates.contains(&cand)
+        {
+            candidates.push(cand);
+        }
+    }
+    if candidates.len() == 1 {
+        return candidates.into_iter().next();
+    }
+    if candidates.len() > 1 {
+        let min_dots = candidates
+            .iter()
+            .map(|c| c.matches('.').count())
+            .min()
+            .unwrap_or(0);
+        let best: Vec<String> = candidates
+            .into_iter()
+            .filter(|c| c.matches('.').count() == min_dots)
+            .collect();
+        if best.len() == 1 {
+            return best.into_iter().next();
+        }
+    }
+    None
+}
+
+fn resolve_bridge_batch_command_name(cmd: &str) -> Option<String> {
+    let cmd = cmd.trim();
+    if cmd.contains('.') {
+        return Some(cmd.to_string());
+    }
+    resolve_non_dot_batch_command(cmd)
+}
+
+fn resolve_non_dot_with_args(
+    name: &str,
+    args_map: &serde_json::Map<String, Value>,
+) -> Result<(String, serde_json::Map<String, Value>), String> {
+    if name == "track_write" {
+        let p: crate::consolidated::TrackWriteParams =
+            serde_json::from_value(Value::Object(args_map.clone())).map_err(|e| {
+                format!("track_write arguments invalid for bridge_batch_execute planner: {e}")
+            })?;
+        let plan = crate::consolidated::plan_track_write(&p).map_err(|e| e.message)?;
+        let out_args = plan.args.as_object().cloned().unwrap_or_default();
+        return Ok((plan.command.to_string(), out_args));
+    }
+    if let Some(dot) = resolve_bridge_batch_command_name(name) {
+        return Ok((dot, args_map.clone()));
+    }
+    Err(format!(
+        "bridge_batch_execute cannot resolve non-dot command '{name}' to a unique bridge command. Pass exact dot bridge command (e.g. 'fx.eq_set_band'), or use reaper_tool_call(calls=[...]) for domain tools with custom argument mapping."
+    ))
+}
+
+fn build_bridge_batch_args(params: &BatchExecuteParams) -> Result<(Value, Vec<Value>), String> {
+    struct Entry {
+        name: String,
+        args_map: serde_json::Map<String, Value>,
+        dry_run: Option<bool>,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    if let Some(list) = &params.commands {
+        if list.is_empty() || list.len() > 100 {
+            return Err("commands must contain 1..100 items".into());
+        }
+        for e in list {
+            let name = e
+                .command
+                .as_deref()
+                .or(e.cmd_type.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return Err("each commands entry needs a non-empty command or type string".into());
+            }
+            let raw_args = e
+                .args
+                .clone()
+                .or_else(|| e.payload.clone())
+                .unwrap_or_else(|| json!({}));
+            let args_map = raw_args
+                .as_object()
+                .cloned()
+                .ok_or_else(|| format!("args for command '{name}' must be a JSON object"))?;
+            entries.push(Entry {
+                name,
+                args_map,
+                dry_run: e.dry_run,
+            });
+        }
+    } else if let Some(cmd) = &params.command {
+        if cmd.trim().is_empty() {
+            return Err("command must be non-empty".into());
+        }
+        let raw_args = params.args.clone().unwrap_or_else(|| json!({}));
+        let args_map = raw_args
+            .as_object()
+            .cloned()
+            .ok_or("args must be a JSON object")?;
+        entries.push(Entry {
+            name: cmd.trim().to_string(),
+            args_map,
+            dry_run: None,
+        });
+    } else {
+        return Err("Provide commands array or command for a single command".into());
+    }
+
+    let mut steps: Vec<Value> = Vec::with_capacity(entries.len());
+    let mut resolution_log: Vec<Value> = Vec::new();
+    for (idx, ent) in entries.into_iter().enumerate() {
+        let orig_name = ent.name;
+        let (resolved, mut final_args) = if orig_name.contains('.') {
+            (orig_name.clone(), ent.args_map)
+        } else if let Some(alias) = crate::legacy_aliases::find_legacy_alias(&orig_name) {
+            let translated = crate::legacy_aliases::translate_alias_args(alias, &ent.args_map);
+            if let Some(direct) = alias.direct_bridge_command {
+                if direct.contains('.') {
+                    (direct.to_string(), translated)
+                } else {
+                    resolve_non_dot_with_args(direct, &translated)?
+                }
+            } else {
+                resolve_non_dot_with_args(alias.new_name, &translated)?
+            }
+        } else {
+            resolve_non_dot_with_args(&orig_name, &ent.args_map)?
+        };
+        if let Some(d) = ent.dry_run {
+            final_args.insert("dry_run".into(), json!(d));
+        }
+        if resolved != orig_name {
+            resolution_log.push(json!({"index": idx, "input": orig_name, "command": resolved}));
+        }
+        steps.push(json!({"command": resolved, "args": Value::Object(final_args)}));
+    }
+
+    let mut val = serde_json::to_value(params).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("command");
+        obj.remove("args");
+        obj.remove("commands");
+    }
+    if params.commands.is_some() {
+        val["commands"] = Value::Array(steps);
+    } else if let Some(first) = steps.into_iter().next() {
+        val["command"] = first["command"].clone();
+        val["args"] = first["args"].clone();
+    }
+    Ok((val, resolution_log))
+}
+
+fn response_body_is_failure(v: &Value) -> bool {
+    if v.get("skipped") == Some(&json!(true)) && v.get("success") == Some(&json!(true)) {
+        return false;
+    }
+    v.get("success") == Some(&json!(false)) || v.get("ok") == Some(&json!(false))
+}
+
 fn command_error(code: &str, message: impl Into<String>) -> String {
     serde_json::to_string_pretty(&json!({
         "success": false,
@@ -6000,6 +7069,7 @@ struct TypedBatchStep {
     orig_index: usize,
     target_name: String,
     arguments: serde_json::Map<String, Value>,
+    projection: Option<FieldProjection>,
     direct_cmd: Option<String>,
     legacy_from: Option<String>,
 }
@@ -6278,7 +7348,7 @@ impl ReaperUnifiedServer {
                     continue;
                 }
             };
-            let map = if let Some(a) = alias {
+            let mut map = if let Some(a) = alias {
                 crate::legacy_aliases::translate_alias_args(a, &caller_map)
             } else {
                 caller_map
@@ -6302,6 +7372,7 @@ impl ReaperUnifiedServer {
                 );
                 continue;
             }
+            let step_projection = extract_projection_for_tool(&mut map, target);
             if let Some(schema_resp) = validate_reaper_tool_call_args(&target_name, &map, target) {
                 let err_obj = calltool_response_value(&schema_resp)
                     .get("error")
@@ -6344,6 +7415,7 @@ impl ReaperUnifiedServer {
                 orig_index: idx,
                 target_name,
                 arguments: map,
+                projection: step_projection,
                 direct_cmd,
                 legacy_from,
             });
@@ -6510,7 +7582,11 @@ impl ReaperUnifiedServer {
                 }
             } else {
                 completed.push(json!({"index": step.orig_index, "name": step.target_name}));
-                results.push(json!({"index": step.orig_index, "name": step.target_name, "success": true, "data": body}));
+                let mut b = body;
+                if let Some(proj) = &step.projection {
+                    proj.apply(&mut b);
+                }
+                results.push(json!({"index": step.orig_index, "name": step.target_name, "success": true, "data": b}));
             }
         }
 
@@ -6753,6 +7829,45 @@ impl ReaperUnifiedServer {
             .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#))
     }
 
+    fn srm_config_row(&self) -> Value {
+        json!({
+            "key": crate::logging::SRM_LOG_MAX_RESULT_KEY,
+            "value": self.operation_logger.max_result_bytes(),
+            "found": true,
+            "known": true,
+            "category": "srm_server",
+            "title": "SRM operation journal max result excerpt bytes",
+            "description": "Maximum result_excerpt size in bytes for non-blob oversized results (default 8192). Persisted in <bridge_root>/logs/srm_server_settings.json; env REAPER_UNIFIED_LOG_MAX_RESULT_BYTES overrides on process start.",
+            "value_type": "int",
+            "unit": "bytes",
+            "min": 1024,
+            "max": 10_485_760,
+            "writable": true,
+            "verified": true,
+            "persist_mode": 1,
+            "risk": "low",
+            "requires_restart": false,
+            "undo_supported": false,
+            "is_srm_server_setting": true,
+        })
+    }
+
+    fn srm_config_get_local_response(&self) -> String {
+        let row = self.srm_config_row();
+        serde_json::to_string_pretty(&json!({
+            "success": true,
+            "engine": "rust_disk",
+            "data": {
+                "count": 1,
+                "keys": [row],
+                "ini_path": Value::Null,
+                "srm_server_setting": true,
+                "note": "SRM server setting from <bridge_root>/logs/srm_server_settings.json (not a REAPER preference). Not covered by config_restore — set value back to revert.",
+            }
+        }))
+        .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
+    }
+
     async fn execute_config_command(&self, command: &str, args: Value) -> String {
         let cleaned_args = strip_nulls(args);
         let is_dry_run = cleaned_args
@@ -6919,14 +8034,41 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "item_get_all",
-        description = r#"List media items across the whole project (track_index=-1 default) or on one track (track_index>=0) with position, length, gain, take name, source path, fades and stable guid (pass as item_guid or guid to item_*/midi_* tools to avoid positional index shifts), capped by max_results. Top-level total_count = matching item count before cap, total_items = project-wide item count, truncated = whether cap cut results. Adds lane_index (0-based fixed lane on I_FREEMODE=2 tracks, null otherwise), lane_plays and will_play. lane_plays (C_LANEPLAYS): 0=lane does not play, 1=plays exclusively, 2=plays with other lanes, -1/unknown when not fixed-lane (null); track fixed_lanes.all_lanes_play (C_ALLLANESPLAY): 0=no lanes play, 1=all lanes play, 2=some lanes play. will_play = item not muted AND track not muted AND (non-fixed-lane track OR item lane_plays in {1,2} AND all_lanes_play != 0) — global/folder solo of other tracks not included. For full detail on one known item use item_get_info; for only selected items use selection_read with action="items". Read-only."#
+        description = r#"List media items (track_index=-1 all or specific track, max_results cap): rows carry index (global item_index), guid, track_index, position, length, volume_db, mute, name, is_midi, source_file, lane_index, will_play; total_count/truncated. compact=true flat rows; fields/exclude_fields supported. Read-only."#
     )]
     async fn item_get_all(&self, Parameters(params): Parameters<ItemListParams>) -> String {
-        self.execute_read_only(
-            "item.get_all",
-            json!({"track_index": params.track_index, "max_results": params.max_results}),
-        )
-        .await
+        let compact = params.compact.unwrap_or(false);
+        let raw = self
+            .execute_read_only(
+                "item.get_all",
+                json!({"track_index": params.track_index, "max_results": params.max_results}),
+            )
+            .await;
+        if !compact {
+            return raw;
+        }
+        if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+            && payload.get("success").and_then(Value::as_bool) == Some(true)
+            && let Some(items) = payload
+                .get_mut("data")
+                .and_then(|d| d.get_mut("items"))
+                .and_then(Value::as_array_mut)
+        {
+            let rows: Vec<Value> = items.iter().map(|it| json!({
+                "item_index": it.get("item_index").or_else(|| it.get("index")).cloned().unwrap_or(Value::Null),
+                "track_index": it.get("track_index").cloned().unwrap_or(Value::Null),
+                "position": it.get("position").cloned().unwrap_or(Value::Null),
+                "length": it.get("length").cloned().unwrap_or(Value::Null),
+                "volume_db": it.get("volume_db").cloned().unwrap_or(Value::Null),
+                "mute": it.get("mute").cloned().unwrap_or(Value::Null),
+                "name": it.get("name").cloned().unwrap_or(Value::Null),
+                "is_midi": it.get("is_midi").cloned().unwrap_or(Value::Null),
+                "guid": it.get("guid").cloned().unwrap_or(Value::Null),
+            })).collect();
+            *items = rows;
+            return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+        }
+        raw
     }
 
     #[tool(
@@ -7200,7 +8342,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Read FX parameter values paginated: default page size max_results=64 (safe for 300-650-param VSTs like Ozone). Returns total_matched, offset, next_offset, has_more — page with offset=next_offset, filter with name_contains or min_index/max_index, or pass all=true (or max_results=0) for full dump. `value` is display units (round-trips to fx_set_param `value`), `normalized_value` 0..1. Read-only; timeouts report outcome_unknown=false, read_only_timeout=true."
+        description = r#"Read FX params — filter with name_contains (e.g. {"track_index":0,"fx_index":0,"name_contains":"Threshold"}), param_indices or min_index/max_index instead of all=true on huge synths. compact=true returns {fields,rows}; raw=true adds raw_param_value. Default page 64 (total_matched, next_offset, has_more); `value` display, `normalized_value` 0..1. Read-only."#
     )]
     async fn fx_get_params(&self, Parameters(params): Parameters<FxParamsParams>) -> String {
         if params.offset.is_some_and(|v| v < 0)
@@ -7226,22 +8368,91 @@ impl ReaperUnifiedServer {
                 "max_results must be between 1 and 2000 (or pass 0 / all=true for all parameters)",
             );
         }
-        self.execute_read_only(
-            "fx.get_params",
-            json!({
-                "track_index": params.track_index,
-                "fx_index": params.fx_index,
-                "max_results": if all_params { Value::Null } else { json!(params.max_results) },
-                "all": all_params,
-                "param_indices": params.param_indices,
-                "param": params.param,
-                "name_contains": params.name_contains,
-                "offset": params.offset,
-                "min_index": params.min_index,
-                "max_index": params.max_index,
-            }),
-        )
-        .await
+        let compact = params.compact.unwrap_or(false);
+        let include_raw = params.raw.unwrap_or(false);
+        let raw = self
+            .execute_read_only(
+                "fx.get_params",
+                json!({
+                    "track_index": params.track_index,
+                    "fx_index": params.fx_index,
+                    "max_results": if all_params { Value::Null } else { json!(params.max_results) },
+                    "all": all_params,
+                    "param_indices": params.param_indices,
+                    "param": params.param,
+                    "name_contains": params.name_contains,
+                    "offset": params.offset,
+                    "min_index": params.min_index,
+                    "max_index": params.max_index,
+                }),
+            )
+            .await;
+        let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else {
+            return raw;
+        };
+        if payload.get("success").and_then(Value::as_bool) != Some(true) {
+            return raw;
+        }
+        let Some(d) = payload.get_mut("data").and_then(Value::as_object_mut) else {
+            return raw;
+        };
+        if compact {
+            let params_arr = d
+                .get("params")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut fields: Vec<Value> =
+                vec![json!("index"), json!("name"), json!("normalized_value")];
+            if include_raw {
+                fields.push(json!("raw_param_value"));
+            }
+            let mut rows: Vec<Value> = Vec::with_capacity(params_arr.len());
+            for p in &params_arr {
+                let mut row = vec![
+                    p.get("index").cloned().unwrap_or(Value::Null),
+                    p.get("name").cloned().unwrap_or(Value::Null),
+                    p.get("normalized_value").cloned().unwrap_or(Value::Null),
+                ];
+                if include_raw {
+                    row.push(p.get("raw_param_value").cloned().unwrap_or(Value::Null));
+                }
+                rows.push(Value::Array(row));
+            }
+            let first = params_arr.first();
+            let pmin = num_or_int(first.and_then(|x| x.get("param_min")), 0.0);
+            let pmax = num_or_int(first.and_then(|x| x.get("param_max")), 1.0);
+            let total = d
+                .get("total_matched")
+                .and_then(Value::as_i64)
+                .unwrap_or(rows.len() as i64);
+            let returned = rows.len();
+            d.insert("fields".into(), Value::Array(fields));
+            d.insert("rows".into(), Value::Array(rows));
+            d.insert("param_min".into(), pmin);
+            d.insert("param_max".into(), pmax);
+            d.insert("total".into(), json!(total));
+            d.insert("returned".into(), json!(returned));
+            if !d.contains_key("offset") {
+                d.insert("offset".into(), json!(params.offset.unwrap_or(0)));
+            }
+            d.remove("params");
+            return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+        }
+        if let Some(params_arr) = d.get_mut("params").and_then(Value::as_array_mut) {
+            for item in params_arr.iter_mut() {
+                let Some(obj) = item.as_object_mut() else {
+                    continue;
+                };
+                if obj.get("display").is_some() && obj.get("display") == obj.get("value") {
+                    obj.remove("display");
+                }
+                if !include_raw {
+                    obj.remove("raw_param_value");
+                }
+            }
+        }
+        serde_json::to_string_pretty(&payload).unwrap_or(raw)
     }
 
     #[tool(
@@ -7500,11 +8711,110 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Get sends and receives with gain, pan, mute, MIDI channels, send mode and audio channel pairs. Read-only."
+        description = "Get sends (and receives) with gain, pan, mute, MIDI channels, send mode and audio channel pairs. compact=true returns flat send rows {src_track, send_index, dest_track, volume_db, pan, mute, src_chan, dst_chan} (ints src_chan/dst_chan instead of nested audio objects). Batch: pass track_indices=[...] (up to 200, instead of track_index) to fetch sends for many tracks in ONE MCP call — returns data.tracks array grouped by track_index in requested order (plus data.errors for per-track failures). Universal fields/exclude_fields projection also supported. Read-only."
     )]
-    async fn send_get_all(&self, Parameters(params): Parameters<TrackInfoParams>) -> String {
-        self.execute_read_only("send.get_all", json!({"track_index": params.track_index}))
-            .await
+    async fn send_get_all(&self, Parameters(params): Parameters<SendGetAllParams>) -> String {
+        let compact = params.compact.unwrap_or(false);
+        let indices: Vec<i64> = match (&params.track_index, &params.track_indices) {
+            (Some(_), Some(list)) if !list.is_empty() => {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    "Give either track_index or track_indices, not both",
+                );
+            }
+            (_, Some(list)) => {
+                if list.is_empty() || list.len() > 200 {
+                    return command_error(
+                        "INVALID_PARAMETER",
+                        "track_indices must contain 1..200 indices",
+                    );
+                }
+                if list.iter().any(|&i| i < 0) {
+                    return command_error(
+                        "VALUE_OUT_OF_RANGE",
+                        "track_indices values must be >= 0",
+                    );
+                }
+                list.clone()
+            }
+            (Some(ti), None) => {
+                if *ti < 0 {
+                    return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= 0");
+                }
+                vec![*ti]
+            }
+            (None, None) => {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    "Provide track_index (single track) or track_indices (batch array)",
+                );
+            }
+        };
+
+        if params.track_indices.is_none() {
+            let ti = indices[0];
+            let raw = self
+                .execute_read_only("send.get_all", json!({"track_index": ti}))
+                .await;
+            if !compact {
+                return raw;
+            }
+            if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+                && payload.get("success").and_then(Value::as_bool) == Some(true)
+                && let Some(d) = payload.get_mut("data")
+            {
+                let cd = compact_send_data(ti, d, true);
+                *d = cd;
+                return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+            }
+            return raw;
+        }
+
+        let futs: Vec<_> = indices
+            .iter()
+            .map(|ti| self.execute_read_only("send.get_all", json!({"track_index": ti})))
+            .collect();
+        let results = futures::future::join_all(futs).await;
+        let mut tracks: Vec<Value> = Vec::new();
+        let mut errors: Vec<Value> = Vec::new();
+        for (ti, raw) in indices.iter().zip(results.into_iter()) {
+            let parsed = serde_json::from_str::<Value>(&raw).unwrap_or_else(
+                |e| json!({"success": false, "error": {"message": format!("parse error: {e}")}}),
+            );
+            if parsed.get("success").and_then(Value::as_bool) == Some(true) {
+                let d = parsed.get("data").cloned().unwrap_or(json!({}));
+                let mut row = compact_send_data(*ti, &d, compact)
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                row.insert("track_index".into(), json!(ti));
+                tracks.push(Value::Object(row));
+            } else {
+                errors.push(json!({"track_index": ti, "error": parsed.get("error").cloned().unwrap_or(json!({"message": raw}))}));
+            }
+        }
+        if tracks.is_empty() {
+            return serde_json::to_string_pretty(&json!({
+                "success": false,
+                "error": {"code": "SEND_GET_ALL_FAILED", "message": "send.get_all failed for every requested track_index", "retryable": false, "errors": errors},
+            }))
+            .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+        }
+        let track_count = tracks.len();
+        let mut data = json!({
+            "tracks": tracks,
+            "track_count": track_count,
+            "requested_tracks": indices.len(),
+        });
+        if !errors.is_empty()
+            && let Some(obj) = data.as_object_mut()
+        {
+            obj.insert("errors".into(), Value::Array(errors));
+        }
+        serde_json::to_string_pretty(
+            &json!({"success": true, "engine": "lua_or_eel2", "data": data}),
+        )
+        .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
     }
 
     #[tool(description = "Get the project-wide send and receive routing diagram. Each send entry includes volume_db, mute, pan, send_mode (post_fader / pre_fader_post_fx / pre_fader_pre_fx / post_fx_only), send_mode_raw, src_chan (I_SRCCHAN) and dest_chan (I_DSTCHAN) for direct round-trip into send_edit. Read-only.")]
@@ -8347,7 +9657,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Render master mix to file (wav/mp3/ogg/flac/aiff). Bounds: project default, exact `start_time`+`end_time` together (RENDER_BOUNDSFLAG=0; no `time_range` field) or time_selection. `track_indices` uses I_SOLO=2 keeping send buses fed (#24); also exclude/solo/mute_tracks. WAV `sample_format` (`float32` prevents clipping >0 dBFS peaks; int16/24) or `bit_depth` (32=float32) verified in result `bit_depth`/`channels`/`sample_format`; or `render_cfg_base64`. `preserve_dirty: true` restores clean IsProjectDirty via net-zero undo block (never saves .rpp; moves 1 entry to redo stack). `async: true` -> job_id (poll track_job_status). `workrender` 0..255. Returns speed + PCM-verified peak_dbfs/silent; marks dirty by default."#
+        description = r#"Render master mix to file (wav/mp3/ogg/flac/aiff). Bounds: exact start_time+end_time (RENDER_BOUNDSFLAG=0) or render_bounds (default project). `track_indices` Solo-In-Place isolation (#24); also exclude/solo/mute_tracks. WAV `sample_format` float32/int16/int24 verified per header (`format_matches_requested`); `preserve_dirty: true` restores IsProjectDirty. `async: true` -> job_id for track_job_status; `render_via_cli: true` renders in child `reaper -renderproject` process so live bridge stays free (cancel via track_job_cancel). Returns peak_dbfs, silent, render_wall_seconds, render_speed_ratio, slow_render advisory. Marks project dirty unless preserve_dirty."#
     )]
     async fn render_project(&self, Parameters(params): Parameters<RenderProjectParams>) -> String {
         let path = match host::safe_path(&params.output_path) {
@@ -8458,33 +9768,54 @@ impl ReaperUnifiedServer {
         };
         let expected_sf_label = resolved_sf.as_ref().map(|x| x.0.clone());
         let expected_sf_bits = resolved_sf.as_ref().map(|x| x.2);
+        let render_args_job = json!({
+            "output_path": path.clone(),
+            "start_time": params.start_time,
+            "end_time": params.end_time,
+            "tail_seconds": tail,
+            "overwrite": params.overwrite,
+            "skip_postprocessing": params.skip_postprocessing,
+            "delay_seconds": 0.0,
+            "format_code": format_code,
+            "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
+            "track_indices": params.track_indices.clone(),
+            "exclude_track_indices": params.exclude_track_indices.clone(),
+            "solo_tracks": params.solo_tracks.clone(),
+            "mute_tracks": params.mute_tracks.clone(),
+            "render_bounds": params.render_bounds.clone(),
+            "workrender": params.workrender,
+            "render_cfg_base64": render_cfg_b64.clone(),
+            "sample_format": expected_sf_label.clone(),
+            "preserve_dirty": params.preserve_dirty,
+        });
+        if params.render_via_cli {
+            let timeout_s = params.cli_timeout_seconds.unwrap_or(600.0);
+            return self
+                .execute_render_via_cli(
+                    "render.project",
+                    render_args_job,
+                    params.run_async,
+                    timeout_s,
+                    params.overwrite,
+                    params.fallback_to_bridge.unwrap_or(true),
+                    params
+                        .slow_render_ratio
+                        .filter(|r| r.is_finite() && *r > 0.0),
+                    expected_sf_label.clone(),
+                    expected_sf_bits,
+                    is_wav_target,
+                )
+                .await;
+        }
         if params.run_async {
-            let render_args = json!({
-                "output_path": path,
-                "start_time": params.start_time,
-                "end_time": params.end_time,
-                "tail_seconds": tail,
-                "overwrite": params.overwrite,
-                "skip_postprocessing": params.skip_postprocessing,
-                "delay_seconds": 0.0,
-                "format_code": format_code,
-                "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
-                "track_indices": params.track_indices,
-                "exclude_track_indices": params.exclude_track_indices,
-                "solo_tracks": params.solo_tracks,
-                "mute_tracks": params.mute_tracks,
-                "render_bounds": params.render_bounds,
-                "workrender": params.workrender,
-                "render_cfg_base64": render_cfg_b64,
-                "sample_format": expected_sf_label,
-                "preserve_dirty": params.preserve_dirty,
-            });
+            let render_args = render_args_job;
             return self
                 .execute_bridge_with_timeout(
                     "render.job_start",
                     json!({
                         "kind": "render.project",
                         "job_id": uuid::Uuid::new_v4().simple().to_string(),
+                        "include_plan": params.include_plan,
                         "render_args": render_args,
                     }),
                     Some("MCP: render_project".into()),
@@ -8492,33 +9823,39 @@ impl ReaperUnifiedServer {
                 )
                 .await;
         }
-        let raw = self.execute_bridge_with_timeout(
-            "render.project",
-            json!({
-                "output_path": path,
-                "start_time": params.start_time,
-                "end_time": params.end_time,
-                "tail_seconds": tail,
-                "overwrite": params.overwrite,
-                "skip_postprocessing": params.skip_postprocessing,
-                "delay_seconds": delay,
-                "format_code": format_code,
-                "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
-                "track_indices": params.track_indices,
-                "exclude_track_indices": params.exclude_track_indices,
-                "solo_tracks": params.solo_tracks,
-                "mute_tracks": params.mute_tracks,
-                "render_bounds": params.render_bounds,
-                "workrender": params.workrender,
-                "render_cfg_base64": render_cfg_b64,
-                "sample_format": expected_sf_label,
-                "preserve_dirty": params.preserve_dirty,
-            }),
-            Some("MCP: render_project".into()),
-            Duration::from_secs(600),
-        )
-        .await;
-        let enhanced = enhance_render_result_json(raw);
+        let raw = self
+            .execute_bridge_with_timeout(
+                "render.project",
+                json!({
+                    "output_path": path,
+                    "start_time": params.start_time,
+                    "end_time": params.end_time,
+                    "tail_seconds": tail,
+                    "overwrite": params.overwrite,
+                    "skip_postprocessing": params.skip_postprocessing,
+                    "delay_seconds": delay,
+                    "format_code": format_code,
+                    "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
+                    "track_indices": params.track_indices,
+                    "exclude_track_indices": params.exclude_track_indices,
+                    "solo_tracks": params.solo_tracks,
+                    "mute_tracks": params.mute_tracks,
+                    "render_bounds": params.render_bounds,
+                    "workrender": params.workrender,
+                    "render_cfg_base64": render_cfg_b64,
+                    "sample_format": expected_sf_label,
+                    "preserve_dirty": params.preserve_dirty,
+                }),
+                Some("MCP: render_project".into()),
+                Duration::from_secs(600),
+            )
+            .await;
+        let enhanced = enhance_render_result_json_with(
+            raw,
+            params
+                .slow_render_ratio
+                .filter(|r| r.is_finite() && *r > 0.0),
+        );
         if let Some(exp_sf) = expected_sf_label.as_deref()
             && let Ok(mut payload) = serde_json::from_str::<Value>(&enhanced)
             && payload.get("success").and_then(Value::as_bool) == Some(true)
@@ -8531,7 +9868,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Render one stem file per selected track (or all tracks with items by default) into an output folder (data.stems array of {track_index, track_name, file, peak_dbfs, silent, bit_depth, sample_format, missing?} — also returned under alias key data.files for parity with render_project). Includes track FX, volume and pan; optional through_master pass. WAV `sample_format` (`float32` prevents clipping >0 dBFS peaks on stems; int16/int24) or `bit_depth` (32=float32) overrides are applied via RENDER_FORMAT and verified per stem header in `format_matches_requested` + `render_format_effective`; or pass `render_cfg_base64` (mutually exclusive with sample_format/bit_depth). Uses native array track_indices. Bounds: when start_time/end_time are given renders exact [start_time, end_time] (RENDER_BOUNDSFLAG=0). When omitted, `render_bounds` defaults to "project" (0..project length — avoids silently rendering a stale time selection and truncating tail); pass render_bounds="time_selection" to use current REAPER time selection (RENDER_BOUNDSFLAG=1). Response echoes `start_time`, `end_time`, `render_bounds` and `render_bounds_flag` actually rendered, plus measured `render_wall_seconds`, `audio_seconds`, `render_speed_ratio` (x realtime) and `workrender` temporary override. Peaks cross-checked via Rust PCM sample scan (0 dBFS never silent:true). NOTE: active plugin `Bypass` parameter envelope overrides SetEnabled during render — deactivate Bypass envelope first for FX-off reference renders; ReaEQ band-gain PARMENV can be inert in stems (verify with fx_envelope_set_points verify_audio=true). Rendering marks project dirty (`IsProjectDirty=1`) despite full settings restoration (REAPER dirty tracking). Supports async: true: returns job_id immediately and runs render on next bridge defer tick, writing jobs/<job_id>.json — poll track_job_status(job_id, wait=true, timeout_seconds=...) (reads disk JSON and Win32 modal state, so it works during modal stem renders; full-length stem renders with heavy VSTs can exceed 60 s)."#
+        description = r#"Render one stem file per selected track (or all tracks with items by default) into an output folder (data.stems array of {track_index, track_name, file, peak_dbfs, silent, bit_depth, sample_format, missing?} — also returned under alias key data.files for parity with render_project). Includes track FX, volume and pan; optional through_master pass. WAV `sample_format` (`float32` prevents clipping >0 dBFS peaks on stems; int16/int24) or `bit_depth` (32=float32) overrides are applied via RENDER_FORMAT and verified per stem header in `format_matches_requested` + `render_format_effective`; or pass `render_cfg_base64` (mutually exclusive with sample_format/bit_depth). Uses native array track_indices. Bounds: when start_time/end_time are given renders exact [start_time, end_time] (RENDER_BOUNDSFLAG=0). When omitted, `render_bounds` defaults to "project" (0..project length — avoids silently rendering a stale time selection and truncating tail); pass render_bounds="time_selection" to use current REAPER time selection (RENDER_BOUNDSFLAG=1). Response echoes `start_time`, `end_time`, `render_bounds` and `render_bounds_flag` actually rendered, plus measured `render_wall_seconds`, `audio_seconds`, `render_speed_ratio` (x realtime) and `workrender` temporary override. Peaks cross-checked via Rust PCM sample scan (0 dBFS never silent:true). NOTE: active plugin `Bypass` parameter envelope overrides SetEnabled during render — deactivate Bypass envelope first for FX-off reference renders; ReaEQ band-gain PARMENV can be inert in stems (verify with fx_envelope_set_points verify_audio=true). Rendering marks project dirty (`IsProjectDirty=1`) despite full settings restoration (REAPER dirty tracking). render_via_cli: true (with through_master=false) renders stems out-of-process in child `reaper -renderproject` (live bridge free; cli_timeout_seconds / timeout_seconds sets timeout). Supports async: true: returns job_id immediately and runs render on next bridge defer tick, writing jobs/<job_id>.json — poll track_job_status(job_id, wait=true, timeout_seconds=...) (reads disk JSON and Win32 modal state, so it works during modal stem renders; full-length stem renders with heavy VSTs can exceed 60 s)."#
     )]
     async fn render_stems(&self, Parameters(params): Parameters<RenderStemsParams>) -> String {
         let folder = match host::safe_path(&params.output_folder) {
@@ -8594,28 +9931,55 @@ impl ReaperUnifiedServer {
         if params.workrender.is_some_and(|w| !(0..=255).contains(&w)) {
             return command_error("VALUE_OUT_OF_RANGE", "workrender must be an integer between 0 and 255");
         }
+        let render_args_job = json!({
+            "output_folder": folder.clone(),
+            "track_indices": params.track_indices.clone(),
+            "through_master": params.through_master,
+            "start_time": params.start_time,
+            "end_time": params.end_time,
+            "name_pattern": params.name_pattern.clone(),
+            "overwrite": params.overwrite,
+            "skip_postprocessing": params.skip_postprocessing,
+            "format_code": format_code,
+            "render_bounds": params.render_bounds.clone(),
+            "workrender": params.workrender,
+            "render_cfg_base64": render_cfg_b64.clone(),
+            "sample_format": expected_sf_label.clone(),
+        });
+        if params.render_via_cli {
+            if params.through_master {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    "render_via_cli on render_stems supports through_master=false (single stems pass); omit render_via_cli or pass through_master=false",
+                );
+            }
+            let timeout_s = params.cli_timeout_seconds.unwrap_or(600.0);
+            return self
+                .execute_render_via_cli(
+                    "render.stems",
+                    render_args_job,
+                    params.run_async,
+                    timeout_s,
+                    params.overwrite,
+                    params.fallback_to_bridge.unwrap_or(true),
+                    params
+                        .slow_render_ratio
+                        .filter(|r| r.is_finite() && *r > 0.0),
+                    expected_sf_label.clone(),
+                    expected_sf_bits,
+                    true,
+                )
+                .await;
+        }
         if params.run_async {
-            let render_args = json!({
-                "output_folder": folder,
-                "track_indices": params.track_indices,
-                "through_master": params.through_master,
-                "start_time": params.start_time,
-                "end_time": params.end_time,
-                "name_pattern": params.name_pattern,
-                "overwrite": params.overwrite,
-                "skip_postprocessing": params.skip_postprocessing,
-                "format_code": format_code,
-                "render_bounds": params.render_bounds,
-                "workrender": params.workrender,
-                "render_cfg_base64": render_cfg_b64,
-                "sample_format": expected_sf_label,
-            });
+            let render_args = render_args_job;
             return self
                 .execute_bridge_with_timeout(
                     "render.job_start",
                     json!({
                         "kind": "render.stems",
                         "job_id": uuid::Uuid::new_v4().simple().to_string(),
+                        "include_plan": params.include_plan,
                         "render_args": render_args,
                     }),
                     Some("MCP: render_stems".into()),
@@ -8623,28 +9987,34 @@ impl ReaperUnifiedServer {
                 )
                 .await;
         }
-        let raw = self.execute_bridge_with_timeout(
-            "render.stems",
-            json!({
-                "output_folder": folder,
-                "track_indices": params.track_indices,
-                "through_master": params.through_master,
-                "start_time": params.start_time,
-                "end_time": params.end_time,
-                "name_pattern": params.name_pattern,
-                "overwrite": params.overwrite,
-                "skip_postprocessing": params.skip_postprocessing,
-                "format_code": format_code,
-                "render_bounds": params.render_bounds,
-                "workrender": params.workrender,
-                "render_cfg_base64": render_cfg_b64,
-                "sample_format": expected_sf_label,
-            }),
-            Some("MCP: render_stems".into()),
-            Duration::from_secs(900),
-        )
-        .await;
-        let enhanced = enhance_render_result_json(raw);
+        let raw = self
+            .execute_bridge_with_timeout(
+                "render.stems",
+                json!({
+                    "output_folder": folder,
+                    "track_indices": params.track_indices,
+                    "through_master": params.through_master,
+                    "start_time": params.start_time,
+                    "end_time": params.end_time,
+                    "name_pattern": params.name_pattern,
+                    "overwrite": params.overwrite,
+                    "skip_postprocessing": params.skip_postprocessing,
+                    "format_code": format_code,
+                    "render_bounds": params.render_bounds,
+                    "workrender": params.workrender,
+                    "render_cfg_base64": render_cfg_b64,
+                    "sample_format": expected_sf_label,
+                }),
+                Some("MCP: render_stems".into()),
+                Duration::from_secs(900),
+            )
+            .await;
+        let enhanced = enhance_render_result_json_with(
+            raw,
+            params
+                .slow_render_ratio
+                .filter(|r| r.is_finite() && *r > 0.0),
+        );
         if let Some(exp_sf) = expected_sf_label.as_deref()
             && let Ok(mut payload) = serde_json::from_str::<Value>(&enhanced)
             && payload.get("success").and_then(Value::as_bool) == Some(true)
@@ -8737,6 +10107,7 @@ impl ReaperUnifiedServer {
                     json!({
                         "kind": "render.fx_chain_to_file",
                         "job_id": uuid::Uuid::new_v4().simple().to_string(),
+                        "include_plan": params.include_plan,
                         "render_args": render_args,
                     }),
                     Some("MCP: render_fx_chain_to_file".into()),
@@ -8985,7 +10356,8 @@ impl ReaperUnifiedServer {
         .await
     }
 
-    #[tool(description = r#"Read status of an asynchronous freeze OR render job (track_freeze/track_freeze_batch with async=true, render_project/render_stems/render_fx_chain_to_file with async=true). Reads jobs/<job_id>.json directly from disk so it keeps answering DURING modal render when normal bridge tools are busy, and attaches current Win32 modal dialog info. EXACT RESPONSE SHAPE (poll these fields — do NOT guess): `data.job_state` and `data.job.state` are strings `"queued"` -> `"rendering"` -> `"finished"` or `"failed"` (success is `"finished"`, NEVER `"completed"` or `"done"`). `data.job.completed` is integer 0 or 1 and **`1` is also set on failure** — never treat `completed==1` as success! Success check: `data.success == true` / `data.job_state == "finished"` and `data.job.verified == true` (for freeze jobs also `data.verified_freeze_count == true` and `data.selection_restored == true`). Failure reason string is at `data.job.error` (mirrored at `data.job_error`). For render jobs the normal sync render payload is at `data.result` (and `data.job.result`), with output paths at `data.result.files[*].file` (key `file`, NOT `path`; `render.stems` also has `data.result.stems`) and mirrored convenience arrays `data.files` / `data.stems`; finished render results are PCM-peak cross-checked and `render_fx_chain_to_file` results include `lufs_i`/`true_peak_dbtp`/`flat_top_ratio`. Default (`wait=false`) returns `{job_state, job, modal_dialogs, modal_dialog_count}` (plus enriched `result`/`files`/`stems` once a render job finishes). With `wait=true` blocks only in Rust until state finished/failed, a 'Render Error' modal appears (RENDER_MODAL_ERROR, never blind-retried) or `timeout_seconds` (default 600) expires."#
+    #[tool(
+        description = r#"Read status of an asynchronous freeze OR render job (track_freeze/track_freeze_batch with async=true, render_project/render_stems/render_fx_chain_to_file with async=true). Reads jobs/<job_id>.json directly from disk so it keeps answering DURING modal render when normal bridge tools are busy, and attaches current Win32 modal dialog info. EXACT RESPONSE SHAPE (poll these fields — do NOT guess): `data.job_state` and `data.job.state` are strings `"queued"` -> `"rendering"` -> `"finished"` or `"failed"` (success is `"finished"`, NEVER `"completed"` or `"done"`). `data.job.completed` is integer 0 or 1 and **`1` is also set on failure** — never treat `completed==1` as success! Success check: `data.success == true` / `data.job_state == "finished"` and `data.job.verified == true` (for freeze jobs also `data.verified_freeze_count == true` and `data.selection_restored == true`). Failure reason string is at `data.job.error` (mirrored at `data.job_error`). For render jobs the normal sync render payload is at `data.result` (and `data.job.result`), with output paths at `data.result.files[*].file` (key `file`, NOT `path`; `render.stems` also has `data.result.stems`) and mirrored convenience arrays `data.files` / `data.stems`; finished render results are PCM-peak cross-checked and `render_fx_chain_to_file` results include `lufs_i`/`true_peak_dbtp`/`flat_top_ratio`. Default (`wait=false`) returns `{job_state, job, modal_dialogs, modal_dialog_count}` (plus enriched `result`/`files`/`stems` once a render job finishes). With `wait=true` blocks only in Rust until state finished/failed, a 'Render Error' modal appears (RENDER_MODAL_ERROR, never blind-retried) or `timeout_seconds` (default 600) expires. NORMAL WAIT POLL TIMEOUT IS NOT A JOB FAILURE: when deadline expires and job state on disk is still queued/rendering, returns success=true (NOT MCP isError) with data.wait_timed_out=true, data.job_state, data.poll_again_after_ms=1000, data.job_file and hint to keep polling and NEVER start another render for the window. All responses include data.job_file (or error.job_file). Finished render jobs hoist render_wall_seconds/render_speed_ratio/audio_seconds onto data (plus files/stems/peak_dbfs/silent) and attach slow_render / slow_render_warning / retry_advice advisory (slow when render_wall_seconds > max(20.0, audio_seconds*slow_render_ratio), default ratio 3.0)."#
     )]
     async fn track_job_status(
         &self,
@@ -9008,6 +10380,10 @@ impl ReaperUnifiedServer {
             .lua_root()
             .join("jobs")
             .join(format!("{job_id}.json"));
+        let job_file_str = job_path.to_string_lossy().into_owned();
+        let slow_ratio = params
+            .slow_render_ratio
+            .filter(|r| r.is_finite() && *r > 0.0);
         let timeout_secs = params.timeout_seconds.unwrap_or(600.0);
         if !timeout_secs.is_finite() || timeout_secs <= 0.0 {
             return command_error("INVALID_PARAMETER", "timeout_seconds must be > 0");
@@ -9037,18 +10413,29 @@ impl ReaperUnifiedServer {
                     let dialogs = crate::win32::find_reaper_modal_dialogs();
                     let mut data = json!({
                         "job_id": job_id, "job_state": job.get("state"),
-                        "job": job, "modal_dialogs": crate::win32::modal_dialogs_json(&dialogs),
+                        "job": job, "job_file": job_file_str, "modal_dialogs": crate::win32::modal_dialogs_json(&dialogs),
                         "modal_dialog_count": dialogs.len(),
                         "source": "job_json_on_disk",
                     });
                     if let Some(res) = job.get("result").cloned() {
                         let mut res_v = res;
-                        let kind = job.get("kind").and_then(Value::as_str).or_else(|| job.get("action").and_then(Value::as_str)).unwrap_or("");
+                        let kind = job
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .or_else(|| job.get("action").and_then(Value::as_str))
+                            .unwrap_or("");
                         if job.get("state").and_then(Value::as_str) == Some("finished")
-                            && matches!(kind, "render.project" | "render.stems" | "render.fx_chain_to_file")
+                            && matches!(
+                                kind,
+                                "render.project" | "render.stems" | "render.fx_chain_to_file"
+                            )
                         {
                             let wrapped = json!({"success": true, "data": res_v}).to_string();
-                            let enhanced = if kind == "render.fx_chain_to_file" { enhance_fx_chain_result_json(wrapped) } else { enhance_render_result_json(wrapped) };
+                            let enhanced = if kind == "render.fx_chain_to_file" {
+                                enhance_fx_chain_result_json(wrapped)
+                            } else {
+                                enhance_render_result_json_with(wrapped, slow_ratio)
+                            };
                             if let Ok(ev) = serde_json::from_str::<Value>(&enhanced)
                                 && let Some(d) = ev.get("data")
                             {
@@ -9070,6 +10457,7 @@ impl ReaperUnifiedServer {
                             if let Some(fm) = res_v.get("format_matches_requested").cloned() {
                                 dobj.insert("format_matches_requested".into(), fm);
                             }
+                            copy_render_summary_fields(&res_v, dobj);
                         }
                     }
                     return serde_json::to_string_pretty(&json!({
@@ -9115,7 +10503,7 @@ impl ReaperUnifiedServer {
                             "message": format!("REAPER opened a render error modal dialog: '{}' (never blind-retrying freeze)", ed.title),
                             "modal_dialog": ed, "closed_modal_dialogs": closed,
                             "closed_modal_dialog_details": crate::win32::modal_dialogs_json(&closed_info),
-                            "job": j,
+                            "job": j, "job_file": job_file_str,
                         },
                     }))
                     .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
@@ -9166,6 +10554,7 @@ impl ReaperUnifiedServer {
                     let success = state == "finished" && verified_flag && size_ok && selection_ok;
                     let mut data_body = json!({
                         "job_id": job_id, "job_state": state, "job": j,
+                        "job_file": job_file_str, "success": success,
                         "verified_freeze_count": verified_flag,
                         "file_size_stable": file_size_stable,
                         "selection_restored": selection_ok,
@@ -9174,10 +10563,23 @@ impl ReaperUnifiedServer {
                     });
                     if let Some(res) = j.get("result") {
                         let mut res_v = res.clone();
-                        let kind = j.get("kind").and_then(Value::as_str).or_else(|| j.get("action").and_then(Value::as_str)).unwrap_or("");
-                        if state == "finished" && matches!(kind, "render.project" | "render.stems" | "render.fx_chain_to_file") {
+                        let kind = j
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .or_else(|| j.get("action").and_then(Value::as_str))
+                            .unwrap_or("");
+                        if state == "finished"
+                            && matches!(
+                                kind,
+                                "render.project" | "render.stems" | "render.fx_chain_to_file"
+                            )
+                        {
                             let wrapped = json!({"success": true, "data": res_v}).to_string();
-                            let enhanced = if kind == "render.fx_chain_to_file" { enhance_fx_chain_result_json(wrapped) } else { enhance_render_result_json(wrapped) };
+                            let enhanced = if kind == "render.fx_chain_to_file" {
+                                enhance_fx_chain_result_json(wrapped)
+                            } else {
+                                enhance_render_result_json_with(wrapped, slow_ratio)
+                            };
                             if let Ok(ev) = serde_json::from_str::<Value>(&enhanced)
                                 && let Some(d) = ev.get("data")
                             {
@@ -9197,6 +10599,9 @@ impl ReaperUnifiedServer {
                         if let Some(stems) = res_v.get("stems").cloned() {
                             data_body["stems"] = stems;
                         }
+                        if let Some(obj) = data_body.as_object_mut() {
+                            copy_render_summary_fields(&res_v, obj);
+                        }
                     }
                     if let Some(jerr) = j.get("error") {
                         data_body["job_error"] = jerr.clone();
@@ -9209,11 +10614,54 @@ impl ReaperUnifiedServer {
             }
 
             if std::time::Instant::now() >= deadline {
+                let last_state = last_job
+                    .as_ref()
+                    .and_then(|j| j.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(last_state, "queued" | "rendering" | "running") {
+                    let dialogs = crate::win32::find_reaper_modal_dialogs();
+                    let job_val = last_job.clone().unwrap_or(Value::Null);
+                    return serde_json::to_string_pretty(&json!({
+                        "success": true,
+                        "engine": "rust_disk",
+                        "data": {
+                            "job_id": job_id,
+                            "job_state": last_state,
+                            "job": job_val,
+                            "job_file": job_file_str,
+                            "modal_dialogs": crate::win32::modal_dialogs_json(&dialogs),
+                            "modal_dialog_count": dialogs.len(),
+                            "wait_timed_out": true,
+                            "retryable": true,
+                            "error_kind": "wait_timeout",
+                            "waited_seconds": round3_timeout_wait(timeout, deadline),
+                            "poll_again_after_ms": 1000,
+                            "outcome_unknown": false,
+                            "source": "job_json_on_disk",
+                            "hint": format!("Job {job_id} is still running normally ({last_state}). Continue polling track_job_status (wait=true or wait=false); do NOT start another render for this window. Job state on disk is not lost."),
+                        }
+                    }))
+                    .unwrap_or_else(|_| r#"{"success":true}"#.to_string());
+                }
+                if last_job.is_none() {
+                    return serde_json::to_string_pretty(&json!({
+                        "success": false,
+                        "error": {
+                            "code": "JOB_NOT_FOUND", "retryable": false,
+                            "message": format!("Job file not found at {} after waiting {timeout}s — verify job_id and that job was started on this bridge root ({})", job_path.display(), self.bridge.lua_root().display()),
+                            "job_file": job_file_str,
+                            "outcome_unknown": false,
+                        },
+                    }))
+                    .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+                }
                 return serde_json::to_string_pretty(&json!({
                     "success": false,
                     "error": {
-                        "code": "JOB_WAIT_TIMEOUT", "retryable": false,
-                        "message": format!("Async job {job_id} still not finished after {timeout}s (job state on disk is not lost; query track_job_status without wait)"),
+                        "code": "JOB_WAIT_TIMEOUT", "retryable": true, "error_kind": "wait_timeout",
+                        "message": format!("Async job {job_id} still not in terminal state after {timeout}s (last state: {last_state}; job state on disk is not lost)"),
+                        "job_file": job_file_str,
                         "outcome_unknown": false,
                         "last_known_job": last_job,
                         "modal_dialogs": crate::win32::modal_dialogs_json(&crate::win32::find_reaper_modal_dialogs()),
@@ -9223,6 +10671,167 @@ impl ReaperUnifiedServer {
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
+    }
+
+    #[tool(
+        description = "Offline pure-Rust sum of cached stems (never contacts REAPER bridge — works while REAPER renders or is closed; project read-only). Two input modes: explicit `stems: [{path, track_index?, volume_db?, volume_delta_db?, pan?, mute?}]` OR manifest from a prior `render_stems` run via `manifest_path` (path to stem_manifest.json) or `from_render_dir` (folder containing stem_manifest.json), plus per-track `overrides: [{track_index, volume_db?, volume_delta_db?, pan?, mute?}]` matched by track_index. Gain semantics: explicit `volume_db`/`volume_delta_db` scale file audio in dB (summed); on manifest stems `overrides.volume_db` sets absolute fader and converts to relative dB = override volume_db - stem's manifest volume_db (so caller need not know render fader), `overrides.volume_delta_db` adds relative dB directly. `pan` (-1..1, default 0 = unchanged stereo) is attenuation-only balance (cos taper mutes opposite side at extremes). `mute: true` skips stem. Optional `gain_automation: [{track_index, points: [[time_s, gain_db], ...]}]` piecewise-linear gain rides on the timeline basis. Window `start_time`/`end_time` (timeline seconds: project seconds for manifest stems, `stem_base_time` for explicit stems — sample 0 of file = manifest.start_time for manifest stems, 0 for explicit stems by default, override via `stem_base_time`); default window = full stem coverage. Writes stereo WAV `output_wav` (absolute path; `format`: `float32` default avoids clipping >0 dBFS, `int24`, `int16`; `overwrite` default false). Returns `source`: `cached_stem_sum`, `applied_relative_volume_db`, per-stem summary, optional compact `metrics` (LUFS-I, LRA, true peak dBTP, sample peak, short-term max, 5 zone RMS dBFS — `include_metrics` default true) and clear `boundary_note`: \"Pre-master-bus sum of cached post-track-FX stems; reflects only track fader/pan/mute (and passed gain_automation) changes. FX moves, MIDI/clip edits, track FX parameter changes or master-bus FX changes require a new render_stems/render_project pass. Always run one final live render for delivery/mastering decisions.\""
+    )]
+    async fn mix_stems_offline(
+        &self,
+        Parameters(params): Parameters<crate::stem_mix::MixStemsOfflineParams>,
+    ) -> String {
+        let task =
+            tokio::task::spawn_blocking(move || crate::stem_mix::mix_stems_offline(&params)).await;
+        match task {
+            Ok(Ok(data)) => serde_json::to_string_pretty(&json!({
+                "success": true, "engine": "rust_stem_mix", "data": data,
+            }))
+            .unwrap_or_else(|_| r#"{"success":false}"#.to_string()),
+            Ok(Err(msg)) => command_error("INVALID_PARAMETER", msg),
+            Err(e) => command_error(
+                "STEM_MIX_TASK_FAILED",
+                format!("Offline stem mix worker task failed: {e}"),
+            ),
+        }
+    }
+
+    #[tool(
+        description = r#"Cancel an out-of-process CLI render job started by render_project/render_stems with render_via_cli: true. Writes atomic `<jobs>/<job_id>.cancel` marker (checked by supervisor thread every ~120ms, safe across multiple MCP server processes) and best-effort terminates child PID immediately, then waits up to `wait_seconds` (default 10) for terminal job JSON (`state: "failed", cancelled: true`). Idempotent on already-finished/failed jobs (`already_terminal: true`, success=true). Terminates ONLY the render child process — live REAPER session is never touched. Non-CLI bridge jobs (without child_pid) return JOB_CANCEL_UNSUPPORTED instead of guessing."#
+    )]
+    async fn track_job_cancel(
+        &self,
+        Parameters(params): Parameters<TrackJobCancelParams>,
+    ) -> String {
+        let job_id = params.job_id.trim();
+        if !crate::render_cli::is_valid_job_id(job_id) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "job_id must be 1-64 characters of [A-Za-z0-9_-]",
+            );
+        }
+        let job_path = self
+            .bridge
+            .lua_root()
+            .join("jobs")
+            .join(format!("{job_id}.json"));
+        let job_file_str = job_path.to_string_lossy().into_owned();
+        let read_job = |text: &str| -> Option<Value> { serde_json::from_str(text).ok() };
+        let text = match tokio::fs::read_to_string(&job_path).await {
+            Ok(t) => t,
+            Err(_) => {
+                return command_error(
+                    "JOB_NOT_FOUND",
+                    format!(
+                        "Job file not found at {} for job_id {job_id}",
+                        job_path.display()
+                    ),
+                );
+            }
+        };
+        let mut job = match read_job(&text) {
+            Some(v) => v,
+            None => {
+                return command_error(
+                    "JOB_STATUS_INVALID_JSON",
+                    format!("Job file {job_id} unreadable as JSON"),
+                );
+            }
+        };
+        let state0 = job.get("state").and_then(Value::as_str).unwrap_or("");
+        if matches!(state0, "finished" | "failed") {
+            return serde_json::to_string_pretty(&json!({
+                "success": true, "engine": "rust_disk",
+                "data": {
+                    "job_id": job_id, "already_terminal": true, "job_state": state0,
+                    "cancelled": job.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+                    "job_file": job_file_str,
+                }
+            }))
+            .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+        }
+
+        let child_pid = job
+            .get("child_pid")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32);
+        let Some(pid) = child_pid else {
+            return serde_json::to_string_pretty(&json!({
+                "success": false,
+                "error": {
+                    "code": "JOB_CANCEL_UNSUPPORTED", "retryable": false,
+                    "message": "track_job_cancel terminates out-of-process render_via_cli child jobs (jobs with child_pid). This job runs on the live REAPER bridge and has no child_pid — check track_job_status without restarting it.",
+                    "job_id": job_id, "job_file": job_file_str,
+                }
+            }))
+            .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+        };
+
+        let wait_s = params.wait_seconds.unwrap_or(10.0);
+        if !wait_s.is_finite() || wait_s <= 0.0 {
+            return command_error(
+                "INVALID_PARAMETER",
+                "wait_seconds must be a finite number > 0",
+            );
+        }
+        let wait_clamped = wait_s.clamp(0.5, 120.0);
+
+        let marker_path = self
+            .bridge
+            .lua_root()
+            .join("jobs")
+            .join(format!("{job_id}.cancel"));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let _ = crate::render_cli::write_job_json_atomic(
+            &marker_path,
+            &json!({"cancel_requested_unix_ms": now_ms, "requested_by_pid": std::process::id()}),
+        );
+        let pid_bg = pid;
+        let _ = tokio::task::spawn_blocking(move || crate::render_cli::kill_pid_now(pid_bg)).await;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs_f64(wait_clamped);
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(t) = tokio::fs::read_to_string(&job_path).await
+                && let Some(j) = read_job(&t)
+            {
+                let st = j.get("state").and_then(Value::as_str).unwrap_or("");
+                if matches!(st, "finished" | "failed") {
+                    return serde_json::to_string_pretty(&json!({
+                        "success": true, "engine": "rust_disk",
+                        "data": {
+                            "job_id": job_id, "cancelled": j.get("cancelled").and_then(Value::as_bool).unwrap_or(true),
+                            "confirmed": true, "job_state": st, "child_pid": pid, "job_file": job_file_str,
+                        }
+                    }))
+                    .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+                }
+            }
+        }
+
+        if let Some(obj) = job.as_object_mut() {
+            obj.insert("state".into(), json!("failed"));
+            obj.insert("cancelled".into(), json!(true));
+            obj.insert("verified".into(), json!(false));
+            obj.insert("completed".into(), json!(1));
+            obj.insert(
+                "finished_unix_ms".into(),
+                json!(chrono::Utc::now().timestamp_millis()),
+            );
+            obj.insert(
+                "error".into(),
+                json!("Cancelled via track_job_cancel (marked failed on cancel wait deadline)"),
+            );
+        }
+        let _ = crate::render_cli::write_job_json_atomic(&job_path, &job);
+        let _ = tokio::fs::remove_file(&marker_path).await;
+        serde_json::to_string_pretty(&json!({
+            "success": true, "engine": "rust_disk",
+            "data": {
+                "job_id": job_id, "cancelled": true, "confirmed": true, "confirmed_by": "track_job_cancel_fallback",
+                "job_state": "failed", "child_pid": pid, "job_file": job_file_str,
+            }
+        }))
+        .unwrap_or_else(|_| r#"{"success":true}"#.to_string())
     }
 
     #[tool(description = "Unfreeze a track via REAPER action 41644 down to target_freeze_count (default 0). If track has stacked freezes (I_FREEZECOUNT > 1 from earlier repeated freezes) it repeats unfreeze up to 8 steps until I_FREEZECOUNT <= target_freeze_count, verifying counter decrease each step, and restores previous track selection. Already at/below target returns already_unfrozen=true without running the action.")]
@@ -10560,7 +12169,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Read raw RPP FX state chunk block (BYPASS..WAK, including plugin state/preset data) for a track FX or take FX. Read-only."
+        description = "Read raw RPP FX state chunk block (BYPASS..WAK, including plugin state/preset data) for a track FX or take FX. TOKEN-SAVING DISK MODE: pass output_path (absolute path) to write exact raw chunk bytes to disk server-side (byte-lossless from chunk_base64 for binary chunks) and get back only {path, bytes, sha256, fx_name} (~200 B instead of 113 KB); pass summary_only=true for {bytes, sha256, fx_name, preview(first ~8 lines)} without inline chunk/base64. Inline chunk is returned only when neither output_path nor summary_only is set. Read-only."
     )]
     async fn fx_get_chunk(&self, Parameters(params): Parameters<FxGetChunkParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1)
@@ -10572,16 +12181,22 @@ impl ReaperUnifiedServer {
                 "track_index >= -1, fx_index >= 0 and item_index >= 0 required",
             );
         }
-        self.execute_read_only(
+        let raw = self.execute_read_only(
             "fx.get_chunk",
             json!({"track_index": params.track_index, "fx_index": params.fx_index, "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "take_index": params.take_index}),
         )
-        .await
+        .await;
+        postprocess_fx_chunk_disk_result(
+            raw,
+            params.output_path.as_deref(),
+            params.summary_only.unwrap_or(false),
+            false,
+        )
     }
 
     #[tool(
         name = "fx_export_state",
-        description = "Export one FX slot's state for cross-DAW cloning: RPP `chunk` text, `param_values` (all GetParamNormalized snapshot values for param verification on fx_set_chunk), and `chunk_base64` automatically when `chunk` contains non-UTF-8 binary bytes (e.g. Ozone binary PRESETNAME) so JSON transport never breaks UTF-8 or byte lengths; `chunk_non_utf8` flag indicates use of `chunk_base64`. Pass whole result via `state` to fx_import_state/fx_set_chunk (it auto-uses param_values and chunk_base64) or pass `chunk_base64` directly. Read-only."
+        description = "Export one FX slot's state for cross-DAW cloning: pass `output_path` (absolute path) to write raw chunk bytes to disk + full `<output_path>.export.json` sidecar (with param_values) and return only compact {path, bytes, sha256, state_json_path, fx_name} metadata — use state_json_path directly as `state_path` in fx_import_state. Default inline response has RPP `chunk` text, `param_values` (all GetParamNormalized snapshot values for param verification on fx_set_chunk), and `chunk_base64` automatically when `chunk` contains non-UTF-8 binary bytes (e.g. Ozone binary PRESETNAME) so JSON transport never breaks UTF-8 or byte lengths; `chunk_non_utf8` flag indicates use of `chunk_base64`. Pass whole result via `state` to fx_import_state/fx_set_chunk (it auto-uses param_values and chunk_base64) or pass `chunk_base64` directly. Read-only."
     )]
     async fn fx_export_state(&self, Parameters(params): Parameters<FxGetChunkParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1)
@@ -10608,14 +12223,20 @@ impl ReaperUnifiedServer {
             d.insert("track_index".into(), json!(params.track_index));
             if params.item_index.is_some() { d.insert("item_index".into(), json!(params.item_index)); }
             d.insert("import_hint".into(), json!("Pass chunk directly to fx_set_chunk or fx_import_state on target track_index/fx_index (or pass whole export object via state field)."));
-            return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+            let out_str = serde_json::to_string_pretty(&payload).unwrap_or(raw);
+            return postprocess_fx_chunk_disk_result(
+                out_str,
+                params.output_path.as_deref(),
+                params.summary_only.unwrap_or(false),
+                true,
+            );
         }
         raw
     }
 
     #[tool(
         name = "fx_set_chunk",
-        description = "Write an FX RPP state block into an EXISTING FX slot on a track (or take FX via item_index/item_guid) by splicing only that FX's block inside <FXCHAIN>/<TAKEFX> via SetTrackStateChunk/SetItemStateChunk, preserving target FXID GUID (envelopes stay bound) and all other lines. Input: `chunk` (BYPASS or <VST text) OR `chunk_base64` (exact raw bytes — byte-lossless for binary non-UTF-8 PRESETNAME; preferred with base64 from fx_export_state) OR `state` object from fx_export_state. Refuses if BYPASS count != FX count; auto-restores original chunk if FX count changes. Verification: `verify_mode` 'auto' (default: if expected_params or state.param_values supplied, `verified` = params_mismatched_count==0 vs GetParamNormalized within param_tolerance; else exact <VST> text), 'params' (requires expected params) or 'chunk_text' (exact `<VST>` block text). Reports `verified`, `state_text_exact` (also mirrored as legacy `state_verified`), `params_compared`, `params_mismatched_count`, `params_verified`, `verification_note` — use param mode/`state` for Ozone/VST3s that recompress their binary state on load (block text differs while all 649 params match). dry_run supported."
+        description = "Write an FX RPP state block into an EXISTING FX slot on a track (or take FX via item_index/item_guid) by splicing only that FX's block inside <FXCHAIN>/<TAKEFX> via SetTrackStateChunk/SetItemStateChunk, preserving target FXID GUID (envelopes stay bound) and all other lines. Input: `chunk` (BYPASS or <VST text) OR `chunk_base64` OR `chunk_path` (absolute file with exact raw chunk bytes read server-side — byte-lossless, zero chunk tokens in context; auto-loads `<chunk_path>.export.json` param_values sidecar when present) OR `state` object from fx_export_state OR `state_path` (path to fx_export_state sidecar .json OR raw chunk file). Prefer `chunk_path`/`state_path` for large presets like AD2. Refuses if BYPASS count != FX count; auto-restores original chunk if FX count changes. Verification: `verify_mode` 'auto' (default: if expected_params or state.param_values supplied, `verified` = params_mismatched_count==0 vs GetParamNormalized within param_tolerance; else exact <VST> text), 'params' (requires expected params) or 'chunk_text' (exact `<VST>` block text). Reports `verified`, `state_text_exact` (also mirrored as legacy `state_verified`), `params_compared`, `params_mismatched_count`, `params_verified`, `verification_note` — use param mode/`state` for Ozone/VST3s that recompress their binary state on load (block text differs while all 649 params match). dry_run supported."
     )]
     async fn fx_set_chunk(&self, Parameters(params): Parameters<FxSetChunkParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1)
@@ -10627,7 +12248,7 @@ impl ReaperUnifiedServer {
                 "track_index >= -1, fx_index >= 0 and item_index >= 0 required",
             );
         }
-        let args = match fx_chunk_bridge_args(&params) {
+        let args = match fx_chunk_bridge_args_with_files(&params) {
             Ok(a) => a,
             Err(e) => return command_error("INVALID_PARAMETER", e),
         };
@@ -10636,7 +12257,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_import_state",
-        description = "Convenience counterpart to fx_export_state for cross-DAW / cross-track FX state cloning: accepts `state` object from fx_export_state (or fx_get_chunk `data`) or raw `chunk` string and writes it into target `track_index`/`fx_index` via fx.set_chunk bridge logic (same safe FXID-preserving splice, FX count invariant rollback, state-block readback verification and single undo point as fx_set_chunk; dry_run supported)."
+        description = "Convenience counterpart to fx_export_state for cross-DAW / cross-track FX state cloning: accepts `state` object from fx_export_state (or fx_get_chunk `data`), `state_path` (sidecar export JSON path from `fx_export_state(output_path=...)` or raw chunk file path — read server-side, no inline chunk tokens), `chunk_path` or raw `chunk` string and writes it into target `track_index`/`fx_index` via fx.set_chunk bridge logic (same safe FXID-preserving splice, FX count invariant rollback, state-block readback verification and single undo point as fx_set_chunk; dry_run supported)."
     )]
     async fn fx_import_state(&self, Parameters(params): Parameters<FxSetChunkParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1)
@@ -10648,7 +12269,7 @@ impl ReaperUnifiedServer {
                 "track_index >= -1, fx_index >= 0 and item_index >= 0 required",
             );
         }
-        let args = match fx_chunk_bridge_args(&params) {
+        let args = match fx_chunk_bridge_args_with_files(&params) {
             Ok(a) => a,
             Err(e) => return command_error("INVALID_PARAMETER", e),
         };
@@ -11199,14 +12820,39 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Read track state in one read-only tool. action="list" = all tracks (with fixed_lanes summary on I_FREEMODE=2 tracks: lane_plays per lane where 0=lane off, 1=plays exclusively, 2=plays with others, -1=unknown, and all_lanes_play 0=none, 1=all, 2=some play); "get" = one track by track_index (with fixed_lanes); "mixer_state" = mixer snapshot; "peak" = peak levels for track_index (-1 = master track meter); "instruments" = tracks with instrument plugins. Replaces track_get_* tools."#
+        description = r#"Read tracks: action=list/get/mixer_state/peak/instruments (track_index for get/peak; -1=master for get/peak). compact=true flat rows; fields/exclude_fields projection supported. Read-only."#
     )]
     async fn track_read(
         &self,
         Parameters(params): Parameters<crate::consolidated::TrackReadParams>,
     ) -> String {
+        let is_list = matches!(params.action, crate::consolidated::TrackReadAction::List);
+        let compact = params.compact;
         match crate::consolidated::plan_track_read(&params) {
-            Ok(plan) => self.execute_planned(plan).await,
+            Ok(plan) => {
+                let raw = self.execute_planned(plan).await;
+                if !compact {
+                    return raw;
+                }
+                if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+                    && payload.get("success").and_then(Value::as_bool) == Some(true)
+                    && let Some(d) = payload.get_mut("data")
+                {
+                    if is_list {
+                        if let Some(arr) = d.get("tracks").and_then(Value::as_array) {
+                            let rows: Vec<Value> = arr.iter().map(compact_track_row).collect();
+                            if let Some(obj) = d.as_object_mut() {
+                                obj.insert("tracks".into(), Value::Array(rows));
+                            }
+                        }
+                    } else {
+                        let row = compact_track_row(d);
+                        *d = row;
+                    }
+                    return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+                }
+                raw
+            }
             Err(e) => command_error(e.code, e.message),
         }
     }
@@ -11509,6 +13155,7 @@ impl ReaperUnifiedServer {
             "tools": tools,
             "not_found": not_found,
             "not_allowed": not_allowed,
+            "projection_hint": "All domain tools accept optional fields (dotted allowlist like [\"tracks.name\",\"tracks.volume_db\"]) and exclude_fields (key names removed recursively, or dotted paths) in arguments — also inside reaper_tool_call arguments and each calls[] step.",
         }))
         .unwrap_or_else(|e| format!(r#"{{"success":false,"error":"{e}"}}"#))
     }
@@ -11630,33 +13277,18 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Configure multiple tracks at once (name, volume_db, pan, mute, solo, color RGB/hex, folder_depth, master_send) in one named undo with full track info readback. All tracks validated before writing unless create_missing=true. Supports dry_run: true (same validation; returns per-track `tracks` list with track_index, will_create, before and planned `after` properties without writing or creating tracks). Live run returns `tracks` with full build_track_info readback. Prefer this over repeated track_write or bridge_batch_execute for multi-track setup."#
+        description = r#"Configure multiple tracks at once (name, volume_db, pan, mute, solo, color RGB/hex, folder_depth, master_send) in one named undo with full track info readback, OR `append: [{name, volume_db, pan, mute}, ...]` to append N new tracks at the end without fillers and get exact `created_track_indices` back in order. All tracks validated before writing unless create_missing=true. Supports dry_run: true (same validation; returns per-track `tracks` list with track_index, will_create, before and planned `after` properties without writing or creating tracks). Live run returns `tracks` with full build_track_info readback. Prefer this over repeated track_write or bridge_batch_execute for multi-track setup."#
     )]
     async fn track_batch_configure(
         &self,
         Parameters(params): Parameters<TracksConfigureParams>,
     ) -> String {
-        if params.tracks.is_empty() || params.tracks.iter().any(|t| t.track_index < 0) {
-            return command_error(
-                "VALUE_OUT_OF_RANGE",
-                "tracks must be non-empty with track_index >= 0",
-            );
-        }
-        for (i, t) in params.tracks.iter().enumerate() {
-            if t.volume_db.is_some_and(|v| !v.is_finite()) || t.pan.is_some_and(|v| !v.is_finite())
-            {
-                return command_error(
-                    "VALUE_OUT_OF_RANGE",
-                    format!("tracks[{i}] volume_db/pan must be finite"),
-                );
-            }
-        }
-        self.execute_mutation(
-            "tracks.configure",
-            json!({"tracks": params.tracks, "create_missing": params.create_missing, "dry_run": params.dry_run}),
-            "tracks_configure",
-        )
-        .await
+        let args = match build_tracks_configure_args(&params) {
+            Ok(a) => a,
+            Err(msg) => return command_error("INVALID_PARAMETER", msg),
+        };
+        self.execute_mutation("tracks.configure", args, "tracks_configure")
+            .await
     }
 
     #[tool(
@@ -12273,35 +13905,34 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Low-level batch of raw bridge command names (bridge command names with DOTS, NOT MCP tool names with underscores — mapping examples: MCP `fx_eq_set_band` -> bridge `fx.eq_set_band` with same args `{track_index, fx_index, band, gain_db, ...}`; MCP `item_batch_apply` -> bridge `item.apply_batch`; MCP `marker_batch_apply` -> bridge `marker.apply_batch` or use dedicated `marker_batch_apply`; MCP `envelope_batch_apply` -> bridge `automation.apply` with `{writes}` — use `reaper_tool_describe` or dedicated tools when dot name is non-obvious, or `reaper_tool_call(calls=[...])` for domain tool names with Rust schema validation). Batch executes in ONE bridge roundtrip and ONE undo block labeled MCP: batch_execute (~8x faster than sequential MCP calls for 12+ FX/EQ edits). Validation and failure semantics: Validates command names and argument object structure before execution; on a step failure, default stop_on_error=true stops after that step (by default already-completed earlier steps are NOT rolled back automatically, only grouped in the shared MCP: batch_execute undo block). Pass `atomic: true` to automatically undo/roll back prior completed steps on failure (`rolled_back` and `undone_steps` in response; `atomic` implies stop_on_error=true). Returns success=false, failed_index, rolled_back and an errors array. Supports dry_run. Prefer dedicated MCP tools when one exists (item_batch_apply, marker_batch_apply, track_batch_configure) or typed `reaper_tool_call` `calls` for atomic cross-tool transactions with Rust schema validation."#
+        description = r#"Low-level batch of bridge commands in ONE bridge roundtrip and ONE undo block. Names with DOTS are passed straight to bridge handlers; underscore-style names (e.g. `fx_eq_set_band` -> `fx.eq_set_band`, `take_fx_set_param` -> `take_fx.set_param`, `item_batch_apply` -> `item.apply_batch`, `track_batch_configure` -> `tracks.configure`, legacy aliases and `track_write` with action) are auto-resolved in Rust when they map unambiguously to a real bridge handler with the SAME args shape (response `data.command_resolution` lists translated names; unknown/ambiguous names fail with INVALID_PARAMETER before touching REAPER — use `reaper_tool_call(calls=[...])` for domain tools needing argument translation or `reaper_tool_describe` when dot name is non-obvious). Batch executes in ONE bridge roundtrip and ONE undo block labeled MCP: batch_execute (~8x faster than sequential MCP calls for 12+ FX/EQ edits). Validation and failure semantics: Validates command names and argument object structure before execution; on a step failure, default stop_on_error=true stops after that step (by default already-completed earlier steps are NOT rolled back automatically, only grouped in the shared MCP: batch_execute undo block). Pass `atomic: true` to automatically undo/roll back prior completed steps on failure (`rolled_back` and `undone_steps` in response; `atomic` implies stop_on_error=true). Returns success=false, failed_index, rolled_back and an errors array. Supports dry_run. Prefer dedicated MCP tools when one exists (item_batch_apply, marker_batch_apply, track_batch_configure) or typed `reaper_tool_call` `calls` for atomic cross-tool transactions with Rust schema validation."#
     )]
     async fn bridge_batch_execute(
         &self,
         Parameters(params): Parameters<BatchExecuteParams>,
     ) -> String {
-        let single = params.command.is_some();
-        if let Some(list) = &params.commands
-            && (list.is_empty() || list.len() > 100)
+        let (val, resolution_log) = match build_bridge_batch_args(&params) {
+            Ok(v) => v,
+            Err(msg) => return command_error("INVALID_PARAMETER", msg),
+        };
+        let raw = self
+            .execute_bridge_with_timeout(
+                "batch.execute",
+                val,
+                Some("MCP: batch_execute".into()),
+                Duration::from_secs(120),
+            )
+            .await;
+        if resolution_log.is_empty() {
+            return raw;
+        }
+        if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+            && let Some(d) = payload.get_mut("data").and_then(Value::as_object_mut)
         {
-            return command_error("INVALID_PARAMETER", "commands must contain 1..100 items");
+            d.insert("command_resolution".into(), Value::Array(resolution_log));
+            return serde_json::to_string_pretty(&payload).unwrap_or(raw);
         }
-        if params.commands.is_none() && !single {
-            return command_error(
-                "INVALID_PARAMETER",
-                "Provide commands array or command for a single command",
-            );
-        }
-        let mut val = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
-        if let Some(list) = &params.commands {
-            val["commands"] = serde_json::to_value(list).unwrap_or_else(|_| json!([]));
-        }
-        self.execute_bridge_with_timeout(
-            "batch.execute",
-            val,
-            Some("MCP: batch_execute".into()),
-            Duration::from_secs(120),
-        )
-        .await
+        raw
     }
 
     #[tool(
@@ -12398,7 +14029,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Ensure REAPER bridges are installed, registered for REAPER startup and running with current build. Safe on already-running REAPER: delegates a tiny heartbeat-checking bootstrap script without restarting REAPER or touching project tracks, after a short startup grace window so concurrent __startup.lua starts are not duplicated. Detects stale running bridge builds via heartbeat script hashes; when stale and reload_stale_bridges is false (default), returns restart_required=true with instructions instead of silently claiming everything is fine. Pass reload_stale_bridges=true to cooperatively stop stale bridge loops and reload updated scripts in place (serializes with all other setup/bootstrap calls on the shared cross-process auto_setup.lock, skips auto-setup rate-limit and never launches or restarts REAPER; stale/dead/0-byte lock files are reclaimed automatically). If Lua bridge is dead and reload via spawn fails, bridge_run_script_file can also launch scripts through the surviving bridge. allow_reaper_restart defaults false and full REAPER process restarts are never forced. Also runs automatically in the background on server start."#
+        description = r#"Ensure REAPER bridges are installed, registered for REAPER startup and running with current build. Safe on already-running REAPER: delegates a tiny heartbeat-checking bootstrap script without restarting REAPER or touching project tracks, after a short startup grace window so concurrent __startup.lua starts are not duplicated. Detects stale running bridge builds via heartbeat script hashes; when stale and reload_stale_bridges is false (default), returns restart_required=true with instructions instead of silently claiming everything is fine. Pass reload_stale_bridges=true to cooperatively stop stale bridge loops and reload updated scripts in place (serializes with all other setup/bootstrap calls on the shared cross-process auto_setup.lock, skips auto-setup rate-limit and never launches or restarts REAPER; stale/dead/0-byte lock files are reclaimed automatically). If Lua bridge is dead and reload via spawn fails, bridge_run_script_file can also launch scripts through the surviving bridge. allow_reaper_restart defaults false and full REAPER process restarts are never forced. Render/job-aware guard: skips cleanly with `{ok:false, skipped:true, reason:"render_or_job_in_progress", active_job_ids:[...]}` (success=true, no MCP error) instead of bootstrapping during renders/modals, and never spawns a second reaper.exe when REAPER is already running (`bridge_unreachable_while_reaper_running` if no bridge loop survives to delegate through). Startup background auto-setup can be disabled per server process via `--no-startup-auto-setup` or env `REAPER_UNIFIED_DISABLE_STARTUP_AUTO_SETUP=1`."#
     )]
     async fn reaper_setup(&self, Parameters(params): Parameters<ReaperSetupParams>) -> String {
         let opts = setup::SetupOptions {
@@ -12413,7 +14044,7 @@ impl ReaperUnifiedServer {
         let payload = match result {
             Ok(Ok(report)) => {
                 let mut v = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
-                v["success"] = Value::Bool(report.ok);
+                v["success"] = Value::Bool(report.ok || report.skipped);
                 v
             }
             Ok(Err(error)) => json!({"success": false, "error": {"message": error.to_string()}}),
@@ -12473,7 +14104,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Read global REAPER Preferences values by keys (array or JSON array string) or category/search. Returns value, found, known, catalog metadata, ini_path, changed_since_last_snapshot and audio_status. Read-only."
+        description = "Read global REAPER Preferences by keys/category/search (or SRM log setting key srm.log.max_result_bytes / category=srm_server, offline). Returns keys[{key,value,found,known,...}], ini_path, audio_status. Read-only."
     )]
     async fn config_get(&self, Parameters(params): Parameters<ConfigGetParams>) -> String {
         if let Some(keys) = &params.keys
@@ -12486,12 +14117,50 @@ impl ReaperUnifiedServer {
                 "keys must be an array of strings or a JSON array string",
             );
         }
+        let srm_key = crate::logging::SRM_LOG_MAX_RESULT_KEY;
+        if params.category.as_deref() == Some("srm_server") {
+            return self.srm_config_get_local_response();
+        }
+        let key_list: Option<Vec<String>> = params.keys.as_ref().and_then(parse_string_list_value);
+        if let Some(list) = &key_list
+            && !list.is_empty()
+            && list.iter().all(|k| k == srm_key)
+        {
+            return self.srm_config_get_local_response();
+        }
+        if let Some(list) = &key_list
+            && list.iter().any(|k| k == srm_key)
+            && list.iter().any(|k| k != srm_key)
+        {
+            let non_srm: Vec<String> = list
+                .iter()
+                .filter(|k| k.as_str() != srm_key)
+                .cloned()
+                .collect();
+            let mut args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+            args["keys"] = json!(non_srm);
+            let raw = self.execute_read_only("config.get", args).await;
+            if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+                && payload.get("success").and_then(Value::as_bool) == Some(true)
+                && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
+            {
+                let keys_arr = data.entry("keys").or_insert_with(|| json!([]));
+                if let Some(arr) = keys_arr.as_array_mut() {
+                    arr.push(self.srm_config_row());
+                }
+                if let Some(n) = data.get("keys").and_then(Value::as_array).map(Vec::len) {
+                    data.insert("count".into(), json!(n));
+                }
+                return serde_json::to_string_pretty(&payload).unwrap_or(raw);
+            }
+            return raw;
+        }
         let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
         self.execute_read_only("config.get", args).await
     }
 
     #[tool(
-        description = "Change global REAPER Preferences (not project settings). Validates all values/ranges/enums before any write; auto-saves a snapshot to <bridge_root>/backups/config/<id>.json (last 50 kept) plus one full reaper.ini backup per bridge session. Does NOT use project_undo (undo_supported=false; revert via config_restore with backup_id). High-risk keys (risk=high), raw keys (allow_raw=true) and reinit_audio=true require confirm=true (otherwise CONFIRM_REQUIRED); dry_run=true returns a plan without writing, snapshots or undo. Read-only audio keys return KEY_READ_ONLY."
+        description = "Change global REAPER Preferences (or SRM setting srm.log.max_result_bytes 1024..10485760 in srm_server_settings.json, live-applied). Validates values/ranges before write; auto-backups snapshots (revert via config_restore backup_id; NOT project_undo). High-risk/raw keys and reinit_audio=true need confirm=true; dry_run=true previews plan. SRM key: dry_run supported, undo_supported=false."
     )]
     async fn config_set(&self, Parameters(params): Parameters<ConfigSetParams>) -> String {
         if let Some(p) = params.persist
@@ -12508,6 +14177,99 @@ impl ReaperUnifiedServer {
                 "INVALID_PARAMETER",
                 "entries must be an array of objects or a JSON array string",
             );
+        }
+        let srm_key = crate::logging::SRM_LOG_MAX_RESULT_KEY;
+        let raw_entries: Vec<Value> = if let Some(k) = &params.key {
+            vec![json!({"key": k, "value": params.value.clone().unwrap_or(Value::Null)})]
+        } else if let Some(ev) = &params.entries {
+            parse_entries_value(ev).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut srm_vals: Vec<Value> = Vec::new();
+        let mut rest_entries: Vec<Value> = Vec::new();
+        for e in &raw_entries {
+            if e.get("key").and_then(Value::as_str) == Some(srm_key) {
+                srm_vals.push(e.get("value").cloned().unwrap_or(Value::Null));
+            } else {
+                rest_entries.push(e.clone());
+            }
+        }
+        if !srm_vals.is_empty() {
+            let mut parsed_vals: Vec<usize> = Vec::new();
+            for v in &srm_vals {
+                let n = v
+                    .as_u64()
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && f.fract() == 0.0)
+                            .map(|f| f as u64)
+                    })
+                    .and_then(|n| usize::try_from(n).ok());
+                match n.filter(|n| (1024..=10_485_760).contains(n)) {
+                    Some(valid) => parsed_vals.push(valid),
+                    None => {
+                        return command_error(
+                            "INVALID_PARAMETER",
+                            format!(
+                                "{srm_key} must be an integer in 1024..10485760 (1 KiB..10 MiB)"
+                            ),
+                        );
+                    }
+                }
+            }
+            let mut applied_rows: Vec<Value> = Vec::new();
+            for new_val in parsed_vals {
+                let old_val = self.operation_logger.max_result_bytes();
+                if params.dry_run != Some(true)
+                    && let Err(e) = self.operation_logger.set_max_result_bytes(new_val)
+                {
+                    return command_error(
+                        "SRM_CONFIG_WRITE_FAILED",
+                        format!("Failed to persist {srm_key} to disk: {e}"),
+                    );
+                }
+                applied_rows.push(json!({
+                    "key": srm_key, "old_value": old_val, "new_value": new_val, "value": new_val,
+                    "verified": params.dry_run != Some(true),
+                }));
+            }
+            if rest_entries.is_empty() {
+                let dry = params.dry_run == Some(true);
+                return serde_json::to_string_pretty(&json!({
+                    "success": true,
+                    "engine": "rust_disk",
+                    "data": {
+                        "dry_run": dry,
+                        "applied": if dry { 0 } else { applied_rows.len() },
+                        "would_apply_count": if dry { json!(applied_rows.len()) } else { Value::Null },
+                        "verified": !dry,
+                        "undo_supported": false,
+                        "entries": applied_rows,
+                        "path": crate::logging::srm_settings_file(self.operation_logger.path()).to_string_lossy(),
+                        "note": if dry {
+                            "Dry run plan only — nothing written. SRM settings are not covered by project_undo or config_restore; revert by setting old_value back."
+                        } else {
+                            "SRM server setting saved and applied immediately (not covered by project_undo or config_restore; revert by setting old_value back)."
+                        },
+                    }
+                }))
+                .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+            }
+            let mut args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+            args["entries"] = json!(rest_entries);
+            args["key"] = Value::Null;
+            args["value"] = Value::Null;
+            let raw = self.execute_config_command("config.set", args).await;
+            if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("srm_entries".into(), Value::Array(applied_rows));
+                if let Ok(text) = serde_json::to_string_pretty(&payload) {
+                    return text;
+                }
+            }
+            return raw;
         }
         let args = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
         self.execute_config_command("config.set", args).await
@@ -13004,7 +14766,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "compare_audio_files",
-        description = "Offline A/B of rendered audio files in pure native Rust DSP (project read-only, readOnlyHint=true, bridge offline OK for file paths). SINGLE-WINDOW mode (no batch fields): path_a, path_b + optional start_time_a/end_time_a, start_time_b/end_time_b -> LUFS/LRA/micro-crest/crest/PLR/true-peak table, 5 perceptual zones, octave bands with center_hz (delta_db respects normalize='lufs'|'power'|'none', raw_delta_db un-normalized; share_pct/share_delta_pp are raw linear power shares, NOT normalized tilt), stereo_overall, 8 mastering stereo_bands (range_hz given; zone and stereo8 band edges differ), source_window, window_mismatch_warning. BATCH FRAGMENT MODE (any of fragments, from_project_markers=true, window_s, reference='group_median'): decodes PCM once per file, compares sections on strict timeline by default (align_lag=false, never chases LUFS windows like measure_compare_to_reference). Fragments: {name?, group?, start, end, start_a?, end_a?, start_b?, end_b?} or [start, end] (start/end on A/project timeline; B window = [start+offset_b_s, end+offset_b_s] unless overridden). Or from_project_markers=true via read-only marker.get_all on live bridge (regions if any, else point markers with last ending at project length; marker_min_duration_s default 0.5s). Or window_s/hop_s fixed grid over B. Supports different sample rates (native PSD, sr_a/sr_b reported). PER FRAGMENT: pair metrics (octave_bands omitted in compact or include_octave_bands=false; stereo_bands only with include_stereo_bands=true), rms_delta_db (raw B-A), lag_ms & lag_ncc (align_lag=true; >0 = B late), lag_drift_ms (first vs last third drift for clock/SR mismatch), env_corr (dB RMS envelope Pearson over env_window_ms), spec_cos_linear/spec_cos_log (band power cosine and mean-centered dB shape cosine), wave_corr_l/r (caveat: synth LFO/unison/reverb phase lowers it even on identical mixes — never pass/fail on it alone), clipping sample counts (>=0 and >=-0.01 dBFS), dc_offset, lr_correlation/lr_corr_min, mono_loss_db, dropout_seconds (sliding 1s windows, 0.25s hop merged runs {t=offset in fragment, duration_s, a_rms_db, b_rms_db}), clicks_count & click_times_s (sample discontinuities), worst_bands (top 3 |raw_delta_db| among bands within 45 dB of fragment RMS — skips deep leakage bins), pass & flags (invariant pass == flags.is_empty()), severity (0-100), hints. Raw `flags`/`pass` use un-normalized deltas (band_delta on raw_delta_db, rms_delta on raw rms_delta_db) plus dropout/polarity_flip/clock_drift/env_corr/spec_cos/optional thresholds; `pass_tonal`/`flags_tonal` omit raw rms_delta and flag band_delta_norm on normalized delta_db (respecting normalize) — use pass_tonal with normalize='lufs' when loudness change is intentional. hints are non-empty ONLY on pass=false fragments (empty on pass=true). clicks_count==clicks_b_count with clicks_a_count reported (click hint only when clicks_max set or B exceeds 1.25*A+10); limiter hint only when samples>=-0.01dBFS or true_peak>0 dBTP; rms_residual_db/rms_residual_rel_db (B-A overlap residual) and gain_fit residual fields. Band flags and worst_bands share eligibility (within 40 dB of fragment RMS and >=0.05% power share).5, band_raw_delta_db=3.0, env_corr_min=0.85, spec_cos_min=0.98, clock_drift_max_ms=2.0; dropout_ref_min_rms_dbfs=-35, dropout_diff_db=18, dropout_threshold_dbfs optional). TOP-LEVEL summary: fragments_total/passed/flagged, flagged_sections_ranked ({index,name,severity,top_reason} by severity desc), global metrics once + global_lag_ms (computed once via FFT cross-correlation with median sub-window voting over <=40s overlap; also top-level). reference='group_median': path_a optional, compares fragment to group median (group field or name without trailing digits, e.g. ch1/ch2->ch; grid uses group 'grid'). Native-Rust disk outputs (never dirty project, written in BOTH single-window and batch modes): output_plot_path and output_spectrogram_plot_path (A/B spectra/RMS or B-A diff spectrograms). output_report_json_path (batch) saves FULL non-compacted JSON. Single-window mode also honors compact=true (omits octave_bands/stereo_bands) and include_octave_bands/include_stereo_bands. DAW port workflow: render master via render_project (start_time/end_time exact range; track_indices SIP fix #24 built in), then ONE batch compare_audio_files call with normalize='none'."
+        description = "Offline A/B of rendered audio files in pure native Rust DSP (project read-only, readOnlyHint=true, bridge offline OK for file paths). SINGLE-WINDOW mode (no batch fields): path_a, path_b + optional start_time_a/end_time_a, start_time_b/end_time_b -> LUFS/LRA/micro-crest/crest/PLR/true-peak table, 5 perceptual zones, octave bands with center_hz (delta_db respects normalize='lufs'|'power'|'none', raw_delta_db un-normalized; share_pct/share_delta_pp are raw linear power shares, NOT normalized tilt), stereo_overall, 8 mastering stereo_bands (range_hz given; zone and stereo8 band edges differ), source_window, window_mismatch_warning. BATCH FRAGMENT MODE (any of fragments, from_project_markers=true, window_s, reference='group_median'): decodes PCM once per file, compares sections on strict timeline by default (align_lag=false, never chases LUFS windows like measure_compare_to_reference). Fragments: {name?, group?, start, end, start_a?, end_a?, start_b?, end_b?} or [start, end] (start/end on A/project timeline; B window = [start+offset_b_s, end+offset_b_s] unless overridden). Or from_project_markers=true via read-only marker.get_all on live bridge (regions if any, else point markers with last ending at project length; marker_min_duration_s default 0.5s). Or window_s/hop_s fixed grid over B. Supports different sample rates (native PSD, sr_a/sr_b reported). PER FRAGMENT: pair metrics (octave_bands omitted in compact or include_octave_bands=false; stereo_bands only with include_stereo_bands=true), rms_delta_db (raw B-A), lag_ms & lag_ncc (align_lag=true; >0 = B late), lag_drift_ms (first vs last third drift for clock/SR mismatch), env_corr (dB RMS envelope Pearson over env_window_ms), spec_cos_linear/spec_cos_log (band power cosine and mean-centered dB shape cosine), wave_corr_l/r (caveat: synth LFO/unison/reverb phase lowers it even on identical mixes — never pass/fail on it alone), clipping sample counts (>=0 and >=-0.01 dBFS), dc_offset, lr_correlation/lr_corr_min, mono_loss_db, dropout_seconds (sliding 1s windows, 0.25s hop merged runs {t=offset in fragment, duration_s, a_rms_db, b_rms_db}), clicks_count & click_times_s (sample discontinuities), worst_bands (top 3 |raw_delta_db| among bands within 45 dB of fragment RMS — skips deep leakage bins), pass & flags (invariant pass == flags.is_empty()), severity (0-100), hints. Raw `flags`/`pass` use un-normalized deltas (band_delta on raw_delta_db, rms_delta on raw rms_delta_db) plus dropout/polarity_flip/clock_drift/env_corr/spec_cos/optional thresholds; `pass_tonal`/`flags_tonal` omit raw rms_delta and flag band_delta_norm on normalized delta_db (respecting normalize) — use pass_tonal with normalize='lufs' when loudness change is intentional. hints are non-empty ONLY on pass=false fragments (empty on pass=true). clicks_count==clicks_b_count with clicks_a_count reported (click hint only when clicks_max set or B exceeds 1.25*A+10); limiter hint only when samples>=-0.01dBFS or true_peak>0 dBTP; rms_residual_db/rms_residual_rel_db (B-A overlap residual) and gain_fit residual fields. Band flags and worst_bands share eligibility (within 40 dB of fragment RMS and >=0.05% power share).5, band_raw_delta_db=3.0, env_corr_min=0.85, spec_cos_min=0.98, clock_drift_max_ms=2.0; dropout_ref_min_rms_dbfs=-35, dropout_diff_db=18, dropout_threshold_dbfs optional). TOP-LEVEL summary: fragments_total/passed/flagged, flagged_sections_ranked ({index,name,severity,top_reason} by severity desc), global metrics once + global_lag_ms (computed once via FFT cross-correlation with median sub-window voting over <=40s overlap; also top-level). reference='group_median': path_a optional, compares fragment to group median (group field or name without trailing digits, e.g. ch1/ch2->ch; grid uses group 'grid'). Native-Rust disk outputs (never dirty project, written in BOTH single-window and batch modes): output_plot_path and output_spectrogram_plot_path (A/B spectra/RMS or B-A diff spectrograms). output_report_json_path (batch) saves FULL non-compacted JSON. Single-window mode also honors compact=true (omits octave_bands/stereo_bands) and include_octave_bands/include_stereo_bands. Token-slim diff view: diff_only=true (deltas only in zones + loudness_and_dynamics), band_fields=[...] allowlist per band, metrics=[...] metric allowlist, bands='array' (row arrays + zones_fields). DAW port workflow: render master via render_project (start_time/end_time exact range; track_indices SIP fix #24 built in), then ONE batch compare_audio_files call with normalize='none'."
     )]
     async fn compare_audio_files(
         &self,
@@ -13533,6 +15295,21 @@ impl ServerHandler for ReaperUnifiedServer {
             request = rewritten;
         }
         let raw_tool = request.name.to_string();
+        let outer_projection: Option<FieldProjection> =
+            if let Some(args_map) = request.arguments.as_mut() {
+                if raw_tool == s::META_CALL {
+                    let p = extract_projection_from_map_flags(args_map, true, true);
+                    if p.is_empty() { None } else { Some(p) }
+                } else if !s::is_meta_tool(&raw_tool)
+                    && let Some(t) = domain.iter().find(|t| t.name == raw_tool)
+                {
+                    extract_projection_for_tool(args_map, t)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         let raw_args = Value::Object(request.arguments.clone().unwrap_or_default());
         let request_meta = serde_json::to_value(&request.meta)
             .unwrap_or_else(|error| json!({"serialization_error": error.to_string()}));
@@ -13545,6 +15322,7 @@ impl ServerHandler for ReaperUnifiedServer {
         let mut effective_request = request.clone();
         let mut direct_exec: Option<(String, Value, String)> = None;
         let mut pre_blocked: Option<CallToolResponse> = None;
+        let mut inner_projection: Option<FieldProjection> = None;
         let mut batch_plan: Option<TypedBatchPlan> = None;
         let mut single_undo_label: Option<String> = None;
 
@@ -13650,6 +15428,8 @@ impl ServerHandler for ReaperUnifiedServer {
                                     {
                                         map.insert("dry_run".to_string(), json!(true));
                                     }
+                                    inner_projection =
+                                        extract_projection_for_tool(&mut map, target);
                                     log_args = Value::Object(map.clone());
                                     let target_supports_dry_run = target
                                         .input_schema
@@ -13849,13 +15629,36 @@ impl ServerHandler for ReaperUnifiedServer {
                 if let ContentBlock::Text(t) = block
                     && let Ok(v) = serde_json::from_str::<Value>(&t.text)
                 {
-                    return v.get("success") == Some(&json!(false))
-                        || v.get("ok") == Some(&json!(false));
+                    return response_body_is_failure(&v);
                 }
                 false
             });
             if failed_body {
                 res.is_error = Some(true);
+            }
+        }
+
+        let projections: Vec<FieldProjection> = [outer_projection, inner_projection]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !projections.is_empty()
+            && let Ok(CallToolResponse::Complete(res)) = result.as_mut()
+            && res.is_error != Some(true)
+        {
+            for block in &mut res.content {
+                if let ContentBlock::Text(t) = block
+                    && let Ok(mut v) = serde_json::from_str::<Value>(&t.text)
+                    && v.get("success") != Some(&json!(false))
+                    && v.get("ok") != Some(&json!(false))
+                {
+                    for p in &projections {
+                        p.apply(&mut v);
+                    }
+                    if let Ok(serialized) = serde_json::to_string_pretty(&v) {
+                        t.text = serialized;
+                    }
+                }
             }
         }
 
@@ -13910,6 +15713,404 @@ impl ServerHandler for ReaperUnifiedServer {
         info.server_info = implementation;
         info.instructions = Some(crate::surface::build_instructions(&self.surface));
         info
+    }
+}
+
+impl ReaperUnifiedServer {
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_render_via_cli(
+        &self,
+        kind: &str,
+        render_args: Value,
+        run_async: bool,
+        timeout_secs: f64,
+        overwrite: bool,
+        fallback: bool,
+        slow_ratio: Option<f64>,
+        expected_sf_label: Option<String>,
+        expected_sf_bits: Option<u32>,
+        is_wav_target: bool,
+    ) -> String {
+        if !timeout_secs.is_finite() || timeout_secs < 1.0 {
+            return command_error(
+                "INVALID_PARAMETER",
+                "cli_timeout_seconds (timeout_seconds) must be a finite number >= 1",
+            );
+        }
+        let timeout_secs = timeout_secs.min(7200.0);
+        let bridge_root = self.bridge.lua_root().to_path_buf();
+        let job_id = uuid::Uuid::new_v4().simple().to_string();
+        let cli_temp_dir = bridge_root.join("cli_render_jobs").join(&job_id);
+        if let Err(e) = tokio::fs::create_dir_all(&cli_temp_dir).await {
+            return command_error(
+                "CLI_RENDER_IO",
+                format!(
+                    "Cannot create CLI job temp directory {}: {e}",
+                    cli_temp_dir.display()
+                ),
+            );
+        }
+        let rpp_path = cli_temp_dir.join("snapshot.rpp");
+        let prep_raw = self
+            .execute_bridge_with_timeout(
+                "render.cli_prepare",
+                json!({
+                    "kind": kind,
+                    "rpp_path": rpp_path.to_string_lossy(),
+                    "render_args": render_args.clone(),
+                }),
+                Some("MCP: render_via_cli snapshot (state restored)".into()),
+                Duration::from_secs(60),
+            )
+            .await;
+
+        let d = match serde_json::from_str::<Value>(&prep_raw) {
+            Ok(v) if v.get("success").and_then(Value::as_bool) == Some(true) => {
+                v.get("data").cloned().unwrap_or(json!({}))
+            }
+            _ => {
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+                return prep_raw;
+            }
+        };
+        let targets: Vec<String> = d
+            .get("targets")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+            return command_error(
+                "CLI_RENDER_NO_TARGETS",
+                "render.cli_prepare returned no target file paths",
+            );
+        }
+
+        let exe_from_bridge = d
+            .get("exe_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let exe_path = crate::render_cli::resolve_reaper_cli_executable(exe_from_bridge.as_deref());
+        let Some(exe_path) = exe_path else {
+            let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+            return command_error(
+                "CLI_RENDER_EXE_NOT_FOUND",
+                "Could not locate REAPER executable for out-of-process CLI render (set STAINLESS_REAPER_MCP_REAPER_EXE)",
+            );
+        };
+
+        let backup_pairs = match crate::render_cli::prepare_existing_target_backups(
+            &targets,
+            overwrite,
+            &cli_temp_dir,
+        ) {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+                let code = if msg.starts_with("Render target already exists") {
+                    "RENDER_TARGET_EXISTS"
+                } else {
+                    "CLI_RENDER_IO"
+                };
+                return command_error(code, msg);
+            }
+        };
+
+        let stderr_log = cli_temp_dir.join("stderr.log");
+        let stdout_log = cli_temp_dir.join("stdout.log");
+        let open_logs = (|| -> std::io::Result<(std::fs::File, std::fs::File)> {
+            let ef = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&stderr_log)?;
+            let of = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&stdout_log)?;
+            Ok((ef, of))
+        })();
+        let (err_file, out_file) = match open_logs {
+            Ok(f) => f,
+            Err(e) => {
+                crate::render_cli::restore_backup_pairs(&backup_pairs);
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+                return command_error(
+                    "CLI_RENDER_IO",
+                    format!(
+                        "Cannot open child log files in {}: {e}",
+                        cli_temp_dir.display()
+                    ),
+                );
+            }
+        };
+
+        let cfg_file = d
+            .get("cfg_file")
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file());
+        let cli_args = crate::render_cli::build_reaper_cli_args(cfg_file.as_deref(), &rpp_path);
+        let mut cmd = std::process::Command::new(&exe_path);
+        cmd.args(&cli_args)
+            .current_dir(&cli_temp_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(out_file))
+            .stderr(std::process::Stdio::from(err_file))
+            .env(
+                "REAPER_UNIFIED_BRIDGE_DIR",
+                cli_temp_dir.join("child_bridge_root"),
+            )
+            .env("STAINLESS_REAPER_MCP_AUTO_SETUP", "0");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let spawn_res = cmd.spawn();
+        drop(cmd);
+        let child = match spawn_res {
+            Ok(c) => c,
+            Err(e) => {
+                crate::render_cli::restore_backup_pairs(&backup_pairs);
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+                return command_error(
+                    "CLI_RENDER_SPAWN_FAILED",
+                    format!("Failed to spawn {} for CLI render: {e}", exe_path.display()),
+                );
+            }
+        };
+        let child_pid = child.id();
+
+        let job_path = bridge_root.join("jobs").join(format!("{job_id}.json"));
+        let job_file_str = job_path.to_string_lossy().into_owned();
+        let cancel_marker_path = bridge_root.join("jobs").join(format!("{job_id}.cancel"));
+        let timeout_dur = Duration::from_secs_f64(timeout_secs);
+
+        let mut result_map = serde_json::Map::new();
+        for k in [
+            "start_time",
+            "end_time",
+            "format_code",
+            "render_format_effective",
+            "render_bounds_flag",
+            "tail_seconds",
+        ] {
+            if let Some(v) = d.get(k).filter(|x| !x.is_null()) {
+                result_map.insert(k.to_string(), v.clone());
+            }
+        }
+        result_map.insert("render_via_cli".into(), json!(true));
+        let req_sf = d
+            .get("requested_sample_format")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| expected_sf_label.clone());
+        if let Some(sf) = &req_sf {
+            result_map.insert("requested_sample_format".into(), json!(sf));
+        }
+        let audio_s = d
+            .get("audio_seconds")
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| {
+                let s = d.get("start_time").and_then(Value::as_f64).unwrap_or(0.0);
+                let e = d.get("end_time").and_then(Value::as_f64).unwrap_or(0.0);
+                (e - s).max(0.0)
+            });
+        let manifest_entries = d
+            .get("manifest_entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let manifest_folder = if kind == "render.stems" {
+            d.get("folder")
+                .and_then(Value::as_str)
+                .map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+        if kind == "render.stems" {
+            let stems_v = d
+                .get("stems_base")
+                .cloned()
+                .unwrap_or_else(|| json!(manifest_entries.clone()));
+            result_map.insert("stems".into(), stems_v.clone());
+            result_map.insert("files".into(), stems_v);
+            if let Some(f) = d.get("folder").cloned() {
+                result_map.insert("folder".into(), f);
+            }
+            result_map.insert("through_master".into(), json!(false));
+        } else {
+            result_map.insert(
+                "files".into(),
+                d.get("files_base").cloned().unwrap_or_else(|| json!([])),
+            );
+            if let Some(o) = d
+                .get("output")
+                .cloned()
+                .or_else(|| targets.first().map(|t| json!(t)))
+            {
+                result_map.insert("output".into(), o);
+            }
+        }
+
+        let sup_cfg = crate::render_cli::CliSupervisorConfig {
+            job_id: job_id.clone(),
+            job_path: job_path.clone(),
+            cancel_marker_path: cancel_marker_path.clone(),
+            temp_dir: cli_temp_dir.clone(),
+            stderr_log_path: stderr_log,
+            kind: kind.to_string(),
+            targets: targets.clone(),
+            result_base: Value::Object(result_map),
+            manifest_folder,
+            manifest_entries,
+            audio_seconds: audio_s,
+            timeout: timeout_dur,
+            backup_pairs,
+        };
+        std::thread::spawn(move || {
+            crate::render_cli::run_cli_supervisor(child, sup_cfg);
+        });
+
+        if run_async {
+            return serde_json::to_string_pretty(&json!({
+                "success": true,
+                "engine": "rust_cli_render",
+                "data": {
+                    "started": true,
+                    "job_id": job_id,
+                    "state": "rendering",
+                    "action": kind,
+                    "render_via_cli": true,
+                    "job_file": job_file_str,
+                    "status_tool": "track_job_status",
+                    "child_pid": child_pid,
+                    "timeout_seconds": timeout_secs,
+                    "files_planned": targets,
+                    "note": "Out-of-process `reaper -renderproject` child render started. Live REAPER main thread is NOT blocked. Poll track_job_status(job_id) — on poll timeout it returns success=true, wait_timed_out=true (keep polling, NEVER start another render for this window). Cancel cleanly with track_job_cancel(job_id).",
+                }
+            }))
+            .unwrap_or_else(|_| r#"{"success":true}"#.to_string());
+        }
+
+        let await_deadline =
+            std::time::Instant::now() + Duration::from_secs_f64(timeout_secs + 20.0);
+        let mut terminal_job: Option<Value> = None;
+        while std::time::Instant::now() < await_deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(text) = tokio::fs::read_to_string(&job_path).await
+                && let Ok(j) = serde_json::from_str::<Value>(&text)
+            {
+                let st = j.get("state").and_then(Value::as_str).unwrap_or("");
+                if matches!(st, "finished" | "failed") {
+                    terminal_job = Some(j);
+                    break;
+                }
+            }
+        }
+
+        let enhance = |raw: String| -> String {
+            let enh = enhance_render_result_json_with(raw, slow_ratio);
+            if is_wav_target
+                && let Some(sf) = expected_sf_label.as_deref()
+                && let Ok(mut payload) = serde_json::from_str::<Value>(&enh)
+                && payload.get("success").and_then(Value::as_bool) == Some(true)
+                && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
+            {
+                apply_format_match_check(data, sf, expected_sf_bits.unwrap_or(0));
+                if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                    return s;
+                }
+            }
+            enh
+        };
+
+        match terminal_job {
+            Some(j) if j.get("state").and_then(Value::as_str) == Some("finished") => {
+                let res_v = j.get("result").cloned().unwrap_or(json!({}));
+                let wrapped = json!({"success": true, "engine": "rust_cli_render", "data": res_v})
+                    .to_string();
+                let out = enhance(wrapped);
+                if let Ok(mut payload) = serde_json::from_str::<Value>(&out)
+                    && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
+                {
+                    data.insert("job_file".into(), json!(job_file_str));
+                    return serde_json::to_string_pretty(&payload).unwrap_or(out);
+                }
+                out
+            }
+            Some(j) => {
+                let cancelled = j.get("cancelled").and_then(Value::as_bool) == Some(true);
+                if !cancelled && fallback {
+                    let fb_timeout = if kind == "render.project" { 600 } else { 900 };
+                    let label = if kind == "render.project" {
+                        "MCP: render_project".into()
+                    } else {
+                        "MCP: render_stems".into()
+                    };
+                    let fb_raw = self
+                        .execute_bridge_with_timeout(
+                            kind,
+                            render_args,
+                            Some(label),
+                            Duration::from_secs(fb_timeout),
+                        )
+                        .await;
+                    let out = enhance(fb_raw);
+                    if let Ok(mut payload) = serde_json::from_str::<Value>(&out)
+                        && payload.get("success").and_then(Value::as_bool) == Some(true)
+                        && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
+                    {
+                        data.insert("cli_render_fallback".into(), json!(true));
+                        data.insert(
+                            "cli_error".into(),
+                            j.get("error").cloned().unwrap_or(Value::Null),
+                        );
+                        return serde_json::to_string_pretty(&payload).unwrap_or(out);
+                    }
+                    return out;
+                }
+                serde_json::to_string_pretty(&json!({
+                    "success": false,
+                    "engine": "rust_cli_render",
+                    "error": {
+                        "code": if cancelled { "CLI_RENDER_CANCELLED" } else { "CLI_RENDER_FAILED" },
+                        "message": j.get("error").and_then(Value::as_str).unwrap_or("CLI render failed"),
+                        "retryable": false,
+                        "cancelled": cancelled,
+                        "exit_code": j.get("exit_code").cloned().unwrap_or(Value::Null),
+                        "stderr_tail": j.get("stderr_tail").cloned().unwrap_or(Value::Null),
+                        "job_file": job_file_str,
+                    }
+                }))
+                .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
+            }
+            None => {
+                let _ = crate::render_cli::write_job_json_atomic(
+                    &cancel_marker_path,
+                    &json!({"cancel_requested_unix_ms": chrono::Utc::now().timestamp_millis(), "reason": "sync await deadline"}),
+                );
+                serde_json::to_string_pretty(&json!({
+                    "success": false,
+                    "error": {
+                        "code": "CLI_RENDER_SUPERVISOR_TIMEOUT", "retryable": false,
+                        "message": "CLI render did not write terminal job file within timeout budget; cancel marker written to stop child. Query track_job_status(job_id) before doing anything else — do NOT start a duplicate render.",
+                        "job_file": job_file_str, "job_id": job_id,
+                    }
+                }))
+                .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
+            }
+        }
     }
 }
 
@@ -14038,7 +16239,11 @@ mod tests {
 
         let bad_id = server
             .track_job_status(Parameters(TrackJobStatusParams {
-                job_id: "../escape".into(), wait: false, timeout_seconds: None, close_modal_on_error: false,
+                job_id: "../escape".into(),
+                wait: false,
+                timeout_seconds: None,
+                close_modal_on_error: false,
+                slow_render_ratio: None,
             }))
             .await;
         let v_bad: Value = serde_json::from_str(&bad_id).unwrap();
@@ -14046,7 +16251,11 @@ mod tests {
 
         let missing = server
             .track_job_status(Parameters(TrackJobStatusParams {
-                job_id: "nope-job".into(), wait: false, timeout_seconds: None, close_modal_on_error: false,
+                job_id: "nope-job".into(),
+                wait: false,
+                timeout_seconds: None,
+                close_modal_on_error: false,
+                slow_render_ratio: None,
             }))
             .await;
         let v_miss: Value = serde_json::from_str(&missing).unwrap();
@@ -14066,7 +16275,11 @@ mod tests {
         .unwrap();
         let ok = server
             .track_job_status(Parameters(TrackJobStatusParams {
-                job_id: "good-job-1".into(), wait: false, timeout_seconds: None, close_modal_on_error: false,
+                job_id: "good-job-1".into(),
+                wait: false,
+                timeout_seconds: None,
+                close_modal_on_error: false,
+                slow_render_ratio: None,
             }))
             .await;
         let v_ok: Value = serde_json::from_str(&ok).unwrap();
@@ -14075,7 +16288,11 @@ mod tests {
 
         let waited = server
             .track_job_status(Parameters(TrackJobStatusParams {
-                job_id: "good-job-1".into(), wait: true, timeout_seconds: Some(5.0), close_modal_on_error: false,
+                job_id: "good-job-1".into(),
+                wait: true,
+                timeout_seconds: Some(5.0),
+                close_modal_on_error: false,
+                slow_render_ratio: None,
             }))
             .await;
         let v_wait: Value = serde_json::from_str(&waited).unwrap();
@@ -14192,8 +16409,8 @@ mod tests {
         );
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 269);
-        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 266);
+        assert_eq!(router.list_all().len(), 271);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 268);
         let brs = router.get("bridge_run_script_file").unwrap();
         for f in ["script_path", "engine", "persist", "allow_bridge_script", "dry_run"] {
             assert!(brs.input_schema["properties"].get(f).is_some(), "missing {f}");
@@ -14778,7 +16995,7 @@ mod block11_tests {
             );
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 269);
+        assert_eq!(listed.len(), 271);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
@@ -15023,7 +17240,7 @@ mod surface_handler_tests {
             surface: ToolSurfaceMode::Typed,
         })
         .await;
-        assert_eq!(typed.list_tools().await.len(), 266);
+        assert_eq!(typed.list_tools().await.len(), 268);
     }
 
     #[tokio::test]
@@ -17548,11 +19765,27 @@ mod issue36_38_and_audit_tests {
         write_test_wav(&dir.path().join("g0.wav"), 1, 24);
         let jobs_dir = dir.path().join("jobs");
         std::fs::create_dir_all(&jobs_dir).unwrap();
-        std::fs::write(jobs_dir.join("j-done.json"), serde_json::to_vec(&job_json).unwrap()).unwrap();
-        let tjs: Value = serde_json::from_str(&server.track_job_status(Parameters(TrackJobStatusParams {
-            job_id: "j-done".into(), wait: false, timeout_seconds: None, close_modal_on_error: false,
-        })).await).unwrap();
-        assert_eq!(tjs["data"]["result"]["format_matches_requested"], false, "{tjs}");
+        std::fs::write(
+            jobs_dir.join("j-done.json"),
+            serde_json::to_vec(&job_json).unwrap(),
+        )
+        .unwrap();
+        let tjs: Value = serde_json::from_str(
+            &server
+                .track_job_status(Parameters(TrackJobStatusParams {
+                    job_id: "j-done".into(),
+                    wait: false,
+                    timeout_seconds: None,
+                    close_modal_on_error: false,
+                    slow_render_ratio: None,
+                }))
+                .await,
+        )
+        .unwrap();
+        assert_eq!(
+            tjs["data"]["result"]["format_matches_requested"], false,
+            "{tjs}"
+        );
         assert_eq!(tjs["data"]["format_matches_requested"], false, "{tjs}");
     }
 
@@ -17677,5 +19910,1471 @@ mod issue36_38_and_audit_tests {
         let mut other = json!({"success": true, "data": {"params": [{"display": "0,85", "value": 0}]}});
         normalize_fx_display_values("track.get_info", &mut other);
         assert_eq!(other["data"]["params"][0]["value"], json!(0));
+    }
+}
+
+#[cfg(test)]
+mod issue_43_contract_tests {
+    use super::*;
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+
+    struct Pipe {
+        reader: BufReader<ReadHalf<tokio::io::DuplexStream>>,
+        writer: WriteHalf<tokio::io::DuplexStream>,
+        next_id: i64,
+        logger: Arc<OperationLogger>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Pipe {
+        async fn start(root: &std::path::Path) -> Self {
+            let (client_stream, server_stream) = tokio::io::duplex(4 * 1024 * 1024);
+            let client = BridgeClient::with_root(root.to_path_buf());
+            let server = ReaperUnifiedServer::with_bridge_and_surface_config(
+                client,
+                crate::surface::SurfaceConfig::default(),
+            );
+            let logger = server.operation_logger.clone();
+            let handle = tokio::spawn(async move {
+                let service = server.serve(server_stream).await.expect("server starts");
+                let _ = service.waiting().await;
+            });
+            let (read_half, write_half) = tokio::io::split(client_stream);
+            let mut pipe = Self {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+                next_id: 0,
+                logger,
+                handle,
+            };
+            pipe.request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "1"}
+                }),
+            )
+            .await;
+            pipe.notify("notifications/initialized", json!({})).await;
+            pipe
+        }
+
+        async fn write_line(&mut self, v: Value) {
+            let mut line = serde_json::to_string(&v).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn notify(&mut self, method: &str, params: Value) {
+            self.write_line(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+                .await;
+        }
+
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.write_line(
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+            )
+            .await;
+            for _ in 0..100 {
+                let mut line = String::new();
+                let n =
+                    tokio::time::timeout(Duration::from_secs(20), self.reader.read_line(&mut line))
+                        .await
+                        .expect("response timed out")
+                        .expect("read ok");
+                assert!(n > 0, "server closed pipe");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "unexpected RPC error: {v}");
+                    return v["result"].clone();
+                }
+            }
+            panic!("no response for {id}");
+        }
+
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+            let res = self
+                .request("tools/call", json!({"name": name, "arguments": args}))
+                .await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            let parsed: Value = serde_json::from_str(text).unwrap_or(json!({"raw": text}));
+            (parsed, is_err)
+        }
+    }
+
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    fn write_tone_pcm16(path: &std::path::Path, sr: u32, secs: f64) {
+        let n = (sr as f64 * secs) as usize;
+        let mut data = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let v = ((i as f64 * 2.0 * std::f64::consts::PI * 220.0 / sr as f64).sin() * 12000.0)
+                as i16;
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00");
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn clean_setup_skip_body_is_not_mcp_failure() {
+        let skip = json!({"ok": false, "skipped": true, "success": true, "reason": "render_or_job_in_progress"});
+        assert!(!response_body_is_failure(&skip));
+        assert!(response_body_is_failure(
+            &json!({"ok": false, "success": false})
+        ));
+        assert!(response_body_is_failure(
+            &json!({"ok": false, "success": true})
+        ));
+        assert!(response_body_is_failure(
+            &json!({"skipped": true, "success": false})
+        ));
+        assert!(!response_body_is_failure(
+            &json!({"ok": true, "success": true})
+        ));
+    }
+
+    #[tokio::test]
+    async fn track_job_status_wait_timeout_is_success_and_continue_polling_not_hard_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("jobs")).unwrap();
+        std::fs::write(
+            root.join("jobs/jrun.json"),
+            r#"{"job_id":"jrun","state":"rendering","verified":false}"#,
+        )
+        .unwrap();
+
+        let mut pipe = Pipe::start(root).await;
+        let (v, is_err) = pipe
+            .call(
+                "track_job_status",
+                json!({
+                    "job_id": "jrun", "wait": true, "timeout_seconds": 1.0
+                }),
+            )
+            .await;
+        assert!(!is_err, "wait poll timeout must not be MCP isError: {v}");
+        assert_eq!(v["success"], json!(true), "{v}");
+        assert_eq!(v["data"]["wait_timed_out"], json!(true), "{v}");
+        assert_eq!(v["data"]["job_state"], json!("rendering"), "{v}");
+        assert!(
+            v["data"]["job_file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("jrun.json")),
+            "{v}"
+        );
+        assert!(v["data"]["poll_again_after_ms"].as_u64().is_some(), "{v}");
+        let hint = v["data"]["hint"].as_str().unwrap_or("").to_lowercase();
+        assert!(
+            hint.contains("do not start another render"),
+            "missing anti-retry hint: {hint}"
+        );
+        assert!(v.get("error").is_none() || v["error"].is_null(), "{v}");
+
+        let (nw, nw_err) = pipe
+            .call("track_job_status", json!({"job_id": "jrun", "wait": false}))
+            .await;
+        assert!(!nw_err);
+        assert!(
+            nw["data"]["job_file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("jrun.json")),
+            "{nw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn track_job_status_finished_render_hoists_timing_and_slow_render_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("jobs")).unwrap();
+        let wav = root.join("Bass.wav");
+        write_tone_pcm16(&wav, 44_100, 0.5);
+        std::fs::write(root.join("jobs/jdone.json"), serde_json::to_vec(&json!({
+            "job_id": "jdone", "state": "finished", "action": "render.stems", "kind": "render.stems", "verified": true,
+            "result": {
+                "files": [{"track_index": 7, "track_name": "Bass", "file": wav.to_string_lossy()}],
+                "render_wall_seconds": 70.87, "render_speed_ratio": 0.028, "audio_seconds": 2.0,
+            }
+        })).unwrap()).unwrap();
+
+        let mut pipe = Pipe::start(root).await;
+        let (v, is_err) = pipe
+            .call("track_job_status", json!({"job_id": "jdone", "wait": true}))
+            .await;
+        assert!(!is_err && v["success"] == json!(true), "{v}");
+        assert_eq!(v["data"]["render_wall_seconds"], json!(70.87), "{v}");
+        assert_eq!(v["data"]["render_speed_ratio"], json!(0.028), "{v}");
+        assert_eq!(v["data"]["audio_seconds"], json!(2.0), "{v}");
+        assert_eq!(v["data"]["slow_render"], json!(true), "{v}");
+        assert!(
+            v["data"]["slow_render_warning"]
+                .as_str()
+                .is_some_and(|s| s.contains("70.87")),
+            "{v}"
+        );
+        assert!(
+            v["data"]["retry_advice"]
+                .as_str()
+                .is_some_and(|s| s.to_lowercase().contains("do not blind-retry")),
+            "{v}"
+        );
+        assert!(v["data"]["job_file"].as_str().is_some(), "{v}");
+
+        let (nw, _) = pipe
+            .call(
+                "track_job_status",
+                json!({"job_id": "jdone", "wait": false}),
+            )
+            .await;
+        assert_eq!(nw["data"]["render_wall_seconds"], json!(70.87), "{nw}");
+        assert_eq!(nw["data"]["slow_render"], json!(true), "{nw}");
+
+        let (custom, c_err) = pipe
+            .call(
+                "track_job_status",
+                json!({
+                    "job_id": "jdone", "wait": true, "slow_render_ratio": 100.0
+                }),
+            )
+            .await;
+        assert!(!c_err, "{custom}");
+        assert_eq!(custom["data"]["slow_render"], json!(false), "{custom}");
+        assert!(custom["data"]["slow_render_warning"].is_null(), "{custom}");
+    }
+
+    #[tokio::test]
+    async fn srm_log_max_result_bytes_exposed_via_config_get_set_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut pipe = Pipe::start(root).await;
+
+        assert_eq!(
+            pipe.logger.describe()["max_result_bytes"],
+            json!(8192),
+            "default excerpt limit should be 8 KiB"
+        );
+        assert_eq!(
+            pipe.logger.describe()["max_total_bytes"],
+            json!(256 * 1024 * 1024),
+            "default total log budget should be 256 MiB"
+        );
+
+        let (g, g_err) = pipe
+            .call("config_get", json!({"keys": ["srm.log.max_result_bytes"]}))
+            .await;
+        assert!(!g_err && g["success"] == json!(true), "{g}");
+        assert_eq!(g["data"]["keys"][0]["value"], json!(8192), "{g}");
+
+        let (dry, dry_err) = pipe
+            .call(
+                "config_set",
+                json!({"key": "srm.log.max_result_bytes", "value": 99999, "dry_run": true}),
+            )
+            .await;
+        assert!(!dry_err && dry["success"] == json!(true), "{dry}");
+        assert_eq!(
+            pipe.logger.describe()["max_result_bytes"],
+            json!(8192),
+            "dry_run must not change limit"
+        );
+
+        let (s, s_err) = pipe
+            .call(
+                "config_set",
+                json!({"key": "srm.log.max_result_bytes", "value": 4096}),
+            )
+            .await;
+        assert!(!s_err && s["success"] == json!(true), "{s}");
+        assert_eq!(
+            pipe.logger.describe()["max_result_bytes"],
+            json!(4096),
+            "live logger limit updated immediately"
+        );
+
+        let (bad, bad_err) = pipe
+            .call(
+                "config_set",
+                json!({"key": "srm.log.max_result_bytes", "value": 100}),
+            )
+            .await;
+        assert!(bad_err && bad["success"] == json!(false), "{bad}");
+        assert_eq!(
+            pipe.logger.describe()["max_result_bytes"],
+            json!(4096),
+            "invalid value left limit unchanged"
+        );
+
+        let (g2, _) = pipe
+            .call("config_get", json!({"keys": ["srm.log.max_result_bytes"]}))
+            .await;
+        assert_eq!(g2["data"]["keys"][0]["value"], json!(4096), "{g2}");
+
+        // Persistence across fresh logger instances (reads <logs>/srm_server_settings.json).
+        let fresh = OperationLogger::new(root.join("logs/operations.jsonl"));
+        assert_eq!(
+            fresh.describe()["max_result_bytes"],
+            json!(4096),
+            "persisted max_result_bytes must survive logger restart"
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue_42_token_economy_tests {
+    use super::*;
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+
+    struct Pipe {
+        reader: BufReader<ReadHalf<tokio::io::DuplexStream>>,
+        writer: WriteHalf<tokio::io::DuplexStream>,
+        next_id: i64,
+        seen: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        handle: tokio::task::JoinHandle<()>,
+        mock: tokio::task::JoinHandle<()>,
+    }
+
+    impl Pipe {
+        async fn start(root: &std::path::Path) -> Self {
+            std::fs::create_dir_all(root.join("inbox")).unwrap();
+            std::fs::create_dir_all(root.join("outbox")).unwrap();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_m = seen.clone();
+            let mock_root = root.to_path_buf();
+            let mock = tokio::spawn(async move {
+                loop {
+                    if let Ok(rd) = std::fs::read_dir(mock_root.join("inbox")) {
+                        for ent in rd.filter_map(|e| e.ok()) {
+                            let p = ent.path();
+                            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                                continue;
+                            }
+                            let Ok(raw) = std::fs::read_to_string(&p) else {
+                                continue;
+                            };
+                            let Ok(req) = serde_json::from_str::<
+                                crate::bridge::protocol::BridgeRequest,
+                            >(&raw) else {
+                                continue;
+                            };
+                            if std::fs::remove_file(&p).is_err() {
+                                continue;
+                            }
+                            seen_m
+                                .lock()
+                                .unwrap()
+                                .push((req.command.clone(), req.args.clone()));
+                            let data = mock_response(&req);
+                            let resp = crate::bridge::protocol::BridgeResponse {
+                                version: 4,
+                                id: req.id,
+                                ok: true,
+                                engine: Some("lua".into()),
+                                data: Some(data),
+                                error: None,
+                            };
+                            let outp = mock_root.join("outbox").join(format!("{}.json", req.id));
+                            let tmp = mock_root.join("outbox").join(format!(".{}.tmp", req.id));
+                            std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                            let _ = std::fs::rename(&tmp, &outp);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+            });
+
+            let (client_stream, server_stream) = tokio::io::duplex(8 * 1024 * 1024);
+            let client = BridgeClient::with_root(root.to_path_buf());
+            let server = ReaperUnifiedServer::with_bridge_and_surface_config(
+                client,
+                crate::surface::SurfaceConfig::default(),
+            );
+            let handle = tokio::spawn(async move {
+                let service = server.serve(server_stream).await.expect("server starts");
+                let _ = service.waiting().await;
+            });
+            let (read_half, write_half) = tokio::io::split(client_stream);
+            let mut pipe = Self {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+                next_id: 0,
+                seen,
+                handle,
+                mock,
+            };
+            pipe.request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "1"}
+                }),
+            )
+            .await;
+            pipe.notify("notifications/initialized", json!({})).await;
+            pipe
+        }
+
+        async fn write_line(&mut self, v: Value) {
+            let mut line = serde_json::to_string(&v).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn notify(&mut self, method: &str, params: Value) {
+            self.write_line(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+                .await;
+        }
+
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.write_line(
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+            )
+            .await;
+            for _ in 0..200 {
+                let mut line = String::new();
+                let n =
+                    tokio::time::timeout(Duration::from_secs(20), self.reader.read_line(&mut line))
+                        .await
+                        .expect("response timed out")
+                        .expect("read ok");
+                assert!(n > 0, "server closed pipe");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "unexpected RPC error: {v}");
+                    return v["result"].clone();
+                }
+            }
+            panic!("no response for {id}");
+        }
+
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+            let res = self
+                .request("tools/call", json!({"name": name, "arguments": args}))
+                .await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            let parsed: Value = serde_json::from_str(text).unwrap_or(json!({"raw": text}));
+            (parsed, is_err)
+        }
+    }
+
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            self.handle.abort();
+            self.mock.abort();
+        }
+    }
+
+    fn big_chunk() -> String {
+        format!(
+            "BYPASS 0 0 0\n<VST \"VST3i: Addictive Drums 2 (XLN Audio)\">\n{}\n>",
+            "preset_state_bytes ".repeat(5000)
+        )
+    }
+
+    fn mock_response(req: &crate::bridge::protocol::BridgeRequest) -> Value {
+        match req.command.as_str() {
+            "fx.get_chunk" => {
+                if req.args.get("track_index").and_then(Value::as_i64) == Some(5) {
+                    let raw: Vec<u8> = vec![
+                        0xB1, 0xC7, 0x80, 0xFE, b'B', b'Y', b'P', b'A', b'S', b'S', 0, 1, 2, 3,
+                    ];
+                    json!({
+                        "fx_index": req.args["fx_index"], "name": "BinaryFX", "param_count": 2,
+                        "chunk": String::from_utf8_lossy(&raw), "chunk_base64": encode_base64_std(&raw),
+                        "chunk_non_utf8": true, "chunk_byte_length": raw.len(),
+                    })
+                } else {
+                    let c = big_chunk();
+                    let mut out = json!({
+                        "fx_index": req.args["fx_index"], "name": "VST3i: Addictive Drums 2", "param_count": 2,
+                        "chunk": c, "chunk_non_utf8": false, "chunk_byte_length": c.len(),
+                    });
+                    if req.args.get("include_params").and_then(Value::as_bool) == Some(true) {
+                        out["param_values"] = json!([0.1, 0.2, 0.3]);
+                    }
+                    out
+                }
+            }
+            "fx.set_chunk" => json!({
+                "ok": true, "written": true, "verified": true, "fx_index": req.args["fx_index"],
+            }),
+            "fx.get_params" => json!({
+                "fx_name": "VST3i: Addictive Drums 2", "preset": "Init", "enabled": true,
+                "param_count": 2391, "total_matched": 2, "matched_params": 2, "total_params": 2391,
+                "params_shown": 2, "has_more": false, "next_offset": Value::Null, "offset": 0,
+                "params": [
+                    {"index": 0, "name": "Kick Solo", "value": "off", "display": "off", "normalized_value": 0, "raw_param_value": 0.0, "param_min": 0.0, "param_max": 1.0},
+                    {"index": 1, "name": "Threshold", "value": 8.5, "display": "8.5 dB", "normalized_value": 0.4, "raw_param_value": 1.25, "param_min": -20.0, "param_max": 20.0},
+                ]
+            }),
+            "track.get_all" => json!({
+                "track_count": 2,
+                "tracks": [
+                    {"index": 0, "name": "Drums", "volume": 0.5, "volume_db": -6.02, "pan": 0.0, "mute": false, "solo": false, "folder_depth": 0, "master_send": true, "fx_count": 3, "item_count": 2, "color_r": 255, "color_g": 0, "color_b": 0, "sample_filenames": ["a.wav"], "fixed_lanes": null},
+                    {"index": 1, "name": "Bass", "volume": 1.0, "volume_db": 0.0, "pan": 0.1, "mute": true, "solo": false, "folder_depth": 0, "master_send": true, "fx_count": 1, "item_count": 4, "color_r": 0, "color_g": 255, "color_b": 0, "sample_filenames": [], "fixed_lanes": null},
+                ]
+            }),
+            "send.get_all" => {
+                let ti = req
+                    .args
+                    .get("track_index")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                json!({
+                    "send_count": 1, "receive_count": 0,
+                    "sends": [{
+                        "index": 0, "volume": 0.5, "volume_db": -6.02, "pan": -0.2, "mute": false,
+                        "dest_track_index": ti + 10, "dest_track_name": format!("Bus {}", ti + 10),
+                        "send_mode": {"raw": 0, "name": "post_fader"},
+                        "audio": {"source_channel_raw": 2, "destination_channel_raw": 4, "interpreted": "3/4 -> 5/6"},
+                    }],
+                    "receives": [], "master_send": true, "hardware_outputs": [],
+                })
+            }
+            "item.get_all" => json!({
+                "items": [{
+                    "index": 0, "guid": "{G1}", "track_index": 1, "position": 1.5, "length": 2.0,
+                    "volume": 0.7, "volume_db": -3.0, "name": "Item1", "mute": false, "is_midi": false,
+                    "color": 123, "fade_in": 0.01, "fade_out": 0.02, "lane_index": Value::Null, "lane_plays": Value::Null,
+                }],
+                "total_items": 1, "total_count": 1, "returned": 1, "truncated": false,
+            }),
+            _ => json!({}),
+        }
+    }
+
+    fn decode_b64(s: &str) -> Vec<u8> {
+        fn val(c: u8) -> u8 {
+            match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0,
+            }
+        }
+        let bytes: Vec<u8> = s
+            .bytes()
+            .filter(|b| *b != b'=' && !b.is_ascii_whitespace())
+            .collect();
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(4) {
+            if chunk.len() < 2 {
+                break;
+            }
+            let n = ((val(chunk[0]) as u32) << 18)
+                | ((val(chunk[1]) as u32) << 12)
+                | (chunk.get(2).map(|&c| (val(c) as u32) << 6).unwrap_or(0))
+                | (chunk.get(3).map(|&c| val(c) as u32).unwrap_or(0));
+            out.push((n >> 16) as u8);
+            if chunk.len() > 2 {
+                out.push((n >> 8) as u8);
+            }
+            if chunk.len() > 3 {
+                out.push(n as u8);
+            }
+        }
+        out
+    }
+
+    fn write_tone_wav(path: &std::path::Path, amp: f64) {
+        let sr = 44_100u32;
+        let n = (sr as f64 * 2.0) as usize;
+        let mut data = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let s = ((i as f64 * 2.0 * std::f64::consts::PI * 100.0 / sr as f64).sin()
+                * amp
+                * 20000.0) as i16;
+            data.extend_from_slice(&s.to_le_bytes());
+            data.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00");
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fx_chunk_file_modes_and_summary_only_keep_chunk_out_of_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pipe = Pipe::start(dir.path()).await;
+        let out_file = dir.path().join("ad2_chunk.bin");
+
+        let (g, g_err) = pipe
+            .call(
+                "fx_get_chunk",
+                json!({
+                    "track_index": 24, "fx_index": 0, "output_path": out_file.to_string_lossy(),
+                }),
+            )
+            .await;
+        assert!(!g_err && g["success"] == json!(true), "{g}");
+        assert!(
+            g["data"]["chunk"].is_null() && g["data"]["chunk_base64"].is_null(),
+            "chunk must not be inline: {g}"
+        );
+        assert_eq!(
+            g["data"]["path"].as_str(),
+            Some(out_file.to_string_lossy().as_ref())
+        );
+        assert!(g["data"]["sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert_eq!(g["data"]["fx_name"], json!("VST3i: Addictive Drums 2"));
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), big_chunk());
+        assert!(
+            serde_json::to_vec(&g).unwrap().len() < 1500,
+            "disk-mode response must be tiny"
+        );
+
+        let bin_file = dir.path().join("bin_chunk.bin");
+        let (gb, gb_err) = pipe
+            .call(
+                "fx_get_chunk",
+                json!({
+                    "track_index": 5, "fx_index": 0, "output_path": bin_file.to_string_lossy(),
+                }),
+            )
+            .await;
+        assert!(!gb_err && gb["success"] == json!(true), "{gb}");
+        let expected_raw = vec![
+            0xB1, 0xC7, 0x80, 0xFE, b'B', b'Y', b'P', b'A', b'S', b'S', 0, 1, 2, 3,
+        ];
+        assert_eq!(
+            std::fs::read(&bin_file).unwrap(),
+            expected_raw,
+            "binary file must contain exact raw bytes"
+        );
+
+        let (sm, sm_err) = pipe
+            .call(
+                "fx_get_chunk",
+                json!({
+                    "track_index": 24, "fx_index": 0, "summary_only": true,
+                }),
+            )
+            .await;
+        assert!(!sm_err && sm["success"] == json!(true), "{sm}");
+        assert!(
+            sm["data"]["chunk"].is_null() && sm["data"]["chunk_base64"].is_null(),
+            "{sm}"
+        );
+        let prev = sm["data"]["preview"].as_str().unwrap_or("");
+        assert!(
+            prev.contains("BYPASS 0 0 0") && prev.len() <= 1200,
+            "preview should be small first lines: len={}",
+            prev.len()
+        );
+        assert!(sm["data"]["sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(sm["data"]["bytes"].as_u64().unwrap() > 50_000);
+
+        pipe.seen.lock().unwrap().clear();
+        let (set_r, set_err) = pipe
+            .call(
+                "fx_set_chunk",
+                json!({
+                    "track_index": 24, "fx_index": 0, "chunk_path": bin_file.to_string_lossy(),
+                }),
+            )
+            .await;
+        assert!(!set_err && set_r["success"] == json!(true), "{set_r}");
+        {
+            let seen = pipe.seen.lock().unwrap();
+            let call = seen
+                .iter()
+                .find(|(c, _)| c == "fx.set_chunk")
+                .expect("bridge fx.set_chunk called");
+            let b64 = call.1["chunk_base64"]
+                .as_str()
+                .expect("chunk_base64 sent to bridge");
+            assert_eq!(
+                decode_b64(b64),
+                expected_raw,
+                "bridge received exact raw bytes from chunk_path"
+            );
+        }
+
+        pipe.seen.lock().unwrap().clear();
+        let (miss, miss_err) = pipe.call("fx_set_chunk", json!({
+            "track_index": 24, "fx_index": 0, "chunk_path": dir.path().join("nope_missing.bin").to_string_lossy(),
+        })).await;
+        assert!(miss_err && miss["success"] == json!(false), "{miss}");
+        assert!(
+            !pipe
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(c, _)| c == "fx.set_chunk"),
+            "bridge must not be called on missing chunk_path"
+        );
+
+        let exp_file = dir.path().join("ad2_export.bin");
+        let (ex, ex_err) = pipe
+            .call(
+                "fx_export_state",
+                json!({
+                    "track_index": 24, "fx_index": 0, "output_path": exp_file.to_string_lossy(),
+                }),
+            )
+            .await;
+        assert!(!ex_err && ex["success"] == json!(true), "{ex}");
+        let state_json_path = ex["data"]["state_json_path"]
+            .as_str()
+            .expect("state_json_path in fx_export_state data")
+            .to_string();
+        assert!(
+            std::path::Path::new(&state_json_path).is_file(),
+            "sidecar state JSON written"
+        );
+        assert!(ex["data"]["param_values"].is_null() && ex["data"]["chunk"].is_null());
+
+        pipe.seen.lock().unwrap().clear();
+        let (imp, imp_err) = pipe
+            .call(
+                "fx_import_state",
+                json!({
+                    "track_index": 24, "fx_index": 0, "state_path": state_json_path,
+                }),
+            )
+            .await;
+        assert!(!imp_err && imp["success"] == json!(true), "{imp}");
+        {
+            let seen = pipe.seen.lock().unwrap();
+            let call = seen
+                .iter()
+                .find(|(c, _)| c == "fx.set_chunk")
+                .expect("fx.set_chunk called on import");
+            assert_eq!(
+                call.1["expected_params"],
+                json!([0.1, 0.2, 0.3]),
+                "param_values from state file forwarded as expected_params"
+            );
+        }
+
+        let (imp2, imp2_err) = pipe
+            .call(
+                "fx_import_state",
+                json!({
+                    "track_index": 5, "fx_index": 0, "state_path": bin_file.to_string_lossy(),
+                }),
+            )
+            .await;
+        assert!(!imp2_err && imp2["success"] == json!(true), "{imp2}");
+    }
+
+    #[tokio::test]
+    async fn universal_fields_and_exclude_fields_projection_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pipe = Pipe::start(dir.path()).await;
+
+        let (v, err) = pipe
+            .call(
+                "track_read",
+                json!({
+                    "action": "list", "fields": ["tracks.index", "tracks.name"],
+                }),
+            )
+            .await;
+        assert!(!err && v["success"] == json!(true), "{v}");
+        assert_eq!(
+            v["data"]["tracks"],
+            json!([{"index": 0, "name": "Drums"}, {"index": 1, "name": "Bass"}]),
+            "{v}"
+        );
+        assert!(
+            v["data"].get("track_count").is_none(),
+            "fields allowlist on data excludes other data keys"
+        );
+
+        let (mv, m_err) = pipe.call("reaper_tool_call", json!({
+            "name": "track_read", "arguments": {"action": "list", "fields": ["tracks.name"]},
+        })).await;
+        assert!(!m_err && mv["success"] == json!(true), "{mv}");
+        assert_eq!(
+            mv["data"]["tracks"],
+            json!([{"name": "Drums"}, {"name": "Bass"}]),
+            "{mv}"
+        );
+
+        let (exv, ex_err) = pipe.call("track_read", json!({
+            "action": "list", "exclude_fields": ["color_r", "sample_filenames", "fixed_lanes", "color_g", "color_b"],
+        })).await;
+        assert!(!ex_err && exv["success"] == json!(true), "{exv}");
+        let row = &exv["data"]["tracks"][0];
+        assert_eq!(row["name"], json!("Drums"));
+        assert!(
+            row.get("color_r").is_none()
+                && row.get("sample_filenames").is_none()
+                && row.get("fixed_lanes").is_none(),
+            "{row}"
+        );
+        assert!(row.get("volume_db").is_some());
+
+        let (bv, b_err) = pipe.call("reaper_tool_call", json!({
+            "calls": [
+                {"name": "track_read", "arguments": {"action": "list", "fields": ["tracks.index"]}},
+                {"name": "item_get_all", "arguments": {"fields": ["items.track_index"]}},
+            ],
+            "confirm": true,
+        })).await;
+        assert!(!b_err && bv["success"] == json!(true), "{bv}");
+        assert_eq!(
+            bv["results"][0]["data"]["data"]["tracks"],
+            json!([{"index": 0}, {"index": 1}]),
+            "{bv}"
+        );
+        assert_eq!(
+            bv["results"][1]["data"]["data"]["items"],
+            json!([{"track_index": 1}]),
+            "{bv}"
+        );
+
+        let (_bad, bad_err) = pipe
+            .call("track_read", json!({"action": "list", "fieldz": ["x"]}))
+            .await;
+        assert!(bad_err, "real typos must still be rejected");
+    }
+
+    #[tokio::test]
+    async fn compact_presets_and_send_track_indices_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pipe = Pipe::start(dir.path()).await;
+
+        let (t, t_err) = pipe
+            .call("track_read", json!({"action": "list", "compact": true}))
+            .await;
+        assert!(!t_err && t["success"] == json!(true), "{t}");
+        let tr0 = &t["data"]["tracks"][0];
+        assert_eq!(tr0["track_index"], json!(0));
+        assert_eq!(tr0["name"], json!("Drums"));
+        assert_eq!(tr0["volume_db"], json!(-6.02));
+        assert!(
+            tr0.get("color_r").is_none()
+                && tr0.get("sample_filenames").is_none()
+                && tr0.get("volume").is_none()
+        );
+        assert_eq!(t["data"]["track_count"], json!(2));
+
+        let (s, s_err) = pipe
+            .call("send_get_all", json!({"track_index": 4, "compact": true}))
+            .await;
+        assert!(!s_err && s["success"] == json!(true), "{s}");
+        let sr = &s["data"]["sends"][0];
+        assert_eq!(sr["src_track"], json!(4));
+        assert_eq!(sr["dest_track"], json!(14));
+        assert_eq!(sr["send_index"], json!(0));
+        assert_eq!(sr["src_chan"], json!(2));
+        assert_eq!(sr["dst_chan"], json!(4));
+        assert!(sr.get("audio").is_none() && sr.get("send_mode").is_none());
+
+        pipe.seen.lock().unwrap().clear();
+        let (b, b_err) = pipe
+            .call(
+                "send_get_all",
+                json!({"track_indices": [1, 4], "compact": true}),
+            )
+            .await;
+        assert!(!b_err && b["success"] == json!(true), "{b}");
+        let tracks = b["data"]["tracks"].as_array().expect("data.tracks array");
+        assert_eq!(tracks.len(), 2, "{b}");
+        assert_eq!(tracks[0]["track_index"], json!(1));
+        assert_eq!(tracks[0]["sends"][0]["dest_track"], json!(11));
+        assert_eq!(tracks[1]["track_index"], json!(4));
+        assert_eq!(tracks[1]["sends"][0]["dest_track"], json!(14));
+        assert_eq!(
+            pipe.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(c, _)| c == "send.get_all")
+                .count(),
+            2
+        );
+
+        let (_neither, neither_err) = pipe.call("send_get_all", json!({})).await;
+        assert!(
+            neither_err,
+            "send_get_all without track_index or track_indices must fail"
+        );
+
+        let (it, it_err) = pipe.call("item_get_all", json!({"compact": true})).await;
+        assert!(!it_err && it["success"] == json!(true), "{it}");
+        let ir = &it["data"]["items"][0];
+        assert_eq!(ir["item_index"], json!(0));
+        assert_eq!(ir["track_index"], json!(1));
+        assert_eq!(ir["position"], json!(1.5));
+        assert!(
+            ir.get("color").is_none()
+                && ir.get("fade_in").is_none()
+                && ir.get("lane_index").is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn fx_get_params_compact_rows_and_slim_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pipe = Pipe::start(dir.path()).await;
+
+        let (c, c_err) = pipe
+            .call(
+                "fx_get_params",
+                json!({
+                    "track_index": 24, "fx_index": 0, "name_contains": "Kick", "compact": true,
+                }),
+            )
+            .await;
+        assert!(!c_err && c["success"] == json!(true), "{c}");
+        assert_eq!(
+            c["data"]["fields"],
+            json!(["index", "name", "normalized_value"]),
+            "{c}"
+        );
+        assert_eq!(
+            c["data"]["rows"],
+            json!([[0, "Kick Solo", 0], [1, "Threshold", 0.4]]),
+            "{c}"
+        );
+        assert_eq!(c["data"]["total"], json!(2));
+        assert_eq!(c["data"]["returned"], json!(2));
+        assert_eq!(c["data"]["offset"], json!(0));
+        assert_eq!(c["data"]["param_min"], json!(0));
+        assert_eq!(c["data"]["param_max"], json!(1));
+        assert!(
+            c["data"].get("params").is_none(),
+            "compact replaces params array with rows"
+        );
+
+        let (d, d_err) = pipe
+            .call("fx_get_params", json!({"track_index": 24, "fx_index": 0}))
+            .await;
+        assert!(!d_err && d["success"] == json!(true), "{d}");
+        let p0 = &d["data"]["params"][0];
+        assert_eq!(p0["value"], json!("off"));
+        assert!(
+            p0.get("display").is_none(),
+            "display omitted when identical to value: {p0}"
+        );
+        assert!(
+            p0.get("raw_param_value").is_none(),
+            "raw_param_value omitted unless raw=true: {p0}"
+        );
+        let p1 = &d["data"]["params"][1];
+        assert_eq!(p1["display"], json!("8.5 dB"), "different display kept");
+
+        let (raw_v, raw_err) = pipe
+            .call(
+                "fx_get_params",
+                json!({"track_index": 24, "fx_index": 0, "raw": true}),
+            )
+            .await;
+        assert!(!raw_err);
+        assert!(raw_v["data"]["params"][0].get("raw_param_value").is_some());
+
+        let seen = pipe.seen.lock().unwrap();
+        let fx_calls: Vec<_> = seen
+            .iter()
+            .filter(|(cmd, _)| cmd == "fx.get_params")
+            .collect();
+        assert_eq!(fx_calls[0].1["name_contains"], json!("Kick"));
+        assert!(fx_calls[0].1.get("compact").is_none());
+    }
+
+    #[tokio::test]
+    async fn compare_audio_files_diff_only_band_fields_metrics_and_bands_array() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pipe = Pipe::start(dir.path()).await;
+        let a = dir.path().join("a.wav");
+        let b = dir.path().join("b.wav");
+        write_tone_wav(&a, 0.5);
+        write_tone_wav(&b, 0.8);
+
+        let (v, err) = pipe.call("compare_audio_files", json!({
+            "path_a": a.to_string_lossy(), "path_b": b.to_string_lossy(), "compact": true, "diff_only": true,
+        })).await;
+        assert!(!err && v["success"] == json!(true), "{v}");
+        let d = &v["data"];
+        let z = &d["perceptual_zones"]["sub"];
+        assert!(
+            z["delta_db"].is_number() && z["raw_delta_db"].is_number(),
+            "{z}"
+        );
+        assert!(
+            z.get("a_dbfs").is_none()
+                && z.get("a_share_pct").is_none()
+                && z.get("range_hz").is_none(),
+            "{z}"
+        );
+        assert!(
+            d["loudness_and_dynamics"]["lufs_i"]["delta"].is_number(),
+            "{d}"
+        );
+        assert!(
+            d["loudness_and_dynamics"]["lufs_i"].get("a").is_none(),
+            "{d}"
+        );
+
+        let (arr, arr_err) = pipe.call("compare_audio_files", json!({
+            "path_a": a.to_string_lossy(), "path_b": b.to_string_lossy(), "diff_only": true, "bands": "array",
+        })).await;
+        assert!(!arr_err, "{arr}");
+        let ad = &arr["data"];
+        assert!(
+            ad["perceptual_zones"].is_array(),
+            "bands=array turns zones into row arrays: {ad}"
+        );
+        let fields = ad["zones_fields"]
+            .as_array()
+            .expect("zones_fields metadata");
+        let rows = ad["perceptual_zones"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].as_array().map(Vec::len), Some(fields.len()));
+        assert!(ad["perceptual_zones_order"].is_array());
+
+        let (bf, bf_err) = pipe
+            .call(
+                "compare_audio_files",
+                json!({
+                    "path_a": a.to_string_lossy(), "path_b": b.to_string_lossy(),
+                    "band_fields": ["raw_delta_db"], "metrics": ["lufs_i"],
+                }),
+            )
+            .await;
+        assert!(!bf_err, "{bf}");
+        let bfd = &bf["data"];
+        assert_eq!(bfd["perceptual_zones"]["sub"].as_object().unwrap().len(), 1);
+        assert!(bfd["perceptual_zones"]["sub"]["raw_delta_db"].is_number());
+        assert_eq!(bfd["loudness_and_dynamics"].as_object().unwrap().len(), 1);
+        assert!(
+            bfd["loudness_and_dynamics"]["lufs_i"]["a"].is_number(),
+            "without diff_only metric pairs keep full a/b/delta"
+        );
+
+        let (_bad, bad_err) = pipe.call("compare_audio_files", json!({
+            "path_a": a.to_string_lossy(), "path_b": b.to_string_lossy(), "bands": "bogus_shape",
+        })).await;
+        assert!(bad_err, "invalid bands value must return INVALID_PARAMETER");
+    }
+}
+
+#[cfg(test)]
+mod issue_42_script_hint_hoist_tests {
+    use super::*;
+
+    #[test]
+    fn hoist_error_details_lifts_reascript_signature_and_argument_hint() {
+        let mut v = json!({
+            "code": "SCRIPT_FAILED",
+            "message": "bad arg",
+            "details": {"reascript_signature": "boolean reaper.RemoveTrackSend(MediaTrack tr, integer category, integer sendidx)", "argument_hint": "arg #2 category"}
+        });
+        hoist_error_details(&mut v);
+        assert_eq!(
+            v["reascript_signature"],
+            json!(
+                "boolean reaper.RemoveTrackSend(MediaTrack tr, integer category, integer sendidx)"
+            )
+        );
+        assert_eq!(v["argument_hint"], json!("arg #2 category"));
+        assert!(v["details"]["reascript_signature"].is_string());
+    }
+}
+
+#[cfg(test)]
+mod issue_42_dx_helpers_tests {
+    use super::*;
+
+    #[test]
+    fn tracks_configure_append_args_builder_accepts_append_only_and_rejects_empty() {
+        let p: TracksConfigureParams = serde_json::from_value(json!({
+            "append": [{"name": "Kick", "volume_db": -3.0}, {"name": "Bass"}]
+        }))
+        .unwrap();
+        let args = build_tracks_configure_args(&p).unwrap();
+        assert_eq!(args["append"].as_array().map(Vec::len), Some(2));
+        assert_eq!(args["append"][0]["name"], json!("Kick"));
+        assert!(args.get("create_missing").is_some());
+
+        let empty: TracksConfigureParams = serde_json::from_value(json!({})).unwrap();
+        assert!(
+            build_tracks_configure_args(&empty).is_err(),
+            "neither tracks nor append must fail"
+        );
+
+        let bad_ti: TracksConfigureParams = serde_json::from_value(json!({
+            "tracks": [{"track_index": -1, "name": "bad"}]
+        }))
+        .unwrap();
+        assert!(build_tracks_configure_args(&bad_ti).is_err());
+    }
+
+    #[test]
+    fn bridge_batch_resolves_mcp_underscore_names_and_rejects_unknown_before_bridge() {
+        assert_eq!(
+            resolve_bridge_batch_command_name("fx_eq_set_band"),
+            Some("fx.eq_set_band".to_string())
+        );
+        assert_eq!(
+            resolve_bridge_batch_command_name("track.set_pan"),
+            Some("track.set_pan".to_string())
+        );
+        assert_eq!(
+            resolve_bridge_batch_command_name("take_fx_set_param"),
+            Some("take_fx.set_param".to_string())
+        );
+        assert_eq!(
+            resolve_bridge_batch_command_name("item_batch_apply"),
+            Some("item.apply_batch".to_string())
+        );
+        assert!(resolve_bridge_batch_command_name("totally_unknown_tool_qqq").is_none());
+
+        let p: BatchExecuteParams = serde_json::from_value(json!({
+            "commands": [
+                {"command": "fx_eq_set_band", "args": {"track_index": 0, "fx_index": 0, "band": 1, "gain_db": -2.0}},
+                {"command": "track.set_pan", "args": {"track_index": 0, "pan": 0.5}},
+            ]
+        })).unwrap();
+        let (val, log) = build_bridge_batch_args(&p).unwrap();
+        assert_eq!(val["commands"][0]["command"], json!("fx.eq_set_band"));
+        assert_eq!(val["commands"][0]["args"]["gain_db"], json!(-2.0));
+        assert_eq!(
+            val["commands"][1]["command"],
+            json!("track.set_pan"),
+            "dot names untouched"
+        );
+        assert_eq!(
+            log.len(),
+            1,
+            "resolution log only lists translated non-dot names"
+        );
+
+        let bad: BatchExecuteParams = serde_json::from_value(json!({
+            "commands": [{"command": "not_a_real_bridge_or_tool_name_xyz", "args": {}}]
+        }))
+        .unwrap();
+        assert!(
+            build_bridge_batch_args(&bad).is_err(),
+            "unknown non-dot name must fail pre-bridge"
+        );
+
+        // track_write via consolidated planner works with action=volume.
+        let tw: BatchExecuteParams = serde_json::from_value(json!({
+            "commands": [{"command": "track_write", "args": {"track_index": 2, "action": "volume", "volume_db": -4.0}}]
+        })).unwrap();
+        let (tv, _) = build_bridge_batch_args(&tw).unwrap();
+        assert_eq!(
+            tv["commands"][0]["command"],
+            json!("track.set_volume"),
+            "track_write volume planner maps to track.set_volume"
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue_43_cli_mix_tools_tests {
+    use super::*;
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+
+    struct Pipe {
+        reader: BufReader<ReadHalf<tokio::io::DuplexStream>>,
+        writer: WriteHalf<tokio::io::DuplexStream>,
+        next_id: i64,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Pipe {
+        async fn start_typed(root: &std::path::Path) -> Self {
+            let (client_stream, server_stream) = tokio::io::duplex(4 * 1024 * 1024);
+            let client = BridgeClient::with_root(root.to_path_buf());
+            let cfg = crate::surface::SurfaceConfig {
+                surface: crate::surface::ToolSurfaceMode::Typed,
+                ..Default::default()
+            };
+            let server = ReaperUnifiedServer::with_bridge_and_surface_config(client, cfg);
+            let handle = tokio::spawn(async move {
+                let service = server.serve(server_stream).await.expect("server starts");
+                let _ = service.waiting().await;
+            });
+            let (read_half, write_half) = tokio::io::split(client_stream);
+            let mut pipe = Self {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+                next_id: 0,
+                handle,
+            };
+            pipe.request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "1"}
+                }),
+            )
+            .await;
+            pipe.notify("notifications/initialized", json!({})).await;
+            pipe
+        }
+
+        async fn write_line(&mut self, v: Value) {
+            let mut line = serde_json::to_string(&v).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn notify(&mut self, method: &str, params: Value) {
+            self.write_line(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+                .await;
+        }
+
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.write_line(
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+            )
+            .await;
+            for _ in 0..200 {
+                let mut line = String::new();
+                let n =
+                    tokio::time::timeout(Duration::from_secs(30), self.reader.read_line(&mut line))
+                        .await
+                        .expect("response timed out")
+                        .expect("read ok");
+                assert!(n > 0, "server closed pipe");
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "unexpected RPC error: {v}");
+                    return v["result"].clone();
+                }
+            }
+            panic!("no response for {id}");
+        }
+
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+            let res = self
+                .request("tools/call", json!({"name": name, "arguments": args}))
+                .await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            let parsed: Value = serde_json::from_str(text).unwrap_or(json!({"raw": text}));
+            (parsed, is_err)
+        }
+    }
+
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    #[test]
+    fn fake_hang_child_for_cancel_test() {
+        if std::env::var("SRM_CANCEL_TEST_HANG").as_deref() != Ok("1") {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    fn write_sine_wav(path: &std::path::Path, sr: u32, amp: f32) {
+        let n = (sr as f64 * 1.0) as usize;
+        let mut data = Vec::with_capacity(n * 8);
+        for i in 0..n {
+            let v =
+                ((i as f64 * 2.0 * std::f64::consts::PI * 440.0 / sr as f64).sin() as f32) * amp;
+            data.extend_from_slice(&v.to_le_bytes());
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut w = b"RIFF".to_vec();
+        w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x03\x00\x02\x00");
+        w.extend_from_slice(&sr.to_le_bytes());
+        w.extend_from_slice(&(sr * 8).to_le_bytes());
+        w.extend_from_slice(&8u16.to_le_bytes());
+        w.extend_from_slice(&32u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        w.extend_from_slice(&data);
+        std::fs::write(path, w).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mix_stems_offline_tool_works_offline_over_mcp_and_is_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("no_bridge_here");
+        std::fs::create_dir_all(&root).unwrap();
+        let a = tmp.path().join("a.wav");
+        let b = tmp.path().join("b.wav");
+        write_sine_wav(&a, 44_100, 0.2);
+        write_sine_wav(&b, 44_100, 0.15);
+        let out = tmp.path().join("mixed_out.wav");
+
+        let mut pipe = Pipe::start_typed(&root).await;
+        let listed = pipe.request("tools/list", json!({})).await;
+        let tools = listed["tools"].as_array().unwrap();
+        let find = |n: &str| tools.iter().find(|t| t["name"] == json!(n)).cloned();
+
+        let mt = find("mix_stems_offline").expect("mix_stems_offline listed in typed surface");
+        assert_eq!(
+            mt["annotations"]["readOnlyHint"],
+            json!(true),
+            "mix_stems_offline is project read-only offline DSP"
+        );
+        let desc = mt["description"].as_str().unwrap_or("");
+        assert!(
+            desc.contains("Pre-master-bus sum of cached post-track-FX stems"),
+            "description carries boundary_note: {desc}"
+        );
+        assert!(desc.contains("cached_stem_sum"));
+
+        let ct = find("track_job_cancel").expect("track_job_cancel listed in typed surface");
+        assert_eq!(
+            ct["annotations"]["readOnlyHint"],
+            json!(false),
+            "track_job_cancel is mutating"
+        );
+
+        for rt in ["render_project", "render_stems"] {
+            let t = find(rt).unwrap();
+            let props = t["inputSchema"]["properties"].as_object().unwrap();
+            assert!(
+                props.contains_key("render_via_cli"),
+                "{rt} exposes render_via_cli"
+            );
+            assert!(
+                props.contains_key("cli_timeout_seconds"),
+                "{rt} exposes cli_timeout_seconds"
+            );
+        }
+
+        let (v, err) = pipe
+            .call(
+                "mix_stems_offline",
+                json!({
+                    "stems": [
+                        {"path": a.to_string_lossy(), "track_index": 0, "volume_delta_db": -6.0},
+                        {"path": b.to_string_lossy(), "track_index": 1, "pan": -0.5},
+                    ],
+                    "output_wav": out.to_string_lossy(),
+                    "format": "float32",
+                }),
+            )
+            .await;
+        assert!(!err && v["success"] == json!(true), "{v}");
+        assert_eq!(v["data"]["source"], json!("cached_stem_sum"));
+        assert!(out.is_file(), "output WAV written by offline tool");
+        assert!(v["data"]["metrics"]["true_peak_dbtp"].is_number(), "{v}");
+        assert!(
+            v["data"]["boundary_note"]
+                .as_str()
+                .is_some_and(|s| s.contains("Pre-master-bus sum"))
+        );
+    }
+
+    #[tokio::test]
+    async fn track_job_cancel_handles_missing_terminal_and_kills_live_child_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("jobs")).unwrap();
+        let mut pipe = Pipe::start_typed(root).await;
+
+        let (missing, miss_err) = pipe
+            .call("track_job_cancel", json!({"job_id": "no_such_job_42"}))
+            .await;
+        assert!(miss_err && missing["success"] == json!(false), "{missing}");
+        assert_eq!(missing["error"]["code"], json!("JOB_NOT_FOUND"));
+
+        std::fs::write(
+            root.join("jobs/fin1.json"),
+            r#"{"job_id":"fin1","state":"finished","verified":true}"#,
+        )
+        .unwrap();
+        let (fin, fin_err) = pipe
+            .call("track_job_cancel", json!({"job_id": "fin1"}))
+            .await;
+        assert!(!fin_err && fin["success"] == json!(true), "{fin}");
+        assert_eq!(fin["data"]["already_terminal"], json!(true));
+
+        // Spawn real hanging child and put its PID in a rendering job JSON (no supervisor thread running!).
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "fake_hang_child_for_cancel_test",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("SRM_CANCEL_TEST_HANG", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let pid = child.id();
+        std::fs::write(root.join("jobs/running1.json"), serde_json::to_string(&json!({
+            "job_id": "running1", "state": "rendering", "child_pid": pid, "verified": false, "kind": "render.project", "action": "render.project",
+        })).unwrap()).unwrap();
+
+        let (cv, cerr) = pipe
+            .call(
+                "track_job_cancel",
+                json!({"job_id": "running1", "wait_seconds": 8}),
+            )
+            .await;
+        assert!(!cerr && cv["success"] == json!(true), "{cv}");
+        assert_eq!(cv["data"]["cancelled"], json!(true), "{cv}");
+
+        // Child must actually be dead (reaped within 5s).
+        let t0 = std::time::Instant::now();
+        let mut exited = false;
+        while t0.elapsed() < Duration::from_secs(5) {
+            if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            exited,
+            "track_job_cancel must actually terminate child PID {pid}"
+        );
+
+        let job_after: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("jobs/running1.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(job_after["state"], json!("failed"), "{job_after}");
+        assert_eq!(job_after["cancelled"], json!(true), "{job_after}");
     }
 }

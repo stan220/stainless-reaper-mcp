@@ -11592,7 +11592,7 @@ fn lua_stop_flag_owner_scoped_and_non_owner_never_consumes_it() {
 }
 
 #[test]
-fn lua_non_owner_loop_exits_without_deleting_stop_flag() {
+fn lua_stale_foreign_lock_reclaimed_without_consuming_foreign_stop_flag() {
     use stainless_reaper_mcp::bridge_identity::stamped_lua_bridge;
 
     let temp = tempfile::tempdir().unwrap();
@@ -11603,16 +11603,43 @@ fn lua_non_owner_loop_exits_without_deleting_stop_flag() {
         .exec()
         .unwrap();
 
-    // Simulate another owner having taken bridge.lock; loop must exit via BRIDGE_LOCK_LOST without touching stop.flag.
-    fs::write(root.join("bridge.lock"), b"{\"owner\":\"other-live-owner\",\"alive_at_unix_ms\":1}\n").unwrap();
+    // Stale foreign lock (age way past grace) must be reclaimed by this live bridge rather than killing its loop.
+    fs::write(
+        root.join("bridge.lock"),
+        b"{\"owner\":\"other-gone-owner\",\"alive_at_unix_ms\":1}\n",
+    )
+    .unwrap();
     fs::write(root.join("stop.flag"), b"stop:third-owner:777\n").unwrap();
-    lua.load("for i = 1, 20 do reaper.time_precise() end").exec().unwrap();
+    lua.load("for i = 1, 20 do reaper.time_precise() end")
+        .exec()
+        .unwrap();
     let deferred: Function = lua.globals().get("__unified_test_deferred").unwrap();
-    lua.globals().set("__unified_test_deferred", mlua::Value::Nil).unwrap();
+    lua.globals()
+        .set("__unified_test_deferred", mlua::Value::Nil)
+        .unwrap();
     deferred.call::<()>(()).unwrap();
-    assert!(root.join("stop.flag").exists(), "non-owner must never consume stop.flag");
-    assert!(root.join("bridge.lock").exists(), "non-owner must not delete another owner's lock");
-    assert!(lua.globals().get::<mlua::Value>("__unified_test_deferred").unwrap().is_nil());
+    assert!(
+        root.join("stop.flag").exists(),
+        "stop.flag for third owner must never be consumed"
+    );
+    assert!(
+        root.join("bridge.lock").exists(),
+        "bridge.lock exists after reclaim"
+    );
+    let held: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("bridge.lock")).unwrap()).unwrap();
+    assert_ne!(
+        held["owner"],
+        json!("other-gone-owner"),
+        "stale foreign lock replaced by live owner"
+    );
+    assert!(
+        lua.globals()
+            .get::<mlua::Value>("__unified_test_deferred")
+            .unwrap()
+            .is_function(),
+        "bridge loop must survive"
+    );
 }
 
 #[test]
@@ -11716,7 +11743,7 @@ fn lua_fixed_lanes_official_api_fields_and_master_peak() {
 }
 
 #[test]
-fn lua_loop_stops_on_foreign_lock_owner_without_deleting_foreign_lock() {
+fn lua_loop_standby_on_fresh_foreign_lock_preserves_it_then_recovers() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let lua = mock_lua(root).unwrap();
@@ -11725,14 +11752,23 @@ fn lua_loop_stops_on_foreign_lock_owner_without_deleting_foreign_lock() {
         .exec()
         .unwrap();
 
-    let lock_raw = fs::read_to_string(root.join("bridge.lock")).unwrap();
-    assert!(lock_raw.contains("\"owner\""));
+    let our_owner: String = read_json(&root.join("bridge.lock"))["owner"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    lua.load(r#"reaper.EnumProjects = function(i, b) return 0, "D:/music/our_project.rpp" end"#)
+        .exec()
+        .unwrap();
 
-    fs::write(
-        root.join("bridge.lock"),
-        b"{\"owner\":\"foreign-owner\",\"alive_at_unix_ms\":9999999999999}",
-    )
-    .unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let fresh_foreign = format!(
+        "{{\"owner\":\"foreign-owner\",\"alive_at_unix_ms\":{},\"project_file_path\":\"D:/other/other_project.rpp\"}}",
+        now_ms
+    );
+    fs::write(root.join("bridge.lock"), &fresh_foreign).unwrap();
     let deferred: Function = lua.globals().get("__unified_test_deferred").unwrap();
     lua.globals()
         .set("__unified_test_deferred", mlua::Value::Nil)
@@ -11741,14 +11777,35 @@ fn lua_loop_stops_on_foreign_lock_owner_without_deleting_foreign_lock() {
 
     assert_eq!(
         fs::read_to_string(root.join("bridge.lock")).unwrap(),
-        "{\"owner\":\"foreign-owner\",\"alive_at_unix_ms\":9999999999999}"
+        fresh_foreign,
+        "fresh non-Untitled foreign lock must not be stolen or modified in standby"
     );
     assert!(
         lua.globals()
             .get::<mlua::Value>("__unified_test_deferred")
             .unwrap()
-            .is_nil(),
-        "loop losing lock ownership must not reschedule defer"
+            .is_function(),
+        "loop losing lock ownership must stay alive in standby probe mode"
+    );
+
+    // Foreign owner goes stale -> this bridge reclaims lock and resumes normal operation.
+    fs::write(
+        root.join("bridge.lock"),
+        format!(
+            "{{\"owner\":\"foreign-owner\",\"alive_at_unix_ms\":{},\"project_file_path\":\"D:/other/other_project.rpp\"}}",
+            now_ms - 130_000
+        ),
+    )
+    .unwrap();
+    lua.load("for i = 1, 40 do reaper.time_precise() end")
+        .exec()
+        .unwrap();
+    tick(&lua).unwrap();
+    let held = read_json(&root.join("bridge.lock"));
+    assert_eq!(
+        held["owner"],
+        json!(our_owner),
+        "bridge reclaimed lock after foreign owner went stale"
     );
 }
 
@@ -19660,4 +19717,407 @@ fn lua_item_add_reverse_reverb_dry_run_plan_and_validation_gates() {
         }
     }
     assert_eq!(lua.load("return __inserted_tracks").eval::<i64>().unwrap(), 0, "all failing validations must refuse before rr_execute");
+}
+
+#[test]
+fn render_job_start_omits_heavy_plan_by_default_and_includes_on_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(RENDER_MOCK_FOR_20).exec().unwrap();
+    let out_wav = temp
+        .path()
+        .join("async_mix_plan.wav")
+        .to_string_lossy()
+        .into_owned();
+    let j1 = call_lua(
+        &lua,
+        temp.path(),
+        "render.job_start",
+        json!({
+            "kind": "render.project", "job_id": "job_noplan_1",
+            "render_args": {"output_path": out_wav, "start_time": 0.0, "end_time": 2.0, "overwrite": true},
+        }),
+    );
+    assert_eq!(j1["ok"], true, "{j1}");
+    assert_eq!(j1["data"]["started"], json!(true));
+    assert!(
+        j1["data"]["plan"].is_null(),
+        "plan must be omitted by default: {}",
+        serde_json::to_string(&j1["data"]).unwrap().len()
+    );
+    assert!(j1["data"]["job_file"].as_str().is_some());
+
+    let j2 = call_lua(
+        &lua,
+        temp.path(),
+        "render.job_start",
+        json!({
+            "kind": "render.project", "job_id": "job_plan_2", "include_plan": true,
+            "render_args": {"output_path": out_wav, "start_time": 0.0, "end_time": 2.0, "overwrite": true},
+        }),
+    );
+    assert_eq!(j2["ok"], true, "{j2}");
+    assert!(
+        j2["data"]["plan"].is_object(),
+        "include_plan=true must return plan: {j2}"
+    );
+}
+
+#[test]
+fn script_run_bad_argument_errors_include_official_reascript_signature_and_hint() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+
+    let r1 = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({
+            "code": "error(\"bad argument #2 to 'RemoveTrackSend' (number expected, got string)\", 0)",
+            "atomic_undo": true,
+        }),
+    );
+    assert_eq!(r1["ok"], json!(false), "{r1}");
+    assert_eq!(r1["error"]["code"], json!("SCRIPT_FAILED"), "{r1}");
+    let d1 = &r1["error"]["details"];
+    let sig1 = d1["reascript_signature"].as_str().unwrap_or("");
+    assert!(
+        sig1.contains("RemoveTrackSend(MediaTrack tr") && sig1.contains("category"),
+        "exact official Lua signature expected: {sig1}"
+    );
+    let ah1 = d1["argument_hint"].as_str().unwrap_or("");
+    assert!(
+        ah1.contains("arg #2") && ah1.contains("category"),
+        "arg hint must name failing arg #2 category: {ah1}"
+    );
+    assert!(
+        ah1.contains("0 = track send"),
+        "RemoveTrackSend category cheat sheet expected: {ah1}"
+    );
+    let msg1 = r1["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg1.contains("RemoveTrackSend(MediaTrack tr"),
+        "signature also surfaced in error.message: {msg1}"
+    );
+
+    // GetSetProjectNotes is outside the 569 API_CATALOG — must still be covered from official Lua signatures table.
+    let r2 = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({
+            "code": "error(\"bad argument #2 to 'GetSetProjectNotes' (boolean expected, got number)\", 0)",
+        }),
+    );
+    assert_eq!(r2["ok"], json!(false), "{r2}");
+    let d2 = &r2["error"]["details"];
+    assert!(
+        d2["reascript_signature"]
+            .as_str()
+            .unwrap_or("")
+            .contains("GetSetProjectNotes(ReaProject proj, boolean set, string notes)"),
+        "{d2}"
+    );
+    assert!(
+        d2["argument_hint"].as_str().unwrap_or("").contains("set"),
+        "{d2}"
+    );
+
+    // Wrong type on MediaTrack pointer arg #1 gives pointer hint (use reaper.GetTrack).
+    let r3 = call_lua(
+        &lua,
+        temp.path(),
+        "script.run",
+        json!({
+            "code": "error(\"bad argument #1 to 'RemoveTrackSend' (MediaTrack expected, got number)\", 0)",
+        }),
+    );
+    let ah3 = r3["error"]["details"]["argument_hint"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        ah3.contains("reaper.GetTrack"),
+        "MediaTrack arg hint should point to reaper.GetTrack: {ah3}"
+    );
+}
+
+#[test]
+fn tracks_configure_append_creates_contiguous_tail_tracks_and_returns_exact_indices() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(r#"
+        __append_tracks = {}
+        local function mk(name)
+          return { name = name, D_VOL = 1, D_PAN = 0, B_MUTE = 0, I_SOLO = 0, I_FOLDERDEPTH = 0, B_MAINSEND = 1, I_CUSTOMCOLOR = 0, I_NCHAN = 2 }
+        end
+        for i = 1, 3 do __append_tracks[i] = mk("Existing" .. i) end
+        reaper.CountTracks = function() return #__append_tracks end
+        reaper.GetTrack = function(_, i) return __append_tracks[i + 1] end
+        reaper.InsertTrackAtIndex = function(idx, _) table.insert(__append_tracks, idx + 1, mk("New")) end
+        reaper.GetTrackName = function(t) return true, t.name end
+        reaper.GetSetMediaTrackInfo_String = function(t, k, v, set) if set then t[k] = v; if k == "P_NAME" then t.name = v end end; return true, (k == "P_NAME" and t.name or t[k]) end
+        reaper.GetMediaTrackInfo_Value = function(t, k)
+          if t and t[k] ~= nil then return t[k] end
+          if k == "IP_TRACKNUMBER" and t then for i, x in ipairs(__append_tracks) do if x == t then return i end end end
+          return 0
+        end
+        reaper.SetMediaTrackInfo_Value = function(t, k, v) t[k] = v end
+        reaper.GetTrackAutomationMode = function() return 0 end
+        reaper.TrackFX_GetCount = function() return 0 end
+        reaper.CountTrackMediaItems = function() return 0 end
+        reaper.GetTrackNumSends = function() return 0 end
+        reaper.IsTrackSelected = function() return false end
+    "#).exec().unwrap();
+
+    // dry_run previews planned append indices without inserting tracks.
+    let dry = dry_run_lua(
+        &lua,
+        temp.path(),
+        "tracks.configure",
+        json!({
+            "append": [{"name": "Kick"}, {"name": "Bass"}],
+        }),
+        "append dry run",
+    );
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["data"]["dry_run"], json!(true), "{dry}");
+    assert_eq!(dry["data"]["created_track_indices"], json!([3, 4]), "{dry}");
+    let n_after_dry = lua.load("return #__append_tracks").eval::<i64>().unwrap();
+    assert_eq!(n_after_dry, 3, "dry_run must not insert tracks");
+
+    // Real append-only call (tracks omitted) appends at indices 3,4,5 in order and returns created_track_indices.
+    let live = call_lua(
+        &lua,
+        temp.path(),
+        "tracks.configure",
+        json!({
+            "append": [
+                {"name": "Kick", "volume_db": -3.0, "pan": -0.5, "mute": false},
+                {"name": "Bass"},
+                {"name": "Keys", "mute": true},
+            ],
+        }),
+    );
+    assert_eq!(live["ok"], true, "{live}");
+    assert_eq!(
+        live["data"]["created_track_indices"],
+        json!([3, 4, 5]),
+        "{live}"
+    );
+    assert_eq!(
+        live["data"]["tracks"].as_array().map(Vec::len),
+        Some(3),
+        "{live}"
+    );
+    assert_eq!(live["data"]["tracks"][0]["name"], json!("Kick"));
+    assert_eq!(live["data"]["tracks"][2]["name"], json!("Keys"));
+    assert_eq!(live["data"]["tracks"][2]["mute"], json!(true));
+    let names = lua
+        .load(
+            "return { __append_tracks[4].name, __append_tracks[5].name, __append_tracks[6].name }",
+        )
+        .eval::<Vec<String>>()
+        .unwrap();
+    assert_eq!(names, vec!["Kick", "Bass", "Keys"]);
+
+    // Plain tracks call still works and includes created_track_indices array (empty when nothing created).
+    let plain = call_lua(
+        &lua,
+        temp.path(),
+        "tracks.configure",
+        json!({
+            "tracks": [{"track_index": 0, "pan": 0.25}],
+        }),
+    );
+    assert_eq!(plain["ok"], true, "{plain}");
+    assert!(plain["data"]["created_track_indices"].is_array(), "{plain}");
+
+    // Neither tracks nor append rejected cleanly.
+    let none = call_lua(&lua, temp.path(), "tracks.configure", json!({}));
+    assert_eq!(none["ok"], false, "{none}");
+}
+
+#[test]
+fn render_stems_writes_stem_manifest_with_fader_pan_guid() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(RENDER_MOCK_FOR_20).exec().unwrap();
+    lua.load(
+        r#"
+        reaper.GetProjectLength = function() return 10.0 end
+        reaper.GetTrackGUID = function(t) return "{GUID-" .. tostring(t) .. "}" end
+        reaper.GetProjectPath = function() return "/tmp/media" end
+    "#,
+    )
+    .exec()
+    .unwrap();
+
+    let folder = temp
+        .path()
+        .join("stems_manifest_out")
+        .to_string_lossy()
+        .into_owned();
+    let s = call_lua(
+        &lua,
+        temp.path(),
+        "render.stems",
+        json!({
+            "output_folder": folder, "track_indices": [0, 1], "overwrite": true, "start_time": 0.0, "end_time": 2.0,
+        }),
+    );
+    assert_eq!(s["ok"], true, "{s}");
+    let mpath = s["data"]["manifest_path"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        !mpath.is_empty() && std::path::Path::new(&mpath).is_file(),
+        "manifest_path file written: {s}"
+    );
+    let m: Value = read_json(std::path::Path::new(&mpath));
+    assert_eq!(m["kind"], json!("srm_stem_manifest"));
+    assert_eq!(m["stems"].as_array().map(Vec::len), Some(2), "{m}");
+    assert!(
+        m["stems"][0]["track_index"].is_number()
+            && m["stems"][0]["volume_db"].is_number()
+            && m["stems"][0]["pan"].is_number()
+    );
+    assert!(
+        m["stems"][0]["track_guid"]
+            .as_str()
+            .is_some_and(|g| !g.is_empty())
+    );
+    assert_eq!(m["start_time"], json!(0.0));
+    assert_eq!(m["end_time"], json!(2.0));
+}
+
+#[test]
+fn render_cli_prepare_writes_snapshot_without_live_render_or_retarget() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, command_log) = mutation_lua(temp.path()).unwrap();
+    lua.load(RENDER_MOCK_FOR_20).exec().unwrap();
+    lua.load(
+        r#"
+        __save_ex_calls = {}
+        reaper.Main_SaveProjectEx = function(proj, path, options)
+          table.insert(__save_ex_calls, { path = path, options = options })
+          local f = io.open(path, "wb")
+          if f then
+            local st = __test_state
+            f:write("<REAPER_PROJECT 0.1\n")
+            f:write("  RENDER_STARTPOS " .. tostring(st.rcfg_num.RENDER_STARTPOS) .. "\n")
+            f:write("  RENDER_ENDPOS " .. tostring(st.rcfg_num.RENDER_ENDPOS) .. "\n")
+            f:write("  RENDER_SETTINGS " .. tostring(st.rcfg_num.RENDER_SETTINGS) .. "\n")
+            f:write(">\n")
+            f:close()
+          end
+          return true
+        end
+        reaper.GetProjectLength = function() return 20.0 end
+        reaper.GetProjectPath = function() return "D:/proj" end
+        reaper.EnumProjects = function(i, _) return 0, "D:/proj/song.rpp" end
+        reaper.GetResourcePath = function() return "D:/res" end
+        reaper.GetExePath = function() return "D:/Program Files/REAPER/reaper.exe" end
+        reaper.IsProjectDirty = function() return 0 end
+        reaper.GetTrackGUID = function(t) return "{GUID-" .. tostring(t) .. "}" end
+    "#,
+    )
+    .exec()
+    .unwrap();
+
+    let out_dir = temp.path().join("cli_out").to_string_lossy().into_owned();
+    let rpp_path = temp.path().join("snap.rpp").to_string_lossy().into_owned();
+    let r = call_lua(
+        &lua,
+        temp.path(),
+        "render.cli_prepare",
+        json!({
+            "kind": "render.stems", "rpp_path": rpp_path,
+            "render_args": {
+                "output_folder": out_dir, "track_indices": [0, 1], "start_time": 2.0, "end_time": 4.0,
+                "name_pattern": "$track", "overwrite": true, "format_code": "evaw",
+            },
+        }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let d = &r["data"];
+    assert_eq!(d["rpp_path"], json!(rpp_path));
+    assert!(
+        std::path::Path::new(&rpp_path).is_file(),
+        "snapshot .rpp file exists"
+    );
+    let opts = lua
+        .load("return { __save_ex_calls[1].options }")
+        .eval::<Vec<i64>>()
+        .unwrap();
+    assert_eq!(
+        opts,
+        vec![0],
+        "Main_SaveProjectEx must use options=0 (NOT 8 which retargets active project path)"
+    );
+    let exec_count = command_log
+        .borrow()
+        .iter()
+        .filter(|c| c.as_str() == "render_exec")
+        .count();
+    assert_eq!(
+        exec_count, 0,
+        "render.cli_prepare must NEVER run live Main_OnCommand(42230)"
+    );
+
+    assert_eq!(d["targets"].as_array().map(Vec::len), Some(2), "{d}");
+    assert!(
+        (d["startpos_prepared"].as_f64().unwrap() - 2.0).abs() < 1e-6,
+        "{d}"
+    );
+    assert!(
+        (d["endpos_prepared"].as_f64().unwrap() - 4.0).abs() < 1e-6,
+        "{d}"
+    );
+    assert_eq!(d["render_bounds_flag_prepared"], json!(0));
+    assert!((d["audio_seconds"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    assert_eq!(d["project_file_unchanged"], json!(true));
+    assert_eq!(d["project_file_path"], json!("D:/proj/song.rpp"));
+    assert_eq!(d["exe_path"], json!("D:/Program Files/REAPER/reaper.exe"));
+    assert!(
+        d["manifest_entries"].is_array()
+            && d["manifest_entries"].as_array().map(Vec::len) == Some(2)
+    );
+    let restored_file: String = lua
+        .load("return __test_state.rcfg_str.RENDER_FILE")
+        .eval()
+        .unwrap();
+    assert_eq!(
+        restored_file, "orig_dir",
+        "live RENDER_FILE restored after snapshot"
+    );
+
+    // Also render.project snapshot works and prepares exact master bounds.
+    let r2 = call_lua(
+        &lua,
+        temp.path(),
+        "render.cli_prepare",
+        json!({
+            "kind": "render.project", "rpp_path": temp.path().join("snap_master.rpp").to_string_lossy(),
+            "render_args": {
+                "output_path": temp.path().join("cli_master.wav").to_string_lossy(), "start_time": 1.0, "end_time": 3.0,
+                "format_code": "evaw", "overwrite": true,
+            },
+        }),
+    );
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(
+        r2["data"]["targets"].as_array().map(Vec::len),
+        Some(1),
+        "{r2}"
+    );
+    assert!(
+        (r2["data"]["audio_seconds"].as_f64().unwrap() - 2.0).abs() < 1e-6,
+        "{r2}"
+    );
+    let opts2 = lua
+        .load("return { __save_ex_calls[2].options }")
+        .eval::<Vec<i64>>()
+        .unwrap();
+    assert_eq!(opts2, vec![0]);
 }

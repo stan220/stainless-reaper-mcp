@@ -1310,6 +1310,18 @@ pub struct CompareAudioFilesParams {
     /// Write the FULL (non-compacted) batch JSON report to this path on disk while returning the compact/partial view in the MCP response.
     #[serde(default)]
     pub output_report_json_path: Option<String>,
+    /// Diff-only slim view: per-zone bands keep only delta_db/raw_delta_db and loudness_and_dynamics pairs keep only delta (drops a_dbfs/b_dbfs/share_pct/range_hz and a/b values).
+    #[serde(default)]
+    pub diff_only: Option<bool>,
+    /// Explicit allowlist of field keys to keep in each perceptual zone / octave band / stereo band entry (e.g. ["range_hz","raw_delta_db"]).
+    #[serde(default)]
+    pub band_fields: Option<Vec<String>>,
+    /// Allowlist filter for loudness_and_dynamics metric keys (e.g. ["lufs_i","true_peak_db"]) and fragment top-level metric keys.
+    #[serde(default)]
+    pub metrics: Option<Vec<String>>,
+    /// Band layout: "object" (default, maps by band/zone name) or "array" (columnar rows array accompanied by zones_fields and perceptual_zones_order).
+    #[serde(default)]
+    pub bands: Option<String>,
 }
 
 impl CompareAudioFilesParams {
@@ -2686,14 +2698,280 @@ pub async fn compare_audio_files(p: CompareAudioFilesParams) -> Result<Value, St
     compare_audio_files_with_bridge(None, p).await
 }
 
+fn compare_metric_key_matches(key: &str, want: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    let w = want.trim().to_ascii_lowercase();
+    if k == w {
+        return true;
+    }
+    match w.as_str() {
+        "lufs" => k == "lufs_i",
+        "true_peak" | "truepeak" => k.starts_with("true_peak"),
+        "sample_peak" => k.starts_with("sample_peak"),
+        "crest" => k.starts_with("crest"),
+        "micro_crest" => k.starts_with("micro_crest"),
+        "rms" | "rms_delta" => k.starts_with("rms"),
+        _ => k.starts_with(&(w.clone() + "_")) || w.starts_with(&(k.clone() + "_")),
+    }
+}
+
+fn compare_band_fields_filter(
+    band_obj: &Value,
+    band_fields: Option<&Vec<String>>,
+    default_diff_keys: &[&str],
+    diff_only: bool,
+) -> Value {
+    let obj = band_obj.as_object();
+    let mut out = serde_json::Map::new();
+    if let Some(bf) = band_fields {
+        for k in bf {
+            out.insert(
+                k.clone(),
+                obj.and_then(|m| m.get(k)).cloned().unwrap_or(Value::Null),
+            );
+        }
+    } else if diff_only {
+        for k in default_diff_keys {
+            out.insert(
+                (*k).to_string(),
+                obj.and_then(|m| m.get(*k)).cloned().unwrap_or(Value::Null),
+            );
+        }
+    } else {
+        return band_obj.clone();
+    }
+    Value::Object(out)
+}
+
+fn apply_compare_zone_band_block(
+    owner: &mut Value,
+    band_fields: Option<&Vec<String>>,
+    metrics: Option<&Vec<String>>,
+    diff_only: bool,
+    bands_array: bool,
+) {
+    const CANON_ZONES: [&str; 5] = ["sub", "low_mid", "mid", "presence", "air"];
+
+    if let Some(zones_val) = owner.get("perceptual_zones").cloned()
+        && let Some(zmap) = zones_val.as_object()
+    {
+        let mut order: Vec<String> = Vec::new();
+        for z in CANON_ZONES {
+            if zmap.contains_key(z) {
+                order.push(z.to_string());
+            }
+        }
+        let mut rest: Vec<String> = zmap
+            .keys()
+            .filter(|k| !order.contains(k))
+            .cloned()
+            .collect();
+        rest.sort();
+        order.extend(rest);
+
+        if bands_array {
+            let fields: Vec<String> = band_fields.cloned().unwrap_or_else(|| {
+                vec![
+                    "range_hz".to_string(),
+                    "delta_db".to_string(),
+                    "raw_delta_db".to_string(),
+                ]
+            });
+            let rows: Vec<Value> = order
+                .iter()
+                .map(|name| {
+                    let orig = &zmap[name];
+                    Value::Array(
+                        fields
+                            .iter()
+                            .map(|f| orig.get(f).cloned().unwrap_or(Value::Null))
+                            .collect(),
+                    )
+                })
+                .collect();
+            if let Some(obj) = owner.as_object_mut() {
+                obj.insert("perceptual_zones".into(), Value::Array(rows));
+                obj.insert("zones_fields".into(), json!(fields));
+                obj.insert("perceptual_zones_order".into(), json!(order));
+            }
+        } else if band_fields.is_some() || diff_only {
+            let mut out_map = serde_json::Map::new();
+            for name in &order {
+                let filtered = compare_band_fields_filter(
+                    &zmap[name],
+                    band_fields,
+                    &["delta_db", "raw_delta_db"],
+                    diff_only,
+                );
+                out_map.insert(name.clone(), filtered);
+            }
+            if let Some(obj) = owner.as_object_mut() {
+                obj.insert("perceptual_zones".into(), Value::Object(out_map));
+            }
+        }
+    }
+
+    if let Some(lobj) = owner.get("loudness_and_dynamics").cloned()
+        && let Some(lmap) = lobj.as_object()
+    {
+        let mut out_map = serde_json::Map::new();
+        for (k, v) in lmap {
+            let keep = metrics
+                .map(|ml| ml.iter().any(|w| compare_metric_key_matches(k, w)))
+                .unwrap_or(true);
+            if !keep {
+                continue;
+            }
+            if diff_only && let Some(vm) = v.as_object() {
+                out_map.insert(
+                    k.clone(),
+                    json!({"delta": vm.get("delta").cloned().unwrap_or(Value::Null)}),
+                );
+                continue;
+            }
+            out_map.insert(k.clone(), v.clone());
+        }
+        if let Some(obj) = owner.as_object_mut() {
+            obj.insert("loudness_and_dynamics".into(), Value::Object(out_map));
+        }
+    }
+
+    if (band_fields.is_some() || diff_only || bands_array)
+        && let Some(ob_arr) = owner.get("octave_bands").and_then(Value::as_array).cloned()
+    {
+        if bands_array {
+            let fields: Vec<String> = band_fields.cloned().unwrap_or_else(|| {
+                if diff_only {
+                    vec!["center_hz".into(), "delta_db".into(), "raw_delta_db".into()]
+                } else {
+                    vec![
+                        "center_hz".into(),
+                        "a_dbfs".into(),
+                        "b_dbfs".into(),
+                        "delta_db".into(),
+                        "raw_delta_db".into(),
+                    ]
+                }
+            });
+            let rows: Vec<Value> = ob_arr
+                .iter()
+                .map(|b| {
+                    Value::Array(
+                        fields
+                            .iter()
+                            .map(|f| b.get(f).cloned().unwrap_or(Value::Null))
+                            .collect(),
+                    )
+                })
+                .collect();
+            if let Some(obj) = owner.as_object_mut() {
+                obj.insert("octave_bands".into(), Value::Array(rows));
+                obj.insert("octave_bands_fields".into(), json!(fields));
+            }
+        } else {
+            let rows: Vec<Value> = ob_arr
+                .iter()
+                .map(|b| {
+                    compare_band_fields_filter(
+                        b,
+                        band_fields,
+                        &["center_hz", "delta_db", "raw_delta_db"],
+                        diff_only,
+                    )
+                })
+                .collect();
+            if let Some(obj) = owner.as_object_mut() {
+                obj.insert("octave_bands".into(), Value::Array(rows));
+            }
+        }
+    }
+
+    if (band_fields.is_some() || diff_only)
+        && let Some(sb_arr) = owner.get("stereo_bands").and_then(Value::as_array).cloned()
+    {
+        let rows: Vec<Value> = sb_arr
+            .iter()
+            .map(|b| {
+                compare_band_fields_filter(
+                    b,
+                    band_fields,
+                    &["name", "side_to_mid_delta_db", "correlation_delta"],
+                    diff_only,
+                )
+            })
+            .collect();
+        if let Some(obj) = owner.as_object_mut() {
+            obj.insert("stereo_bands".into(), Value::Array(rows));
+        }
+    }
+}
+
+fn apply_compare_diff_projection(v: &mut Value, p: &CompareAudioFilesParams) {
+    let diff_only = p.diff_only.unwrap_or(false);
+    let band_fields = p.band_fields.as_ref().filter(|v| !v.is_empty());
+    let metrics = p.metrics.as_ref().filter(|v| !v.is_empty());
+    let bands_array = p.bands.as_deref() == Some("array");
+    if !diff_only && band_fields.is_none() && metrics.is_none() && !bands_array {
+        return;
+    }
+
+    if let Some(frags) = v.get_mut("fragments").and_then(Value::as_array_mut) {
+        for f in frags.iter_mut() {
+            apply_compare_zone_band_block(f, band_fields, metrics, diff_only, bands_array);
+            if let Some(ml) = metrics
+                && let Some(obj) = f.as_object_mut()
+            {
+                let drop_keys: Vec<String> = obj
+                    .keys()
+                    .filter(|k| {
+                        let kl = k.to_ascii_lowercase();
+                        (kl.ends_with("_db")
+                            || kl.ends_with("_dbfs")
+                            || kl.ends_with("_lufs")
+                            || kl == "rms_delta_db"
+                            || kl == "lufs_delta_db")
+                            && !kl.starts_with("loudness_and_dynamics")
+                            && !ml.iter().any(|w| compare_metric_key_matches(k, w))
+                    })
+                    .cloned()
+                    .collect();
+                for k in drop_keys {
+                    obj.remove(&k);
+                }
+            }
+        }
+        // Top-level batch summary loudness/dynamics untouched except metrics filter if requested.
+        if metrics.is_some() {
+            apply_compare_zone_band_block(v, band_fields, metrics, diff_only, false);
+        }
+        return;
+    }
+    apply_compare_zone_band_block(v, band_fields, metrics, diff_only, bands_array);
+}
+
 pub async fn compare_audio_files_with_bridge(
     bridge: Option<&BridgeClient>,
     p: CompareAudioFilesParams,
 ) -> Result<Value, String> {
-    if p.is_batch_mode() {
-        return crate::fragment_compare::run(bridge, p).await;
+    if let Some(b) = p.bands.as_deref()
+        && !matches!(b, "object" | "array")
+    {
+        return Err(json!({
+            "code": "INVALID_PARAMETER",
+            "message": format!("bands must be 'object' or 'array', got '{b}'"),
+            "retryable": false,
+        })
+        .to_string());
     }
-    compare_audio_files_legacy(p).await
+    let mut res = if p.is_batch_mode() {
+        crate::fragment_compare::run(bridge, p.clone()).await
+    } else {
+        compare_audio_files_legacy(p.clone()).await
+    };
+    if let Ok(v) = res.as_mut() {
+        apply_compare_diff_projection(v, &p);
+    }
+    res
 }
 
 async fn compare_audio_files_legacy(p: CompareAudioFilesParams) -> Result<Value, String> {

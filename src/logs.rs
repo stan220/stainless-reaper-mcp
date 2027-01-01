@@ -539,6 +539,28 @@ pub fn query_operation_log(log_path: &Path, query: &OperationLogQuery) -> Value 
         })
         .collect();
 
+    if let Some(dir) = log_path.parent()
+        && let Ok(l_lines) = read_tail_lines(&dir.join("server_lifecycle.jsonl"), 512 * 1024)
+    {
+        for line in l_lines {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v.get("event").is_some()
+            {
+                if server_events.len() >= 200 {
+                    server_events.remove(0);
+                }
+                server_events.push(json!({
+                    "event": v.get("event"),
+                    "timestamp": v.get("timestamp"),
+                    "unix_time_ms": v.get("unix_time_ms"),
+                    "process_id": v.get("process_id"),
+                    "details": v.get("details"),
+                }));
+            }
+        }
+    }
+    server_events.sort_by_key(|v| v.get("unix_time_ms").and_then(Value::as_i64).unwrap_or(0));
+
     let recent_server_events: Vec<Value> = server_events
         .into_iter()
         .rev()

@@ -29,6 +29,7 @@ Usage:
   stainless-reaper-mcp                       Run MCP server over stdio (default, used by AI clients)
   stainless-reaper-mcp install [options]     Install REAPER bridges and optional MCP client entries
   stainless-reaper-mcp setup [options]       Run automatic REAPER/bridge setup now (auto-runs on server start)
+  stainless-reaper-mcp --no-startup-auto-setup   Run MCP server without background bridge auto-setup on start
   stainless-reaper-mcp --version | -V        Print package version and exit
   stainless-reaper-mcp help | --help | -h    Show this help (also: install --help, setup --help)
 

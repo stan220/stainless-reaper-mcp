@@ -9,7 +9,8 @@ same isolated temp directory and everything is removed on teardown.
 Primary target is Windows (uses Win32 DialogGuardian and is what --strict-known-issues / --include-hang-probe
 CI expects). On Linux run under xvfb-run with libgtk-3 and libXtst installed: script downloads/extracts the
 official Linux REAPER .tar.xz via stdlib, sets linux_audio_mode=2 (Dummy Audio, no audio-device modal), and
-uses an X11/XTest guardian that closes only About REAPER and records ReaScript error dialogs. On Linux the
+uses an X11/XTest guardian that closes About REAPER, chooses New instance on ReaScript task control
+dialogs and records ReaScript error dialogs. On Linux the
 non-gating known-issue probes are not strict-gated unless --strict-known-issues is explicitly passed.
 
 Core checks fail with exit code 1 on any failure. Known-issue probes report open bugs separately and only
@@ -253,6 +254,8 @@ class LinuxDialogGuardian:
         self.x11.XKeysymToKeycode.restype = ctypes.c_ubyte
         self.xtst.XTestFakeKeyEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
         self.xtst.XTestFakeKeyEvent.restype = c_int
+        self.xtst.XTestFakeMotionEvent.argtypes = [c_void_p, c_int, c_int, c_int, c_ulong]
+        self.xtst.XTestFakeButtonEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
 
         class WinAttrs(ctypes.Structure):
             _fields_ = [
@@ -310,6 +313,27 @@ class LinuxDialogGuardian:
         finally:
             self.x11.XCloseDisplay(d)
 
+    def _click_new_instance(self, win: int) -> None:
+        d = self.x11.XOpenDisplay(None)
+        if not d:
+            return
+        try:
+            a = self._win_attrs_cls()
+            if not self.x11.XGetWindowAttributes(d, win, ctypes.byref(a)):
+                return
+            self.x11.XRaiseWindow(d, win)
+            self.x11.XSetInputFocus(d, win, 1, 0)
+            self.x11.XFlush(d)
+            time.sleep(0.05)
+            tx = int(a.width * 0.526)
+            ty = int(a.height * 0.84)
+            self.xtst.XTestFakeMotionEvent(d, -1, a.x + tx, a.y + ty, 0)
+            self.xtst.XTestFakeButtonEvent(d, 1, 1, 0)
+            self.xtst.XTestFakeButtonEvent(d, 1, 0, 0)
+            self.x11.XFlush(d)
+        finally:
+            self.x11.XCloseDisplay(d)
+
     def _pass_once(self) -> None:
         for w, title in self._viewable_windows():
             tl = title.lower()
@@ -317,6 +341,10 @@ class LinuxDialogGuardian:
                 if title not in self.seen_dialogs:
                     self.seen_dialogs.append(title)
                 self._press_escape(w)
+            elif "task control" in tl:
+                if title not in self.seen_dialogs:
+                    self.seen_dialogs.append(title)
+                self._click_new_instance(w)
             elif "reascript" in tl and "error" in tl:
                 if title not in self.script_errors:
                     self.script_errors.append(title)
@@ -1588,6 +1616,9 @@ reaper.defer(tick)
         self.check("field_regression_fx_eq_band_and_envelope_domains", lambda: extended_suites.run_fx_band_and_envelope_regressions(self, c))
         self.check("field_regression_eel2_locale_comma_display_value", lambda: extended_suites.run_eel2_locale_display_regression(self, c))
         self.check("field_regression_concurrent_setup_and_lock_ownership", lambda: extended_suites.run_setup_race_regression(self, c))
+        self.check("issue41_setup_render_guard_and_auto_setup_opt_out", lambda: extended_suites.run_setup_render_guard_regression(self, c))
+        self.check("issue42_token_economy_and_journal_live", lambda: extended_suites.run_token_economy_live_regressions(self, c))
+        self.check("issue43_cli_render_and_offline_mix_live", lambda: extended_suites.run_cli_render_and_offline_mix_live(self, c))
         self.check("field_regression_item_glue_stock_live", lambda: extended_suites.run_live_glue_regression(self, c))
         self.check("live_read_only_client_blocks_mutations", lambda: extended_suites.run_live_read_only_client(self, c))
         self.check("live_dry_run_leaves_project_unchanged", lambda: extended_suites.run_live_dry_run_invariant(self, c))

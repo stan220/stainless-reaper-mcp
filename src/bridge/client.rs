@@ -651,6 +651,18 @@ impl BridgeClient {
         request_timeout: Duration,
     ) -> Result<BridgeResponse, BridgeError> {
         let target_root = target_root.to_path_buf();
+        let mut bound_request;
+        let request = if request.expected_project_file.is_none()
+            && !matches!(
+                request.command.as_str(),
+                "bridge.ping" | "bridge.capabilities"
+            ) {
+            bound_request = request.clone();
+            bound_request.expected_project_file = read_expected_project_file(&target_root).await;
+            &bound_request
+        } else {
+            request
+        };
         let inbox = target_root.join("inbox");
         let outbox = target_root.join("outbox");
         tokio::fs::create_dir_all(&inbox).await?;
@@ -815,6 +827,24 @@ impl BridgeClient {
     }
 }
 
+async fn read_expected_project_file(target_root: &Path) -> Option<String> {
+    for attempt in 0..2 {
+        for file_name in [HEARTBEAT_FILE, "bridge.lock"] {
+            if let Ok(raw) = tokio::fs::read_to_string(target_root.join(file_name)).await
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(p) = v.get("project_file_path").and_then(Value::as_str)
+                && !p.trim().is_empty()
+            {
+                return Some(p.to_string());
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    }
+    None
+}
+
 fn unsafe_eel2_override_enabled() -> bool {
     match std::env::var("STAINLESS_REAPER_MCP_ALLOW_UNSAFE_EEL2") {
         Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
@@ -837,7 +867,7 @@ async fn remove_json_strict(request_path: &Path) -> StrictRemoveResult {
             }
             Err(_) => {
                 if attempt < 2 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }
         }
@@ -852,7 +882,7 @@ async fn remove_json_with_retry(request_path: &Path) -> bool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
             Err(_) => {
                 if attempt < 2 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }
         }
@@ -1288,7 +1318,7 @@ mod tests {
                         return;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
     }
@@ -1371,7 +1401,7 @@ mod tests {
     async fn lua_timeout_outcome_unknown_depends_on_inbox_claim() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
-        let client = BridgeClient::with_root(root.clone());
+        let client = super::BridgeClient::with_root(root.clone());
 
         let unclaimed = BridgeRequest::new("fx.add", json!({}));
         let unclaimed_id = unclaimed.id;
@@ -1998,15 +2028,136 @@ mod audit_eel_fix_tests {
     fn eel2_lock_ownership_grace_and_transient_read_tolerance() {
         let eel = include_str!("../../bridge/stainless_reaper_mcp_bridge.eel");
         let s = eel.find("function eel2_other_owner_fresh(").unwrap();
-        let e = eel[s + 30..].find("\nfunction ").map(|o| s + 30 + o).unwrap_or(eel.len());
-        assert!(eel[s..e].contains("age < 30000"), "EEL2 lock ownership grace must be 30s for render blocks");
+        let e = eel[s + 30..]
+            .find("\nfunction ")
+            .map(|o| s + 30 + o)
+            .unwrap_or(eel.len());
+        assert!(
+            eel[s..e].contains("age < 120000"),
+            "EEL2 lock ownership grace must be 120s for >30s render blocks"
+        );
         assert!(eel.contains("function eel2_self_lock_state()"));
         let l = eel.find("function eel2_main_loop()").unwrap();
-        let le = eel[l + 25..].find("\nfunction ").map(|o| l + 25 + o).unwrap_or(eel.len());
+        let le = eel[l + 25..]
+            .find("\nfunction ")
+            .map(|o| l + 25 + o)
+            .unwrap_or(eel.len());
         let loop_src = &eel[l..le];
-        assert!(loop_src.contains("eel2_self_lock_state()"), "EEL2 loop must check lock ownership every stop tick");
-        assert!(loop_src.contains("now - lock_bad_since >= 10.0"), "EEL2 loop must tolerate transient unreadable lock reads");
-        assert_eq!(eel_paren_balance(eel), 0, "whole EEL2 paren balance mismatch");
+        assert!(
+            loop_src.contains("eel2_self_lock_state()"),
+            "EEL2 loop must check lock ownership every stop tick"
+        );
+        assert!(
+            loop_src.contains("now - lock_bad_since >= 10.0"),
+            "EEL2 loop must tolerate transient unreadable lock reads"
+        );
+        assert!(
+            loop_src.contains("eel2_standby_t"),
+            "EEL2 loop must track standby foreign-owner observation instead of dying on first sight"
+        );
+        let ls = eel.find("function write_lock_eel()").unwrap();
+        let le2 = eel[ls + 25..]
+            .find("\nfunction ")
+            .map(|o| ls + 25 + o)
+            .unwrap_or(eel.len());
+        assert!(
+            eel[ls..le2].contains("project_file_path"),
+            "EEL2 bridge.lock must record project_file_path"
+        );
+        assert!(
+            eel.contains("PROJECT_MISMATCH") && eel.contains("expected_project_file"),
+            "EEL2 must guard expected_project_file"
+        );
+        assert_eq!(
+            eel_paren_balance(eel),
+            0,
+            "whole EEL2 paren balance mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_client_attaches_expected_project_file_from_target_heartbeat() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        tokio::fs::create_dir_all(root.join("inbox")).await.unwrap();
+        tokio::fs::create_dir_all(root.join("outbox"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            root.join("heartbeat.json"),
+            r#"{"alive_at_unix_ms":9999999999999,"project_file_path":"D:/music/song.rpp"}"#,
+        )
+        .await
+        .unwrap();
+
+        let client = super::BridgeClient::with_root(root.clone());
+        let req = crate::bridge::BridgeRequest::new(
+            "track.set_volume",
+            serde_json::json!({"track_index": 0, "volume_db": -3.0}),
+        );
+        let id = req.id;
+        let root_sim = root.clone();
+        let sim = tokio::spawn(async move {
+            let path = root_sim.join("inbox").join(format!("{id}.json"));
+            for _ in 0..100 {
+                if let Ok(raw) = tokio::fs::read_to_string(&path).await {
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    let resp = serde_json::json!({
+                        "version": 4, "id": id, "ok": true, "engine": "lua", "data": {"got_expected": v["expected_project_file"]}
+                    });
+                    tokio::fs::write(
+                        root_sim.join("outbox").join(format!("{id}.json")),
+                        serde_json::to_vec(&resp).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    return v;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("bridge request not written");
+        });
+        let resp = client.execute(req).await.unwrap();
+        assert!(resp.ok);
+        let seen = sim.await.unwrap();
+        assert_eq!(
+            seen["expected_project_file"],
+            serde_json::json!("D:/music/song.rpp"),
+            "BridgeClient must attach expected_project_file to envelope: {seen}"
+        );
+        assert_eq!(
+            resp.data.unwrap()["got_expected"],
+            serde_json::json!("D:/music/song.rpp")
+        );
+
+        // bridge.ping and Untitled heartbeat stay unbound so diagnostics can reach any bridge owner.
+        let ping = crate::bridge::BridgeRequest::new("bridge.ping", serde_json::json!({}));
+        let pid = ping.id;
+        let root_sim2 = root.clone();
+        let sim2 = tokio::spawn(async move {
+            let path = root_sim2.join("inbox").join(format!("{pid}.json"));
+            for _ in 0..100 {
+                if let Ok(raw) = tokio::fs::read_to_string(&path).await {
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    let resp = serde_json::json!({"version": 4, "id": pid, "ok": true, "engine": "lua", "data": {}});
+                    tokio::fs::write(
+                        root_sim2.join("outbox").join(format!("{pid}.json")),
+                        serde_json::to_vec(&resp).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    return v;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("ping not written");
+        });
+        let _ = client.execute(ping).await.unwrap();
+        let pv = sim2.await.unwrap();
+        assert!(
+            pv.get("expected_project_file").is_none(),
+            "bridge.ping must not be pinned to expected project: {pv}"
+        );
     }
 
     #[tokio::test]

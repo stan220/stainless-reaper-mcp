@@ -404,9 +404,8 @@ local BRIDGE_VERSION = "0.1.0"
 local BRIDGE_BUILD_VERSION = "__BRIDGE_BUILD_VERSION__"
 local BRIDGE_SCRIPT_SHA256 = "__BRIDGE_SCRIPT_SHA256__"
 local HEARTBEAT_INTERVAL = 0.5
-local LOCK_CONFIRM_DELAY = 0.75
--- Ownership grace (30s) exceeds main-thread render modal blocks so a duplicate bootstrap cannot steal a live loop's lock.
-local LOCK_STALE_MS = 30000
+-- Ownership grace (120s) exceeds real main-thread renders (61-84s observed); transport heartbeat staleness (5s) is separate.
+local LOCK_STALE_MS = 120000
 local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
 local SEP = package.config:sub(1, 1)
 
@@ -512,40 +511,157 @@ local function log_line(message)
   end
 end
 
-local lock_confirmed = false
-local lock_claimed_at = reaper.time_precise()
+local lock_guard = (function()
+  local M = {}
 
-local function write_lock()
-  local held = read_json(paths.lock)
-  if not held then
-    local fh = io.open(paths.lock, "rb")
-    if fh then fh:close(); return false end
+  function M.active_project_path()
+    local _, file_path = reaper.EnumProjects(-1, "")
+    if type(file_path) ~= "string" then return "" end
+    return file_path
   end
-  if held and held.owner and held.owner ~= OWNER
-    and type(held.alive_at_unix_ms) == "number"
-    and unix_ms() - held.alive_at_unix_ms < LOCK_STALE_MS then
+
+  function M.norm_project_path(p)
+    if type(p) ~= "string" then return "" end
+    p = p:gsub("\\", "/"):gsub("/+$", "")
+    local os_name = reaper.GetOS and tostring(reaper.GetOS()) or ""
+    if os_name:find("Win") then p = p:lower() end
+    return p
+  end
+
+  local function lock_age_ms(held)
+    if type(held) ~= "table" or type(held.alive_at_unix_ms) ~= "number" then return nil end
+    return unix_ms() - held.alive_at_unix_ms
+  end
+
+  local function active_render_job_on_disk()
+    if type(reaper.EnumerateFiles) ~= "function" then return false end
+    local jobs_dir = join(root, "jobs")
+    local ok_dir = pcall(reaper.EnumerateFiles, jobs_dir, -1)
+    if not ok_dir then return false end
+    for index = 0, 255 do
+      local ok_f, fn = pcall(reaper.EnumerateFiles, jobs_dir, index)
+      if not ok_f or type(fn) ~= "string" then break end
+      if fn:match("%.json$") and fn:sub(1, 1) ~= "." then
+        local text = read_file(join(jobs_dir, fn))
+        if text and #text <= 2097152 then
+          local st = text:match('"state"%s*:%s*"([^"]+)"')
+          if st == "rendering" or st == "queued" or st == "running" then return true end
+        end
+      end
+    end
     return false
   end
-  atomic_write_json(paths.lock, {
-    owner = OWNER,
-    alive_at_unix_ms = unix_ms(),
-    protocol_version = PROTOCOL_VERSION,
-  })
-  return true
-end
+
+  function M.write_lock()
+    local held = read_json(paths.lock)
+    if not held then
+      local fh = io.open(paths.lock, "rb")
+      if fh then fh:close(); return false end
+    end
+    if held and held.owner and held.owner ~= OWNER then
+      local age = lock_age_ms(held)
+      if age ~= nil and age >= -2000 and age < LOCK_STALE_MS then
+        return false
+      end
+    end
+    atomic_write_json(paths.lock, {
+      owner = OWNER,
+      alive_at_unix_ms = unix_ms(),
+      protocol_version = PROTOCOL_VERSION,
+      project_file_path = M.active_project_path(),
+    })
+    return true
+  end
+
+  function M.blocks_startup(held)
+    if type(held) ~= "table" or type(held.owner) ~= "string" or held.owner == OWNER then return false end
+    local age = lock_age_ms(held)
+    if age == nil or age < -2000 or age >= LOCK_STALE_MS then return false end
+    if held.project_file_path == "" and M.active_project_path() ~= "" then return false end
+    return true
+  end
+
+  local function try_reclaim(held_now)
+    local now_ms = unix_ms()
+    local age = lock_age_ms(held_now)
+    local our_path = M.active_project_path()
+    local stale = (age == nil or age >= LOCK_STALE_MS or age < -60000)
+    local untitled_take = (type(held_now) == "table" and held_now.project_file_path == "" and our_path ~= ""
+      and age ~= nil and age >= 5000 and age >= -2000)
+    if not (stale or untitled_take) then return false end
+    if active_render_job_on_disk() then return false end
+    atomic_write_json(paths.lock, {
+      owner = OWNER, alive_at_unix_ms = now_ms, protocol_version = PROTOCOL_VERSION, project_file_path = our_path,
+    })
+    local after = read_json(paths.lock)
+    if type(after) == "table" and after.owner == OWNER then
+      log_line("BRIDGE_LOCK_RECLAIMED: reclaimed bridge.lock from stale/Untitled foreign owner")
+      return true
+    end
+    return false
+  end
+
+  local last_stop_check = 0
+  local last_lock_probe = 0
+  local standby_mode = false
+  local standby_logged = false
+
+  function M.precheck(now)
+    if standby_mode and now - last_lock_probe < 2.0 then
+      return "standby", false
+    end
+    local held = read_json(paths.lock)
+    local held_is_owner = (type(held) == "table" and held.owner == OWNER)
+    local force_hb = false
+    if now - last_stop_check >= 0.1 or standby_mode then
+      last_stop_check = now
+      last_lock_probe = now
+      if held_is_owner then
+        local stop_text = read_file(paths.stop)
+        if stop_text ~= nil then
+          local stop_owner = tostring(stop_text):match("^stop:([^:\r\n]+):")
+          local obey_stop = (stop_owner ~= nil and stop_owner == OWNER) or (stop_owner == nil)
+          if obey_stop then
+            os.remove(paths.lock)
+            os.remove(paths.stop)
+            return "stopped", false
+          end
+        end
+        return "owner", standby_mode
+      end
+      if try_reclaim(held) then
+        return "owner", true
+      end
+      if not standby_mode or not standby_logged then
+        log_line("BRIDGE_LOCK_STANDBY: another owner holds bridge.lock; probing every 2s without touching lock, heartbeat or inbox")
+        standby_logged = true
+      end
+      standby_mode = true
+      return "standby", false
+    end
+    if standby_mode then
+      standby_mode = false
+      standby_logged = false
+      log_line("BRIDGE_LOCK_RESUMED: resumed normal bridge loop after lock ownership restored")
+      force_hb = true
+    end
+    return held_is_owner and "owner" or "standby", force_hb
+  end
+
+  return M
+end)()
 
 local existing_lock = read_json(paths.lock)
-if existing_lock and type(existing_lock.alive_at_unix_ms) == "number"
-  and unix_ms() - existing_lock.alive_at_unix_ms < LOCK_STALE_MS
-  and unix_ms() - existing_lock.alive_at_unix_ms >= -2000 then
+if lock_guard.blocks_startup(existing_lock) then
   return
 end
-write_lock()
+lock_guard.write_lock()
 
 local function write_heartbeat()
-  local _, file_path = reaper.EnumProjects(-1, "")
+  local file_path = lock_guard.active_project_path()
   atomic_write_json(paths.heartbeat, {
     adapter = "lua",
+    owner = OWNER,
     alive_at_unix_ms = unix_ms(),
     protocol_version = PROTOCOL_VERSION,
     bridge_version = BRIDGE_VERSION,
@@ -561,7 +677,7 @@ local function write_heartbeat()
     edit_cursor_seconds = reaper.GetCursorPosition(),
     project_length_seconds = reaper.GetProjectLength(0),
   })
-  write_lock()
+  lock_guard.write_lock()
 end
 
 -- Canonical read-only state builders.
@@ -3603,6 +3719,84 @@ local function format_code_for_output_path(path, explicit_code)
 end
 
 -- Shared master-mix render execution over [start_t, end_t] (+tail) or full project.
+local function render_apply_track_isolation(saved, args)
+  saved.mutes = saved.mutes or {}
+  saved.solos = saved.solos or {}
+  local has_inc = has_val(args.track_indices)
+  local has_exc = has_val(args.exclude_track_indices)
+  local has_solo_list = has_val(args.solo_tracks)
+  local has_mute_list = has_val(args.mute_tracks)
+  if has_inc or has_exc or has_solo_list or has_mute_list then
+    local orig_mute = {}
+    for i = 0, reaper.CountTracks(0) - 1 do
+      local tr = reaper.GetTrack(0, i)
+      orig_mute[i] = tr and (reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5) or false
+    end
+    local muted_saved, solo_saved = {}, {}
+    local function apply_mute(i, want_muted)
+      local tr = reaper.GetTrack(0, i)
+      if not tr then return end
+      if not muted_saved[i] then
+        muted_saved[i] = true
+        if orig_mute[i] ~= want_muted then
+          saved.mutes[#saved.mutes + 1] = { track = tr, muted = orig_mute[i] }
+        end
+      end
+      local cur = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5
+      if cur ~= want_muted then reaper.SetMediaTrackInfo_Value(tr, "B_MUTE", want_muted and 1 or 0) end
+    end
+    local function apply_solo(i, want_solo_raw)
+      local tr = reaper.GetTrack(0, i)
+      if not tr then return end
+      local cur_solo = math.floor(reaper.GetMediaTrackInfo_Value(tr, "I_SOLO") or 0)
+      if not solo_saved[i] then
+        solo_saved[i] = true
+        if cur_solo ~= want_solo_raw then
+          saved.solos[#saved.solos + 1] = { track = tr, solo = cur_solo }
+        end
+      end
+      if cur_solo ~= want_solo_raw then reaper.SetMediaTrackInfo_Value(tr, "I_SOLO", want_solo_raw) end
+    end
+
+    if has_inc then
+      -- Use native Solo-In-Place (I_SOLO=2) on selected tracks instead of B_MUTE-muting every
+      -- non-listed track: muting upstream feeder tracks kills their post-fader track sends, which
+      -- made send-fed FX returns/buses render pure silence (#24). Solo-In-Place silences unrelated
+      -- tracks while keeping send routing into selected tracks alive. Also clear B_MUTE on included
+      -- tracks and their folder ancestors (muting a folder parent would silence its child return).
+      local inc_set, inc_keep = {}, {}
+      for _, ti in ipairs(args.track_indices) do inc_set[ti] = true; inc_keep[ti] = true end
+      local stack = {}
+      for ti = 0, reaper.CountTracks(0) - 1 do
+        local tr = reaper.GetTrack(0, ti)
+        local fd = tr and math.floor(reaper.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH") or 0) or 0
+        if inc_keep[ti] and #stack > 0 then
+          for _, anc in ipairs(stack) do inc_keep[anc] = true end
+        end
+        if fd > 0 then stack[#stack + 1] = ti
+        elseif fd < 0 then for _ = 1, -fd do table.remove(stack) end end
+      end
+      for i = 0, reaper.CountTracks(0) - 1 do apply_solo(i, inc_set[i] == true and 2 or 0) end
+      for i = 0, reaper.CountTracks(0) - 1 do
+        if inc_keep[i] == true then apply_mute(i, false) end
+      end
+    elseif has_exc then
+      local exc_set = {}
+      for _, ti in ipairs(args.exclude_track_indices) do exc_set[ti] = true end
+      for i = 0, reaper.CountTracks(0) - 1 do apply_mute(i, orig_mute[i] or (exc_set[i] == true)) end
+    end
+
+    if has_solo_list then
+      local solo_set = {}
+      for _, ti in ipairs(args.solo_tracks) do solo_set[ti] = true end
+      for i = 0, reaper.CountTracks(0) - 1 do apply_solo(i, solo_set[i] and 1 or 0) end
+    end
+    if has_mute_list then
+      for _, ti in ipairs(args.mute_tracks) do apply_mute(ti, true) end
+    end
+  end
+end
+
 local function run_master_render(request, start_t, end_t, tail, threshold_db)
   local args = request.args
   local path = args.output_path
@@ -3667,79 +3861,7 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   end
   local render_format_readback = nil
   local run_ok, run_err = pcall(function()
-    local has_inc = has_val(args.track_indices)
-    local has_exc = has_val(args.exclude_track_indices)
-    local has_solo_list = has_val(args.solo_tracks)
-    local has_mute_list = has_val(args.mute_tracks)
-    if has_inc or has_exc or has_solo_list or has_mute_list then
-      local orig_mute = {}
-      for i = 0, reaper.CountTracks(0) - 1 do
-        local tr = reaper.GetTrack(0, i)
-        orig_mute[i] = tr and (reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5) or false
-      end
-      local muted_saved, solo_saved = {}, {}
-      local function apply_mute(i, want_muted)
-        local tr = reaper.GetTrack(0, i)
-        if not tr then return end
-        if not muted_saved[i] then
-          muted_saved[i] = true
-          if orig_mute[i] ~= want_muted then
-            saved.mutes[#saved.mutes + 1] = { track = tr, muted = orig_mute[i] }
-          end
-        end
-        local cur = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5
-        if cur ~= want_muted then reaper.SetMediaTrackInfo_Value(tr, "B_MUTE", want_muted and 1 or 0) end
-      end
-      local function apply_solo(i, want_solo_raw)
-        local tr = reaper.GetTrack(0, i)
-        if not tr then return end
-        local cur_solo = math.floor(reaper.GetMediaTrackInfo_Value(tr, "I_SOLO") or 0)
-        if not solo_saved[i] then
-          solo_saved[i] = true
-          if cur_solo ~= want_solo_raw then
-            saved.solos[#saved.solos + 1] = { track = tr, solo = cur_solo }
-          end
-        end
-        if cur_solo ~= want_solo_raw then reaper.SetMediaTrackInfo_Value(tr, "I_SOLO", want_solo_raw) end
-      end
-
-      if has_inc then
-        -- Use native Solo-In-Place (I_SOLO=2) on selected tracks instead of B_MUTE-muting every
-        -- non-listed track: muting upstream feeder tracks kills their post-fader track sends, which
-        -- made send-fed FX returns/buses render pure silence (#24). Solo-In-Place silences unrelated
-        -- tracks while keeping send routing into selected tracks alive. Also clear B_MUTE on included
-        -- tracks and their folder ancestors (muting a folder parent would silence its child return).
-        local inc_set, inc_keep = {}, {}
-        for _, ti in ipairs(args.track_indices) do inc_set[ti] = true; inc_keep[ti] = true end
-        local stack = {}
-        for ti = 0, reaper.CountTracks(0) - 1 do
-          local tr = reaper.GetTrack(0, ti)
-          local fd = tr and math.floor(reaper.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH") or 0) or 0
-          if inc_keep[ti] and #stack > 0 then
-            for _, anc in ipairs(stack) do inc_keep[anc] = true end
-          end
-          if fd > 0 then stack[#stack + 1] = ti
-          elseif fd < 0 then for _ = 1, -fd do table.remove(stack) end end
-        end
-        for i = 0, reaper.CountTracks(0) - 1 do apply_solo(i, inc_set[i] == true and 2 or 0) end
-        for i = 0, reaper.CountTracks(0) - 1 do
-          if inc_keep[i] == true then apply_mute(i, false) end
-        end
-      elseif has_exc then
-        local exc_set = {}
-        for _, ti in ipairs(args.exclude_track_indices) do exc_set[ti] = true end
-        for i = 0, reaper.CountTracks(0) - 1 do apply_mute(i, orig_mute[i] or (exc_set[i] == true)) end
-      end
-
-      if has_solo_list then
-        local solo_set = {}
-        for _, ti in ipairs(args.solo_tracks) do solo_set[ti] = true end
-        for i = 0, reaper.CountTracks(0) - 1 do apply_solo(i, solo_set[i] and 1 or 0) end
-      end
-      if has_mute_list then
-        for _, ti in ipairs(args.mute_tracks) do apply_mute(ti, true) end
-      end
-    end
+    render_apply_track_isolation(saved, args)
     local _, fmt_write_ok = render_apply_prepare(saved, dir, base, 0, bounds_s, planned_bounds_end, format_code, skip_post)
     if fmt_write_ok == false then
       error("RENDER_FORMAT write rejected by REAPER (format_ok=false) — render aborted before producing a file in the wrong format")
@@ -4115,7 +4237,12 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
   for _, pass in ipairs(passes) do
     for k, c in ipairs(pass.tracks) do
       local target_path = pass.targets[k]
-      local entry = { track_index = c.index, track_name = select(2, reaper.GetTrackName(c.track)) or "", file = target_path }
+      local entry = {
+        track_index = c.index, track_name = select(2, reaper.GetTrackName(c.track)) or "", file = target_path,
+        volume_db = db_from_vol(reaper.GetMediaTrackInfo_Value(c.track, "D_VOL")),
+        pan = reaper.GetMediaTrackInfo_Value(c.track, "D_PAN"),
+        track_guid = (reaper.GetTrackGUID and reaper.GetTrackGUID(c.track)) or "",
+      }
       local size = file_size_bytes(target_path)
       if not size or size == 0 then
         entry.missing = true
@@ -4154,8 +4281,279 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
   }
   for k, v in pairs(RENDER_TELEMETRY.speed_fields(wall_total, echo_e - echo_s, #passes)) do res[k] = v end
   if wr_applied ~= nil then res.workrender_override = wr_applied; res.workrender_before = wr_before end
+  local manifest_path = join(args.output_folder, "stem_manifest.json")
+  local ok_sr, sr_v = pcall(reaper.GetSetProjectInfo, 0, "PROJECT_SRATE", 0, false)
+  local _, manifest_fp = reaper.EnumProjects(-1, "")
+  local manifest = {
+    version = 1, kind = "srm_stem_manifest", created_unix_ms = unix_ms(),
+    folder = args.output_folder, start_time = echo_s, end_time = echo_e,
+    render_bounds = rbounds, render_bounds_flag = rb_flag, through_master = through_master,
+    format_code = format_code, requested_sample_format = res.requested_sample_format or nil,
+    sample_rate = (ok_sr and tonumber(sr_v)) or nil,
+    project_file_path = manifest_fp or "",
+    project_change_count = (reaper.GetProjectStateChangeCount and reaper.GetProjectStateChangeCount(0)) or 0,
+    stems = stems,
+    boundary_note = "Pre-master-bus sum of cached post-track-FX stems; reflects only track fader/pan/mute (and passed gain_automation) changes. FX moves, MIDI/clip edits, track FX parameter changes or master-bus FX changes require a new render_stems/render_project pass. Always run one final live render for delivery/mastering decisions.",
+  }
+  local ok_m = pcall(atomic_write_json, manifest_path, manifest)
+  if ok_m then res.manifest_path = manifest_path end
   return res
 end, false, false)
+
+handlers["render.cli_prepare"] = function(request)
+  local args = request.args or {}
+  local kind = args.kind
+  if kind ~= "render.project" and kind ~= "render.stems" then
+    return nil, "kind must be 'render.project' or 'render.stems'"
+  end
+  local rpp_path = args.rpp_path
+  if type(rpp_path) ~= "string" or rpp_path == "" or rpp_path:find("[\r\n%z]") then
+    return nil, "rpp_path must be a non-empty file path without control characters"
+  end
+  local rargs = args.render_args
+  if type(rargs) ~= "table" or is_array(rargs) then
+    return nil, "render_args must be an object of render parameters"
+  end
+  local function shallow_copy(t)
+    local c = {}
+    for k, v in pairs(t) do c[k] = v end
+    return c
+  end
+
+  -- Pre-validate render arguments with zero side effects via dry_run handler.
+  local ok_pre, dry_data, dry_err = pcall(handlers[kind], {
+    command = kind, args = shallow_copy(rargs), dry_run = true, undo_label = request.undo_label or "MCP: render_via_cli",
+  })
+  if not ok_pre then return nil, "CLI render pre-validation failed: " .. tostring(dry_data) end
+  if dry_err ~= nil or dry_data == nil then return nil, dry_err or "CLI render pre-validation failed" end
+
+  local saved = render_save_state()
+  saved.mutes = {}
+  saved.solos = {}
+  local folder, pattern, source_bits, format_code, s_for_prep, e_for_prep, audio_s, rb_flag_out
+  local chosen = nil
+  local skip_post = rargs.skip_postprocessing == true
+  local tail = tonumber(rargs.tail_seconds) or 0
+
+  if kind == "render.stems" then
+    if rargs.through_master == true then
+      return nil, "render_via_cli on render.stems currently supports through_master=false (single stems pass); use bridge render or through_master=false"
+    end
+    local s, e, r_err = checked_render_range(rargs)
+    if r_err then return nil, r_err end
+    local rbounds = has_val(rargs.render_bounds) and rargs.render_bounds or "project"
+    if s == nil then
+      if rbounds == "time_selection" then
+        local ts_s, ts_e = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+        s, e = ts_s, ts_e
+      else
+        s = 0.0
+        e = math.max(reaper.GetProjectLength(0), 0.001)
+      end
+    end
+    local fc, fc_err = format_code_or_default(rargs, "evaw")
+    if not fc then return nil, fc_err end
+    format_code = fc
+    if type(rargs.render_cfg_base64) == "string" and rargs.render_cfg_base64 ~= "" then
+      if not rargs.render_cfg_base64:match("^[%w%+%/=]+$") then return nil, "render_cfg_base64 must be a base64 string" end
+      format_code = rargs.render_cfg_base64
+    end
+    pattern = has_val(rargs.name_pattern) and rargs.name_pattern or "$track"
+    if type(pattern) ~= "string" or pattern == "" then return nil, "name_pattern must be a non-empty string" end
+    chosen = {}
+    if has_val(rargs.track_indices) then
+      local indices = rargs.track_indices
+      if type(indices) ~= "table" or not is_array(indices) or #indices == 0 then
+        return nil, "track_indices must be a non-empty array"
+      end
+      local seen = {}
+      for _, idx in ipairs(indices) do
+        if type(idx) ~= "number" or idx < 0 or idx % 1 ~= 0 then return nil, "track_indices must contain non-negative integers" end
+        if seen[idx] then return nil, "track_indices lists " .. idx .. " more than once" end
+        seen[idx] = true
+        local tr = reaper.GetTrack(0, idx)
+        if not tr then return nil, "Track not found at index " .. idx end
+        chosen[#chosen + 1] = { index = idx, track = tr }
+      end
+      table.sort(chosen, function(a, b) return a.index < b.index end)
+    else
+      for i = 0, reaper.CountTracks(0) - 1 do
+        local tr = reaper.GetTrack(0, i)
+        if reaper.CountTrackMediaItems(tr) > 0 then chosen[#chosen + 1] = { index = i, track = tr } end
+      end
+      if #chosen == 0 then return nil, "No track has items to render" end
+    end
+    local seen_names = {}
+    for _, c in ipairs(chosen) do
+      local nm = (select(2, reaper.GetTrackName(c.track)) or ""):lower()
+      if seen_names[nm] and pattern == "$track" then pattern = "$tracknumber $track" end
+      seen_names[nm] = true
+    end
+    folder = rargs.output_folder
+    source_bits = 3
+    s_for_prep, e_for_prep = s, e
+    audio_s = e - s
+    rb_flag_out = 0
+  else
+    local path = rargs.output_path
+    folder = path:match("^(.*)[/\\]") or ""
+    local file = path:match("[^/\\]+$") or path
+    pattern = file:gsub("%.[^%.]+$", "")
+    format_code = format_code_for_output_path(path, rargs.format_code)
+    if type(rargs.render_cfg_base64) == "string" and rargs.render_cfg_base64 ~= "" then
+      format_code = rargs.render_cfg_base64
+    end
+    local bs, be = has_val(rargs.start_time) and rargs.start_time or 0.0, nil
+    be = has_val(rargs["end_time"]) and rargs["end_time"] or math.max(reaper.GetProjectLength(0), 0.001)
+    local planned_end = be + tail
+    source_bits = 0
+    s_for_prep, e_for_prep = bs, planned_end
+    audio_s = planned_end - bs
+    rb_flag_out = 0
+  end
+
+  local dirty_before = (reaper.IsProjectDirty and reaper.IsProjectDirty(0)) or 0
+  local was_clean = (dirty_before == 0 or dirty_before == false)
+  local undo_cur_before = (reaper.Undo_GetCurEntry and reaper.Undo_GetCurEntry(0)) or -1
+  local _, proj_fp_before = reaper.EnumProjects(-1, "")
+
+  local function norm_fp(p)
+    p = tostring(p or ""):gsub("\\", "/")
+    if reaper.GetOS and tostring(reaper.GetOS()):find("Win") then p = p:lower() end
+    return p
+  end
+
+  local wrapped_undo = false
+  if was_clean and reaper.Undo_BeginBlock then
+    reaper.Undo_BeginBlock()
+    wrapped_undo = true
+  end
+
+  local prepared = nil
+  local prep_ok, prep_err = pcall(function()
+    if kind == "render.project" then
+      render_apply_track_isolation(saved, rargs)
+    else
+      render_select_tracks(chosen)
+      if folder and folder ~= "" and reaper.RecursiveCreateDirectory then reaper.RecursiveCreateDirectory(folder, 0) end
+    end
+    local list = render_apply_prepare(saved, folder, pattern, source_bits, s_for_prep, e_for_prep, format_code, skip_post)
+    local expected_targets = {}
+    if type(list) == "table" then for i, v in ipairs(list) do expected_targets[i] = v end end
+    if kind == "render.stems" then
+      if #expected_targets ~= #chosen then
+        error("REAPER planned " .. #expected_targets .. " stem targets for " .. #chosen .. " tracks (check name_pattern)", 0)
+      end
+    elseif #expected_targets == 0 then
+      expected_targets[1] = rargs.output_path
+    end
+
+    local _, fmt_rb = reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", "", false)
+    local bflag_rb = reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 0, false)
+    local spos_rb = reaper.GetSetProjectInfo(0, "RENDER_STARTPOS", 0, false)
+    local epos_rb = reaper.GetSetProjectInfo(0, "RENDER_ENDPOS", 0, false)
+    local rset_rb = reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", 0, false)
+
+    -- options = 0 (NOT &8): save a snapshot copy to rpp_path WITHOUT setting it as the active project filename.
+    reaper.Main_SaveProjectEx(0, rpp_path, 0)
+    local sz = file_size_bytes(rpp_path)
+    if not sz or sz == 0 then
+      error("Main_SaveProjectEx did not write non-empty CLI snapshot at " .. rpp_path, 0)
+    end
+    local _, fp_now = reaper.EnumProjects(-1, "")
+    if norm_fp(fp_now) ~= norm_fp(proj_fp_before) then
+      error("active project path changed unexpectedly during Main_SaveProjectEx snapshot", 0)
+    end
+
+    local stems_base, files_base, manifest_entries = nil, {}, nil
+    if kind == "render.stems" then
+      stems_base, manifest_entries = {}, {}
+      for k, c in ipairs(chosen) do
+        local nm = select(2, reaper.GetTrackName(c.track)) or ""
+        local entry = {
+          track_index = c.index, track_name = nm, file = expected_targets[k],
+          volume_db = db_from_vol(reaper.GetMediaTrackInfo_Value(c.track, "D_VOL")),
+          pan = reaper.GetMediaTrackInfo_Value(c.track, "D_PAN"),
+          track_guid = (reaper.GetTrackGUID and reaper.GetTrackGUID(c.track)) or "",
+        }
+        stems_base[k] = entry
+        manifest_entries[k] = entry
+        files_base[k] = entry
+      end
+    else
+      for k, fp in ipairs(expected_targets) do
+        files_base[k] = { file = fp }
+      end
+    end
+
+    local cfg_file = nil
+    local rpath = reaper.GetResourcePath and reaper.GetResourcePath() or ""
+    if rpath ~= "" then
+      local candidate = rpath .. "/reaper.ini"
+      if (file_size_bytes(candidate) or 0) > 0 then cfg_file = candidate end
+    end
+    prepared = {
+      rpp_path = rpp_path,
+      targets = expected_targets,
+      files_base = files_base,
+      stems_base = stems_base,
+      manifest_entries = manifest_entries,
+      start_time = s_for_prep, end_time = e_for_prep, audio_seconds = audio_s,
+      render_bounds_flag = bflag_rb,
+      format_code = format_code, render_format_effective = fmt_rb,
+      requested_sample_format = (type(rargs.sample_format) == "string" and rargs.sample_format ~= "") and rargs.sample_format or nil,
+      through_master = (kind == "render.stems" and rargs.through_master == true) or false,
+      folder = folder,
+      output = (kind == "render.project") and rargs.output_path or nil,
+      tail_seconds = (kind == "render.project") and tail or nil,
+      render_bounds_flag_prepared = math.floor(bflag_rb or 0),
+      startpos_prepared = spos_rb,
+      endpos_prepared = epos_rb,
+      render_settings_prepared = math.floor(rset_rb or 0),
+      resource_path = rpath,
+      cfg_file = cfg_file,
+      exe_path = (reaper.GetExePath and reaper.GetExePath()) or "",
+      track_count = #expected_targets,
+    }
+  end)
+
+  render_restore_state(saved)
+  if wrapped_undo and reaper.Undo_EndBlock then
+    reaper.Undo_EndBlock("MCP: render_via_cli snapshot (state restored)", -1)
+  end
+  local undo_cursor_restored = true
+  if wrapped_undo and reaper.Undo_GetCurEntry and reaper.Undo_DoUndo2 then
+    local cur_now = reaper.Undo_GetCurEntry(0)
+    local guard = 0
+    while type(cur_now) == "number" and cur_now > undo_cur_before and guard < 8 do
+      guard = guard + 1
+      local ok_d = pcall(reaper.Undo_DoUndo2, 0)
+      if not ok_d then break end
+      local nxt = reaper.Undo_GetCurEntry(0)
+      if type(nxt) ~= "number" or nxt >= cur_now then break end
+      cur_now = nxt
+    end
+    undo_cursor_restored = (reaper.Undo_GetCurEntry(0) == undo_cur_before)
+  end
+
+  local dirty_after = (reaper.IsProjectDirty and reaper.IsProjectDirty(0)) or 0
+  local _, proj_fp_after = reaper.EnumProjects(-1, "")
+  local file_unchanged = (norm_fp(proj_fp_after) == norm_fp(proj_fp_before))
+  if not prep_ok then
+    return nil, "CLI snapshot prepare failed: " .. tostring(prep_err)
+  end
+  if not file_unchanged then
+    return nil, "Active project file changed during CLI snapshot; refusing to render"
+  end
+  prepared.dirty_before = dirty_before
+  prepared.dirty_after = dirty_after
+  prepared.dirty_preserved = (dirty_before == dirty_after)
+  prepared.undo_cursor_restored = undo_cursor_restored
+  prepared.project_file_unchanged = file_unchanged
+  prepared.project_file_path = proj_fp_after or ""
+  prepared.render_via_cli = true
+  return prepared
+end
 
 handlers["render.job_start"] = function(request)
   local args = request.args or {}
@@ -4236,11 +4634,13 @@ handlers["render.job_start"] = function(request)
   end
 
   reaper.defer(run_step)
-  return {
+  local out = {
     started = true, job_id = job_id, state = job.state, action = kind, job_file = job_path,
-    undo_label = undo_label, plan = dry_data,
+    undo_label = undo_label,
     status_tool = "track_job_status",
   }
+  if args.include_plan == true then out.plan = dry_data end
+  return out
 end
 
 handlers["render.regions"] = mutating("MCP: render_regions", function(request)
@@ -17270,30 +17670,39 @@ local function parse_color_value(raw)
 end
 
 handlers["tracks.configure"] = mutating("MCP: tracks_configure", function(request)
-  local args = request.args
-  local list, lerr = fxkit.decode_value(args.tracks, "tracks")
-  if type(list) ~= "table" or not is_array(list) or #list == 0 then
-    return nil, "tracks must be a non-empty array of track specs"
+  local args = request.args or {}
+  local t_list = nil
+  if is_present(args.tracks) and args.tracks ~= json.null then
+    local decoded, lerr = fxkit.decode_value(args.tracks, "tracks")
+    if type(decoded) ~= "table" or (next(decoded) ~= nil and not is_array(decoded)) then
+      return nil, "tracks must be an array of track specs"
+    end
+    if next(decoded) ~= nil then t_list = decoded end
   end
-  if #list > 200 then return nil, "tracks must contain at most 200 entries" end
+  local a_list = nil
+  if is_present(args.append) and args.append ~= json.null then
+    local decoded, aerr = fxkit.decode_value(args.append, "append")
+    if type(decoded) ~= "table" or (next(decoded) ~= nil and not is_array(decoded)) then
+      return nil, "append must be an array of track specs (without track_index)"
+    end
+    if next(decoded) ~= nil then a_list = decoded end
+  end
+  if not t_list and not a_list then
+    return nil, "Provide non-empty tracks (explicit track_index specs) or append (entries appended at the end of the project)"
+  end
+  local total_specs = (t_list and #t_list or 0) + (a_list and #a_list or 0)
+  if total_specs > 200 then return nil, "tracks + append must contain at most 200 entries total" end
+
   local create_missing = args.create_missing == true
   local current_count = reaper.CountTracks(0)
-  local max_ti = -1
   local seen_idx = {}
   local parsed = {}
-  for i, entry in ipairs(list) do
-    if type(entry) ~= "table" then return nil, "tracks entry " .. (i - 1) .. " must be an object" end
-    local ti, te = checked_integer(entry.track_index, "track_index", 0)
-    if not ti then return nil, te end
-    if seen_idx[ti] then return nil, "tracks lists track_index " .. ti .. " more than once" end
-    seen_idx[ti] = true
-    if ti > max_ti then max_ti = ti end
-    if ti >= current_count and not create_missing then
-      return nil, "Track not found at track_index " .. ti .. " (set create_missing=true to create missing tracks)"
-    end
-    local spec = { ti = ti }
+  local max_ti = -1
+
+  local function parse_props(entry, label)
+    local spec = {}
     if entry.name ~= nil and entry.name ~= json.null then
-      if type(entry.name) ~= "string" then return nil, "tracks[" .. i .. "].name must be a string" end
+      if type(entry.name) ~= "string" then return nil, label .. ".name must be a string" end
       spec.name = entry.name
     end
     if entry.volume_db ~= nil and entry.volume_db ~= json.null then
@@ -17326,8 +17735,50 @@ handlers["tracks.configure"] = mutating("MCP: tracks_configure", function(reques
       if type(entry.master_send) ~= "boolean" then return nil, "master_send must be a boolean" end
       spec.master_send = entry.master_send
     end
-    parsed[i] = spec
+    return spec
   end
+
+  if t_list then
+    for i, entry in ipairs(t_list) do
+      if type(entry) ~= "table" then return nil, "tracks entry " .. (i - 1) .. " must be an object" end
+      local ti, te = checked_integer(entry.track_index, "track_index", 0)
+      if not ti then return nil, te end
+      if seen_idx[ti] then return nil, "tracks lists track_index " .. ti .. " more than once" end
+      seen_idx[ti] = true
+      if ti > max_ti then max_ti = ti end
+      if ti >= current_count and not create_missing then
+        return nil, "Track not found at track_index " .. ti .. " (set create_missing=true to create missing tracks)"
+      end
+      local spec, perr = parse_props(entry, "tracks[" .. i .. "]")
+      if not spec then return nil, perr end
+      spec.ti = ti
+      spec.from_append = false
+      parsed[#parsed + 1] = spec
+    end
+  end
+
+  if a_list then
+    for i, entry in ipairs(a_list) do
+      if type(entry) ~= "table" or is_array(entry) then return nil, "append entry " .. (i - 1) .. " must be an object" end
+      local ti = current_count + (i - 1)
+      if seen_idx[ti] then
+        return nil, "tracks and append both target track_index " .. ti .. " (use tracks with create_missing=true for explicit indices, or append alone to append at end)"
+      end
+      seen_idx[ti] = true
+      if ti > max_ti then max_ti = ti end
+      local spec, perr = parse_props(entry, "append[" .. i .. "]")
+      if not spec then return nil, perr end
+      spec.ti = ti
+      spec.from_append = true
+      parsed[#parsed + 1] = spec
+    end
+  end
+
+  local created_indices = {}
+  for _, spec in ipairs(parsed) do
+    if spec.ti >= current_count then created_indices[#created_indices + 1] = spec.ti end
+  end
+
   if request.dry_run then
     local plans = {}
     local will_create = 0
@@ -17339,6 +17790,7 @@ handlers["tracks.configure"] = mutating("MCP: tracks_configure", function(reques
       local after = {}
       if type(before) == "table" then for k, v in pairs(before) do after[k] = v end end
       after.index = spec.ti
+      after.track_index = spec.ti
       if spec.name ~= nil then after.name = spec.name end
       if spec.vol_db ~= nil then after.volume_db = spec.vol_db; after.volume = 10 ^ (spec.vol_db / 20) end
       if spec.pan ~= nil then after.pan = spec.pan end
@@ -17347,13 +17799,16 @@ handlers["tracks.configure"] = mutating("MCP: tracks_configure", function(reques
       if spec.color_native ~= nil then after.color_native = spec.color_native end
       if spec.folder_depth ~= nil then after.folder_depth = spec.folder_depth end
       if spec.master_send ~= nil then after.master_send = spec.master_send end
-      plans[i] = { track_index = spec.ti, exists = exists, will_create = not exists, before = before, after = after }
+      plans[i] = { track_index = spec.ti, exists = exists, will_create = not exists, appended = spec.from_append and true or false, before = before, after = after }
     end
     return dry_run_result(request, {
       tracks_count = #parsed, would_configure_count = #parsed, create_missing = create_missing,
+      append_count = a_list and #a_list or 0,
       max_track_index = max_ti, will_create_count = will_create, tracks = plans,
+      created_track_indices = created_indices,
     })
   end
+
   if max_ti >= current_count then
     for i = current_count, max_ti do reaper.InsertTrackAtIndex(i, true) end
   end
@@ -17373,7 +17828,7 @@ handlers["tracks.configure"] = mutating("MCP: tracks_configure", function(reques
     results[i] = info
   end
   reaper.UpdateArrange()
-  return { tracks_configured = #results, tracks = results, count = #results }
+  return { tracks_configured = #results, tracks = results, count = #results, created_track_indices = created_indices }
 end, true, true)
 
 
@@ -19799,6 +20254,92 @@ end)()
     return line, close
   end
 
+  -- Official REAPER ReaScript Lua API signatures (https://www.reaper.fm/sdk/reascript/reascripthelp.html) for exact bad-argument hints.
+  fxkit.script_lua_sigs = json.decode([=[{"AddMediaItemToTrack":"MediaItem reaper.AddMediaItemToTrack(MediaTrack tr)","AddProjectMarker":"integer reaper.AddProjectMarker(ReaProject proj, boolean isrgn, number pos, number rgnend, string name, integer wantidx)","AddProjectMarker2":"integer reaper.AddProjectMarker2(ReaProject proj, boolean isrgn, number pos, number rgnend, string name, integer wantidx, integer color)","AddRegionOrMarker":"ProjectMarker reaper.AddRegionOrMarker(ReaProject proj, boolean isrgn, number pos, number rgnend, string name, integer wantidx, integer color)","AddRemoveReaScript":"integer reaper.AddRemoveReaScript(boolean add, integer sectionID, string scriptfn, boolean commit)","AddTakeToMediaItem":"MediaItem_Take reaper.AddTakeToMediaItem(MediaItem item)","AddTempoTimeSigMarker":"boolean reaper.AddTempoTimeSigMarker(ReaProject proj, number timepos, number bpm, integer timesig_num, integer timesig_denom, boolean lineartempochange)","adjustZoom":"reaper.adjustZoom(number amt, integer forceset, boolean doupd, integer centermode)","AnyTrackSolo":"boolean reaper.AnyTrackSolo(ReaProject proj)","APIExists":"boolean reaper.APIExists(string function_name)","APITest":"reaper.APITest()","ApplyNudge":"boolean reaper.ApplyNudge(ReaProject project, integer nudgeflag, integer nudgewhat, integer nudgeunits, number value, boolean reverse, integer copies)","ArmCommand":"reaper.ArmCommand(integer cmd, string sectionname)","Audio_Init":"reaper.Audio_Init()","Audio_IsPreBuffer":"integer reaper.Audio_IsPreBuffer()","Audio_IsRunning":"integer reaper.Audio_IsRunning()","Audio_Quit":"reaper.Audio_Quit()","AudioAccessorStateChanged":"boolean reaper.AudioAccessorStateChanged(AudioAccessor accessor)","AudioAccessorUpdate":"reaper.AudioAccessorUpdate(AudioAccessor accessor)","AudioAccessorValidateState":"boolean reaper.AudioAccessorValidateState(AudioAccessor accessor)","BypassFxAllTracks":"reaper.BypassFxAllTracks(integer bypass)","CalcMediaSrcLoudness":"integer reaper.CalcMediaSrcLoudness(PCM_source mediasource)","CalculateNormalization":"number reaper.CalculateNormalization(PCM_source source, integer normalizeTo, number normalizeTarget, number normalizeStart, number normalizeEnd)","ClearAllRecArmed":"reaper.ClearAllRecArmed()","ClearConsole":"reaper.ClearConsole()","ClearPeakCache":"reaper.ClearPeakCache()","ColorFromNative":"integer r, integer g, integer b = reaper.ColorFromNative(integer col)","ColorToNative":"integer reaper.ColorToNative(integer r, integer g, integer b)","CountActionShortcuts":"integer reaper.CountActionShortcuts(KbdSectionInfo section, integer cmdID)","CountAutomationItems":"integer reaper.CountAutomationItems(TrackEnvelope env)","CountEnvelopePoints":"integer reaper.CountEnvelopePoints(TrackEnvelope envelope)","CountEnvelopePointsEx":"integer reaper.CountEnvelopePointsEx(TrackEnvelope envelope, integer autoitem_idx)","CountMediaItems":"integer reaper.CountMediaItems(ReaProject proj)","CountProjectMarkers":"integer retval, integer num_markers, integer num_regions = reaper.CountProjectMarkers(ReaProject proj)","CountSelectedMediaItems":"integer reaper.CountSelectedMediaItems(ReaProject proj)","CountSelectedTracks":"integer reaper.CountSelectedTracks(ReaProject proj)","CountSelectedTracks2":"integer reaper.CountSelectedTracks2(ReaProject proj, boolean wantmaster)","CountTakeEnvelopes":"integer reaper.CountTakeEnvelopes(MediaItem_Take take)","CountTakes":"integer reaper.CountTakes(MediaItem item)","CountTCPFXParms":"integer reaper.CountTCPFXParms(ReaProject project, MediaTrack track)","CountTempoTimeSigMarkers":"integer reaper.CountTempoTimeSigMarkers(ReaProject proj)","CountTrackEnvelopes":"integer reaper.CountTrackEnvelopes(MediaTrack track)","CountTrackMediaItems":"integer reaper.CountTrackMediaItems(MediaTrack track)","CountTracks":"integer reaper.CountTracks(ReaProject proj)","CreateNewMIDIItemInProj":"MediaItem reaper.CreateNewMIDIItemInProj(MediaTrack track, number starttime, number endtime, optional boolean qnIn)","CreateTakeAudioAccessor":"AudioAccessor reaper.CreateTakeAudioAccessor(MediaItem_Take take)","CreateTrackAudioAccessor":"AudioAccessor reaper.CreateTrackAudioAccessor(MediaTrack track)","CreateTrackSend":"integer reaper.CreateTrackSend(MediaTrack tr, MediaTrack desttrIn)","CrossfadeEditor_OnCommand":"reaper.CrossfadeEditor_OnCommand(integer command)","CrossfadeEditor_Show":"reaper.CrossfadeEditor_Show(boolean show)","CSurf_FlushUndo":"reaper.CSurf_FlushUndo(boolean force)","CSurf_GetTouchState":"boolean reaper.CSurf_GetTouchState(MediaTrack trackid, integer isPan)","CSurf_GoEnd":"reaper.CSurf_GoEnd()","CSurf_GoStart":"reaper.CSurf_GoStart()","CSurf_NumTracks":"integer reaper.CSurf_NumTracks(boolean mcpView)","CSurf_OnArrow":"reaper.CSurf_OnArrow(integer whichdir, boolean wantzoom)","CSurf_OnFwd":"reaper.CSurf_OnFwd(integer seekplay)","CSurf_OnFXChange":"boolean reaper.CSurf_OnFXChange(MediaTrack trackid, integer en)","CSurf_OnInputMonitorChange":"integer reaper.CSurf_OnInputMonitorChange(MediaTrack trackid, integer monitor)","CSurf_OnInputMonitorChangeEx":"integer reaper.CSurf_OnInputMonitorChangeEx(MediaTrack trackid, integer monitor, boolean allowgang)","CSurf_OnMuteChange":"boolean reaper.CSurf_OnMuteChange(MediaTrack trackid, integer mute)","CSurf_OnMuteChangeEx":"boolean reaper.CSurf_OnMuteChangeEx(MediaTrack trackid, integer mute, boolean allowgang)","CSurf_OnPanChange":"number reaper.CSurf_OnPanChange(MediaTrack trackid, number pan, boolean relative)","CSurf_OnPanChangeEx":"number reaper.CSurf_OnPanChangeEx(MediaTrack trackid, number pan, boolean relative, boolean allowGang)","CSurf_OnPause":"reaper.CSurf_OnPause()","CSurf_OnPlay":"reaper.CSurf_OnPlay()","CSurf_OnPlayRateChange":"reaper.CSurf_OnPlayRateChange(number playrate)","CSurf_OnRecArmChange":"boolean reaper.CSurf_OnRecArmChange(MediaTrack trackid, integer recarm)","CSurf_OnRecArmChangeEx":"boolean reaper.CSurf_OnRecArmChangeEx(MediaTrack trackid, integer recarm, boolean allowgang)","CSurf_OnRecord":"reaper.CSurf_OnRecord()","CSurf_OnRecvPanChange":"number reaper.CSurf_OnRecvPanChange(MediaTrack trackid, integer recv_index, number pan, boolean relative)","CSurf_OnRecvVolumeChange":"number reaper.CSurf_OnRecvVolumeChange(MediaTrack trackid, integer recv_index, number volume, boolean relative)","CSurf_OnRew":"reaper.CSurf_OnRew(integer seekplay)","CSurf_OnRewFwd":"reaper.CSurf_OnRewFwd(integer seekplay, integer dir)","CSurf_OnScroll":"reaper.CSurf_OnScroll(integer xdir, integer ydir)","CSurf_OnSelectedChange":"boolean reaper.CSurf_OnSelectedChange(MediaTrack trackid, integer selected)","CSurf_OnSendPanChange":"number reaper.CSurf_OnSendPanChange(MediaTrack trackid, integer send_index, number pan, boolean relative)","CSurf_OnSendVolumeChange":"number reaper.CSurf_OnSendVolumeChange(MediaTrack trackid, integer send_index, number volume, boolean relative)","CSurf_OnSoloChange":"boolean reaper.CSurf_OnSoloChange(MediaTrack trackid, integer solo)","CSurf_OnSoloChangeEx":"boolean reaper.CSurf_OnSoloChangeEx(MediaTrack trackid, integer solo, boolean allowgang)","CSurf_OnStop":"reaper.CSurf_OnStop()","CSurf_OnTempoChange":"reaper.CSurf_OnTempoChange(number bpm)","CSurf_OnTrackSelection":"reaper.CSurf_OnTrackSelection(MediaTrack trackid)","CSurf_OnVolumeChange":"number reaper.CSurf_OnVolumeChange(MediaTrack trackid, number volume, boolean relative)","CSurf_OnVolumeChangeEx":"number reaper.CSurf_OnVolumeChangeEx(MediaTrack trackid, number volume, boolean relative, boolean allowGang)","CSurf_OnWidthChange":"number reaper.CSurf_OnWidthChange(MediaTrack trackid, number width, boolean relative)","CSurf_OnWidthChangeEx":"number reaper.CSurf_OnWidthChangeEx(MediaTrack trackid, number width, boolean relative, boolean allowGang)","CSurf_OnZoom":"reaper.CSurf_OnZoom(integer xdir, integer ydir)","CSurf_ResetAllCachedVolPanStates":"reaper.CSurf_ResetAllCachedVolPanStates()","CSurf_ScrubAmt":"reaper.CSurf_ScrubAmt(number amt)","CSurf_SetAutoMode":"reaper.CSurf_SetAutoMode(integer mode, IReaperControlSurface ignoresurf)","CSurf_SetPlayState":"reaper.CSurf_SetPlayState(boolean play, boolean pause, boolean rec, IReaperControlSurface ignoresurf)","CSurf_SetRepeatState":"reaper.CSurf_SetRepeatState(boolean rep, IReaperControlSurface ignoresurf)","CSurf_SetSurfaceMute":"reaper.CSurf_SetSurfaceMute(MediaTrack trackid, boolean mute, IReaperControlSurface ignoresurf)","CSurf_SetSurfacePan":"reaper.CSurf_SetSurfacePan(MediaTrack trackid, number pan, IReaperControlSurface ignoresurf)","CSurf_SetSurfaceRecArm":"reaper.CSurf_SetSurfaceRecArm(MediaTrack trackid, boolean recarm, IReaperControlSurface ignoresurf)","CSurf_SetSurfaceSelected":"reaper.CSurf_SetSurfaceSelected(MediaTrack trackid, boolean selected, IReaperControlSurface ignoresurf)","CSurf_SetSurfaceSolo":"reaper.CSurf_SetSurfaceSolo(MediaTrack trackid, boolean solo, IReaperControlSurface ignoresurf)","CSurf_SetSurfaceVolume":"reaper.CSurf_SetSurfaceVolume(MediaTrack trackid, number volume, IReaperControlSurface ignoresurf)","CSurf_SetTrackListChange":"reaper.CSurf_SetTrackListChange()","CSurf_TrackFromID":"MediaTrack reaper.CSurf_TrackFromID(integer idx, boolean mcpView)","CSurf_TrackToID":"integer reaper.CSurf_TrackToID(MediaTrack track, boolean mcpView)","DB2SLIDER":"number reaper.DB2SLIDER(number x)","DeleteActionShortcut":"boolean reaper.DeleteActionShortcut(KbdSectionInfo section, integer cmdID, integer shortcutidx)","DeleteEnvelopePointEx":"boolean reaper.DeleteEnvelopePointEx(TrackEnvelope envelope, integer autoitem_idx, integer ptidx)","DeleteEnvelopePointRange":"boolean reaper.DeleteEnvelopePointRange(TrackEnvelope envelope, number time_start, number time_end)","DeleteEnvelopePointRangeEx":"boolean reaper.DeleteEnvelopePointRangeEx(TrackEnvelope envelope, integer autoitem_idx, number time_start, number time_end)","DeleteExtState":"reaper.DeleteExtState(string section, string key, boolean persist)","DeleteProjectMarker":"boolean reaper.DeleteProjectMarker(ReaProject proj, integer markrgnindexnumber, boolean isrgn)","DeleteProjectMarkerByIndex":"boolean reaper.DeleteProjectMarkerByIndex(ReaProject proj, integer markrgnidx)","DeleteTakeMarker":"boolean reaper.DeleteTakeMarker(MediaItem_Take take, integer idx)","DeleteTakeStretchMarkers":"integer reaper.DeleteTakeStretchMarkers(MediaItem_Take take, integer idx, optional integer countIn)","DeleteTempoTimeSigMarker":"boolean reaper.DeleteTempoTimeSigMarker(ReaProject project, integer markerindex)","DeleteTrack":"reaper.DeleteTrack(MediaTrack tr)","DeleteTrackMediaItem":"boolean reaper.DeleteTrackMediaItem(MediaTrack tr, MediaItem it)","DestroyAudioAccessor":"reaper.DestroyAudioAccessor(AudioAccessor accessor)","DoActionShortcutDialog":"boolean reaper.DoActionShortcutDialog(HWND hwnd, KbdSectionInfo section, integer cmdID, integer shortcutidx)","Dock_UpdateDockID":"reaper.Dock_UpdateDockID(string ident_str, integer whichDock)","DockGetPosition":"integer reaper.DockGetPosition(integer whichDock)","DockIsChildOfDock":"integer retval, boolean isFloatingDocker = reaper.DockIsChildOfDock(HWND hwnd)","DockWindowActivate":"reaper.DockWindowActivate(HWND hwnd)","DockWindowAdd":"reaper.DockWindowAdd(HWND hwnd, string name, integer pos, boolean allowShow)","DockWindowAddEx":"reaper.DockWindowAddEx(HWND hwnd, string name, string identstr, boolean allowShow)","DockWindowRefresh":"reaper.DockWindowRefresh()","DockWindowRefreshForHWND":"reaper.DockWindowRefreshForHWND(HWND hwnd)","DockWindowRemove":"reaper.DockWindowRemove(HWND hwnd)","EditTempoTimeSigMarker":"boolean reaper.EditTempoTimeSigMarker(ReaProject project, integer markerindex)","EnsureNotCompletelyOffscreen":"integerr.left, integerr.top, integerr.right, integerr.bot = reaper.EnsureNotCompletelyOffscreen(integerr.left, integerr.top, integerr.right, integerr.bot)","EnumerateFiles":"string reaper.EnumerateFiles(string path, integer fileindex)","EnumerateSubdirectories":"string reaper.EnumerateSubdirectories(string path, integer subdirindex)","EnumInstalledFX":"boolean retval, string name, string ident = reaper.EnumInstalledFX(integer index)","EnumPitchShiftModes":"boolean retval, string str = reaper.EnumPitchShiftModes(integer mode)","EnumPitchShiftSubModes":"string reaper.EnumPitchShiftSubModes(integer mode, integer submode)","EnumProjectMarkers":"integer retval, boolean isrgn, number pos, number rgnend, string name, integer markrgnindexnumber = reaper.EnumProjectMarkers(integer idx)","EnumProjectMarkers2":"integer retval, boolean isrgn, number pos, number rgnend, string name, integer markrgnindexnumber = reaper.EnumProjectMarkers2(ReaProject proj, integer idx)","EnumProjectMarkers3":"integer retval, boolean isrgn, number pos, number rgnend, string name, integer markrgnindexnumber, integer color = reaper.EnumProjectMarkers3(ReaProject proj, integer idx)","EnumProjects":"ReaProject retval, optional string projfn = reaper.EnumProjects(integer idx)","EnumProjExtState":"boolean retval, optional string key, optional string val = reaper.EnumProjExtState(ReaProject proj, string extname, integer idx)","EnumRegionRenderMatrix":"MediaTrack reaper.EnumRegionRenderMatrix(ReaProject proj, integer regionindex, integer rendertrack)","EnumThemeColors":"string retval, optional integer type, optional string name = reaper.EnumThemeColors(integer idx)","EnumTrackMIDIProgramNames":"boolean retval, string programName = reaper.EnumTrackMIDIProgramNames(integer track, integer programNumber, string programName)","EnumTrackMIDIProgramNamesEx":"boolean retval, string programName = reaper.EnumTrackMIDIProgramNamesEx(ReaProject proj, MediaTrack track, integer programNumber, string programName)","Envelope_Evaluate":"integer retval, number value, number dVdS, number ddVdS, number dddVdS = reaper.Envelope_Evaluate(TrackEnvelope envelope, number time, number samplerate, integer samplesRequested)","Envelope_FormatValue":"string buf = reaper.Envelope_FormatValue(TrackEnvelope env, number value)","Envelope_GetParentTake":"MediaItem_Take retval, integer index, integer index2 = reaper.Envelope_GetParentTake(TrackEnvelope env)","Envelope_GetParentTrack":"MediaTrack retval, integer index, integer index2 = reaper.Envelope_GetParentTrack(TrackEnvelope env)","Envelope_SortPoints":"boolean reaper.Envelope_SortPoints(TrackEnvelope envelope)","Envelope_SortPointsEx":"boolean reaper.Envelope_SortPointsEx(TrackEnvelope envelope, integer autoitem_idx)","ExecProcess":"string reaper.ExecProcess(string cmdline, integer timeoutmsec)","file_exists":"boolean reaper.file_exists(string path)","FindTempoTimeSigMarker":"integer reaper.FindTempoTimeSigMarker(ReaProject project, number time)","format_timestr":"string buf = reaper.format_timestr(number tpos, string buf)","format_timestr_len":"string buf = reaper.format_timestr_len(number tpos, string buf, number offset, integer modeoverride)","format_timestr_pos":"string buf = reaper.format_timestr_pos(number tpos, string buf, integer modeoverride)","genGuid":"string gGUID = reaper.genGuid(string gGUID)","get_config_var_string":"boolean retval, string buf = reaper.get_config_var_string(string name)","get_ini_file":"string reaper.get_ini_file()","GetActionShortcutDesc":"boolean retval, string desc = reaper.GetActionShortcutDesc(KbdSectionInfo section, integer cmdID, integer shortcutidx)","GetActiveTake":"MediaItem_Take reaper.GetActiveTake(MediaItem item)","GetAllProjectPlayStates":"integer reaper.GetAllProjectPlayStates(ReaProject ignoreProject)","GetAppVersion":"string reaper.GetAppVersion()","GetArmedCommand":"integer retval, string sec = reaper.GetArmedCommand()","GetAudioAccessorEndTime":"number reaper.GetAudioAccessorEndTime(AudioAccessor accessor)","GetAudioAccessorHash":"string hashNeed128 = reaper.GetAudioAccessorHash(AudioAccessor accessor, string hashNeed128)","GetAudioAccessorSamples":"integer reaper.GetAudioAccessorSamples(AudioAccessor accessor, integer samplerate, integer numchannels, number starttime_sec, integer numsamplesperchannel, reaper.array samplebuffer)","GetAudioAccessorStartTime":"number reaper.GetAudioAccessorStartTime(AudioAccessor accessor)","GetAudioDeviceInfo":"boolean retval, string desc = reaper.GetAudioDeviceInfo(string attribute)","GetConfigWantsDock":"integer reaper.GetConfigWantsDock(string ident_str)","GetCurrentProjectInLoadSave":"ReaProject reaper.GetCurrentProjectInLoadSave()","GetCursorContext":"integer reaper.GetCursorContext()","GetCursorContext2":"integer reaper.GetCursorContext2(boolean want_last_valid)","GetCursorPosition":"number reaper.GetCursorPosition()","GetCursorPositionEx":"number reaper.GetCursorPositionEx(ReaProject proj)","GetDisplayedMediaItemColor":"integer reaper.GetDisplayedMediaItemColor(MediaItem item)","GetDisplayedMediaItemColor2":"integer reaper.GetDisplayedMediaItemColor2(MediaItem item, MediaItem_Take take)","GetEnvelopeInfo_Value":"number reaper.GetEnvelopeInfo_Value(TrackEnvelope env, string parmname)","GetEnvelopeName":"boolean retval, string buf = reaper.GetEnvelopeName(TrackEnvelope env)","GetEnvelopePoint":"boolean retval, number time, number value, integer shape, number tension, boolean selected = reaper.GetEnvelopePoint(TrackEnvelope envelope, integer ptidx)","GetEnvelopePointByTime":"integer reaper.GetEnvelopePointByTime(TrackEnvelope envelope, number time)","GetEnvelopePointByTimeEx":"integer reaper.GetEnvelopePointByTimeEx(TrackEnvelope envelope, integer autoitem_idx, number time)","GetEnvelopePointEx":"boolean retval, number time, number value, integer shape, number tension, boolean selected = reaper.GetEnvelopePointEx(TrackEnvelope envelope, integer autoitem_idx, integer ptidx)","GetEnvelopeScalingMode":"integer reaper.GetEnvelopeScalingMode(TrackEnvelope env)","GetEnvelopeStateChunk":"boolean retval, string str = reaper.GetEnvelopeStateChunk(TrackEnvelope env, string str, boolean isundo)","GetEnvelopeUIState":"integer reaper.GetEnvelopeUIState(TrackEnvelope env)","GetExePath":"string reaper.GetExePath()","GetExtState":"string reaper.GetExtState(string section, string key)","GetFocusedFX":"integer retval, integer tracknumber, integer itemnumber, integer fxnumber = reaper.GetFocusedFX()","GetFocusedFX2":"integer retval, integer tracknumber, integer itemnumber, integer fxnumber = reaper.GetFocusedFX2()","GetFreeDiskSpaceForRecordPath":"integer reaper.GetFreeDiskSpaceForRecordPath(ReaProject proj, integer pathidx)","GetFXEnvelope":"TrackEnvelope reaper.GetFXEnvelope(MediaTrack track, integer fxindex, integer parameterindex, boolean create)","GetGlobalAutomationOverride":"integer reaper.GetGlobalAutomationOverride()","GetHZoomLevel":"number reaper.GetHZoomLevel()","GetInputActivityLevel":"number reaper.GetInputActivityLevel(integer input_id)","GetInputChannelName":"string reaper.GetInputChannelName(integer channelIndex)","GetInputOutputLatency":"integer inputlatency, integer outputLatency = reaper.GetInputOutputLatency()","GetItemEditingTime2":"number, PCM_source which_item, integer flags = reaper.GetItemEditingTime2()","GetItemFromPoint":"MediaItem, MediaItem_Take take = reaper.GetItemFromPoint(integer screen_x, integer screen_y, boolean allow_locked)","GetItemProjectContext":"ReaProject reaper.GetItemProjectContext(MediaItem item)","GetItemStateChunk":"boolean retval, string str = reaper.GetItemStateChunk(MediaItem item, string str, boolean isundo)","GetLastColorThemeFile":"string reaper.GetLastColorThemeFile()","GetLastMarkerAndCurRegion":"integer markeridx, integer regionidx = reaper.GetLastMarkerAndCurRegion(ReaProject proj, number time)","GetLastTouchedFX":"boolean retval, integer tracknumber, integer fxnumber, integer paramnumber = reaper.GetLastTouchedFX()","GetLastTouchedTrack":"MediaTrack reaper.GetLastTouchedTrack()","GetMainHwnd":"HWND reaper.GetMainHwnd()","GetMasterMuteSoloFlags":"integer reaper.GetMasterMuteSoloFlags()","GetMasterTrack":"MediaTrack reaper.GetMasterTrack(ReaProject proj)","GetMasterTrackVisibility":"integer reaper.GetMasterTrackVisibility()","GetMaxMidiInputs":"integer reaper.GetMaxMidiInputs()","GetMaxMidiOutputs":"integer reaper.GetMaxMidiOutputs()","GetMediaFileMetadata":"integer retval, string buf = reaper.GetMediaFileMetadata(PCM_source mediaSource, string identifier)","GetMediaItem":"MediaItem reaper.GetMediaItem(ReaProject proj, integer itemidx)","GetMediaItem_Track":"MediaTrack reaper.GetMediaItem_Track(MediaItem item)","GetMediaItemInfo_Value":"number reaper.GetMediaItemInfo_Value(MediaItem item, string parmname)","GetMediaItemNumTakes":"integer reaper.GetMediaItemNumTakes(MediaItem item)","GetMediaItemTake":"MediaItem_Take reaper.GetMediaItemTake(MediaItem item, integer tk)","GetMediaItemTake_Item":"MediaItem reaper.GetMediaItemTake_Item(MediaItem_Take take)","GetMediaItemTake_Peaks":"integer reaper.GetMediaItemTake_Peaks(MediaItem_Take take, number peakrate, number starttime, integer numchannels, integer numsamplesperchannel, integer want_extra_type, reaper.array buf)","GetMediaItemTake_Source":"PCM_source reaper.GetMediaItemTake_Source(MediaItem_Take take)","GetMediaItemTake_Track":"MediaTrack reaper.GetMediaItemTake_Track(MediaItem_Take take)","GetMediaItemTakeByGUID":"MediaItem_Take reaper.GetMediaItemTakeByGUID(ReaProject project, string guidGUID)","GetMediaItemTakeInfo_Value":"number reaper.GetMediaItemTakeInfo_Value(MediaItem_Take take, string parmname)","GetMediaItemTrack":"MediaTrack reaper.GetMediaItemTrack(MediaItem item)","GetMediaSourceFileName":"string filenamebuf = reaper.GetMediaSourceFileName(PCM_source source)","GetMediaSourceLength":"number retval, boolean lengthIsQN = reaper.GetMediaSourceLength(PCM_source source)","GetMediaSourceNumChannels":"integer reaper.GetMediaSourceNumChannels(PCM_source source)","GetMediaSourceParent":"PCM_source reaper.GetMediaSourceParent(PCM_source src)","GetMediaSourceSampleRate":"integer reaper.GetMediaSourceSampleRate(PCM_source source)","GetMediaSourceType":"string typebuf = reaper.GetMediaSourceType(PCM_source source)","GetMediaTrackInfo_Value":"number reaper.GetMediaTrackInfo_Value(MediaTrack tr, string parmname)","GetMIDIInputName":"boolean retval, string nameout = reaper.GetMIDIInputName(integer dev, string nameout)","GetMIDIInputNameNoAlias":"boolean retval, string nameout = reaper.GetMIDIInputNameNoAlias(integer dev, string nameout)","GetMIDIOutputName":"boolean retval, string nameout = reaper.GetMIDIOutputName(integer dev, string nameout)","GetMIDIOutputNameNoAlias":"boolean retval, string nameout = reaper.GetMIDIOutputNameNoAlias(integer dev, string nameout)","GetMixerScroll":"MediaTrack reaper.GetMixerScroll()","GetMouseModifier":"string action = reaper.GetMouseModifier(string context, integer modifier_flag)","GetMousePosition":"integer x, integer y = reaper.GetMousePosition()","GetNumAudioInputs":"integer reaper.GetNumAudioInputs()","GetNumAudioOutputs":"integer reaper.GetNumAudioOutputs()","GetNumMIDIInputs":"integer reaper.GetNumMIDIInputs()","GetNumMIDIOutputs":"integer reaper.GetNumMIDIOutputs()","GetNumRegionsOrMarkers":"integer reaper.GetNumRegionsOrMarkers(ReaProject proj)","GetNumTakeMarkers":"integer reaper.GetNumTakeMarkers(MediaItem_Take take)","GetNumTracks":"integer reaper.GetNumTracks()","GetOS":"string reaper.GetOS()","GetOutputChannelName":"string reaper.GetOutputChannelName(integer channelIndex)","GetOutputLatency":"number reaper.GetOutputLatency()","GetParentTrack":"MediaTrack reaper.GetParentTrack(MediaTrack track)","GetPeakFileName":"string buf = reaper.GetPeakFileName(string fn)","GetPeakFileNameEx":"string buf = reaper.GetPeakFileNameEx(string fn, string buf, boolean forWrite)","GetPeakFileNameEx2":"string buf = reaper.GetPeakFileNameEx2(string fn, string buf, boolean forWrite, string peaksfileextension)","GetPlayPosition":"number reaper.GetPlayPosition()","GetPlayPosition2":"number reaper.GetPlayPosition2()","GetPlayPosition2Ex":"number reaper.GetPlayPosition2Ex(ReaProject proj)","GetPlayPositionEx":"number reaper.GetPlayPositionEx(ReaProject proj)","GetPlayState":"integer reaper.GetPlayState()","GetPlayStateEx":"integer reaper.GetPlayStateEx(ReaProject proj)","GetProjectLength":"number reaper.GetProjectLength(ReaProject proj)","GetProjectName":"string buf = reaper.GetProjectName(ReaProject proj)","GetProjectPath":"string buf = reaper.GetProjectPath()","GetProjectPathEx":"string buf = reaper.GetProjectPathEx(ReaProject proj)","GetProjectStateChangeCount":"integer reaper.GetProjectStateChangeCount(ReaProject proj)","GetProjectTimeOffset":"number reaper.GetProjectTimeOffset(ReaProject proj, boolean rndframe)","GetProjectTimeSignature":"number bpm, number bpi = reaper.GetProjectTimeSignature()","GetProjectTimeSignature2":"number bpm, number bpi = reaper.GetProjectTimeSignature2(ReaProject proj)","GetProjExtState":"integer retval, string val = reaper.GetProjExtState(ReaProject proj, string extname, string key)","GetRegionOrMarker":"ProjectMarker reaper.GetRegionOrMarker(ReaProject proj, integer index, string guidStr)","GetRegionOrMarkerInfo_Value":"number reaper.GetRegionOrMarkerInfo_Value(ReaProject proj, ProjectMarker regionOrMarker, string parameterName)","GetResourcePath":"string reaper.GetResourcePath()","GetSelectedEnvelope":"TrackEnvelope reaper.GetSelectedEnvelope(ReaProject proj)","GetSelectedMediaItem":"MediaItem reaper.GetSelectedMediaItem(ReaProject proj, integer selitem)","GetSelectedTrack":"MediaTrack reaper.GetSelectedTrack(ReaProject proj, integer seltrackidx)","GetSelectedTrack2":"MediaTrack reaper.GetSelectedTrack2(ReaProject proj, integer seltrackidx, boolean wantmaster)","GetSelectedTrackEnvelope":"TrackEnvelope reaper.GetSelectedTrackEnvelope(ReaProject proj)","GetSet_ArrangeView2":"number start_time, number end_time = reaper.GetSet_ArrangeView2(ReaProject proj, boolean isSet, integer screen_x_start, integer screen_x_end, number start_time, number end_time)","GetSet_LoopTimeRange":"number start, number end = reaper.GetSet_LoopTimeRange(boolean isSet, boolean isLoop, number start, number end, boolean allowautoseek)","GetSet_LoopTimeRange2":"number start, number end = reaper.GetSet_LoopTimeRange2(ReaProject proj, boolean isSet, boolean isLoop, number start, number end, boolean allowautoseek)","GetSetAutomationItemInfo":"number reaper.GetSetAutomationItemInfo(TrackEnvelope env, integer autoitem_idx, string desc, number value, boolean is_set)","GetSetAutomationItemInfo_String":"boolean retval, string valuestrNeedBig = reaper.GetSetAutomationItemInfo_String(TrackEnvelope env, integer autoitem_idx, string desc, string valuestrNeedBig, boolean is_set)","GetSetEnvelopeInfo_String":"boolean retval, string stringNeedBig = reaper.GetSetEnvelopeInfo_String(TrackEnvelope env, string parmname, string stringNeedBig, boolean setNewValue)","GetSetEnvelopeState":"boolean retval, string str = reaper.GetSetEnvelopeState(TrackEnvelope env, string str)","GetSetEnvelopeState2":"boolean retval, string str = reaper.GetSetEnvelopeState2(TrackEnvelope env, string str, boolean isundo)","GetSetItemState":"boolean retval, string str = reaper.GetSetItemState(MediaItem item, string str)","GetSetItemState2":"boolean retval, string str = reaper.GetSetItemState2(MediaItem item, string str, boolean isundo)","GetSetMediaItemInfo_String":"boolean retval, string stringNeedBig = reaper.GetSetMediaItemInfo_String(MediaItem item, string parmname, string stringNeedBig, boolean setNewValue)","GetSetMediaItemTakeInfo_String":"boolean retval, string stringNeedBig = reaper.GetSetMediaItemTakeInfo_String(MediaItem_Take tk, string parmname, string stringNeedBig, boolean setNewValue)","GetSetMediaTrackInfo_String":"boolean retval, string stringNeedBig = reaper.GetSetMediaTrackInfo_String(MediaTrack tr, string parmname, string stringNeedBig, boolean setNewValue)","GetSetProjectAuthor":"string author = reaper.GetSetProjectAuthor(ReaProject proj, boolean set, string author)","GetSetProjectGrid":"integer retval, optional number division, optional integer swingmode, optional number swingamt = reaper.GetSetProjectGrid(ReaProject project, boolean set, optional number division, optional integer swingmode, optional number swingamt)","GetSetProjectInfo":"number reaper.GetSetProjectInfo(ReaProject project, string desc, number value, boolean is_set)","GetSetProjectInfo_String":"boolean retval, string valuestrNeedBig = reaper.GetSetProjectInfo_String(ReaProject project, string desc, string valuestrNeedBig, boolean is_set)","GetSetProjectNotes":"string notes = reaper.GetSetProjectNotes(ReaProject proj, boolean set, string notes)","GetSetRegionOrMarkerInfo_String":"boolean retval, string stringNeedBig = reaper.GetSetRegionOrMarkerInfo_String(ReaProject proj, ProjectMarker regionOrMarker, string parameterName, string stringNeedBig, boolean setNewValue)","GetSetRepeat":"integer reaper.GetSetRepeat(integer val)","GetSetRepeatEx":"integer reaper.GetSetRepeatEx(ReaProject proj, integer val)","GetSetTempoTimeSigMarkerBasis":"number reaper.GetSetTempoTimeSigMarkerBasis(ReaProject project, integer point_index, number beatbase, boolean is_set)","GetSetTempoTimeSigMarkerFlag":"integer reaper.GetSetTempoTimeSigMarkerFlag(ReaProject project, integer point_index, integer flag, boolean is_set)","GetSetTrackGroupMembership":"integer reaper.GetSetTrackGroupMembership(MediaTrack tr, string groupname, integer setmask, integer setvalue)","GetSetTrackGroupMembershipEx":"integer reaper.GetSetTrackGroupMembershipEx(MediaTrack tr, string groupname, integer offset, integer setmask, integer setvalue)","GetSetTrackGroupMembershipHigh":"integer reaper.GetSetTrackGroupMembershipHigh(MediaTrack tr, string groupname, integer setmask, integer setvalue)","GetSetTrackSendInfo_String":"boolean retval, string stringNeedBig = reaper.GetSetTrackSendInfo_String(MediaTrack tr, integer category, integer sendidx, string parmname, string stringNeedBig, boolean setNewValue)","GetSetTrackState":"boolean retval, string str = reaper.GetSetTrackState(MediaTrack track, string str)","GetSetTrackState2":"boolean retval, string str = reaper.GetSetTrackState2(MediaTrack track, string str, boolean isundo)","GetSubProjectFromSource":"ReaProject reaper.GetSubProjectFromSource(PCM_source src)","GetTake":"MediaItem_Take reaper.GetTake(MediaItem item, integer takeidx)","GetTakeEnvelope":"TrackEnvelope reaper.GetTakeEnvelope(MediaItem_Take take, integer envidx)","GetTakeEnvelopeByName":"TrackEnvelope reaper.GetTakeEnvelopeByName(MediaItem_Take take, string envname)","GetTakeMarker":"number retval, string name, optional integer color = reaper.GetTakeMarker(MediaItem_Take take, integer idx)","GetTakeMarkerInfo":"number reaper.GetTakeMarkerInfo(MediaItem_Take take, integer idx, string attribute)","GetTakeName":"string reaper.GetTakeName(MediaItem_Take take)","GetTakeNumStretchMarkers":"integer reaper.GetTakeNumStretchMarkers(MediaItem_Take take)","GetTakeStretchMarker":"integer retval, number pos, optional number srcpos = reaper.GetTakeStretchMarker(MediaItem_Take take, integer idx)","GetTakeStretchMarkerSlope":"number reaper.GetTakeStretchMarkerSlope(MediaItem_Take take, integer idx)","GetTCPFXParm":"boolean retval, integer fxindex, integer parmidx = reaper.GetTCPFXParm(ReaProject project, MediaTrack track, integer index)","GetTempoMatchPlayRate":"boolean retval, number rate, number targetlen = reaper.GetTempoMatchPlayRate(PCM_source source, number srcscale, number position, number mult)","GetTempoTimeSigMarker":"boolean retval, number timepos, integer measurepos, number beatpos, number bpm, integer timesig_num, integer timesig_denom, boolean lineartempo = reaper.GetTempoTimeSigMarker(ReaProject proj, integer ptidx)","GetThemeColor":"integer reaper.GetThemeColor(string ini_key, integer flags)","GetThingFromPoint":"MediaTrack retval, string info = reaper.GetThingFromPoint(integer screen_x, integer screen_y)","GetToggleCommandState":"integer reaper.GetToggleCommandState(integer command_id)","GetToggleCommandStateEx":"integer reaper.GetToggleCommandStateEx(integer section_id, integer command_id)","GetTooltipWindow":"HWND reaper.GetTooltipWindow()","GetTouchedOrFocusedFX":"boolean retval, integer trackidx, integer itemidx, integer takeidx, integer fxidx, integer parm = reaper.GetTouchedOrFocusedFX(integer mode)","GetTrack":"MediaTrack reaper.GetTrack(ReaProject proj, integer trackidx)","GetTrackAutomationMode":"integer reaper.GetTrackAutomationMode(MediaTrack tr)","GetTrackColor":"integer reaper.GetTrackColor(MediaTrack track)","GetTrackDepth":"integer reaper.GetTrackDepth(MediaTrack track)","GetTrackEnvelope":"TrackEnvelope reaper.GetTrackEnvelope(MediaTrack track, integer envidx)","GetTrackEnvelopeByChunkName":"TrackEnvelope reaper.GetTrackEnvelopeByChunkName(MediaTrack tr, string cfgchunkname_or_guid)","GetTrackEnvelopeByName":"TrackEnvelope reaper.GetTrackEnvelopeByName(MediaTrack track, string envname)","GetTrackFromPoint":"MediaTrack retval, optional integer info = reaper.GetTrackFromPoint(integer screen_x, integer screen_y)","GetTrackGUID":"string GUID = reaper.GetTrackGUID(MediaTrack tr)","GetTrackMediaItem":"MediaItem reaper.GetTrackMediaItem(MediaTrack tr, integer itemidx)","GetTrackMIDILyrics":"boolean retval, string buf = reaper.GetTrackMIDILyrics(MediaTrack track, integer flag)","GetTrackMIDINoteName":"string reaper.GetTrackMIDINoteName(integer track, integer pitch, integer chan)","GetTrackMIDINoteNameEx":"string reaper.GetTrackMIDINoteNameEx(ReaProject proj, MediaTrack track, integer pitch, integer chan)","GetTrackMIDINoteRange":"integer note_lo, integer note_hi = reaper.GetTrackMIDINoteRange(ReaProject proj, MediaTrack track)","GetTrackName":"boolean retval, string buf = reaper.GetTrackName(MediaTrack track)","GetTrackNumMediaItems":"integer reaper.GetTrackNumMediaItems(MediaTrack tr)","GetTrackNumSends":"integer reaper.GetTrackNumSends(MediaTrack tr, integer category)","GetTrackReceiveName":"boolean retval, string buf = reaper.GetTrackReceiveName(MediaTrack track, integer recv_index)","GetTrackReceiveUIMute":"boolean retval, boolean mute = reaper.GetTrackReceiveUIMute(MediaTrack track, integer recv_index)","GetTrackReceiveUIVolPan":"boolean retval, number volume, number pan = reaper.GetTrackReceiveUIVolPan(MediaTrack track, integer recv_index)","GetTrackSendInfo_Value":"number reaper.GetTrackSendInfo_Value(MediaTrack tr, integer category, integer sendidx, string parmname)","GetTrackSendName":"boolean retval, string buf = reaper.GetTrackSendName(MediaTrack track, integer send_index)","GetTrackSendUIMute":"boolean retval, boolean mute = reaper.GetTrackSendUIMute(MediaTrack track, integer send_index)","GetTrackSendUIVolPan":"boolean retval, number volume, number pan = reaper.GetTrackSendUIVolPan(MediaTrack track, integer send_index)","GetTrackState":"string retval, integer flags = reaper.GetTrackState(MediaTrack track)","GetTrackStateChunk":"boolean retval, string str = reaper.GetTrackStateChunk(MediaTrack track, string str, boolean isundo)","GetTrackUIMute":"boolean retval, boolean mute = reaper.GetTrackUIMute(MediaTrack track)","GetTrackUIPan":"boolean retval, number pan1, number pan2, integer panmode = reaper.GetTrackUIPan(MediaTrack track)","GetTrackUIVolPan":"boolean retval, number volume, number pan = reaper.GetTrackUIVolPan(MediaTrack track)","GetUnderrunTime":"integer audio_xrun, integer media_xrun, integer curtime = reaper.GetUnderrunTime()","GetUserFileName":"boolean retval, string fn = reaper.GetUserFileName(integer mode, string caption, string initial_file_or_path, string extension_list)","GetUserFileNameForRead":"boolean retval, string filenameNeed4096 = reaper.GetUserFileNameForRead(string filenameNeed4096, string title, string defext)","GetUserInputs":"boolean retval, string retvals_csv = reaper.GetUserInputs(string title, integer num_inputs, string captions_csv, string retvals_csv)","GoToMarker":"reaper.GoToMarker(ReaProject proj, integer marker_index, boolean use_timeline_order)","GoToRegion":"reaper.GoToRegion(ReaProject proj, integer region_index, boolean use_timeline_order)","GR_SelectColor":"integer retval, integer color = reaper.GR_SelectColor(HWND hwnd)","GSC_mainwnd":"integer reaper.GSC_mainwnd(integer t)","guidToString":"string destNeed64 = reaper.guidToString(string gGUID, string destNeed64)","HasExtState":"boolean reaper.HasExtState(string section, string key)","HasTrackMIDIPrograms":"string reaper.HasTrackMIDIPrograms(integer track)","HasTrackMIDIProgramsEx":"string reaper.HasTrackMIDIProgramsEx(ReaProject proj, MediaTrack track)","Help_Set":"reaper.Help_Set(string helpstring, boolean is_temporary_help)","image_resolve_fn":"string out = reaper.image_resolve_fn(string in, string out)","InsertAutomationItem":"integer reaper.InsertAutomationItem(TrackEnvelope env, integer pool_id, number position, number length)","InsertEnvelopePoint":"boolean reaper.InsertEnvelopePoint(TrackEnvelope envelope, number time, number value, integer shape, number tension, boolean selected, optional boolean noSortIn)","InsertEnvelopePointEx":"boolean reaper.InsertEnvelopePointEx(TrackEnvelope envelope, integer autoitem_idx, number time, number value, integer shape, number tension, boolean selected, optional boolean noSortIn)","InsertMedia":"integer reaper.InsertMedia(string file, integer mode)","InsertMediaSection":"integer reaper.InsertMediaSection(string file, integer mode, number startpct, number endpct, number pitchshift)","InsertTrackAtIndex":"reaper.InsertTrackAtIndex(integer idx, boolean wantDefaults)","InsertTrackInProject":"reaper.InsertTrackInProject(ReaProject proj, integer idx, integer flags)","IsDarkMode":"boolean reaper.IsDarkMode()","IsMediaExtension":"boolean reaper.IsMediaExtension(string ext, boolean wantOthers)","IsMediaItemSelected":"boolean reaper.IsMediaItemSelected(MediaItem item)","IsProjectDirty":"integer reaper.IsProjectDirty(ReaProject proj)","IsTrackSelected":"boolean reaper.IsTrackSelected(MediaTrack track)","IsTrackVisible":"boolean reaper.IsTrackVisible(MediaTrack track, boolean mixer)","joystick_create":"joystick_device reaper.joystick_create(string guidGUID)","joystick_destroy":"reaper.joystick_destroy(joystick_device device)","joystick_enum":"string retval, optional string namestr = reaper.joystick_enum(integer index)","joystick_getaxis":"number reaper.joystick_getaxis(joystick_device dev, integer axis)","joystick_getbuttonmask":"integer reaper.joystick_getbuttonmask(joystick_device dev)","joystick_getinfo":"integer retval, optional integer axes, optional integer povs = reaper.joystick_getinfo(joystick_device dev)","joystick_getpov":"number reaper.joystick_getpov(joystick_device dev, integer pov)","joystick_update":"boolean reaper.joystick_update(joystick_device dev)","kbd_enumerateActions":"integer retval, string name = reaper.kbd_enumerateActions(KbdSectionInfo section, integer idx)","kbd_getTextFromCmd":"string reaper.kbd_getTextFromCmd(integer cmd, KbdSectionInfo section)","LICE_ClipLine":"boolean retval, integer pX1, integer pY1, integer pX2, integer pY2 = reaper.LICE_ClipLine(integer pX1, integer pY1, integer pX2, integer pY2, integer xLo, integer yLo, integer xHi, integer yHi)","LocalizeString":"string reaper.LocalizeString(string src_string, string section, integer flags)","Loop_OnArrow":"boolean reaper.Loop_OnArrow(ReaProject project, integer direction)","Main_OnCommand":"reaper.Main_OnCommand(integer command, integer flag)","Main_OnCommandEx":"reaper.Main_OnCommandEx(integer command, integer flag, ReaProject proj)","Main_openProject":"reaper.Main_openProject(string name)","Main_SaveProject":"reaper.Main_SaveProject(ReaProject proj, boolean forceSaveAsIn)","Main_SaveProjectEx":"reaper.Main_SaveProjectEx(ReaProject proj, string filename, integer options)","Main_UpdateLoopInfo":"reaper.Main_UpdateLoopInfo(integer ignoremask)","MarkProjectDirty":"reaper.MarkProjectDirty(ReaProject proj)","MarkTrackItemsDirty":"reaper.MarkTrackItemsDirty(MediaTrack track, MediaItem item)","Master_GetPlayRate":"number reaper.Master_GetPlayRate(ReaProject project)","Master_GetPlayRateAtTime":"number reaper.Master_GetPlayRateAtTime(number time_s, ReaProject proj)","Master_GetTempo":"number reaper.Master_GetTempo()","Master_NormalizePlayRate":"number reaper.Master_NormalizePlayRate(number playrate, boolean isnormalized)","Master_NormalizeTempo":"number reaper.Master_NormalizeTempo(number bpm, boolean isnormalized)","MB":"integer reaper.MB(string msg, string title, integer type)","MediaExplorerGetLastPlayedFileInfo":"boolean retval, string filename, integer filemode, number selstart, number selend, number pitchshift, number voladj, number rateadj, number sourcebpm, string extrainfo = reaper.MediaExplorerGetLastPlayedFileInfo()","MediaItemDescendsFromTrack":"integer reaper.MediaItemDescendsFromTrack(MediaItem item, MediaTrack track)","Menu_GetHash":"boolean retval, string hash = reaper.Menu_GetHash(string menuname, integer flag)","MIDI_CountEvts":"integer retval, integer notecnt, integer ccevtcnt, integer textsyxevtcnt = reaper.MIDI_CountEvts(MediaItem_Take take)","MIDI_DeleteCC":"boolean reaper.MIDI_DeleteCC(MediaItem_Take take, integer ccidx)","MIDI_DeleteEvt":"boolean reaper.MIDI_DeleteEvt(MediaItem_Take take, integer evtidx)","MIDI_DeleteNote":"boolean reaper.MIDI_DeleteNote(MediaItem_Take take, integer noteidx)","MIDI_DeleteTextSysexEvt":"boolean reaper.MIDI_DeleteTextSysexEvt(MediaItem_Take take, integer textsyxevtidx)","MIDI_DisableSort":"reaper.MIDI_DisableSort(MediaItem_Take take)","MIDI_EnumSelCC":"integer reaper.MIDI_EnumSelCC(MediaItem_Take take, integer ccidx)","MIDI_EnumSelEvts":"integer reaper.MIDI_EnumSelEvts(MediaItem_Take take, integer evtidx)","MIDI_EnumSelNotes":"integer reaper.MIDI_EnumSelNotes(MediaItem_Take take, integer noteidx)","MIDI_EnumSelTextSysexEvts":"integer reaper.MIDI_EnumSelTextSysexEvts(MediaItem_Take take, integer textsyxidx)","MIDI_GetAllEvts":"boolean retval, string buf = reaper.MIDI_GetAllEvts(MediaItem_Take take)","MIDI_GetCC":"boolean retval, boolean selected, boolean muted, number ppqpos, integer chanmsg, integer chan, integer msg2, integer msg3 = reaper.MIDI_GetCC(MediaItem_Take take, integer ccidx)","MIDI_GetCCShape":"boolean retval, integer shape, number beztension = reaper.MIDI_GetCCShape(MediaItem_Take take, integer ccidx)","MIDI_GetEvt":"boolean retval, boolean selected, boolean muted, number ppqpos, string msg = reaper.MIDI_GetEvt(MediaItem_Take take, integer evtidx)","MIDI_GetGrid":"number retval, optional number swing, optional number noteLen = reaper.MIDI_GetGrid(MediaItem_Take take)","MIDI_GetHash":"boolean retval, string hash = reaper.MIDI_GetHash(MediaItem_Take take, boolean notesonly)","MIDI_GetNote":"boolean retval, boolean selected, boolean muted, number startppqpos, number endppqpos, integer chan, integer pitch, integer vel = reaper.MIDI_GetNote(MediaItem_Take take, integer noteidx)","MIDI_GetPPQPos_EndOfMeasure":"number reaper.MIDI_GetPPQPos_EndOfMeasure(MediaItem_Take take, number ppqpos)","MIDI_GetPPQPos_StartOfMeasure":"number reaper.MIDI_GetPPQPos_StartOfMeasure(MediaItem_Take take, number ppqpos)","MIDI_GetPPQPosFromProjQN":"number reaper.MIDI_GetPPQPosFromProjQN(MediaItem_Take take, number projqn)","MIDI_GetPPQPosFromProjTime":"number reaper.MIDI_GetPPQPosFromProjTime(MediaItem_Take take, number projtime)","MIDI_GetProjQNFromPPQPos":"number reaper.MIDI_GetProjQNFromPPQPos(MediaItem_Take take, number ppqpos)","MIDI_GetProjTimeFromPPQPos":"number reaper.MIDI_GetProjTimeFromPPQPos(MediaItem_Take take, number ppqpos)","MIDI_GetRecentInputEvent":"integer retval, string buf, integer ts, integer devIdx, number projPos, integer projLoopCnt = reaper.MIDI_GetRecentInputEvent(integer idx)","MIDI_GetScale":"boolean retval, integer root, integer scale, string name = reaper.MIDI_GetScale(MediaItem_Take take)","MIDI_GetTextSysexEvt":"boolean retval, optional boolean selected, optional boolean muted, optional number ppqpos, optional integer type, optional string msg = reaper.MIDI_GetTextSysexEvt(MediaItem_Take take, integer textsyxevtidx, optional boolean selected, optional boolean muted, optional number ppqpos, optional integer type, optional string msg)","MIDI_GetTrackHash":"boolean retval, string hash = reaper.MIDI_GetTrackHash(MediaTrack track, boolean notesonly)","midi_init":"reaper.midi_init(integer force_reinit_input, integer force_reinit_output)","MIDI_InsertCC":"boolean reaper.MIDI_InsertCC(MediaItem_Take take, boolean selected, boolean muted, number ppqpos, integer chanmsg, integer chan, integer msg2, integer msg3)","MIDI_InsertEvt":"boolean reaper.MIDI_InsertEvt(MediaItem_Take take, boolean selected, boolean muted, number ppqpos, string bytestr)","MIDI_InsertNote":"boolean reaper.MIDI_InsertNote(MediaItem_Take take, boolean selected, boolean muted, number startppqpos, number endppqpos, integer chan, integer pitch, integer vel, optional boolean noSortIn)","MIDI_InsertTextSysexEvt":"boolean reaper.MIDI_InsertTextSysexEvt(MediaItem_Take take, boolean selected, boolean muted, number ppqpos, integer type, string bytestr)","MIDI_RefreshEditors":"reaper.MIDI_RefreshEditors(MediaItem_Take tk)","midi_reinit":"reaper.midi_reinit()","MIDI_SelectAll":"reaper.MIDI_SelectAll(MediaItem_Take take, boolean select)","MIDI_SetAllEvts":"boolean reaper.MIDI_SetAllEvts(MediaItem_Take take, string buf)","MIDI_SetCC":"boolean reaper.MIDI_SetCC(MediaItem_Take take, integer ccidx, optional boolean selectedIn, optional boolean mutedIn, optional number ppqposIn, optional integer chanmsgIn, optional integer chanIn, optional integer msg2In, optional integer msg3In, optional boolean noSortIn)","MIDI_SetCCShape":"boolean reaper.MIDI_SetCCShape(MediaItem_Take take, integer ccidx, integer shape, number beztension, optional boolean noSortIn)","MIDI_SetEvt":"boolean reaper.MIDI_SetEvt(MediaItem_Take take, integer evtidx, optional boolean selectedIn, optional boolean mutedIn, optional number ppqposIn, optional string msg, optional boolean noSortIn)","MIDI_SetItemExtents":"boolean reaper.MIDI_SetItemExtents(MediaItem item, number startQN, number endQN)","MIDI_SetNote":"boolean reaper.MIDI_SetNote(MediaItem_Take take, integer noteidx, optional boolean selectedIn, optional boolean mutedIn, optional number startppqposIn, optional number endppqposIn, optional integer chanIn, optional integer pitchIn, optional integer velIn, optional boolean noSortIn)","MIDI_SetTextSysexEvt":"boolean reaper.MIDI_SetTextSysexEvt(MediaItem_Take take, integer textsyxevtidx, optional boolean selectedIn, optional boolean mutedIn, optional number ppqposIn, optional integer typeIn, optional string msg, optional boolean noSortIn)","MIDI_Sort":"reaper.MIDI_Sort(MediaItem_Take take)","MIDIEditor_EnumTakes":"MediaItem_Take reaper.MIDIEditor_EnumTakes(HWND midieditor, integer takeindex, boolean editable_only)","MIDIEditor_GetActive":"HWND reaper.MIDIEditor_GetActive()","MIDIEditor_GetMode":"integer reaper.MIDIEditor_GetMode(HWND midieditor)","MIDIEditor_GetSetting_int":"integer reaper.MIDIEditor_GetSetting_int(HWND midieditor, string setting_desc)","MIDIEditor_GetSetting_str":"boolean retval, string buf = reaper.MIDIEditor_GetSetting_str(HWND midieditor, string setting_desc)","MIDIEditor_GetTake":"MediaItem_Take reaper.MIDIEditor_GetTake(HWND midieditor)","MIDIEditor_LastFocused_OnCommand":"boolean reaper.MIDIEditor_LastFocused_OnCommand(integer command_id, boolean islistviewcommand)","MIDIEditor_OnCommand":"boolean reaper.MIDIEditor_OnCommand(HWND midieditor, integer command_id)","MIDIEditor_SetSetting_int":"boolean reaper.MIDIEditor_SetSetting_int(HWND midieditor, string setting_desc, integer setting)","MIDIEditorFlagsForTrack":"integer pitchwheelrange, integer flags = reaper.MIDIEditorFlagsForTrack(MediaTrack track, integer pitchwheelrange, integer flags, boolean is_set)","mkpanstr":"string strNeed64 = reaper.mkpanstr(string strNeed64, number pan)","mkvolpanstr":"string strNeed64 = reaper.mkvolpanstr(string strNeed64, number vol, number pan)","mkvolstr":"string strNeed64 = reaper.mkvolstr(string strNeed64, number vol)","MoveEditCursor":"reaper.MoveEditCursor(number adjamt, boolean dosel)","MoveMediaItemToTrack":"boolean reaper.MoveMediaItemToTrack(MediaItem item, MediaTrack desttr)","MuteAllTracks":"reaper.MuteAllTracks(boolean mute)","my_getViewport":"reaper.my_getViewport(integerr.left, integerr.top, integerr.right, integerr.bot, integer sr.left, integer sr.top, integer sr.right, integer sr.bot, boolean wantWorkArea)","NamedCommandLookup":"integer reaper.NamedCommandLookup(string command_name)","OnPauseButton":"reaper.OnPauseButton()","OnPauseButtonEx":"reaper.OnPauseButtonEx(ReaProject proj)","OnPlayButton":"reaper.OnPlayButton()","OnPlayButtonEx":"reaper.OnPlayButtonEx(ReaProject proj)","OnStopButton":"reaper.OnStopButton()","OnStopButtonEx":"reaper.OnStopButtonEx(ReaProject proj)","OpenColorThemeFile":"boolean reaper.OpenColorThemeFile(string fn)","OpenMediaExplorer":"HWND reaper.OpenMediaExplorer(string mediafn, boolean play)","OscLocalMessageToHost":"reaper.OscLocalMessageToHost(string message, optional number valueIn)","parse_timestr":"number reaper.parse_timestr(string buf)","parse_timestr_len":"number reaper.parse_timestr_len(string buf, number offset, integer modeoverride)","parse_timestr_pos":"number reaper.parse_timestr_pos(string buf, integer modeoverride)","parsepanstr":"number reaper.parsepanstr(string str)","PCM_Sink_Enum":"integer retval, string descstr = reaper.PCM_Sink_Enum(integer idx)","PCM_Sink_GetExtension":"string reaper.PCM_Sink_GetExtension(string data)","PCM_Sink_ShowConfig":"HWND reaper.PCM_Sink_ShowConfig(string cfg, HWND hwndParent)","PCM_Source_BuildPeaks":"integer reaper.PCM_Source_BuildPeaks(PCM_source src, integer mode)","PCM_Source_CreateFromFile":"PCM_source reaper.PCM_Source_CreateFromFile(string filename)","PCM_Source_CreateFromFileEx":"PCM_source reaper.PCM_Source_CreateFromFileEx(string filename, boolean forcenoMidiImp)","PCM_Source_CreateFromType":"PCM_source reaper.PCM_Source_CreateFromType(string sourcetype)","PCM_Source_Destroy":"reaper.PCM_Source_Destroy(PCM_source src)","PCM_Source_GetPeaks":"integer reaper.PCM_Source_GetPeaks(PCM_source src, number peakrate, number starttime, integer numchannels, integer numsamplesperchannel, integer want_extra_type, reaper.array buf)","PCM_Source_GetSectionInfo":"boolean retval, number offs, number len, boolean rev = reaper.PCM_Source_GetSectionInfo(PCM_source src)","PluginWantsAlwaysRunFx":"reaper.PluginWantsAlwaysRunFx(integer amt)","PreventUIRefresh":"reaper.PreventUIRefresh(integer prevent_count)","PromptForAction":"integer reaper.PromptForAction(integer session_mode, integer init_id, integer section_id)","ReaScriptError":"reaper.ReaScriptError(string errmsg)","RecursiveCreateDirectory":"integer reaper.RecursiveCreateDirectory(string path, integer ignored)","reduce_open_files":"integer reaper.reduce_open_files(integer flags)","RefreshToolbar":"reaper.RefreshToolbar(integer command_id)","RefreshToolbar2":"reaper.RefreshToolbar2(integer section_id, integer command_id)","relative_fn":"string out = reaper.relative_fn(string in, string out)","RemoveTrackSend":"boolean reaper.RemoveTrackSend(MediaTrack tr, integer category, integer sendidx)","RenderFileSection":"boolean reaper.RenderFileSection(string source_filename, string target_filename, number start_percent, number end_percent, number playrate)","ReorderSelectedTracks":"boolean reaper.ReorderSelectedTracks(integer beforeTrackIdx, integer makePrevFolder)","Resample_EnumModes":"string reaper.Resample_EnumModes(integer mode)","resolve_fn":"string out = reaper.resolve_fn(string in, string out)","resolve_fn2":"string out = reaper.resolve_fn2(string in, string out, optional string checkSubDir)","ResolveWildcards":"string resolvedString = reaper.ResolveWildcards(ReaProject project, number timePosition, string wildcards, string resolvedString)","ReverseNamedCommandLookup":"string reaper.ReverseNamedCommandLookup(integer command_id)","ScaleFromEnvelopeMode":"number reaper.ScaleFromEnvelopeMode(integer scaling_mode, number val)","ScaleToEnvelopeMode":"number reaper.ScaleToEnvelopeMode(integer scaling_mode, number val)","SectionFromUniqueID":"KbdSectionInfo reaper.SectionFromUniqueID(integer uniqueID)","SelectAllMediaItems":"reaper.SelectAllMediaItems(ReaProject proj, boolean selected)","SelectProjectInstance":"reaper.SelectProjectInstance(ReaProject proj)","SendMIDIMessageToHardware":"reaper.SendMIDIMessageToHardware(integer output, string msg)","set_config_var_string":"integer reaper.set_config_var_string(string name, string value, integer persist)","SetActiveTake":"reaper.SetActiveTake(MediaItem_Take take)","SetAutomationMode":"reaper.SetAutomationMode(integer mode, boolean onlySel)","SetCurrentBPM":"reaper.SetCurrentBPM(ReaProject __proj, number bpm, boolean wantUndo)","SetCursorContext":"reaper.SetCursorContext(integer mode, TrackEnvelope envIn)","SetEditCurPos":"reaper.SetEditCurPos(number time, boolean moveview, boolean seekplay)","SetEditCurPos2":"reaper.SetEditCurPos2(ReaProject proj, number time, boolean moveview, boolean seekplay)","SetEnvelopePoint":"boolean reaper.SetEnvelopePoint(TrackEnvelope envelope, integer ptidx, optional number timeIn, optional number valueIn, optional integer shapeIn, optional number tensionIn, optional boolean selectedIn, optional boolean noSortIn)","SetEnvelopePointEx":"boolean reaper.SetEnvelopePointEx(TrackEnvelope envelope, integer autoitem_idx, integer ptidx, optional number timeIn, optional number valueIn, optional integer shapeIn, optional number tensionIn, optional boolean selectedIn, optional boolean noSortIn)","SetEnvelopeStateChunk":"boolean reaper.SetEnvelopeStateChunk(TrackEnvelope env, string str, boolean isundo)","SetExtState":"reaper.SetExtState(string section, string key, string value, boolean persist)","SetGlobalAutomationOverride":"reaper.SetGlobalAutomationOverride(integer mode)","SetItemStateChunk":"boolean reaper.SetItemStateChunk(MediaItem item, string str, boolean isundo)","SetMasterTrackVisibility":"integer reaper.SetMasterTrackVisibility(integer flag)","SetMediaItemInfo_Value":"boolean reaper.SetMediaItemInfo_Value(MediaItem item, string parmname, number newvalue)","SetMediaItemLength":"boolean reaper.SetMediaItemLength(MediaItem item, number length, boolean refreshUI)","SetMediaItemPosition":"boolean reaper.SetMediaItemPosition(MediaItem item, number position, boolean refreshUI)","SetMediaItemSelected":"reaper.SetMediaItemSelected(MediaItem item, boolean selected)","SetMediaItemTake_Source":"boolean reaper.SetMediaItemTake_Source(MediaItem_Take take, PCM_source source)","SetMediaItemTakeInfo_Value":"boolean reaper.SetMediaItemTakeInfo_Value(MediaItem_Take take, string parmname, number newvalue)","SetMediaTrackInfo_Value":"boolean reaper.SetMediaTrackInfo_Value(MediaTrack tr, string parmname, number newvalue)","SetMIDIEditorGrid":"reaper.SetMIDIEditorGrid(ReaProject project, number division)","SetMixerScroll":"MediaTrack reaper.SetMixerScroll(MediaTrack leftmosttrack)","SetMouseModifier":"reaper.SetMouseModifier(string context, integer modifier_flag, string action)","SetOnlyTrackSelected":"reaper.SetOnlyTrackSelected(MediaTrack track)","SetProjectGrid":"reaper.SetProjectGrid(ReaProject project, number division)","SetProjectMarker":"boolean reaper.SetProjectMarker(integer markrgnindexnumber, boolean isrgn, number pos, number rgnend, string name)","SetProjectMarker2":"boolean reaper.SetProjectMarker2(ReaProject proj, integer markrgnindexnumber, boolean isrgn, number pos, number rgnend, string name)","SetProjectMarker3":"boolean reaper.SetProjectMarker3(ReaProject proj, integer markrgnindexnumber, boolean isrgn, number pos, number rgnend, string name, integer color)","SetProjectMarker4":"boolean reaper.SetProjectMarker4(ReaProject proj, integer markrgnindexnumber, boolean isrgn, number pos, number rgnend, string name, integer color, integer flags)","SetProjectMarkerByIndex":"boolean reaper.SetProjectMarkerByIndex(ReaProject proj, integer markrgnidx, boolean isrgn, number pos, number rgnend, integer IDnumber, string name, integer color)","SetProjectMarkerByIndex2":"boolean reaper.SetProjectMarkerByIndex2(ReaProject proj, integer markrgnidx, boolean isrgn, number pos, number rgnend, integer IDnumber, string name, integer color, integer flags)","SetProjExtState":"integer reaper.SetProjExtState(ReaProject proj, string extname, string key, string value)","SetRegionOrMarkerInfo_Value":"number reaper.SetRegionOrMarkerInfo_Value(ReaProject proj, ProjectMarker regionOrMarker, string parameterName, number setNewValue)","SetRegionRenderMatrix":"reaper.SetRegionRenderMatrix(ReaProject proj, integer regionindex, MediaTrack track, integer flag)","SetTakeMarker":"integer reaper.SetTakeMarker(MediaItem_Take take, integer idx, string nameIn, optional number srcposIn, optional integer colorIn)","SetTakeMarkerInfo":"boolean reaper.SetTakeMarkerInfo(MediaItem_Take take, integer idx, string attribute, number value)","SetTakeStretchMarker":"integer reaper.SetTakeStretchMarker(MediaItem_Take take, integer idx, number pos, optional number srcposIn)","SetTakeStretchMarkerSlope":"boolean reaper.SetTakeStretchMarkerSlope(MediaItem_Take take, integer idx, number slope)","SetTempoTimeSigMarker":"boolean reaper.SetTempoTimeSigMarker(ReaProject proj, integer ptidx, number timepos, integer measurepos, number beatpos, number bpm, integer timesig_num, integer timesig_denom, boolean lineartempo)","SetThemeColor":"integer reaper.SetThemeColor(string ini_key, integer color, integer flags)","SetToggleCommandState":"boolean reaper.SetToggleCommandState(integer section_id, integer command_id, integer state)","SetTrackAutomationMode":"reaper.SetTrackAutomationMode(MediaTrack tr, integer mode)","SetTrackColor":"reaper.SetTrackColor(MediaTrack track, integer color)","SetTrackMIDILyrics":"boolean reaper.SetTrackMIDILyrics(MediaTrack track, integer flag, string str)","SetTrackMIDINoteName":"boolean reaper.SetTrackMIDINoteName(integer track, integer pitch, integer chan, string name)","SetTrackMIDINoteNameEx":"boolean reaper.SetTrackMIDINoteNameEx(ReaProject proj, MediaTrack track, integer pitch, integer chan, string name)","SetTrackSelected":"reaper.SetTrackSelected(MediaTrack track, boolean selected)","SetTrackSendInfo_Value":"boolean reaper.SetTrackSendInfo_Value(MediaTrack tr, integer category, integer sendidx, string parmname, number newvalue)","SetTrackSendUIPan":"boolean reaper.SetTrackSendUIPan(MediaTrack track, integer send_idx, number pan, integer isend)","SetTrackSendUIVol":"boolean reaper.SetTrackSendUIVol(MediaTrack track, integer send_idx, number vol, integer isend)","SetTrackStateChunk":"boolean reaper.SetTrackStateChunk(MediaTrack track, string str, boolean isundo)","SetTrackUIInputMonitor":"integer reaper.SetTrackUIInputMonitor(MediaTrack track, integer monitor, integer igngroupflags)","SetTrackUIMute":"integer reaper.SetTrackUIMute(MediaTrack track, integer mute, integer igngroupflags)","SetTrackUIPan":"number reaper.SetTrackUIPan(MediaTrack track, number pan, boolean relative, boolean done, integer igngroupflags)","SetTrackUIPolarity":"integer reaper.SetTrackUIPolarity(MediaTrack track, integer polarity, integer igngroupflags)","SetTrackUIRecArm":"integer reaper.SetTrackUIRecArm(MediaTrack track, integer recarm, integer igngroupflags)","SetTrackUISolo":"integer reaper.SetTrackUISolo(MediaTrack track, integer solo, integer igngroupflags)","SetTrackUIVolume":"number reaper.SetTrackUIVolume(MediaTrack track, number volume, boolean relative, boolean done, integer igngroupflags)","SetTrackUIWidth":"number reaper.SetTrackUIWidth(MediaTrack track, number width, boolean relative, boolean done, integer igngroupflags)","ShowActionList":"reaper.ShowActionList(KbdSectionInfo section, HWND callerWnd)","ShowConsoleMsg":"reaper.ShowConsoleMsg(string msg)","ShowMessageBox":"integer reaper.ShowMessageBox(string msg, string title, integer type)","ShowPopupMenu":"reaper.ShowPopupMenu(string name, integer x, integer y, HWND hwndParent, identifier ctx, integer ctx2, integer ctx3)","SLIDER2DB":"number reaper.SLIDER2DB(number y)","SnapToGrid":"number reaper.SnapToGrid(ReaProject project, number time_pos)","SoloAllTracks":"reaper.SoloAllTracks(integer solo)","Splash_GetWnd":"HWND reaper.Splash_GetWnd()","SplitMediaItem":"MediaItem reaper.SplitMediaItem(MediaItem item, number position)","stringToGuid":"string gGUID = reaper.stringToGuid(string str, string gGUID)","StuffMIDIMessage":"reaper.StuffMIDIMessage(integer mode, integer msg1, integer msg2, integer msg3)","TakeFX_AddByName":"integer reaper.TakeFX_AddByName(MediaItem_Take take, string fxname, integer instantiate)","TakeFX_CopyToTake":"reaper.TakeFX_CopyToTake(MediaItem_Take src_take, integer src_fx, MediaItem_Take dest_take, integer dest_fx, boolean is_move)","TakeFX_CopyToTrack":"reaper.TakeFX_CopyToTrack(MediaItem_Take src_take, integer src_fx, MediaTrack dest_track, integer dest_fx, boolean is_move)","TakeFX_Delete":"boolean reaper.TakeFX_Delete(MediaItem_Take take, integer fx)","TakeFX_EndParamEdit":"boolean reaper.TakeFX_EndParamEdit(MediaItem_Take take, integer fx, integer param)","TakeFX_FormatParamValue":"boolean retval, string buf = reaper.TakeFX_FormatParamValue(MediaItem_Take take, integer fx, integer param, number val)","TakeFX_FormatParamValueNormalized":"boolean retval, string buf = reaper.TakeFX_FormatParamValueNormalized(MediaItem_Take take, integer fx, integer param, number value)","TakeFX_GetChainVisible":"integer reaper.TakeFX_GetChainVisible(MediaItem_Take take)","TakeFX_GetCount":"integer reaper.TakeFX_GetCount(MediaItem_Take take)","TakeFX_GetEnabled":"boolean reaper.TakeFX_GetEnabled(MediaItem_Take take, integer fx)","TakeFX_GetEnvelope":"TrackEnvelope reaper.TakeFX_GetEnvelope(MediaItem_Take take, integer fxindex, integer parameterindex, boolean create)","TakeFX_GetFloatingWindow":"HWND reaper.TakeFX_GetFloatingWindow(MediaItem_Take take, integer index)","TakeFX_GetFormattedParamValue":"boolean retval, string buf = reaper.TakeFX_GetFormattedParamValue(MediaItem_Take take, integer fx, integer param)","TakeFX_GetFXGUID":"string GUID = reaper.TakeFX_GetFXGUID(MediaItem_Take take, integer fx)","TakeFX_GetFXName":"boolean retval, string buf = reaper.TakeFX_GetFXName(MediaItem_Take take, integer fx)","TakeFX_GetIOSize":"integer retval, integer inputPins, integer outputPins = reaper.TakeFX_GetIOSize(MediaItem_Take take, integer fx)","TakeFX_GetNamedConfigParm":"boolean retval, string buf = reaper.TakeFX_GetNamedConfigParm(MediaItem_Take take, integer fx, string parmname)","TakeFX_GetNumParams":"integer reaper.TakeFX_GetNumParams(MediaItem_Take take, integer fx)","TakeFX_GetOffline":"boolean reaper.TakeFX_GetOffline(MediaItem_Take take, integer fx)","TakeFX_GetOpen":"boolean reaper.TakeFX_GetOpen(MediaItem_Take take, integer fx)","TakeFX_GetParam":"number retval, number minval, number maxval = reaper.TakeFX_GetParam(MediaItem_Take take, integer fx, integer param)","TakeFX_GetParameterStepSizes":"boolean retval, number step, number smallstep, number largestep, boolean istoggle = reaper.TakeFX_GetParameterStepSizes(MediaItem_Take take, integer fx, integer param)","TakeFX_GetParamEx":"number retval, number minval, number maxval, number midval = reaper.TakeFX_GetParamEx(MediaItem_Take take, integer fx, integer param)","TakeFX_GetParamFromIdent":"integer reaper.TakeFX_GetParamFromIdent(MediaItem_Take take, integer fx, string ident_str)","TakeFX_GetParamIdent":"boolean retval, string buf = reaper.TakeFX_GetParamIdent(MediaItem_Take take, integer fx, integer param)","TakeFX_GetParamName":"boolean retval, string buf = reaper.TakeFX_GetParamName(MediaItem_Take take, integer fx, integer param)","TakeFX_GetParamNormalized":"number reaper.TakeFX_GetParamNormalized(MediaItem_Take take, integer fx, integer param)","TakeFX_GetParamSectionName":"string buf = reaper.TakeFX_GetParamSectionName(MediaItem_Take take, integer fx, integer param)","TakeFX_GetPinMappings":"integer retval, integer high32 = reaper.TakeFX_GetPinMappings(MediaItem_Take take, integer fx, integer isoutput, integer pin)","TakeFX_GetPreset":"boolean retval, string presetname = reaper.TakeFX_GetPreset(MediaItem_Take take, integer fx)","TakeFX_GetPresetIndex":"integer retval, integer numberOfPresets = reaper.TakeFX_GetPresetIndex(MediaItem_Take take, integer fx)","TakeFX_GetUserPresetFilename":"string fn = reaper.TakeFX_GetUserPresetFilename(MediaItem_Take take, integer fx)","TakeFX_NavigatePresets":"boolean reaper.TakeFX_NavigatePresets(MediaItem_Take take, integer fx, integer presetmove)","TakeFX_SetEnabled":"reaper.TakeFX_SetEnabled(MediaItem_Take take, integer fx, boolean enabled)","TakeFX_SetNamedConfigParm":"boolean reaper.TakeFX_SetNamedConfigParm(MediaItem_Take take, integer fx, string parmname, string value)","TakeFX_SetOffline":"reaper.TakeFX_SetOffline(MediaItem_Take take, integer fx, boolean offline)","TakeFX_SetOpen":"reaper.TakeFX_SetOpen(MediaItem_Take take, integer fx, boolean open)","TakeFX_SetParam":"boolean reaper.TakeFX_SetParam(MediaItem_Take take, integer fx, integer param, number val)","TakeFX_SetParamNormalized":"boolean reaper.TakeFX_SetParamNormalized(MediaItem_Take take, integer fx, integer param, number value)","TakeFX_SetPinMappings":"boolean reaper.TakeFX_SetPinMappings(MediaItem_Take take, integer fx, integer isoutput, integer pin, integer low32bits, integer hi32bits)","TakeFX_SetPreset":"boolean reaper.TakeFX_SetPreset(MediaItem_Take take, integer fx, string presetname)","TakeFX_SetPresetByIndex":"boolean reaper.TakeFX_SetPresetByIndex(MediaItem_Take take, integer fx, integer idx)","TakeFX_Show":"reaper.TakeFX_Show(MediaItem_Take take, integer index, integer showFlag)","TakeIsMIDI":"boolean reaper.TakeIsMIDI(MediaItem_Take take)","ThemeLayout_GetLayout":"boolean retval, string name = reaper.ThemeLayout_GetLayout(string section, integer idx)","ThemeLayout_GetParameter":"string retval, optional string desc, optional integer value, optional integer defValue, optional integer minValue, optional integer maxValue = reaper.ThemeLayout_GetParameter(integer wp)","ThemeLayout_RefreshAll":"reaper.ThemeLayout_RefreshAll()","ThemeLayout_SetLayout":"boolean reaper.ThemeLayout_SetLayout(string section, string layout)","ThemeLayout_SetParameter":"boolean reaper.ThemeLayout_SetParameter(integer wp, integer value, boolean persist)","time_precise":"number reaper.time_precise()","TimeMap2_beatsToTime":"number reaper.TimeMap2_beatsToTime(ReaProject proj, number tpos, optional integer measuresIn)","TimeMap2_GetDividedBpmAtTime":"number reaper.TimeMap2_GetDividedBpmAtTime(ReaProject proj, number time)","TimeMap2_GetNextChangeTime":"number reaper.TimeMap2_GetNextChangeTime(ReaProject proj, number time)","TimeMap2_QNToTime":"number reaper.TimeMap2_QNToTime(ReaProject proj, number qn)","TimeMap2_timeToBeats":"number retval, optional integer measures, optional integer cml, optional number fullbeats, optional integer cdenom = reaper.TimeMap2_timeToBeats(ReaProject proj, number tpos)","TimeMap2_timeToQN":"number reaper.TimeMap2_timeToQN(ReaProject proj, number tpos)","TimeMap_curFrameRate":"number retval, boolean dropFrame = reaper.TimeMap_curFrameRate(ReaProject proj)","TimeMap_GetDividedBpmAtTime":"number reaper.TimeMap_GetDividedBpmAtTime(number time)","TimeMap_GetMeasureInfo":"number retval, number qn_start, number qn_end, integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetMeasureInfo(ReaProject proj, integer measure)","TimeMap_GetMetronomePattern":"integer retval, string pattern = reaper.TimeMap_GetMetronomePattern(ReaProject proj, number time, string pattern)","TimeMap_GetTimeSigAtTime":"integer timesig_num, integer timesig_denom, number tempo = reaper.TimeMap_GetTimeSigAtTime(ReaProject proj, number time)","TimeMap_QNToMeasures":"integer retval, optional number qnMeasureStart, optional number qnMeasureEnd = reaper.TimeMap_QNToMeasures(ReaProject proj, number qn)","TimeMap_QNToTime":"number reaper.TimeMap_QNToTime(number qn)","TimeMap_QNToTime_abs":"number reaper.TimeMap_QNToTime_abs(ReaProject proj, number qn)","TimeMap_timeToQN":"number reaper.TimeMap_timeToQN(number tpos)","TimeMap_timeToQN_abs":"number reaper.TimeMap_timeToQN_abs(ReaProject proj, number tpos)","ToggleTrackSendUIMute":"boolean reaper.ToggleTrackSendUIMute(MediaTrack track, integer send_idx)","Track_GetPeakHoldDB":"number reaper.Track_GetPeakHoldDB(MediaTrack track, integer channel, boolean clear)","Track_GetPeakInfo":"number reaper.Track_GetPeakInfo(MediaTrack track, integer channel)","TrackCtl_SetToolTip":"reaper.TrackCtl_SetToolTip(string fmt, integer xpos, integer ypos, boolean topmost)","TrackFX_AddByName":"integer reaper.TrackFX_AddByName(MediaTrack track, string fxname, boolean recFX, integer instantiate)","TrackFX_CopyToTake":"reaper.TrackFX_CopyToTake(MediaTrack src_track, integer src_fx, MediaItem_Take dest_take, integer dest_fx, boolean is_move)","TrackFX_CopyToTrack":"reaper.TrackFX_CopyToTrack(MediaTrack src_track, integer src_fx, MediaTrack dest_track, integer dest_fx, boolean is_move)","TrackFX_Delete":"boolean reaper.TrackFX_Delete(MediaTrack track, integer fx)","TrackFX_EndParamEdit":"boolean reaper.TrackFX_EndParamEdit(MediaTrack track, integer fx, integer param)","TrackFX_FormatParamValue":"boolean retval, string buf = reaper.TrackFX_FormatParamValue(MediaTrack track, integer fx, integer param, number val)","TrackFX_FormatParamValueNormalized":"boolean retval, string buf = reaper.TrackFX_FormatParamValueNormalized(MediaTrack track, integer fx, integer param, number value)","TrackFX_GetByName":"integer reaper.TrackFX_GetByName(MediaTrack track, string fxname, boolean instantiate)","TrackFX_GetChainVisible":"integer reaper.TrackFX_GetChainVisible(MediaTrack track)","TrackFX_GetCount":"integer reaper.TrackFX_GetCount(MediaTrack track)","TrackFX_GetEnabled":"boolean reaper.TrackFX_GetEnabled(MediaTrack track, integer fx)","TrackFX_GetEQ":"integer reaper.TrackFX_GetEQ(MediaTrack track, boolean instantiate)","TrackFX_GetEQBandEnabled":"boolean reaper.TrackFX_GetEQBandEnabled(MediaTrack track, integer fxidx, integer bandtype, integer bandidx)","TrackFX_GetEQParam":"boolean retval, integer bandtype, integer bandidx, integer paramtype, number normval = reaper.TrackFX_GetEQParam(MediaTrack track, integer fxidx, integer paramidx)","TrackFX_GetFloatingWindow":"HWND reaper.TrackFX_GetFloatingWindow(MediaTrack track, integer index)","TrackFX_GetFormattedParamValue":"boolean retval, string buf = reaper.TrackFX_GetFormattedParamValue(MediaTrack track, integer fx, integer param)","TrackFX_GetFXGUID":"string GUID = reaper.TrackFX_GetFXGUID(MediaTrack track, integer fx)","TrackFX_GetFXName":"boolean retval, string buf = reaper.TrackFX_GetFXName(MediaTrack track, integer fx)","TrackFX_GetInstrument":"integer reaper.TrackFX_GetInstrument(MediaTrack track)","TrackFX_GetIOSize":"integer retval, integer inputPins, integer outputPins = reaper.TrackFX_GetIOSize(MediaTrack track, integer fx)","TrackFX_GetNamedConfigParm":"boolean retval, string buf = reaper.TrackFX_GetNamedConfigParm(MediaTrack track, integer fx, string parmname)","TrackFX_GetNumParams":"integer reaper.TrackFX_GetNumParams(MediaTrack track, integer fx)","TrackFX_GetOffline":"boolean reaper.TrackFX_GetOffline(MediaTrack track, integer fx)","TrackFX_GetOpen":"boolean reaper.TrackFX_GetOpen(MediaTrack track, integer fx)","TrackFX_GetParam":"number retval, number minval, number maxval = reaper.TrackFX_GetParam(MediaTrack track, integer fx, integer param)","TrackFX_GetParameterStepSizes":"boolean retval, number step, number smallstep, number largestep, boolean istoggle = reaper.TrackFX_GetParameterStepSizes(MediaTrack track, integer fx, integer param)","TrackFX_GetParamEx":"number retval, number minval, number maxval, number midval = reaper.TrackFX_GetParamEx(MediaTrack track, integer fx, integer param)","TrackFX_GetParamFromIdent":"integer reaper.TrackFX_GetParamFromIdent(MediaTrack track, integer fx, string ident_str)","TrackFX_GetParamIdent":"boolean retval, string buf = reaper.TrackFX_GetParamIdent(MediaTrack track, integer fx, integer param)","TrackFX_GetParamName":"boolean retval, string buf = reaper.TrackFX_GetParamName(MediaTrack track, integer fx, integer param)","TrackFX_GetParamNormalized":"number reaper.TrackFX_GetParamNormalized(MediaTrack track, integer fx, integer param)","TrackFX_GetParamSectionName":"string buf = reaper.TrackFX_GetParamSectionName(MediaTrack track, integer fx, integer param)","TrackFX_GetPinMappings":"integer retval, integer high32 = reaper.TrackFX_GetPinMappings(MediaTrack tr, integer fx, integer isoutput, integer pin)","TrackFX_GetPreset":"boolean retval, string presetname = reaper.TrackFX_GetPreset(MediaTrack track, integer fx)","TrackFX_GetPresetIndex":"integer retval, integer numberOfPresets = reaper.TrackFX_GetPresetIndex(MediaTrack track, integer fx)","TrackFX_GetRecChainVisible":"integer reaper.TrackFX_GetRecChainVisible(MediaTrack track)","TrackFX_GetRecCount":"integer reaper.TrackFX_GetRecCount(MediaTrack track)","TrackFX_GetUserPresetFilename":"string fn = reaper.TrackFX_GetUserPresetFilename(MediaTrack track, integer fx)","TrackFX_NavigatePresets":"boolean reaper.TrackFX_NavigatePresets(MediaTrack track, integer fx, integer presetmove)","TrackFX_SetEnabled":"reaper.TrackFX_SetEnabled(MediaTrack track, integer fx, boolean enabled)","TrackFX_SetEQBandEnabled":"boolean reaper.TrackFX_SetEQBandEnabled(MediaTrack track, integer fxidx, integer bandtype, integer bandidx, boolean enable)","TrackFX_SetEQParam":"boolean reaper.TrackFX_SetEQParam(MediaTrack track, integer fxidx, integer bandtype, integer bandidx, integer paramtype, number val, boolean isnorm)","TrackFX_SetNamedConfigParm":"boolean reaper.TrackFX_SetNamedConfigParm(MediaTrack track, integer fx, string parmname, string value)","TrackFX_SetOffline":"reaper.TrackFX_SetOffline(MediaTrack track, integer fx, boolean offline)","TrackFX_SetOpen":"reaper.TrackFX_SetOpen(MediaTrack track, integer fx, boolean open)","TrackFX_SetParam":"boolean reaper.TrackFX_SetParam(MediaTrack track, integer fx, integer param, number val)","TrackFX_SetParamNormalized":"boolean reaper.TrackFX_SetParamNormalized(MediaTrack track, integer fx, integer param, number value)","TrackFX_SetPinMappings":"boolean reaper.TrackFX_SetPinMappings(MediaTrack tr, integer fx, integer isoutput, integer pin, integer low32bits, integer hi32bits)","TrackFX_SetPreset":"boolean reaper.TrackFX_SetPreset(MediaTrack track, integer fx, string presetname)","TrackFX_SetPresetByIndex":"boolean reaper.TrackFX_SetPresetByIndex(MediaTrack track, integer fx, integer idx)","TrackFX_Show":"reaper.TrackFX_Show(MediaTrack track, integer index, integer showFlag)","TrackList_AdjustWindows":"reaper.TrackList_AdjustWindows(boolean isMinor)","TrackList_UpdateAllExternalSurfaces":"reaper.TrackList_UpdateAllExternalSurfaces()","Undo_BeginBlock":"reaper.Undo_BeginBlock()","Undo_BeginBlock2":"reaper.Undo_BeginBlock2(ReaProject proj)","Undo_CanRedo2":"string reaper.Undo_CanRedo2(ReaProject proj)","Undo_CanUndo2":"string reaper.Undo_CanUndo2(ReaProject proj)","Undo_DoRedo2":"integer reaper.Undo_DoRedo2(ReaProject proj)","Undo_DoUndo2":"integer reaper.Undo_DoUndo2(ReaProject proj)","Undo_EndBlock":"reaper.Undo_EndBlock(string descchange, integer extraflags)","Undo_EndBlock2":"reaper.Undo_EndBlock2(ReaProject proj, string descchange, integer extraflags)","Undo_GetCurEntry":"integer reaper.Undo_GetCurEntry(ReaProject proj)","Undo_GetEntryDesc":"string reaper.Undo_GetEntryDesc(ReaProject proj, integer index)","Undo_GetEntryTime":"number reaper.Undo_GetEntryTime(ReaProject proj, integer index)","Undo_GetNumEntries":"integer reaper.Undo_GetNumEntries(ReaProject proj)","Undo_IsEntryAltTree":"integer reaper.Undo_IsEntryAltTree(ReaProject proj, integer index)","Undo_OnStateChange":"reaper.Undo_OnStateChange(string descchange)","Undo_OnStateChange2":"reaper.Undo_OnStateChange2(ReaProject proj, string descchange)","Undo_OnStateChange_Item":"reaper.Undo_OnStateChange_Item(ReaProject proj, string name, MediaItem item)","Undo_OnStateChangeEx":"reaper.Undo_OnStateChangeEx(string descchange, integer whichStates, integer trackparm)","Undo_OnStateChangeEx2":"reaper.Undo_OnStateChangeEx2(ReaProject proj, string descchange, integer whichStates, integer trackparm)","Undo_SetCurPos":"reaper.Undo_SetCurPos(ReaProject proj, integer index, integer loadAltTree)","UpdateArrange":"reaper.UpdateArrange()","UpdateItemInProject":"reaper.UpdateItemInProject(MediaItem item)","UpdateItemLanes":"boolean reaper.UpdateItemLanes(ReaProject proj)","UpdateTimeline":"reaper.UpdateTimeline()","ValidatePtr":"boolean reaper.ValidatePtr(identifier pointer, string ctypename)","ValidatePtr2":"boolean reaper.ValidatePtr2(ReaProject proj, identifier pointer, string ctypename)","ViewPrefs":"reaper.ViewPrefs(integer page, string pageByName)"}]=]) or {}
+
+  local function parse_lua_sig_params(sig)
+    if type(sig) ~= "string" then return {} end
+    local open_pos = sig:find("reaper%.[%w_]+%(")
+    if not open_pos then return {} end
+    local lparen = sig:find("%(", open_pos)
+    local rparen = sig:match("^.*()%)")
+    if not lparen or not rparen or rparen <= lparen then return {} end
+    local inner = sig:sub(lparen + 1, rparen - 1)
+    local raw_parts = {}
+    local cur, in_q, q_ch = {}, false, nil
+    for i = 1, #inner do
+      local ch = inner:sub(i, i)
+      if in_q then
+        cur[#cur + 1] = ch
+        if ch == q_ch then in_q = false end
+      else
+        if ch == '"' or ch == "'" then
+          in_q = true; q_ch = ch; cur[#cur + 1] = ch
+        elseif ch == "," then
+          raw_parts[#raw_parts + 1] = table.concat(cur):match("^%s*(.-)%s*$")
+          cur = {}
+        else
+          cur[#cur + 1] = ch
+        end
+      end
+    end
+    local tail = table.concat(cur):match("^%s*(.-)%s*$")
+    if tail ~= "" then raw_parts[#raw_parts + 1] = tail end
+    local out = {}
+    for idx, tok in ipairs(raw_parts) do
+      tok = tok:gsub("^optional%s+", "")
+      local tp, nm = tok:match("^(.+)%s+([%a_][%w_]*)$")
+      if tp and nm then
+        out[idx] = { name = nm, kind = tp }
+      else
+        out[idx] = { name = "arg" .. idx, kind = tok }
+      end
+    end
+    return out
+  end
+
+  function fxkit.reascript_arity_hint(msg)
+    msg = tostring(msg or "")
+    local num_s, fn_raw, paren = msg:match("bad argument #(%d+) to '([^']+)' %((.-)%)")
+    if not num_s then
+      num_s, fn_raw = msg:match("bad argument #(%d+) to '([^']+)'")
+    end
+    if not num_s or not fn_raw then return nil, nil end
+    local fn = fn_raw:gsub("^reaper%.", "")
+    local k = tonumber(num_s)
+    local sig = fxkit.script_lua_sigs[fn]
+    local got_part = paren and (" (" .. paren:sub(1, 160) .. ")") or ""
+    if not sig then
+      local fallback_hint = ("bad argument #%d to reaper.%s%s — check exact parameter positions/types via reaper_api_list (search='%s') before retrying"):format(k, fn, got_part, fn)
+      return nil, fallback_hint
+    end
+    local params = parse_lua_sig_params(sig)
+    local p = params[k]
+    local list_parts = {}
+    for i, pi in ipairs(params) do
+      list_parts[#list_parts + 1] = ("#%d %s:%s"):format(i, pi.name, pi.kind)
+    end
+    local list_str = table.concat(list_parts, ", ")
+    local body
+    if p then
+      body = ("arg #%d of reaper.%s expects %s (%s)%s; Lua args order: %s"):format(k, fn, p.kind, p.name, got_part, list_str)
+    else
+      body = ("reaper.%s takes %d Lua argument(s), error at arg #%d%s; Lua args order: %s"):format(fn, #params, k, got_part, list_str)
+    end
+    if fn == "RemoveTrackSend" and p and p.name == "category" then
+      body = body .. " [category: 0 = track send (sendidx index), <0 e.g. -1 = receive, >0 = hardware output index, 0x10000000 = UI ordering]"
+    end
+    if p and p.kind:find("MediaTrack") then
+      body = body .. " [MediaTrack arg expects track handle pointer from reaper.GetTrack(0, track_index) (or GetMasterTrack(0)), NOT a numeric track_index]"
+    end
+    if p and p.kind:find("ReaProject") then
+      body = body .. " [ReaProject arg: pass 0 for the active project]"
+    end
+    local full_hint = "ReaScript signature: " .. sig .. "\n" .. body
+    if #full_hint > 1100 then full_hint = full_hint:sub(1, 1097) .. "..." end
+    return sig, full_hint
+  end
+
   handlers["script.run"] = mutating("MCP: script_run", function(request)
     local args = request.args
     local function pre_err(m)
@@ -20171,6 +20712,7 @@ end)()
       end
 
       local hint_line, close_names = fxkit.nil_api_suggestions(msg)
+      local rscript_sig, rscript_arg_hint = fxkit.reascript_arity_hint(msg)
       local compact_tb = nil
       if type(failure) == "table" and type(failure.traceback) == "string" and failure.traceback ~= "" then
         local kept = {}
@@ -20191,10 +20733,13 @@ end)()
       local td = tail_details()
       td.rolled_back = rolled
       if hint_line then td.hint = hint_line end
+      if rscript_sig then td.reascript_signature = rscript_sig end
+      if rscript_arg_hint then td.argument_hint = rscript_arg_hint end
       if close_names and #close_names > 0 then td.did_you_mean = close_names end
       if rb_warn then td.rollback_warning = rb_warn end
       local full_message = "Script execution failed: " .. detail
       if hint_line then full_message = full_message .. "\n" .. hint_line end
+      if rscript_arg_hint then full_message = full_message .. "\n" .. rscript_arg_hint end
       full_message = full_message .. partial_note
       return nil, { code = "SCRIPT_FAILED", message = full_message, retryable = false, details = td }
     end
@@ -27875,6 +28420,18 @@ local function process_file(filename)
     return
   end
 
+  if type(request.expected_project_file) == "string" and request.expected_project_file ~= ""
+    and request.command ~= "bridge.ping" and request.command ~= "bridge.capabilities" then
+    local actual_fp = lock_guard.active_project_path()
+    if lock_guard.norm_project_path(actual_fp) ~= lock_guard.norm_project_path(request.expected_project_file) then
+      local eb = error_body("PROJECT_MISMATCH", "Command not executed: bridge active project does not match expected_project_file (different bridge owner or active project tab changed; verify project_get_info before retrying)", true)
+      eb.details = { expected = request.expected_project_file, actual = actual_fp, expected_project_file = request.expected_project_file }
+      write_response(id, false, eb)
+      os.remove(processing_path)
+      return
+    end
+  end
+
   local run_ok, data_or_error, handler_error = pcall(handler, request)
   if run_ok and handler_error ~= nil then
     run_ok = false
@@ -27915,44 +28472,16 @@ end
 
 local last_heartbeat = nil
 local last_loop_error = nil
-local last_stop_check = 0
 
 local function loop()
   local now = reaper.time_precise()
-  if now - last_stop_check >= 0.1 then
-    last_stop_check = now
-    local stop_text = read_file(paths.stop)
-    if stop_text ~= nil then
-      local held = read_json(paths.lock)
-      local is_lock_owner = (held and held.owner == OWNER) and true or false
-      local stop_owner = tostring(stop_text):match("^stop:([^:\r\n]+):")
-      local obey_stop = false
-      if stop_owner ~= nil then
-        obey_stop = (stop_owner == OWNER and is_lock_owner)
-      else
-        -- Legacy unscoped token (plain text / stop:<uuid>): honor only for the current lock owner.
-        obey_stop = is_lock_owner
-      end
-      if obey_stop then
-        os.remove(paths.lock)
-        os.remove(paths.stop)
-        return
-      end
-    end
-    local held = read_json(paths.lock)
-    if held and held.owner and held.owner ~= OWNER then
-      log_line("BRIDGE_LOCK_LOST: another owner holds bridge.lock; stopping this copy without touching lock")
-      return
-    end
+  local status, force_hb = lock_guard.precheck(now)
+  if status == "stopped" then return end
+  if status == "standby" then
+    reaper.defer(loop)
+    return
   end
-  if not lock_confirmed and now - lock_claimed_at >= LOCK_CONFIRM_DELAY then
-    local held = read_json(paths.lock)
-    if not held or held.owner ~= OWNER then
-      log_line("BRIDGE_RACE_LOST: this copy stopped")
-      return
-    end
-    lock_confirmed = true
-  end
+  if force_hb then last_heartbeat = nil end
 
   local ok, err = pcall(function()
     if last_heartbeat == nil or now - last_heartbeat >= HEARTBEAT_INTERVAL then

@@ -6,6 +6,7 @@ fn track_read_maps_actions_and_validates_index() {
     let p = |action, ti| TrackReadParams {
         action,
         track_index: ti,
+        compact: false,
     };
     assert_eq!(
         plan_track_read(&p(TrackReadAction::List, None))
@@ -441,6 +442,7 @@ fn track_get_allows_master_minus_one_and_transport_forwards_dry_run() {
     let g = plan_track_read(&TrackReadParams {
         action: TrackReadAction::Get,
         track_index: Some(-1),
+        compact: false,
     })
     .unwrap();
     assert_eq!(g.command, "track.get_info");
@@ -448,7 +450,8 @@ fn track_get_allows_master_minus_one_and_transport_forwards_dry_run() {
     assert!(
         plan_track_read(&TrackReadParams {
             action: TrackReadAction::Get,
-            track_index: Some(-2)
+            track_index: Some(-2),
+            compact: false,
         })
         .is_err()
     );

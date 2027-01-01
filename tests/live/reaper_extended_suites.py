@@ -1583,6 +1583,437 @@ def run_setup_race_regression(e2e: Any, c: Any) -> dict[str, Any]:
                 pass
 
 
+def run_setup_render_guard_regression(e2e: Any, c: Any) -> dict[str, Any]:
+    """#41 setup never bootstraps during active render/job and --no-startup-auto-setup disables startup auto-setup."""
+    import sys
+
+    def process_count() -> int:
+        if sys.platform.startswith("linux"):
+            cnt = 0
+            for p in Path("/proc").iterdir():
+                if not p.name.isdigit():
+                    continue
+                try:
+                    if (p / "comm").read_text(encoding="utf-8", errors="replace").strip() == "reaper":
+                        cnt += 1
+                except Exception:
+                    pass
+            return cnt
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq reaper.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+        return sum(1 for line in out.splitlines() if line.lower().startswith('"reaper.exe"'))
+
+    lock_path = e2e.bridge_root / "bridge.lock"
+    boot_path = e2e.bridge_root / "bootstrap_start_bridges.lua"
+    jobs_dir = e2e.bridge_root / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    fake_job = jobs_dir / "e2e41guardjob.json"
+    describe_tools(c, ["reaper_setup", "project_get_info"])
+    fake_job.write_text(json.dumps({"job_id": "e2e41guardjob", "state": "rendering", "action": "render.stems"}), encoding="utf-8")
+    try:
+        owner_before = json.loads(lock_path.read_text(encoding="utf-8"))["owner"]
+        boot_mtime_before = boot_path.stat().st_mtime_ns if boot_path.exists() else 0
+        procs_before = process_count()
+
+        body, is_err = e2e.call_meta(c, "reaper_setup", {"launch_reaper": True, "ensure_autostart": False, "dry_run": False}, timeout=60)
+        require(not is_err, f"reaper_setup during active render job must not be MCP isError: {body}")
+        require(body.get("skipped") is True and body.get("reason") == "render_or_job_in_progress", f"expected render_or_job_in_progress skip: {body}")
+        require(body.get("ok") is False and "e2e41guardjob" in (body.get("active_job_ids") or []), f"expected active_job_ids with ok=false: {body}")
+
+        args = [str(e2e.binary), "setup", "--no-launch", "--json", "--scripts-dir", str(e2e.scripts)]
+        env = e2e.child_env()
+        env["REAPER_UNIFIED_BRIDGE_DIR"] = str(e2e.bridge_root)
+        res = subprocess.run(args, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        require(res.returncode == 0, f"CLI setup rc={res.returncode}: {res.stderr[-300:]}")
+        cli_rep = json.loads(res.stdout)
+        require(cli_rep.get("skipped") is True and cli_rep.get("reason") == "render_or_job_in_progress", f"CLI setup must also skip during job: {cli_rep}")
+
+        time.sleep(1.2)
+        owner_after = json.loads(lock_path.read_text(encoding="utf-8"))["owner"]
+        boot_mtime_after = boot_path.stat().st_mtime_ns if boot_path.exists() else 0
+        procs_after = process_count()
+        require(owner_after == owner_before, "bridge.lock owner changed during active render job setup attempt")
+        require(boot_mtime_after == boot_mtime_before, "bootstrap_start_bridges.lua rewritten during active render job")
+        require(procs_after == procs_before, f"extra reaper process spawned during render job: {procs_before} -> {procs_after}")
+        info = e2e.call_meta(c, "project_get_info", {}, timeout=30)[0]
+        require(info.get("success") is True, f"project_get_info broken after guard checks: {info}")
+    finally:
+        fake_job.unlink(missing_ok=True)
+
+    # --no-startup-auto-setup and REAPER_UNIFIED_DISABLE_STARTUP_AUTO_SETUP=1 prevent startup auto-setup attempts.
+    marker = e2e.bridge_root / "logs" / "last_auto_setup_attempt_ms.txt"
+    marker.unlink(missing_ok=True)
+    c_no = e2e.client(extra_args=["--no-startup-auto-setup", "--surface", "typed"], env_extra={"STAINLESS_REAPER_MCP_AUTO_SETUP": "true"})
+    try:
+        b, err = e2e.call_meta(c_no, "project_get_info", {}, timeout=30)
+        require(not err and b.get("success") is True, f"server with --no-startup-auto-setup failed project_get_info: {b}")
+        time.sleep(1.5)
+        require(not marker.exists(), "--no-startup-auto-setup server still ran startup auto-setup (wrote rate-limit marker)")
+    finally:
+        c_no.close()
+
+    c_env = e2e.client(extra_args=["--surface", "typed"], env_extra={"REAPER_UNIFIED_DISABLE_STARTUP_AUTO_SETUP": "1", "STAINLESS_REAPER_MCP_AUTO_SETUP": "true"})
+    try:
+        time.sleep(1.5)
+        require(not marker.exists(), "REAPER_UNIFIED_DISABLE_STARTUP_AUTO_SETUP=1 still ran startup auto-setup")
+    finally:
+        c_env.close()
+
+    # Positive control: default startup auto-setup does write its rate-limit marker.
+    c_def = e2e.client(extra_args=["--surface", "typed"], env_extra={"STAINLESS_REAPER_MCP_AUTO_SETUP": "true"})
+    try:
+        deadline = time.time() + 8
+        wrote = False
+        while time.time() < deadline:
+            if marker.exists():
+                wrote = True
+                break
+            time.sleep(0.1)
+        require(wrote, "default startup auto-setup did not run (positive control marker missing)")
+    finally:
+        c_def.close()
+
+    return {
+        "render_job_guard_skipped_mcp_and_cli": True,
+        "lock_and_bootstrap_untouched": True,
+        "no_extra_reaper_process": True,
+        "no_startup_auto_setup_flag_and_env_work": True,
+    }
+
+
+def run_token_economy_live_regressions(e2e: Any, c: Any) -> dict[str, Any]:
+    """#42 live field checks: disk FX chunks, fields/compact projections, fx_get_params rows, append tracks, batch MCP names, ReaScript hints, diff_only, journal redaction."""
+    prefix = "E2E T42 "
+    describe_tools(c, [
+        "track_create", "track_read", "fx_add", "fx_get_chunk", "fx_set_chunk", "fx_get_params",
+        "send_get_all", "track_batch_configure", "bridge_batch_execute", "script_run",
+        "compare_audio_files", "track_job_status",
+    ])
+    safe_delete_tracks(e2e, c, prefix)
+    try:
+        created = e2e.run_lua(c, """
+        local out = {}
+        for _, nm in ipairs({"E2E T42 Main", "E2E T42 Fx"}) do
+          reaper.InsertTrackAtIndex(reaper.CountTracks(0), true)
+          local ti = reaper.CountTracks(0) - 1
+          local tr = reaper.GetTrack(0, ti)
+          reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", nm, true)
+          out[#out + 1] = ti
+        end
+        local base = reaper.CountTracks(0) - 2
+        local fx = reaper.TrackFX_AddByName(reaper.GetTrack(0, base + 1), "ReaEQ", false, -1)
+        return { base = base, fx = fx, ti_fx = base + 1, count_before_append = reaper.CountTracks(0) }
+        """)
+        require(isinstance(created, dict) and created.get("fx", -1) >= 0, f"T42 fixture failed: {created}")
+        ti_fx = int(created["ti_fx"])
+        n_before_append = int(created["count_before_append"])
+
+        # 1. fx_get_chunk summary_only and output_path keep 100+KB chunk out of context; chunk_path roundtrips.
+        sm, sm_err = e2e.call_meta(c, "fx_get_chunk", {"track_index": ti_fx, "fx_index": 0, "summary_only": True})
+        require(not sm_err and sm.get("success") is True, f"fx_get_chunk summary_only failed: {str(sm)[:500]}")
+        smd = sm.get("data") or {}
+        require(smd.get("chunk") is None and smd.get("chunk_base64") is None, f"summary_only leaked inline chunk: {list(smd.keys())}")
+        require(isinstance(smd.get("preview"), str) and isinstance(smd.get("sha256"), str) and len(smd["sha256"]) == 64,
+                f"summary_only missing preview/sha256: {smd}")
+
+        chunk_path = e2e.work / "t42_fx_chunk.bin"
+        gc, gc_err = e2e.call_meta(c, "fx_get_chunk", {"track_index": ti_fx, "fx_index": 0, "output_path": str(chunk_path)})
+        require(not gc_err and gc.get("success") is True, f"fx_get_chunk output_path failed: {str(gc)[:500]}")
+        gcd = gc.get("data") or {}
+        require(gcd.get("chunk") is None and Path(str(gcd.get("path") or "")).is_file(), f"chunk file not written: {gcd}")
+        raw_disk = chunk_path.read_bytes()
+        require(len(raw_disk) == int(gcd.get("bytes") or 0) and len(raw_disk) > 100, f"chunk bytes mismatch on disk: {gcd}")
+        require(len(json.dumps(gcd)) < 2000, f"output_path data payload not compact: {len(json.dumps(gcd))}")
+
+        sc, sc_err = e2e.call_meta(c, "fx_set_chunk", {"track_index": ti_fx, "fx_index": 0, "chunk_path": str(chunk_path)})
+        require(not sc_err and sc.get("success") is True, f"fx_set_chunk chunk_path failed: {str(sc)[:700]}")
+
+        # 2. fx_get_params compact rows and slim default rows.
+        gp_c, gp_c_err = e2e.call_meta(c, "fx_get_params", {"track_index": ti_fx, "fx_index": 0, "max_results": 8, "compact": True})
+        require(not gp_c_err and gp_c.get("success") is True, f"fx_get_params compact=true rejected: {gp_c}")
+        gpd = gp_c.get("data") or {}
+        fields = gpd.get("fields")
+        rows = gpd.get("rows")
+        require(isinstance(fields, list) and fields == ["index", "name", "normalized_value"], f"unexpected compact fields: {gpd}")
+        require(isinstance(rows, list) and len(rows) > 0 and all(isinstance(r, list) and len(r) == 3 for r in rows), f"bad compact rows: {rows}")
+        require(gpd.get("params") is None and isinstance(gpd.get("returned"), int), f"compact must replace params with rows: {list(gpd.keys())}")
+
+        gp_d, _ = e2e.call_meta(c, "fx_get_params", {"track_index": ti_fx, "fx_index": 0, "max_results": 8})
+        d_rows = ((gp_d.get("data") or {}).get("params")) or []
+        require(d_rows and all("raw_param_value" not in r for r in d_rows), "default fx_get_params should omit raw_param_value")
+
+        # 3. track_read compact + universal fields projection via reaper_tool_call.
+        tr_c, tr_err = e2e.call_meta(c, "track_read", {"action": "list", "compact": True})
+        require(not tr_err and tr_c.get("success") is True, f"track_read compact failed: {str(tr_c)[:400]}")
+        trow = ((tr_c.get("data") or {}).get("tracks") or [{}])[0]
+        require("track_index" in trow and "name" in trow and "color_r" not in trow and "sample_filenames" not in trow,
+                f"track_read compact row not flat minimal: {trow}")
+
+        pf, pf_err = e2e.call_meta(c, "track_read", {"action": "list", "fields": ["tracks.name", "tracks.index"]})
+        require(not pf_err and pf.get("success") is True, f"universal fields projection failed: {pf}")
+        for r in (pf.get("data") or {}).get("tracks") or []:
+            require(set(r.keys()) == {"name", "index"}, f"fields allowlist left extra keys: {r}")
+
+        # 4. send_get_all compact + track_indices batch in one call.
+        sg, sg_err = e2e.call_meta(c, "send_get_all", {"track_indices": [ti_fx], "compact": True})
+        require(not sg_err and sg.get("success") is True, f"send_get_all track_indices failed: {sg}")
+        s_tracks = (sg.get("data") or {}).get("tracks") or []
+        require(len(s_tracks) == 1 and s_tracks[0].get("track_index") == ti_fx, f"send_get_all batch grouping wrong: {sg}")
+
+        # 5. track_batch_configure append returns exact indices without filler gaps.
+        ap, ap_err = e2e.call_meta(c, "track_batch_configure", {
+            "append": [{"name": prefix + "App1", "volume_db": -4.0}, {"name": prefix + "App2", "pan": 0.3}],
+        })
+        require(not ap_err and ap.get("success") is True, f"track_batch_configure append failed: {str(ap)[:700]}")
+        apd = ap.get("data") or {}
+        require(apd.get("created_track_indices") == [n_before_append, n_before_append + 1],
+                f"append created_track_indices wrong (expected {n_before_append},{n_before_append+1}): {apd}")
+        native_names = e2e.run_lua(c, f"""
+        local _, a = reaper.GetTrackName(reaper.GetTrack(0, {n_before_append}))
+        local _, b = reaper.GetTrackName(reaper.GetTrack(0, {n_before_append + 1}))
+        return {{ a = a, b = b, n = reaper.CountTracks(0) }}
+        """)
+        require(native_names.get("a") == prefix + "App1" and native_names.get("b") == prefix + "App2" and native_names.get("n") == n_before_append + 2,
+                f"native appended tracks mismatch: {native_names}")
+
+        # 6. bridge_batch_execute auto-resolves MCP-style underscore command names (track_rename -> track.rename).
+        bb, bb_err = e2e.call_meta(c, "bridge_batch_execute", {
+            "commands": [{"command": "track_rename", "args": {"track_index": ti_fx, "name": prefix + "Renamed"}}],
+        })
+        require(not bb_err and bb.get("success") is True, f"bridge_batch_execute MCP-name resolve failed: {str(bb)[:700]}")
+        rnm = e2e.run_lua(c, f"local _, n = reaper.GetTrackName(reaper.GetTrack(0, {ti_fx})); return n")
+        require(rnm == prefix + "Renamed", f"track_rename via batch did not rename track: {rnm}")
+
+        # 7. script_run real Lua bad argument error includes exact ReaScript signature + arg hint.
+        sr, sr_err = e2e.call_meta(c, "script_run", {
+            "code": f"local tr = reaper.GetTrack(0, {ti_fx}); reaper.RemoveTrackSend(tr, 'bad_type_string', 0); return true",
+        }, timeout=60)
+        require(sr_err and sr.get("success") is False, f"expected script_run failure on bad RemoveTrackSend arg: {sr}")
+        err_obj = sr.get("error") or {}
+        sig = err_obj.get("reascript_signature") or (err_obj.get("details") or {}).get("reascript_signature") or ""
+        ahint = err_obj.get("argument_hint") or (err_obj.get("details") or {}).get("argument_hint") or ""
+        require("RemoveTrackSend(MediaTrack tr" in sig and "category" in ahint, f"missing ReaScript signature/arg hint on real error: {str(sr)[:900]}")
+
+        # 8. compare_audio_files diff_only slim band deltas.
+        wa = e2e.work / "t42_a.wav"
+        wb = e2e.work / "t42_b.wav"
+        write_tone_wav(wa, seconds=2.0, freq=220.0, gain=0.3)
+        write_tone_wav(wb, seconds=2.0, freq=220.0, gain=0.45)
+        cmp_v, cmp_err = e2e.call_meta(c, "compare_audio_files", {
+            "path_a": str(wa), "path_b": str(wb), "compact": True, "diff_only": True,
+        })
+        require(not cmp_err and cmp_v.get("success") is True, f"compare_audio_files diff_only failed: {str(cmp_v)[:400]}")
+        zsub = ((cmp_v.get("data") or {}).get("perceptual_zones") or {}).get("sub") or {}
+        require("delta_db" in zsub and "a_dbfs" not in zsub and "a_share_pct" not in zsub, f"diff_only zone still verbose: {zsub}")
+
+        # 9. Journal economy: server_started separated to server_lifecycle.jsonl, large code args redacted.
+        pad_code = ("-- padding_line_to_exceed_two_kib_for_redaction_check\n" * 80) + "return 1"
+        require(len(pad_code.encode("utf-8")) > 2048, "pad_code must exceed 2 KiB")
+        pr, pr_err = e2e.call_meta(c, "script_run", {"code": pad_code}, timeout=30)
+        require(not pr_err and pr.get("success") is True, f"padding script_run failed: {str(pr)[:300]}")
+
+        logs_dir = e2e.bridge_root / "logs"
+        op_log = logs_dir / "operations.jsonl"
+        life_log = logs_dir / "server_lifecycle.jsonl"
+        require(op_log.is_file(), f"operations.jsonl missing at {op_log}")
+        require(life_log.is_file(), "server_lifecycle.jsonl should exist after server_started events")
+        tail_bytes = op_log.read_bytes()[-1024 * 1024:].decode("utf-8", errors="replace").splitlines()
+        started_in_tail = 0
+        redacted_code_seen = False
+        for ln in tail_bytes:
+            if not ln.strip():
+                continue
+            try:
+                ev = json.loads(ln)
+            except Exception:
+                continue
+            if ev.get("event") == "server_started":
+                started_in_tail += 1
+            if ev.get("event") == "operation_started" and ev.get("tool") == "script_run":
+                arg_code = ((ev.get("arguments") or {}).get("code"))
+                if isinstance(arg_code, dict) and arg_code.get("omitted_bytes"):
+                    redacted_code_seen = True
+        require(started_in_tail == 0, f"operations.jsonl still contains server_started lifecycle events in tail: {started_in_tail}")
+        require(redacted_code_seen, "script_run >2KB code argument was not redacted in operations.jsonl")
+
+        return {
+            "chunk_disk_and_summary_modes": True,
+            "compact_rows_and_fields_projection": True,
+            "append_tracks_indices": apd.get("created_track_indices"),
+            "batch_mcp_name_resolved": True,
+            "script_run_reascript_signature_live": sig[:110],
+            "compare_diff_only": True,
+            "journal_redaction_and_lifecycle_split": True,
+        }
+    finally:
+        safe_delete_tracks(e2e, c, prefix)
+
+
+def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
+    """#43 live checks: render_stems manifest, mix_stems_offline cached-stem sum, render_via_cli child render without blocking live bridge, track_job_cancel idempotency."""
+    prefix = "E2E R43 "
+    describe_tools(c, [
+        "render_stems", "render_project", "track_job_status", "track_job_cancel", "mix_stems_offline",
+        "project_get_info", "compare_audio_files",
+    ])
+    safe_delete_tracks(e2e, c, prefix)
+    wav_a = e2e.work / "r43_src_a.wav"
+    wav_b = e2e.work / "r43_src_b.wav"
+    write_tone_wav(wav_a, seconds=4.0, freq=220.0, gain=0.4)
+    write_tone_wav(wav_b, seconds=4.0, freq=660.0, gain=0.3)
+
+    bridge_log = e2e.bridge_root / "bridge.log"
+    lock_lost_before = bridge_log.read_text(encoding="utf-8", errors="replace").count("BRIDGE_LOCK_LOST") if bridge_log.exists() else 0
+
+    try:
+        setup = e2e.run_lua(c, f"""
+        local out = {{}}
+        local specs = {{
+          {{ name = "{prefix}A", path = [[{wav_a.as_posix()}]], freq = 220 }},
+          {{ name = "{prefix}B", path = [[{wav_b.as_posix()}]], freq = 660 }},
+        }}
+        for _, sp in ipairs(specs) do
+          reaper.InsertTrackAtIndex(reaper.CountTracks(0), true)
+          local ti = reaper.CountTracks(0) - 1
+          local tr = reaper.GetTrack(0, ti)
+          reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", sp.name, true)
+          local it = reaper.AddMediaItemToTrack(tr)
+          local tk = reaper.AddTakeToMediaItem(it)
+          local src = reaper.PCM_Source_CreateFromFile(sp.path)
+          reaper.SetMediaItemTake_Source(tk, src)
+          reaper.SetMediaItemInfo_Value(it, "D_POSITION", 0.0)
+          reaper.SetMediaItemInfo_Value(it, "D_LENGTH", 3.0)
+          out[#out + 1] = ti
+        end
+        return {{ ti_a = out[1], ti_b = out[2] }}
+        """)
+        ti_a, ti_b = int(setup["ti_a"]), int(setup["ti_b"])
+
+        # 1. Bridge render_stems produces stems + stem_manifest.json on disk.
+        stems_dir = e2e.work / "r43_stems"
+        rs, rs_err = e2e.call_meta(c, "render_stems", {
+            "output_folder": str(stems_dir), "track_indices": [ti_a, ti_b], "start_time": 0.0, "end_time": 3.0,
+            "overwrite": True, "sample_format": "float32",
+        }, timeout=120)
+        require(not rs_err and rs.get("success") is True, f"render_stems failed: {str(rs)[:800]}")
+        manifest_p = (rs.get("data") or {}).get("manifest_path")
+        require(manifest_p and Path(str(manifest_p)).is_file(), f"render_stems did not write manifest_path: {str(rs.get('data'))[:500]}")
+        manifest = json.loads(Path(str(manifest_p)).read_text(encoding="utf-8"))
+        require(len(manifest.get("stems") or []) == 2 and "volume_db" in manifest["stems"][0], f"bad manifest content: {str(manifest)[:500]}")
+
+        # 2. mix_stems_offline: single stem at -6.0206 dB relative has ~half peak of source stem WAV (independent RIFF oracle).
+        stem_a_entry = next(s for s in manifest["stems"] if int(s["track_index"]) == ti_a)
+        stem_a_info = wav_info(stem_a_entry["file"])
+        out_half = e2e.work / "r43_mix_half.wav"
+        mx, mx_err = e2e.call_meta(c, "mix_stems_offline", {
+            "from_render_dir": str(stems_dir),
+            "overrides": [{"track_index": ti_a, "volume_delta_db": -6.020599913279624}, {"track_index": ti_b, "mute": True}],
+            "output_wav": str(out_half), "format": "float32", "overwrite": True,
+        }, timeout=60)
+        require(not mx_err and mx.get("success") is True, f"mix_stems_offline failed: {str(mx)[:800]}")
+        require((mx.get("data") or {}).get("source") == "cached_stem_sum", f"missing source cached_stem_sum: {mx}")
+        half_info = wav_info(out_half)
+        require(half_info["tag"] == 3 and half_info["bits"] == 32, f"float32 header mismatch: {half_info}")
+        ratio = (half_info["peak_linear"] / stem_a_info["peak_linear"]) if stem_a_info["peak_linear"] > 0 else 0.0
+        require(0.47 <= ratio <= 0.53, f"offline -6.0206 dB gain peak ratio expected ~0.5, got {ratio:.4f} ({stem_a_info} -> {half_info})")
+        require(isinstance(((mx.get("data") or {}).get("metrics") or {}).get("integrated_lufs"), (int, float)), "offline metrics integrated_lufs missing")
+
+        # 3. render_via_cli async render_project on track_indices: live bridge must stay responsive and lock owner must not change.
+        lock_owner_before = json.loads((e2e.bridge_root / "bridge.lock").read_text(encoding="utf-8"))["owner"]
+        cli_out = e2e.work / "r43_cli_master.wav"
+        t0 = time.time()
+        rc, rc_err = e2e.call_meta(c, "render_project", {
+            "output_path": str(cli_out), "track_indices": [ti_a], "start_time": 0.2, "end_time": 1.7,
+            "sample_format": "float32", "overwrite": True, "render_via_cli": True, "async": True,
+            "cli_timeout_seconds": 180,
+        }, timeout=45)
+        start_elapsed = time.time() - t0
+        require(not rc_err and rc.get("success") is True, f"render_via_cli async start failed ({start_elapsed:.1f}s): {str(rc)[:900]}")
+        job_id = (rc.get("data") or {}).get("job_id")
+        require(job_id, f"no job_id from render_via_cli start: {rc}")
+
+        # Live bridge answers during/around child CLI render (no main-thread modal block on live REAPER).
+        pi, pi_err = e2e.call_meta(c, "project_get_info", {}, timeout=20)
+        require(not pi_err and pi.get("success") is True, f"live bridge project_get_info failed during CLI render: {str(pi)[:500]}")
+
+        # Poll to terminal via track_job_status (reads job JSON on disk).
+        final_st: dict[str, Any] = {}
+        deadline = time.time() + 120.0
+        saw_wait_success = False
+        while time.time() < deadline:
+            st, st_err = e2e.call_meta(c, "track_job_status", {"job_id": job_id, "wait": True, "timeout_seconds": 5}, timeout=20)
+            require(not st_err, f"track_job_status raised MCP isError during CLI job: {str(st)[:700]}")
+            d = st.get("data") or {}
+            require(st.get("success") is True, f"track_job_status returned success=false while polling CLI job: {str(st)[:800]}")
+            js = d.get("job_state")
+            if js == "finished":
+                final_st = st
+                break
+            if js == "failed":
+                raise AssertionError(f"CLI render job failed: {json.dumps(st)[:1500]}")
+            require(d.get("wait_timed_out") is True or js in ("queued", "rendering"), f"unexpected poll response: {str(st)[:500]}")
+            if d.get("wait_timed_out") is True:
+                saw_wait_success = True
+            time.sleep(0.5)
+        require(final_st, "CLI render job did not reach finished state within 120s")
+        fd = final_st.get("data") or {}
+        require(fd.get("job_file") and Path(str(fd["job_file"])).is_file(), f"data.job_file missing/not on disk: {fd.keys()}")
+        require(isinstance(fd.get("render_wall_seconds"), (int, float)), f"render_wall_seconds not hoisted to data: {list(fd.keys())}")
+        require(fd.get("slow_render") is not None, f"slow_render advisory field missing on finished render: {list(fd.keys())}")
+
+        # Independent RIFF check of CLI render output: float32 tag 3, non-silent, duration ~1.5s, peak comparable to bridge master render of same window.
+        cinfo = wav_info(cli_out)
+        dur = cinfo["data_bytes"] / float(cinfo["channels"] * (cinfo["bits"] // 8) * cinfo["sample_rate"])
+        require(cinfo["tag"] == 3 and cinfo["bits"] == 32, f"CLI WAV format header wrong: {cinfo}")
+        require(cinfo["peak_linear"] > 0.01, f"CLI render produced silent audio: {cinfo}")
+        require(1.3 <= dur <= 1.8, f"CLI render window duration expected ~1.5s, got {dur:.3f}s ({cinfo})")
+
+        bridge_out = e2e.work / "r43_bridge_master.wav"
+        br, br_err = e2e.call_meta(c, "render_project", {
+            "output_path": str(bridge_out), "track_indices": [ti_a], "start_time": 0.2, "end_time": 1.7,
+            "sample_format": "float32", "overwrite": True,
+        }, timeout=120)
+        require(not br_err and br.get("success") is True, f"reference bridge render failed: {str(br)[:600]}")
+        binfo = wav_info(bridge_out)
+        peak_delta_db = abs(20.0 * math.log10(cinfo["peak_linear"] / max(1e-12, binfo["peak_linear"])))
+        require(peak_delta_db < 1.0, f"CLI render peak differs from bridge render by {peak_delta_db:.2f} dB (cli={cinfo}, bridge={binfo})")
+
+        # Live project path/lock unaffected and zero new BRIDGE_LOCK_LOST.
+        lock_owner_after = json.loads((e2e.bridge_root / "bridge.lock").read_text(encoding="utf-8"))["owner"]
+        require(lock_owner_after == lock_owner_before, "bridge.lock owner changed during CLI render")
+        lock_lost_after = bridge_log.read_text(encoding="utf-8", errors="replace").count("BRIDGE_LOCK_LOST") if bridge_log.exists() else 0
+        require(lock_lost_after == lock_lost_before, f"new BRIDGE_LOCK_LOST during CLI render: {lock_lost_before} -> {lock_lost_after}")
+
+        # 4. Sync render_stems via CLI (track_indices) writes stems + manifest.
+        cli_stems_dir = e2e.work / "r43_cli_stems"
+        scs, scs_err = e2e.call_meta(c, "render_stems", {
+            "output_folder": str(cli_stems_dir), "track_indices": [ti_a, ti_b], "start_time": 0.0, "end_time": 1.0,
+            "overwrite": True, "sample_format": "float32", "render_via_cli": True, "cli_timeout_seconds": 120,
+        }, timeout=90)
+        require(not scs_err and scs.get("success") is True, f"sync render_stems render_via_cli failed: {str(scs)[:900]}")
+        for entry in (scs.get("data") or {}).get("files") or []:
+            wi = wav_info(entry["file"])
+            require(wi["peak_linear"] > 0.005, f"CLI stem file silent: {entry} {wi}")
+        require((cli_stems_dir / "stem_manifest.json").is_file(), "CLI stems render should also write stem_manifest.json")
+
+        # 5. track_job_cancel idempotency on finished CLI job.
+        tc, tc_err = e2e.call_meta(c, "track_job_cancel", {"job_id": job_id})
+        require(not tc_err and tc.get("success") is True and (tc.get("data") or {}).get("already_terminal") is True,
+                f"track_job_cancel on finished job should be idempotent success: {tc}")
+
+        return {
+            "stems_manifest_written": True,
+            "offline_stem_sum_gain_oracle_ratio": round(ratio, 4),
+            "cli_async_start_elapsed_s": round(start_elapsed, 2),
+            "cli_render_non_silent_peak_matches_bridge_db": round(peak_delta_db, 3),
+            "cli_window_duration_s": round(dur, 3),
+            "live_bridge_unblocked_lock_preserved": True,
+            "saw_wait_timeout_success_shape": saw_wait_success,
+            "cli_sync_stems_and_cancel_idempotent": True,
+        }
+    finally:
+        safe_delete_tracks(e2e, c, prefix)
+
+
 def run_live_glue_regression(e2e: Any, c: Any) -> dict[str, Any]:
     """Live item_glue on two contiguous stock audio items: real REAPER glue renders one WAV item of combined length."""
     describe_tools(c, ["item_glue"])
