@@ -1,0 +1,61 @@
+name: REAPER Linux Functional
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reaper-linux-functional-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  REAPER_E2E_REAPER_VERSION: "7.86"
+
+jobs:
+  live-reaper-e2e-linux:
+    name: Live REAPER E2E (Linux Xvfb, Dummy Audio)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-live
+
+      - name: Install Xvfb, GTK3 and XTest runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libxtst6 libgtk-3-0t64 || sudo apt-get install -y xvfb libxtst6 libgtk-3-0
+
+      - name: Build release MCP binary
+        run: cargo build --release --locked
+
+      - name: Run isolated live Linux REAPER checks
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/live/reaper_windows_e2e.py \
+            --binary target/release/stainless-reaper-mcp \
+            --report "${{ runner.temp }}/reaper-linux-e2e/report.json"
+
+      - name: Upload live Linux E2E JSON report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reaper-linux-e2e-report-${{ github.run_id }}
+          path: ${{ runner.temp }}/reaper-linux-e2e/report.json
+          if-no-files-found: warn
+          retention-days: 14

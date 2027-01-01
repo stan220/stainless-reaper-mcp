@@ -41,7 +41,10 @@ It verifies:
 - **extended suites** in `tests/live/reaper_extended_suites.py` (stdlib only, run inside the same REAPER instance, strategy and rationale in [Testing strategy](testing-strategy.md)):
   - `lua_eel2_native_command_parity_matrix` — 100 of 103 `EEL2_NATIVE_COMMANDS` executed on both Lua and EEL2 adapters from identical A/B `.rpp` reloads, comparing normalized bridge responses and native-Lua post-state snapshots (3 documented skips; anti-drift partition check against `EEL2_NATIVE_COMMANDS`);
   - stock-REAPER field regressions (#34/#37 render format + stem parity + `preserve_dirty` verified via on-disk RIFF headers and sample peaks, #24 send-fed return track non-silent + mute/solo restoration, #33/#35 non-UTF-8 JSON transport + `chunk_base64`/`state` round-trips with zero `outbox` orphans, #29 `script_run` mode-0 block + warnings/`output_tail` preservation + `atomic_undo` rollback, #25/#21/#38 ReaEQ band count + non-linear FX envelope PT + `envelope_evaluate` domain, #39 real EEL2 parser executed on decimal-comma strings, #40 concurrent setup processes + owner-scoped Lua `stop.flag` + lock grace during a 6.5 s main-thread stall);
-  - three agent journeys (FX + Volume envelope → ~6 dB rendered peak change; save → close tab → reopen → param/envelope persistence → freeze/unfreeze; `.mid` insert → ReaSynth VSTi → non-silent stem render).
+  - three agent journeys (FX + Volume envelope → ~6 dB rendered peak change; save → close tab → reopen → param/envelope persistence → freeze/unfreeze; `.mid` insert → ReaSynth VSTi → non-silent stem render);
+  - additional safety/item checks (live `item_glue` real glue of contiguous stock audio items into one WAV item, live `--read-only` MCP client proving mutating calls via meta `reaper_tool_call`, legacy aliases and direct typed `tools/call` never change project state while read-only calls still work, and a parametrized `dry_run` invariant verifying selected tools that declare `dry_run` never return `DRY_RUN_UNSUPPORTED` nor mutate any project state/cursor/notes/render format).
+
+Offline `cargo test` additionally covers: PNG/spectrogram rendering (`ab_plots` CRC/Adler/zlib structural decode, spectral peak bin accuracy, diff/determinism), ground-truth `compare_to_reference` and BS.1770 LRA gates via a disk fake bridge and synthetic WAVs, a mass MCP smoke test where every domain tool's schema-generated required args pass its own `reaper_tool_call` validator (no `unknown_fields`/`missing_required`), an `--read-only` sweep proving every mutating domain tool is blocked via meta calls with zero bridge requests, `reaper_api_list` schema↔Lua `allowed_keys` equality, and Lua VM tests for `item.glue` source/duplicate/count/dry-run guards and `item.add_reverse_reverb` planning/validation gates.
 
 Opt-in commercial VST checks (`--include-vst`, never enabled in CI because of licenses) run the field regressions on user-installed plugins on a workstation with licenses:
 
@@ -64,6 +67,22 @@ python tests/live/reaper_windows_e2e.py --binary target/release/stainless-reaper
 # Omit --reaper-exe to download and 7z-extract the installer (requires 7-Zip; version via REAPER_E2E_REAPER_VERSION, default 7.86).
 ```
 
+### Live Linux REAPER functional tests (Xvfb + Dummy Audio)
+
+The same `tests/live/reaper_windows_e2e.py` script also runs on **Linux** (filename kept for CI compatibility). It downloads and extracts the official Linux `reaper7.x.tar.xz` via stdlib `tarfile`, runs REAPER with isolated `-cfgfile`/`APPDATA`, sets `linux_audio_mode=2` (Dummy Audio — prevents the modal `Error opening devices` dialog) and uses a minimal ctypes X11/XTest guardian (`LinuxDialogGuardian`) that closes only `About REAPER` and records ReaScript error dialogs.
+
+Requires `xvfb`, `libgtk-3-0` (Ubuntu 24.04: `libgtk-3-0t64`) and `libxtst6`:
+
+```bash
+sudo apt-get install -y xvfb libgtk-3-0t64 libxtst6
+cargo build --release --locked
+xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/live/reaper_windows_e2e.py \
+  --binary target/release/stainless-reaper-mcp \
+  --report /tmp/reaper-linux-e2e.json
+```
+
+On Linux the core checks gate CI and all run (including parity matrix, field regressions, agent journeys, live `item_glue`, live `--read-only` client and `dry_run` invariants); the Windows-specific non-gating probes (`--strict-known-issues` / `--include-hang-probe`) are run by the Windows job. CI runs this automatically in **`.github/workflows/reaper-linux-functional.yml` (`REAPER Linux Functional`)** on `ubuntu-latest` with a JSON report artifact.
+
 ## Tool-surface benchmark
 
 **UTF-8 everywhere on stdio and bridge JSON:** MCP stdio and the bridge file JSON protocol use UTF-8 exclusively. On Windows Python, `subprocess.Popen(..., text=True)` defaults to locale encoding (`cp1251` on Russian Windows), which decodes UTF-8 `—` into mojibake `вЂ”` — always pass `encoding="utf-8"` explicitly when spawning the server or reading bridge JSON files from Python.
@@ -77,7 +96,7 @@ python3 scripts/mcp_surface_eval.py --mode static
 
 ## CI builds and releases (GitHub Actions)
 
-Three workflows under `.github/workflows/`:
+Main CI and release workflows under `.github/workflows/` (plus `reaper-linux-functional.yml` described above):
 
 - **`reaper-windows-functional.yml` (REAPER Windows Functional)** — runs on pushes to `main` and `fix/code-review-fixes`, pull requests and manually:
   - runs `cargo test --locked` and `cargo clippy --all-targets -- -D warnings` on `windows-latest` (the native Windows unit-test job complements Linux-only tests in `build.yml`);

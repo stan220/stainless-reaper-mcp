@@ -6024,3 +6024,283 @@ mod issue4_tests {
         assert!(short["source_window"]["duration_seconds"].as_f64().unwrap() > 0.9);
     }
 }
+
+
+#[cfg(test)]
+mod compare_reference_ground_truth_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn write_wav16(path: &std::path::Path, sr: u32, chans: &[Vec<f32>]) {
+        let nch = chans.len() as u16;
+        let n = chans.iter().map(Vec::len).max().unwrap_or(0);
+        let mut data = Vec::with_capacity(n * chans.len() * 2);
+        for i in 0..n {
+            for ch in chans {
+                let v = ch.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+                data.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
+            }
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00");
+        wav.extend_from_slice(&nch.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * nch as u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&(nch * 2).to_le_bytes());
+        wav.extend_from_slice(b"\x10\x00data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    fn sine_stereo(amp: f32, freq: f64, secs: f64, sr: u32) -> Vec<Vec<f32>> {
+        let n = (sr as f64 * secs) as usize;
+        let l: Vec<f32> = (0..n)
+            .map(|i| (amp as f64 * (2.0 * std::f64::consts::PI * freq * i as f64 / sr as f64).sin()) as f32)
+            .collect();
+        vec![l.clone(), l]
+    }
+
+    fn multi_zone_stereo(scale: f32, secs: f64, sr: u32) -> Vec<Vec<f32>> {
+        // Real signal energy at all 5 tonal zone centers (sub/low_mid/mid/presence/air) so zone deltas are signal, not leakage floor.
+        let tones = [(60.0f64, 0.04f32), (250.0, 0.05), (1000.0, 0.06), (3500.0, 0.05), (8000.0, 0.04)];
+        let n = (sr as f64 * secs) as usize;
+        let mut l = vec![0.0f32; n];
+        for (f, a) in tones {
+            for (i, slot) in l.iter_mut().enumerate() {
+                *slot += scale * a * (2.0 * std::f64::consts::PI * f * i as f64 / sr as f64).sin() as f32;
+            }
+        }
+        vec![l.clone(), l]
+    }
+
+    struct RefMockBridge {
+        task: tokio::task::JoinHandle<()>,
+        render_args: Arc<Mutex<Vec<Value>>>,
+        bridge: BridgeClient,
+    }
+
+    fn start_ref_mock(root: &std::path::Path, mix_src_wav: &std::path::Path) -> RefMockBridge {
+        let bridge = BridgeClient::with_root(root.to_path_buf())
+            .with_adapter(crate::bridge::BridgeAdapterMode::Lua)
+            .with_eel2_fallback(false);
+        std::fs::create_dir_all(root.join("inbox")).unwrap();
+        std::fs::create_dir_all(root.join("outbox")).unwrap();
+        let render_args: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let ra_t = render_args.clone();
+        let mix_path_str = mix_src_wav.to_string_lossy().into_owned();
+        let inboxes = [root.join("inbox"), root.join("adapters/eel2/inbox")];
+        for ib in &inboxes {
+            std::fs::create_dir_all(ib).unwrap();
+        }
+        let task = tokio::spawn(async move {
+            loop {
+                for inbox in &inboxes {
+                    if let Ok(rd) = std::fs::read_dir(inbox) {
+                        for ent in rd.filter_map(|e| e.ok()) {
+                            let p = ent.path();
+                            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                                continue;
+                            }
+                            let Ok(raw) = std::fs::read_to_string(&p) else { continue };
+                            let Ok(req) = serde_json::from_str::<crate::bridge::protocol::BridgeRequest>(&raw) else { continue };
+                            if std::fs::remove_file(&p).is_err() {
+                                continue;
+                            }
+                            let outbox = inbox.parent().unwrap().join("outbox");
+                            std::fs::create_dir_all(&outbox).unwrap();
+                            let data = match req.command.as_str() {
+                                "item.get_all" => json!({
+                                    "items": [{"index": 0, "position": 0.0, "length": 60.0, "start": 0.0, "end": 60.0, "track_index": 0}],
+                                    "truncated": false
+                                }),
+                                "render.project" => {
+                                    ra_t.lock().unwrap().push(req.args.clone());
+                                    let out_path = req.args.get("output_path").and_then(Value::as_str).unwrap_or("").to_string();
+                                    let start = req.args.get("start_time").and_then(Value::as_f64);
+                                    let end = req.args.get("end_time").and_then(Value::as_f64);
+                                    let src = audio_dsp::read_wav(&mix_path_str).unwrap();
+                                    let w = audio_dsp::WavData { sample_rate: src.sample_rate, channels: src.channels };
+                                    let trimmed = audio_dsp::trim_wav(&w, start, end).unwrap();
+                                    write_wav16(std::path::Path::new(&out_path), trimmed.sample_rate, &trimmed.channels);
+                                    json!({"output": out_path, "success": true})
+                                }
+                                _ => json!({}),
+                            };
+                            let resp = crate::bridge::protocol::BridgeResponse {
+                                version: 4,
+                                id: req.id,
+                                ok: true,
+                                engine: Some("lua".into()),
+                                data: Some(data),
+                                error: None,
+                            };
+                            let outp = outbox.join(format!("{}.json", req.id));
+                            let tmp = outbox.join(format!(".{}.tmp", req.id));
+                            std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                            let _ = std::fs::rename(&tmp, &outp);
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+        });
+        RefMockBridge { task, render_args, bridge }
+    }
+
+    #[tokio::test]
+    async fn compare_to_reference_respects_explicit_window_over_seconds_and_gain_truth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("bridge_data");
+        let sr = 48_000u32;
+        let ref_path = tmp.path().join("ref.wav");
+        let mix_src = tmp.path().join("mix_src.wav");
+        write_wav16(&ref_path, sr, &multi_zone_stereo(1.0, 12.0, sr));
+        let boost = 10f32.powf(6.0 / 20.0);
+        write_wav16(&mix_src, sr, &multi_zone_stereo(boost, 12.0, sr));
+
+        let mock = start_ref_mock(&root, &mix_src);
+        let p = CompareReferenceParams {
+            mix_track_index: None,
+            reference_path: ref_path.to_string_lossy().into_owned(),
+            reference_start_time: Some(0.0),
+            reference_end_time: Some(8.0),
+            mix_start_time: Some(1.0),
+            mix_end_time: Some(9.0),
+            exclude_track_indices: None,
+            seconds: Some(5.0),
+            resolution: Some("1/3".into()),
+        };
+        let out = compare_to_reference(&mock.bridge, p).await.unwrap();
+
+        {
+            let ra = mock.render_args.lock().unwrap();
+            assert_eq!(ra.len(), 1, "expected exactly one render.project call, got {ra:?}");
+            let s = ra[0]["start_time"].as_f64().unwrap();
+            let e = ra[0]["end_time"].as_f64().unwrap();
+            assert!((s - 1.0).abs() < 1e-6 && (e - 9.0).abs() < 1e-6, "explicit window must not be truncated by seconds: start={s} end={e}");
+        }
+        assert_eq!(out["mix_window"]["start"].as_f64().unwrap(), 1.0);
+        assert_eq!(out["mix_window"]["end"].as_f64().unwrap(), 9.0);
+        assert!(out["ignored_arguments"].to_string().contains("seconds"), "seconds must be reported in ignored_arguments: {out}");
+
+        let lufs_delta = out["loudness"]["delta_lufs_mix_minus_ref"].as_f64().unwrap();
+        let offset = out["loudness"]["suggested_master_offset_db"].as_f64().unwrap();
+        assert!((lufs_delta - 6.0).abs() < 0.3, "+6 dB louder mix should give ~+6 LUFS delta, got {lufs_delta}");
+        assert!((offset + lufs_delta).abs() < 0.05, "suggested offset should be opposite of delta: delta={lufs_delta} offset={offset}");
+
+        // Pure gain change must NOT be reported as a tonal/EQ mismatch on loudness-matched zones.
+        let zones = out["perceptual_zones_comparison"].as_object().unwrap();
+        assert_eq!(zones.len(), 5);
+        for (name, z) in zones {
+            let td = z["tonal_delta_db_vs_ref_loudness"].as_f64().unwrap();
+            assert!(td.abs() < 1.5, "pure gain change gave tonal mismatch {td} in zone {name}");
+        }
+
+        // Windows <30s must gate LRA-based compression advice (audit P1-2 regression).
+        assert_eq!(out["dynamics_comparison"]["lra_comparison_meaningful"], json!(false));
+        let note = out["dynamics_comparison"]["note"].as_str().unwrap();
+        assert!(note.contains("shorter than 30s"), "unexpected short-window note: {note}");
+        assert!(!note.contains("check bus compression"), "short window must not advise checking bus compression: {note}");
+        assert_eq!(out["window_duration_mismatch"], json!(false));
+        mock.task.abort();
+    }
+
+    #[tokio::test]
+    async fn compare_to_reference_mismatched_window_durations_gate_lra_compression_advice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sr = 48_000u32;
+        let ref_path = tmp.path().join("ref.wav");
+        let mix_src = tmp.path().join("mix_src.wav");
+        write_wav16(&ref_path, sr, &sine_stereo(0.2, 440.0, 12.0, sr));
+        write_wav16(&mix_src, sr, &sine_stereo(0.25, 440.0, 12.0, sr));
+        let mock = start_ref_mock(&tmp.path().join("bridge_data"), &mix_src);
+
+        let p = CompareReferenceParams {
+            mix_track_index: Some(0),
+            reference_path: ref_path.to_string_lossy().into_owned(),
+            reference_start_time: Some(0.0),
+            reference_end_time: Some(4.0),
+            mix_start_time: Some(2.0),
+            mix_end_time: Some(8.0),
+            exclude_track_indices: None,
+            seconds: None,
+            resolution: Some("1/1".into()),
+        };
+        // mix_track_index Some(0) would use render.stems path — keep master (-1) for render.project mock.
+        let p = CompareReferenceParams { mix_track_index: Some(-1), ..p };
+        let out = compare_to_reference(&mock.bridge, p).await.unwrap();
+        assert_eq!(out["window_duration_mismatch"], json!(true), "{out}");
+        assert_eq!(out["dynamics_comparison"]["lra_comparison_meaningful"], json!(false));
+        let note = out["dynamics_comparison"]["note"].as_str().unwrap();
+        assert!(note.contains("different durations"), "unexpected note: {note}");
+        assert!(!note.contains("check bus compression"), "mismatched windows must not advise bus compression: {note}");
+        mock.task.abort();
+    }
+
+    #[tokio::test]
+    async fn compare_to_reference_auto_matches_reference_window_loudness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sr = 48_000u32;
+        // 30 s reference: first 15 s quiet (amp 0.03), last 15 s loud (amp 0.2).
+        let mut ref_l = sine_stereo(0.03, 440.0, 15.0, sr)[0].clone();
+        ref_l.extend(sine_stereo(0.2, 440.0, 15.0, sr)[0].clone());
+        let ref_path = tmp.path().join("ref_split.wav");
+        write_wav16(&ref_path, sr, &[ref_l.clone(), ref_l]);
+
+        // Mix matches the LOUD reference half (amp 0.2), 6 s window.
+        let mix_src = tmp.path().join("mix_src.wav");
+        write_wav16(&mix_src, sr, &sine_stereo(0.2, 440.0, 8.0, sr));
+        let mock = start_ref_mock(&tmp.path().join("bridge_data"), &mix_src);
+
+        let p = CompareReferenceParams {
+            mix_track_index: None,
+            reference_path: ref_path.to_string_lossy().into_owned(),
+            reference_start_time: None,
+            reference_end_time: None,
+            mix_start_time: Some(1.0),
+            mix_end_time: Some(7.0),
+            exclude_track_indices: None,
+            seconds: None,
+            resolution: Some("1/3".into()),
+        };
+        let out = compare_to_reference(&mock.bridge, p).await.unwrap();
+        let mw = &out["reference_matched_window"];
+        assert!(mw.is_object(), "reference_matched_window must be returned for auto-match: {out}");
+        let s = mw["start_seconds"].as_f64().unwrap();
+        let e = mw["end_seconds"].as_f64().unwrap();
+        assert!(s >= 12.0, "auto-matcher should locate loud reference segment near second half, got start={s} (expected >=12s, loud starts at 15s)");
+        assert!((e - s - 6.0).abs() < 0.3, "matched window duration should track mix window (~6s): {s}..{e}");
+        let lufs_delta = out["loudness"]["delta_lufs_mix_minus_ref"].as_f64().unwrap();
+        assert!(lufs_delta.abs() < 2.5, "loudness-matched window should have small LUFS delta, got {lufs_delta}");
+        mock.task.abort();
+    }
+
+    #[tokio::test]
+    async fn compare_audio_files_plot_outputs_produce_valid_png_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sr = 48_000u32;
+        let pa = tmp.path().join("a.wav");
+        let pb = tmp.path().join("b.wav");
+        write_wav16(&pa, sr, &sine_stereo(0.25, 300.0, 2.0, sr));
+        write_wav16(&pb, sr, &sine_stereo(0.32, 300.0, 2.0, sr));
+        let plot1 = tmp.path().join("plots/overview.png");
+        let plot2 = tmp.path().join("plots/spec.png");
+        let p = CompareAudioFilesParams {
+            path_a: pa.to_string_lossy().into_owned(),
+            path_b: pb.to_string_lossy().into_owned(),
+            output_plot_path: Some(plot1.to_string_lossy().into_owned()),
+            output_spectrogram_plot_path: Some(plot2.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let out = compare_audio_files(p).await.unwrap();
+        for path in [plot1, plot2] {
+            assert!(path.is_file(), "expected plot file to be written: {path:?}");
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(bytes.len() > 10_000, "plot PNG suspiciously small ({} bytes)", bytes.len());
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "plot file not PNG");
+        }
+        assert!(out.get("output_plot_path").is_some() || out.get("output_spectrogram_plot_path").is_some(), "result must expose plot paths");
+    }
+}

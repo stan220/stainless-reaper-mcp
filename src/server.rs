@@ -15675,6 +15675,218 @@ mod wave1_safety_tests {
         assert_eq!(seen[0].undo_label.as_deref(), Some("MCP: send_set_pan"));
         fx.bridge_task.abort();
     }
+
+    fn schema_gen_arg(schema: &Value, root: &Value, depth: usize) -> Value {
+        if depth > 12 {
+            return json!({});
+        }
+        if let Some(r) = schema.get("$ref").and_then(Value::as_str)
+            && let Some(path) = r.strip_prefix("#/")
+        {
+            let mut cur = root;
+            for seg in path.split('/') {
+                cur = &cur[seg];
+            }
+            return schema_gen_arg(cur, root, depth + 1);
+        }
+        if let Some(any) = schema.get("anyOf").and_then(Value::as_array)
+            && let Some(chosen) = any.iter().find(|s| s.get("type").and_then(Value::as_str) != Some("null")).or_else(|| any.first())
+        {
+            return schema_gen_arg(chosen, root, depth + 1);
+        }
+        if let Some(en) = schema.get("enum").and_then(Value::as_array)
+            && !en.is_empty()
+        {
+            let v = en.iter().find(|v| !v.is_null()).unwrap_or(&en[0]);
+            return v.clone();
+        }
+        let t_str = schema.get("type").and_then(|t| {
+            if let Some(s) = t.as_str() {
+                Some(s.to_string())
+            } else if let Some(arr) = t.as_array() {
+                arr.iter().filter_map(Value::as_str).find(|&s| s != "null").map(str::to_string)
+            } else {
+                None
+            }
+        });
+        let ty = t_str.unwrap_or_else(|| {
+            if schema.get("properties").is_some() { "object".into() }
+            else if schema.get("items").is_some() { "array".into() }
+            else { "object".into() }
+        });
+        match ty.as_str() {
+            "object" => {
+                let mut map = serde_json::Map::new();
+                let props = schema.get("properties").and_then(Value::as_object);
+                if let Some(req) = schema.get("required").and_then(Value::as_array) {
+                    for r in req.iter().filter_map(Value::as_str) {
+                        if let Some(sub) = props.and_then(|p| p.get(r)) {
+                            map.insert(r.to_string(), schema_gen_arg(sub, root, depth + 1));
+                        }
+                    }
+                }
+                Value::Object(map)
+            }
+            "array" => {
+                let item = schema.get("items").map(|s| schema_gen_arg(s, root, depth + 1)).unwrap_or(json!({}));
+                json!([item])
+            }
+            "integer" => {
+                let min = schema.get("minimum").and_then(Value::as_i64).unwrap_or(0).max(0);
+                json!(min)
+            }
+            "number" => {
+                let min = schema.get("minimum").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+                json!(min)
+            }
+            "boolean" => json!(false),
+            _ => json!("test"),
+        }
+    }
+
+    #[tokio::test]
+    async fn all_domain_tools_accept_schema_generated_required_args_without_field_validator_rejection() {
+        let mut fx = start_fake_bridge_env(SurfaceConfig {
+            surface: crate::surface::ToolSurfaceMode::Typed,
+            ..Default::default()
+        })
+        .await;
+        let listed = fx.pipe.request("tools/list", json!({})).await;
+        let tools_arr = listed["tools"].as_array().unwrap();
+        assert!(tools_arr.len() >= 250, "expected full typed tool surface, got {}", tools_arr.len());
+
+        let mut failures = Vec::new();
+        let mut called_count = 0usize;
+        for t in tools_arr {
+            let name = t["name"].as_str().unwrap_or("");
+            if name.starts_with("reaper_tool_") {
+                continue;
+            }
+            let schema = &t["inputSchema"];
+            let mut args = schema_gen_arg(schema, schema, 0);
+            if schema.pointer("/properties/dry_run").is_some()
+                && let Some(obj) = args.as_object_mut()
+            {
+                obj.insert("dry_run".into(), json!(true));
+            }
+            let (body, _is_err) = fx.pipe.call(name, args.clone()).await;
+            let unknown_fields = body
+                .pointer("/error/unknown_fields")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .or_else(|| body.get("unknown_fields").and_then(Value::as_array).map(Vec::len))
+                .unwrap_or(0);
+            let missing_required = body
+                .pointer("/error/missing_required")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .or_else(|| body.get("missing_required").and_then(Value::as_array).map(Vec::len))
+                .unwrap_or(0);
+            if unknown_fields > 0 || missing_required > 0 {
+                failures.push(json!({"tool": name, "args": args, "body": body}));
+            }
+            called_count += 1;
+        }
+        assert!(failures.is_empty(), "{} tools rejected their own schema-generated required args: {}", failures.len(), serde_json::to_string_pretty(&Value::Array(failures)).unwrap_or_default());
+        assert!(called_count >= 250, "expected to smoke >=250 domain tools, called {called_count}");
+        fx.bridge_task.abort();
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_blocks_every_mutating_tool_via_meta_and_lists_only_read_only() {
+        let catalog = ReaperUnifiedServer::domain_catalog();
+        let mutating_tools: Vec<&Tool> = catalog.iter().filter(|t| !crate::surface::tool_is_read_only(t)).collect();
+        assert!(mutating_tools.len() > 80, "expected many mutating domain tools, got {}", mutating_tools.len());
+
+        let mut fx_ro = start_fake_bridge_env(SurfaceConfig {
+            read_only: true,
+            surface: crate::surface::ToolSurfaceMode::Compact,
+            ..Default::default()
+        })
+        .await;
+
+        let listed = fx_ro.pipe.request("tools/list", json!({})).await;
+        let listed_names: std::collections::HashSet<&str> = listed["tools"].as_array().unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for mt in &mutating_tools {
+            let nname: &str = mt.name.as_ref();
+            assert!(!listed_names.contains(nname), "mutating tool {} leaked into read_only tools/list", mt.name);
+        }
+
+        let mut leaked_bridge = Vec::new();
+        let mut not_blocked = Vec::new();
+        for mt in &mutating_tools {
+            let sv = serde_json::to_value(*mt).unwrap();
+            let schema = &sv["inputSchema"];
+            let args = schema_gen_arg(schema, schema, 0);
+            let before = fx_ro.seen.lock().unwrap().len();
+            let (body, _is_err) = fx_ro
+                .pipe
+                .call("reaper_tool_call", json!({"name": mt.name, "arguments": args}))
+                .await;
+            let after = fx_ro.seen.lock().unwrap().len();
+            if body.get("success").and_then(Value::as_bool) == Some(true) {
+                not_blocked.push(mt.name.to_string());
+            }
+            if after != before {
+                leaked_bridge.push(json!({"tool": mt.name, "new_requests": after - before}));
+            }
+        }
+        assert!(not_blocked.is_empty(), "mutating tools succeeded under --read-only: {not_blocked:?}");
+        assert!(leaked_bridge.is_empty(), "mutating tools dispatched bridge requests despite --read-only block: {leaked_bridge:?}");
+        fx_ro.bridge_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reaper_api_list_rust_schema_matches_lua_allowed_keys_and_bridge_args_subset() {
+        let lua_src = include_str!("../bridge/stainless_reaper_mcp_bridge.lua");
+        let start = lua_src.find("local allowed_keys = {").expect("allowed_keys table in Lua bridge");
+        let end = lua_src[start..].find('}').unwrap() + start;
+        let tbl = &lua_src[start..end];
+        let inner = tbl.split_once('{').unwrap().1;
+        let lua_keys: std::collections::BTreeSet<String> = inner
+            .split(',')
+            .filter_map(|part| part.trim().split('=').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(lua_keys.len(), 7, "expected 7 allowed_keys in reaper.api_list, got {lua_keys:?}");
+
+        let tool = ReaperUnifiedServer::domain_catalog()
+            .into_iter()
+            .find(|t| t.name == "reaper_api_list")
+            .expect("reaper_api_list tool");
+        let sv = serde_json::to_value(&tool).unwrap();
+        let schema_props: std::collections::BTreeSet<String> = sv["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(schema_props, lua_keys, "reaper_api_list schema properties must match Lua allowed_keys exactly");
+
+        let mut fx = start_fake_bridge_env(SurfaceConfig {
+            surface: crate::surface::ToolSurfaceMode::Typed,
+            ..Default::default()
+        })
+        .await;
+        let args = json!({
+            "category": "track", "mutating": false, "method": "GetPlayState",
+            "search": "Play", "query": "Play", "offset": 1, "limit": 5
+        });
+        let (_body, _) = fx.pipe.call("reaper_api_list", args).await;
+        let seen = fx.seen.lock().unwrap();
+        let req = seen.iter().find(|r| r.command == "reaper.api_list").expect("reaper.api_list bridge request");
+        for k in req.args.as_object().unwrap().keys() {
+            assert!(lua_keys.contains(k.as_str()), "Rust forwarded arg key '{k}' to reaper.api_list that Lua would reject as unknown");
+        }
+        assert_eq!(req.args["limit"], json!(5));
+        assert_eq!(req.args["method"], json!("GetPlayState"));
+        drop(seen);
+        fx.bridge_task.abort();
+    }
 }
 
 #[cfg(test)]

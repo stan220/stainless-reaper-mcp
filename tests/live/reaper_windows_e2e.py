@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Isolated live Windows functional checks for stainless-reaper-mcp against a real REAPER instance.
+"""Isolated live functional checks for stainless-reaper-mcp against a real REAPER instance (Windows and Linux).
 
 Runs a disposable REAPER instance with an isolated -cfgfile resource directory and isolated APPDATA
 for the MCP child processes. Never touches the user's %APPDATA%\\REAPER scripts, bridge data, or .rpp files.
 Project edits happen in the isolated temp project; the Lua name check saves one test .rpp inside that
 same isolated temp directory and everything is removed on teardown.
+
+Primary target is Windows (uses Win32 DialogGuardian and is what --strict-known-issues / --include-hang-probe
+CI expects). On Linux run under xvfb-run with libgtk-3 and libXtst installed: script downloads/extracts the
+official Linux REAPER .tar.xz via stdlib, sets linux_audio_mode=2 (Dummy Audio, no audio-device modal), and
+uses an X11/XTest guardian that closes only About REAPER and records ReaScript error dialogs. On Linux the
+non-gating known-issue probes are not strict-gated unless --strict-known-issues is explicitly passed.
 
 Core checks fail with exit code 1 on any failure. Known-issue probes report open bugs separately and only
 fail the run when --strict-known-issues is passed.
@@ -17,8 +23,10 @@ import json
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -205,6 +213,136 @@ class DialogGuardian:
             self.thread.join(timeout=3)
 
 
+class LinuxDialogGuardian:
+    """Minimal X11/XTest guardian for Linux REAPER under Xvfb (Dummy Audio configured in reaper.ini)."""
+
+    def __init__(self, reaper_exe: Path) -> None:
+        self.reaper_exe = reaper_exe
+        self.exe_name = reaper_exe.name.lower()
+        self.stop_event = threading.Event()
+        self.script_errors: list[str] = []
+        self.seen_dialogs: list[str] = []
+        self.startup_phase = True
+        self.thread: threading.Thread | None = None
+        self.proc_pid: int | None = None
+
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        self.xtst = ctypes.CDLL("libXtst.so.6")
+        c_void_p, c_ulong, c_int, c_uint, c_long, c_char_p = (
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint, ctypes.c_long, ctypes.c_char_p
+        )
+        self._err_cb = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)(lambda _d, _e: 0)
+        self.x11.XSetErrorHandler.argtypes = [ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)]
+        self.x11.XSetErrorHandler.restype = ctypes.c_void_p
+        self.x11.XSetErrorHandler(self._err_cb)
+
+        self.x11.XOpenDisplay.argtypes = [c_char_p]
+        self.x11.XOpenDisplay.restype = c_void_p
+        self.x11.XDefaultRootWindow.argtypes = [c_void_p]
+        self.x11.XDefaultRootWindow.restype = c_ulong
+        self.x11.XQueryTree.argtypes = [c_void_p, c_ulong, ctypes.POINTER(c_ulong), ctypes.POINTER(c_ulong), ctypes.POINTER(ctypes.POINTER(c_ulong)), ctypes.POINTER(c_int)]
+        self.x11.XFetchName.argtypes = [c_void_p, c_ulong, ctypes.POINTER(c_char_p)]
+        self.x11.XFree.argtypes = [c_void_p]
+        self.x11.XCloseDisplay.argtypes = [c_void_p]
+        self.x11.XFlush.argtypes = [c_void_p]
+        self.x11.XRaiseWindow.argtypes = [c_void_p, c_ulong]
+        self.x11.XSetInputFocus.argtypes = [c_void_p, c_ulong, c_int, c_ulong]
+        self.x11.XStringToKeysym.argtypes = [c_char_p]
+        self.x11.XStringToKeysym.restype = c_ulong
+        self.x11.XKeysymToKeycode.argtypes = [c_void_p, c_ulong]
+        self.x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        self.xtst.XTestFakeKeyEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
+        self.xtst.XTestFakeKeyEvent.restype = c_int
+
+        class WinAttrs(ctypes.Structure):
+            _fields_ = [
+                ("x", c_int), ("y", c_int), ("width", c_int), ("height", c_int), ("border_width", c_int),
+                ("depth", c_int), ("visual", c_void_p), ("root", c_ulong), ("cls", c_int),
+                ("bit_gravity", c_int), ("win_gravity", c_int), ("backing_store", c_int),
+                ("backing_planes", c_ulong), ("backing_pixel", c_ulong), ("save_under", c_int),
+                ("colormap", c_ulong), ("map_installed", c_int), ("map_state", c_int),
+                ("all_event_masks", c_long), ("your_event_mask", c_long), ("do_not_propagate_mask", c_long),
+                ("override_redirect", c_int), ("screen", c_void_p),
+            ]
+
+        self._win_attrs_cls = WinAttrs
+        self.x11.XGetWindowAttributes.argtypes = [c_void_p, c_ulong, ctypes.POINTER(WinAttrs)]
+
+    def _viewable_windows(self) -> list[tuple[int, str]]:
+        d = self.x11.XOpenDisplay(None)
+        if not d:
+            return []
+        out: list[tuple[int, str]] = []
+
+        def walk(w: int) -> None:
+            a = self._win_attrs_cls()
+            viewable = bool(self.x11.XGetWindowAttributes(d, w, ctypes.byref(a))) and a.map_state == 2
+            if viewable:
+                name = ctypes.c_char_p()
+                if self.x11.XFetchName(d, w, ctypes.byref(name)) and name.value:
+                    out.append((w, name.value.decode("utf-8", "replace")))
+                    self.x11.XFree(name)
+            r, pr, children, n = (ctypes.c_ulong(), ctypes.c_ulong(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_int())
+            if self.x11.XQueryTree(d, w, ctypes.byref(r), ctypes.byref(pr), ctypes.byref(children), ctypes.byref(n)):
+                for i in range(n.value):
+                    walk(children[i])
+                if children:
+                    self.x11.XFree(children)
+
+        try:
+            walk(self.x11.XDefaultRootWindow(d))
+        finally:
+            self.x11.XCloseDisplay(d)
+        return out
+
+    def _press_escape(self, win: int) -> None:
+        d = self.x11.XOpenDisplay(None)
+        if not d:
+            return
+        try:
+            ks = self.x11.XStringToKeysym(b"Escape")
+            kc = self.x11.XKeysymToKeycode(d, ks)
+            self.x11.XRaiseWindow(d, win)
+            self.x11.XSetInputFocus(d, win, 1, 0)
+            self.xtst.XTestFakeKeyEvent(d, kc, 1, 0)
+            self.xtst.XTestFakeKeyEvent(d, kc, 0, 0)
+            self.x11.XFlush(d)
+        finally:
+            self.x11.XCloseDisplay(d)
+
+    def _pass_once(self) -> None:
+        for w, title in self._viewable_windows():
+            tl = title.lower()
+            if "about reaper" in tl:
+                if title not in self.seen_dialogs:
+                    self.seen_dialogs.append(title)
+                self._press_escape(w)
+            elif "reascript" in tl and "error" in tl:
+                if title not in self.script_errors:
+                    self.script_errors.append(title)
+                self._press_escape(w)
+
+    def reaper_pids(self) -> set[int]:
+        return {self.proc_pid} if self.proc_pid else set()
+
+    def run(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self._pass_once()
+            except Exception as exc:  # pragma: no cover - diagnostic guard
+                self.seen_dialogs.append(f"watcher-error:{exc}")
+            self.stop_event.wait(0.3)
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=3)
+
+
 class McpClient:
     def __init__(self, binary: Path, env: dict[str, str], extra_args: list[str] | None = None) -> None:
         cmd = [str(binary)] + (extra_args or [])
@@ -367,20 +505,49 @@ class E2E:
         self.binary = Path(self.args.binary).resolve()
         require(self.binary.is_file(), f"MCP binary not found: {self.binary}")
 
+        is_linux = sys.platform.startswith("linux")
         portable_dir = self.work / "reaper-portable"
         portable_dir.mkdir(parents=True, exist_ok=True)
         if self.args.reaper_exe:
             src_exe = Path(self.args.reaper_exe).resolve()
             require(src_exe.is_file(), f"--reaper-exe not found: {src_exe}")
             src_dir = src_exe.parent
-            for item in src_dir.iterdir():
-                if item.name in ("Plugins", "InstallData", "Docs", "ColorThemes"):
-                    shutil.copytree(item, portable_dir / item.name, dirs_exist_ok=True)
-                elif item.is_file() and item.suffix.lower() in (".exe", ".dll", ".ini", ".txt"):
-                    if item.name.startswith("Uninstall"):
-                        continue
-                    shutil.copy2(item, portable_dir / item.name)
-            self.reaper_exe = portable_dir / "reaper.exe"
+            if is_linux:
+                for item in src_dir.iterdir():
+                    if item.is_dir():
+                        shutil.copytree(item, portable_dir / item.name, dirs_exist_ok=True)
+                    elif not item.name.startswith("Uninstall"):
+                        shutil.copy2(item, portable_dir / item.name)
+                self.reaper_exe = portable_dir / src_exe.name
+                self.reaper_exe.chmod(self.reaper_exe.stat().st_mode | 0o111)
+            else:
+                for item in src_dir.iterdir():
+                    if item.name in ("Plugins", "InstallData", "Docs", "ColorThemes"):
+                        shutil.copytree(item, portable_dir / item.name, dirs_exist_ok=True)
+                    elif item.is_file() and item.suffix.lower() in (".exe", ".dll", ".ini", ".txt"):
+                        if item.name.startswith("Uninstall"):
+                            continue
+                        shutil.copy2(item, portable_dir / item.name)
+                self.reaper_exe = portable_dir / "reaper.exe"
+        elif is_linux:
+            ver = os.environ.get("REAPER_E2E_REAPER_VERSION", "7.86")
+            compact = ver.replace(".", "")
+            url = f"https://www.reaper.fm/files/{ver.split('.')[0]}.x/reaper{compact}_linux_x86_64.tar.xz"
+            tarball = self.work / "reaper-linux.tar.xz"
+            print(f"Downloading REAPER Linux {ver} from {url}", flush=True)
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 reaper-mcp-e2e"})
+            with urllib.request.urlopen(req, timeout=180) as r, open(tarball, "wb") as f:
+                shutil.copyfileobj(r, f)
+            with tarfile.open(tarball, "r:xz") as tf:
+                tf.extractall(portable_dir, filter="data")
+            # Official tarball wraps files in reaper_linux_x86_64/REAPER/reaper (outer name varies by version).
+            found_bins = sorted(
+                p for p in portable_dir.rglob("reaper")
+                if p.is_file() and p.parent.name == "REAPER"
+            )
+            require(bool(found_bins), f"Linux REAPER binary missing after tar.xz extract under {portable_dir}")
+            self.reaper_exe = found_bins[0]
+            self.reaper_exe.chmod(self.reaper_exe.stat().st_mode | 0o111)
         else:
             ver = os.environ.get("REAPER_E2E_REAPER_VERSION", "7.86")
             compact = ver.replace(".", "")
@@ -416,42 +583,52 @@ class E2E:
         self.res = self.appdata / "REAPER"
         self.scripts = self.res / "Scripts"
         self.scripts.mkdir(parents=True, exist_ok=True)
+        self.bridge_root = self.scripts / "reaper_unified_bridge_data"
+        self.eel_root = self.bridge_root / "adapters" / "eel2"
 
-        # Seed VST scan caches from host user cache if present (only plugin metadata caches, no scripts/configs).
-        real_res = Path(os.environ.get("APPDATA", "")) / "REAPER"
-        if real_res.is_dir():
-            for name in (
-                "reaper-vstplugins64.ini",
-                "reaper-vstplugins.ini",
-                "reaper-clapplugins.ini",
-                "reaper-fxtags.ini",
-            ):
-                if (real_res / name).is_file():
-                    shutil.copy2(real_res / name, self.res / name)
+        if is_linux:
+            self.ini = self.res / "reaper.ini"
+            self.ini.write_text(
+                f"[reaper]\nlastprojdir={self.res.as_posix()}\n"
+                "linux_audio_mode=2\nsplash=0\nrenderclosewhendone=4\n",
+                encoding="utf-8",
+            )
+        else:
+            # Seed VST scan caches from host user cache if present (only plugin metadata caches, no scripts/configs).
+            real_res = Path(os.environ.get("APPDATA", "")) / "REAPER"
+            if real_res.is_dir():
+                for name in (
+                    "reaper-vstplugins64.ini",
+                    "reaper-vstplugins.ini",
+                    "reaper-clapplugins.ini",
+                    "reaper-fxtags.ini",
+                ):
+                    if (real_res / name).is_file():
+                        shutil.copy2(real_res / name, self.res / name)
 
-        audio_block = ""
-        host_ini = real_res / "reaper.ini"
-        if host_ini.is_file():
-            lines = host_ini.read_text(encoding="utf-8", errors="replace").splitlines()
-            in_audio = False
-            for line in lines:
-                if line.strip() == "[audioconfig]":
-                    in_audio = True
-                    audio_block += line + "\n"
-                    continue
-                if in_audio:
-                    if line.startswith("["):
-                        break
-                    audio_block += line + "\n"
+            audio_block = ""
+            host_ini = real_res / "reaper.ini"
+            if host_ini.is_file():
+                lines = host_ini.read_text(encoding="utf-8", errors="replace").splitlines()
+                in_audio = False
+                for line in lines:
+                    if line.strip() == "[audioconfig]":
+                        in_audio = True
+                        audio_block += line + "\n"
+                        continue
+                    if in_audio:
+                        if line.startswith("["):
+                            break
+                        audio_block += line + "\n"
 
-        self.ini = self.res / "reaper.ini"
-        self.ini.write_text(
-            f"[reaper]\nlastprojdir={self.res.as_posix()}\n"
-            f"vstpath64={(self.res / 'no_vst').as_posix()}\n"
-            f"vstpath={(self.res / 'no_vst').as_posix()}\n"
-            "splash=0\n" + audio_block,
-            encoding="utf-8",
-        )
+            self.ini = self.res / "reaper.ini"
+            self.ini.write_text(
+                f"[reaper]\nlastprojdir={self.res.as_posix()}\n"
+                f"vstpath64={(self.res / 'no_vst').as_posix()}\n"
+                f"vstpath={(self.res / 'no_vst').as_posix()}\n"
+                "splash=0\n" + audio_block,
+                encoding="utf-8",
+            )
 
         env = self.child_env()
         inst = subprocess.run(
@@ -490,7 +667,7 @@ reaper.defer(tick)
         )
         self.trigger.write_text("start", encoding="utf-8")
 
-        self.guardian = DialogGuardian(self.reaper_exe)
+        self.guardian = LinuxDialogGuardian(self.reaper_exe) if is_linux else DialogGuardian(self.reaper_exe)
         self.guardian.start()
         t0 = time.time()
         self.reaper_proc = subprocess.Popen(
@@ -498,6 +675,8 @@ reaper.defer(tick)
             cwd=str(self.res),
             env=env,
         )
+        if is_linux:
+            self.guardian.proc_pid = self.reaper_proc.pid
 
         lhb = self.bridge_root / "heartbeat.json"
         ehb = self.eel_root / "heartbeat.json"
@@ -528,6 +707,8 @@ reaper.defer(tick)
         env["STAINLESS_REAPER_MCP_AUTO_SETUP"] = "0"
         env["STAINLESS_REAPER_MCP_BRIDGE_ADAPTER"] = "eel2"
         env["STAINLESS_REAPER_MCP_EEL2_FALLBACK"] = "true"
+        if hasattr(self, "bridge_root"):
+            env["REAPER_UNIFIED_BRIDGE_DIR"] = str(self.bridge_root)
         return env
 
     def client(self, extra_args: list[str] | None = None, env_extra: dict[str, str] | None = None) -> McpClient:
@@ -1407,6 +1588,9 @@ reaper.defer(tick)
         self.check("field_regression_fx_eq_band_and_envelope_domains", lambda: extended_suites.run_fx_band_and_envelope_regressions(self, c))
         self.check("field_regression_eel2_locale_comma_display_value", lambda: extended_suites.run_eel2_locale_display_regression(self, c))
         self.check("field_regression_concurrent_setup_and_lock_ownership", lambda: extended_suites.run_setup_race_regression(self, c))
+        self.check("field_regression_item_glue_stock_live", lambda: extended_suites.run_live_glue_regression(self, c))
+        self.check("live_read_only_client_blocks_mutations", lambda: extended_suites.run_live_read_only_client(self, c))
+        self.check("live_dry_run_leaves_project_unchanged", lambda: extended_suites.run_live_dry_run_invariant(self, c))
         self.check("agent_journey_mix_fx_envelope_to_render", lambda: extended_suites.run_journey_mix_fx_envelope_render(self, c))
         self.check("agent_journey_save_close_reopen_freeze", lambda: extended_suites.run_journey_save_close_reopen_freeze(self, c))
         self.check("agent_journey_midi_vsti_stem_render", lambda: extended_suites.run_journey_midi_vsti_stem_render(self, c))
@@ -1484,6 +1668,12 @@ reaper.defer(tick)
         )
 
     def _terminate_pid(self, pid: int) -> None:
+        if sys.platform != "win32":
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            return
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k32.OpenProcess.restype = wintypes.HANDLE
@@ -1501,6 +1691,11 @@ reaper.defer(tick)
             pids = self.guardian.reaper_pids() if self.guardian else set()
             for pid in pids:
                 self._terminate_pid(pid)
+            if sys.platform != "win32" and getattr(self, "reaper_proc", None) is not None:
+                try:
+                    self.reaper_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             time.sleep(0.8)
 
     def teardown(self) -> None:
@@ -1540,10 +1735,12 @@ reaper.defer(tick)
 
 
 def main() -> None:
-    if sys.platform != "win32":
-        raise SystemExit("reaper_windows_e2e.py must run on Windows (uses Win32 window management).")
+    is_linux = sys.platform.startswith("linux")
+    if sys.platform != "win32" and not is_linux:
+        raise SystemExit("reaper_windows_e2e.py supports Windows and Linux (Linux requires Xvfb + GTK3).")
+    default_bin = "target/release/stainless-reaper-mcp" if is_linux else "target/release/stainless-reaper-mcp.exe"
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default=os.environ.get("REAPER_MCP_BIN", "target/release/stainless-reaper-mcp.exe"))
+    parser.add_argument("--binary", default=os.environ.get("REAPER_MCP_BIN", default_bin))
     parser.add_argument("--reaper-exe", default=os.environ.get("REAPER_E2E_REAPER_EXE", ""), help="Existing reaper.exe to copy into an isolated portable dir; if omitted, downloads REAPER installer.")
     parser.add_argument("--workdir", default="")
     parser.add_argument("--report", default=os.environ.get("REAPER_E2E_REPORT", ""))

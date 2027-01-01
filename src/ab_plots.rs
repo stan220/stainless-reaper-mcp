@@ -972,3 +972,243 @@ pub fn render_spectrograms_png(
         "diff_limit_db": lim_db,
     }))
 }
+
+
+#[cfg(test)]
+#[allow(clippy::needless_range_loop, clippy::chunks_exact_to_as_chunks)]
+mod ab_plots_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut table = [0u32; 256];
+        for i in 0..256usize {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+            }
+            table[i] = c;
+        }
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c = table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+        }
+        c ^ 0xFFFF_FFFF
+    }
+
+    fn adler32_bytes(data: &[u8]) -> u32 {
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in data {
+            a = (a + byte as u32) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+
+    /// Full structural decode of PNG produced by audio_dsp::write_rgb_png:
+    /// chunk CRCs, IHDR bit depth/color type, zlib stored blocks (LEN/NLEN), Adler32, filter byte 0.
+    fn decode_png_rgb(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "bad PNG signature");
+        let mut pos = 8usize;
+        let mut width = 0usize;
+        let mut height = 0usize;
+        let mut idat = Vec::new();
+        let mut saw_iend = false;
+        while pos + 12 <= bytes.len() {
+            let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+            let ctype = &bytes[pos + 4..pos + 8];
+            let data_start = pos + 8;
+            let data_end = data_start + len;
+            assert!(data_end + 4 <= bytes.len(), "chunk out of bounds");
+            let crc_expected = u32::from_be_bytes([
+                bytes[data_end], bytes[data_end + 1], bytes[data_end + 2], bytes[data_end + 3],
+            ]);
+            assert_eq!(
+                crc32_ieee(&bytes[pos + 4..data_end]),
+                crc_expected,
+                "CRC mismatch in {:?}",
+                std::str::from_utf8(ctype).unwrap_or("?")
+            );
+            if ctype == b"IHDR" {
+                assert_eq!(len, 13, "IHDR length");
+                width = u32::from_be_bytes([bytes[data_start], bytes[data_start + 1], bytes[data_start + 2], bytes[data_start + 3]]) as usize;
+                height = u32::from_be_bytes([bytes[data_start + 4], bytes[data_start + 5], bytes[data_start + 6], bytes[data_start + 7]]) as usize;
+                assert_eq!(bytes[data_start + 8], 8, "bit depth 8");
+                assert_eq!(bytes[data_start + 9], 2, "truecolor RGB color type 2");
+            } else if ctype == b"IDAT" {
+                idat.extend_from_slice(&bytes[data_start..data_end]);
+            } else if ctype == b"IEND" {
+                saw_iend = true;
+            }
+            pos = data_end + 4;
+        }
+        assert!(saw_iend && width > 0 && height > 0, "missing IHDR/IEND");
+        assert!(idat.len() > 11, "IDAT too small");
+        assert_eq!(idat[0], 0x78, "zlib CMF header");
+        let mut zpos = 2usize;
+        let mut raw = Vec::new();
+        loop {
+            assert!(zpos + 5 <= idat.len() - 4, "truncated deflate stored block header");
+            let hdr = idat[zpos];
+            assert_eq!(hdr & 0b110, 0, "expected BTYPE=00 stored deflate block");
+            let last = hdr & 1 == 1;
+            let len16 = u16::from_le_bytes([idat[zpos + 1], idat[zpos + 2]]);
+            let nlen16 = u16::from_le_bytes([idat[zpos + 3], idat[zpos + 4]]);
+            assert_eq!(len16, !nlen16, "LEN != !NLEN in stored deflate block");
+            zpos += 5;
+            let chunk_len = len16 as usize;
+            assert!(zpos + chunk_len <= idat.len() - 4, "stored block data overrun");
+            raw.extend_from_slice(&idat[zpos..zpos + chunk_len]);
+            zpos += chunk_len;
+            if last {
+                break;
+            }
+        }
+        let adler_expected = u32::from_be_bytes([
+            idat[idat.len() - 4], idat[idat.len() - 3], idat[idat.len() - 2], idat[idat.len() - 1],
+        ]);
+        assert_eq!(adler32_bytes(&raw), adler_expected, "Adler32 mismatch");
+        let stride = 1 + width * 3;
+        assert_eq!(raw.len(), height * stride, "inflated RGB row byte count mismatch");
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        for row in raw.chunks_exact(stride) {
+            assert_eq!(row[0], 0, "PNG filter byte must be 0 (None)");
+            rgb.extend_from_slice(&row[1..]);
+        }
+        assert_eq!(rgb.len(), width * height * 3);
+        (width, height, rgb)
+    }
+
+    fn sine_wav(freq: f64, amp: f32, secs: f64, sr: u32) -> WavData {
+        let n = (sr as f64 * secs) as usize;
+        let mut l = Vec::with_capacity(n);
+        for i in 0..n {
+            l.push(amp * (2.0 * PI * freq * (i as f64 / sr as f64)).sin() as f32);
+        }
+        let r = l.clone();
+        WavData { sample_rate: sr, channels: vec![l, r] }
+    }
+
+    fn mixed_wav(freqs: &[(f64, f32)], secs: f64, sr: u32) -> WavData {
+        let n = (sr as f64 * secs) as usize;
+        let mut l = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let mut v = 0.0f32;
+            for &(f, a) in freqs {
+                v += a * (2.0 * PI * f * t).sin() as f32;
+            }
+            l[i] = v;
+        }
+        let r = l.clone();
+        WavData { sample_rate: sr, channels: vec![l, r] }
+    }
+
+    fn sample_fragments() -> Vec<PlotFragment> {
+        vec![
+            PlotFragment {
+                start_frac: 0.05, end_frac: 0.35, name: "Verse".into(), flagged: false,
+                clicks_flagged: false, rms_delta_db: 1.25, dropout_fracs: vec![], click_fracs: vec![],
+            },
+            PlotFragment {
+                start_frac: 0.45, end_frac: 0.85, name: "Dropout".into(), flagged: true,
+                clicks_flagged: true, rms_delta_db: -4.5, dropout_fracs: vec![0.55], click_fracs: vec![0.5, 0.7],
+            },
+        ]
+    }
+
+    fn distinct_colors(rgb: &[u8]) -> usize {
+        let mut set = std::collections::HashSet::new();
+        for px in rgb.chunks_exact(3) {
+            set.insert((px[0], px[1], px[2]));
+        }
+        set.len()
+    }
+
+    #[test]
+    fn heat_spectrogram_locates_1khz_sine_peak_and_handles_degenerate_inputs() {
+        let sr = 48_000u32;
+        let tone = sine_wav(1_000.0, 0.5, 2.0, sr);
+        let width = 32usize;
+        let height = 200usize;
+        let f_min = 30.0f64;
+        let f_max = 20_000.0f64;
+        let mat = heat_spectrogram(&tone.channels, sr, width, height, f_min, f_max);
+        assert_eq!(mat.len(), width);
+        assert_eq!(mat[0].len(), height);
+
+        // y=0 is f_max (top), y=height-1 is f_min (bottom) — verify peak maps to ~1 kHz, not 19 kHz.
+        let col = &mat[16];
+        let (y_best, _) = col
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap();
+        let frac = 1.0 - y_best as f64 / (height - 1) as f64;
+        let fc = f_min * (f_max / f_min).powf(frac);
+        assert!(
+            (fc / 1_000.0).log2().abs() < 0.10,
+            "spectrogram peak mapped to {fc:.1} Hz instead of ~1000 Hz (y_best={y_best})"
+        );
+        let min_v = col.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!(col[y_best] - min_v > 30.0, "expected >30 dB spectral contrast for clean 1 kHz sine, got {}", col[y_best] - min_v);
+
+        // Very short signal (<256 samples) and pure silence return uniform floor matrix without panicking.
+        let short = WavData { sample_rate: sr, channels: vec![vec![0.3; 100]] };
+        let ms = heat_spectrogram(&short.channels, sr, 8, 20, f_min, f_max);
+        assert!(ms.iter().flatten().all(|&v| v == -120.0), "short input should stay at -120 floor");
+        let silence = WavData { sample_rate: sr, channels: vec![vec![0.0; sr as usize]] };
+        let m0 = heat_spectrogram(&silence.channels, sr, 8, 20, f_min, f_max);
+        assert!(m0.iter().flatten().all(|&v| v == m0[0][0]), "pure silence must have uniform spectrogram energy");
+    }
+
+    #[test]
+    fn render_spectrograms_png_writes_valid_structural_png_and_diff_depends_on_a() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = mixed_wav(&[(120.0, 0.5), (800.0, 0.1)], 2.0, 48_000);
+        let wb = mixed_wav(&[(120.0, 0.1), (4_000.0, 0.4)], 2.0, 48_000);
+        let frags = sample_fragments();
+
+        let p1 = tmp.path().join("nested/dir/spectrogram.png");
+        let r1 = render_spectrograms_png(Some(&wa), &wb, &frags, p1.to_str().unwrap()).unwrap();
+        let (w1, h1, rgb1) = decode_png_rgb(&std::fs::read(&p1).unwrap());
+        assert_eq!(w1, r1["width"].as_u64().unwrap() as usize);
+        assert_eq!(h1, r1["height"].as_u64().unwrap() as usize);
+        assert_eq!(w1, 1400 + 156 + 24, "spectrogram width formula changed");
+        assert_eq!(h1, 78 + 3 * 250 + 2 * 28 + 34, "spectrogram height formula changed");
+        assert!(distinct_colors(&rgb1) > 40, "spectrogram PNG looks flat/unrendered: {} colors", distinct_colors(&rgb1));
+
+        // With wa=None diff matrix is zero (B-A self); with wa != wb diff is non-trivial -> different pixel buffers.
+        let p2 = tmp.path().join("spec_self.png");
+        render_spectrograms_png(None, &wb, &frags, p2.to_str().unwrap()).unwrap();
+        let (_, _, rgb_self) = decode_png_rgb(&std::fs::read(&p2).unwrap());
+        assert_ne!(rgb1, rgb_self, "B-A diff panel should differ between A=B and differing A/B inputs");
+
+        // Determinism on identical inputs.
+        let p3 = tmp.path().join("spec_repeat.png");
+        render_spectrograms_png(Some(&wa), &wb, &frags, p3.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&p3).unwrap(), std::fs::read(&p1).unwrap(), "same inputs must render byte-identical PNG");
+    }
+
+    #[test]
+    fn render_overview_png_writes_valid_png_and_non_empty_panel_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = mixed_wav(&[(150.0, 0.4), (2_000.0, 0.1)], 2.0, 44_100);
+        let wb = mixed_wav(&[(150.0, 0.2), (2_000.0, 0.35)], 2.0, 44_100);
+        let bands = vec![
+            json!({"center_hz": 125.0, "raw_delta_db": -2.0, "delta_db": -1.5}),
+            json!({"center_hz": 2000.0, "raw_delta_db": 3.0, "delta_db": 2.5}),
+        ];
+        let out = tmp.path().join("overview.png");
+        let res = render_overview_png(Some(&wa), &wb, &bands, &sample_fragments(), -45.0, out.to_str().unwrap()).unwrap();
+        let (w, h, rgb) = decode_png_rgb(&std::fs::read(&out).unwrap());
+        assert_eq!(w, res["width"].as_u64().unwrap() as usize);
+        assert_eq!(h, res["height"].as_u64().unwrap() as usize);
+        assert_eq!(res["panels"].as_array().map(Vec::len), Some(3));
+        assert!(w > 500 && h > 300, "unexpected overview dimensions {w}x{h}");
+        assert!(distinct_colors(&rgb) >= 8, "overview PNG palette unexpectedly tiny");
+        let non_bg = rgb.chunks_exact(3).filter(|p| *p != [16, 18, 24]).count();
+        assert!(non_bg * 20 > (w * h), "overview PNG mostly blank background: only {} non-bg pixels of {}", non_bg, w * h);
+    }
+}

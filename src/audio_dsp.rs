@@ -2898,3 +2898,66 @@ mod wave6_dsp_tests {
         let _ = trim_wav(&uneq, Some(0.0), Some(0.05));
     }
 }
+
+
+#[cfg(test)]
+mod loudness_lra_ground_truth_tests {
+    use super::*;
+
+    fn sine(amp: f64, freq: f64, secs: f64, sr: u32) -> Vec<f32> {
+        let n = (sr as f64 * secs) as usize;
+        (0..n).map(|i| (amp * (2.0 * std::f64::consts::PI * freq * i as f64 / sr as f64).sin()) as f32).collect()
+    }
+
+    #[test]
+    fn lra_tracks_quiet_loud_blocks_vs_steady_signal() {
+        let sr = 48_000u32;
+        let steady = sine(0.2, 1_000.0, 40.0, sr);
+        let l_steady = loudness(&[steady.clone(), steady], sr);
+        let lra_steady = l_steady["loudness_range_lu"].as_f64().unwrap();
+        assert!(lra_steady < 2.0, "steady sine should have small LRA, got {lra_steady}");
+
+        // BS.1770/EBU R128 LRA applies a -20 LU relative gate: use verse/chorus contrast ~9.5 dB (above gate).
+        let quiet = sine(0.13, 1_000.0, 20.0, sr);
+        let loud = sine(0.4, 1_000.0, 20.0, sr);
+        let mut mixed = quiet.clone();
+        mixed.extend_from_slice(&loud);
+        let l_dyn = loudness(&[mixed.clone(), mixed], sr);
+        let lra_dyn = l_dyn["loudness_range_lu"].as_f64().unwrap();
+        assert!(lra_dyn > 6.0 && lra_dyn < 14.0, "20s blocks ~9.5 dB apart should give LRA ~9-11 LU, got {lra_dyn}");
+
+        // Integrated BS.1770 gate is -10 LU below mean: use <10 dB contrast so both sections pass gate and LUFS sits strictly between.
+        let q2 = sine(0.16, 1_000.0, 20.0, sr);
+        let l2 = sine(0.35, 1_000.0, 20.0, sr);
+        let q_lufs = loudness(&[q2.clone(), q2.clone()], sr)["integrated_lufs"].as_f64().unwrap();
+        let loud_lufs = loudness(&[l2.clone(), l2.clone()], sr)["integrated_lufs"].as_f64().unwrap();
+        let mut m2 = q2;
+        m2.extend(l2);
+        let lufs_dyn = loudness(&[m2.clone(), m2], sr)["integrated_lufs"].as_f64().unwrap();
+        assert!(q_lufs + 1.0 < lufs_dyn && lufs_dyn < loud_lufs - 1.0, "gated integrated LUFS {lufs_dyn} should sit between {q_lufs} and {loud_lufs}");
+    }
+
+    #[test]
+    fn float_samples_over_zero_dbfs_and_hard_clipped_flat_top_are_distinguished() {
+        let sr = 48_000u32;
+        let total = sr as usize * 2;
+        let over = sine(1.3, 1_000.0, 2.0, sr);
+        let l_over = loudness(&[over], sr);
+        let over_cnt = l_over["samples_over_0dbfs"].as_u64().unwrap();
+        assert!(over_cnt > (total as u64) / 5 && over_cnt < (total as u64 * 3) / 4, "sine 1.3 should have ~44% samples over 0 dBFS, got {over_cnt}/{total}");
+        let peak_db = l_over["sample_peak_dbfs"].as_f64().unwrap();
+        assert!((peak_db - 2.28).abs() < 0.05, "sample peak of 1.3 sine should be ~2.28 dBFS, got {peak_db}");
+        assert!(l_over["true_peak_dbtp"].as_f64().unwrap() >= peak_db - 0.2, "true peak must not be meaningfully below sample peak");
+
+        let clipped: Vec<f32> = sine(1.5, 1_000.0, 2.0, sr).into_iter().map(|v| v.clamp(-1.0, 1.0)).collect();
+        let l_clip = loudness(&[clipped], sr);
+        assert_eq!(l_over["silent"], json!(false));
+        assert_eq!(l_clip["samples_over_0dbfs"].as_u64().unwrap(), 0, "clamped +-1.0 samples are never strictly > 0 dBFS");
+        assert!(l_clip["flat_top_sample_count"].as_u64().unwrap() > 5_000, "hard-clipped sine must report flat-top samples");
+        assert!(l_clip["flat_top_ratio"].as_f64().unwrap() > 0.05, "flat_top_ratio must be non-trivial on hard clipping");
+
+        let sil = loudness(&[vec![0.0; 48_000], vec![0.0; 48_000]], sr);
+        assert_eq!(sil["silent"], json!(true));
+        assert!(sil["integrated_lufs"].as_f64().unwrap() <= -65.0);
+    }
+}

@@ -1581,3 +1581,243 @@ def run_setup_race_regression(e2e: Any, c: Any) -> dict[str, Any]:
                 extra.close()
             except Exception:
                 pass
+
+
+def run_live_glue_regression(e2e: Any, c: Any) -> dict[str, Any]:
+    """Live item_glue on two contiguous stock audio items: real REAPER glue renders one WAV item of combined length."""
+    describe_tools(c, ["item_glue"])
+    wav_in = e2e.work / "glue_tone.wav"
+    write_tone_wav(wav_in, seconds=2.0, freq=240.0, gain=0.4)
+    setup = e2e.run_lua(c, f"""
+    local base = reaper.CountTracks(0)
+    reaper.InsertTrackAtIndex(base, true)
+    local tr = reaper.GetTrack(0, base)
+    reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E Glue Track", true)
+    local gi = {{}}
+    for idx, pos in ipairs({{0.0, 0.7}}) do
+      local it = reaper.AddMediaItemToTrack(tr)
+      local tk = reaper.AddTakeToMediaItem(it)
+      local src = reaper.PCM_Source_CreateFromFile([[{wav_in.as_posix()}]])
+      reaper.SetMediaItemTake_Source(tk, src)
+      reaper.SetMediaItemInfo_Value(it, "D_POSITION", pos)
+      reaper.SetMediaItemInfo_Value(it, "D_LENGTH", 0.7)
+      for g = 0, reaper.CountMediaItems(0) - 1 do
+        if reaper.GetMediaItem(0, g) == it then gi[idx] = g break end
+      end
+    end
+    return {{ti = base, gi0 = gi[1], gi1 = gi[2], tc = reaper.CountTrackMediaItems(tr)}}
+    """)
+    ti = int(setup["ti"])
+    gi0, gi1 = int(setup["gi0"]), int(setup["gi1"])
+    require(setup["tc"] == 2 and gi0 >= 0 and gi1 >= 0 and gi0 != gi1, f"glue fixture setup bad: {setup}")
+    try:
+        body, is_err = e2e.call_meta(c, "item_glue", {"item_indices": [gi0, gi1]}, timeout=120)
+        require(not is_err and body.get("success") is True, f"item_glue failed: {str(body)[:700]}")
+        d = body.get("data") or {}
+        cnt = d.get("count", d.get("item_count"))
+        require(cnt == 1, f"item_glue expected count=1 for two contiguous items, got: {str(body)[:600]}")
+
+        native = e2e.run_lua(c, f"""
+        local tr = reaper.GetTrack(0, {ti})
+        local n = reaper.CountTrackMediaItems(tr)
+        local it = n > 0 and reaper.GetTrackMediaItem(tr, 0) or nil
+        local pos = it and reaper.GetMediaItemInfo_Value(it, "D_POSITION") or -1
+        local len = it and reaper.GetMediaItemInfo_Value(it, "D_LENGTH") or -1
+        local tk = it and reaper.GetActiveTake(it) or nil
+        local src = tk and reaper.GetMediaItemTake_Source(tk) or nil
+        local fn = src and reaper.GetMediaSourceFileName(src, "") or ""
+        local f = fn ~= "" and io.open(fn, "rb") or nil
+        local fsize = 0
+        if f then f:seek("end"); fsize = f:seek() or 0; f:close() end
+        return {{n = n, pos = pos, len = len, fn = fn or "", fsize = fsize}}
+        """)
+        require(native["n"] == 1, f"native track item count after glue expected 1, got {native}")
+        require(abs(float(native["pos"])) < 0.02 and abs(float(native["len"]) - 1.4) < 0.05,
+                f"glued item bounds unexpected (expected pos~0 len~1.4): {native}")
+        require(native["fsize"] > 1000, f"glued WAV file missing or tiny on disk: {native}")
+        return {
+            "before_items": 2, "after_track_items": native["n"],
+            "glued_length_seconds": native["len"], "glued_source_bytes": native["fsize"],
+        }
+    finally:
+        safe_delete_tracks(e2e, c, "E2E Glue ")
+
+
+def run_live_read_only_client(e2e: Any, c: Any) -> dict[str, Any]:
+    """Live --read-only client cannot mutate project via meta reaper_tool_call, legacy alias or direct typed tools/call."""
+    wav_in = e2e.work / "ro_tone.wav"
+    write_tone_wav(wav_in, seconds=0.5, gain=0.3, stereo=False)
+    ro_ti = int(e2e.run_lua(c, f"""
+    local base = reaper.CountTracks(0)
+    reaper.InsertTrackAtIndex(base, true)
+    local tr = reaper.GetTrack(0, base)
+    reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "E2E RO Track", true)
+    reaper.SetMediaTrackInfo_Value(tr, "D_VOL", 1.0)
+    local it = reaper.AddMediaItemToTrack(tr)
+    local tk = reaper.AddTakeToMediaItem(it)
+    reaper.SetMediaItemTake_Source(tk, reaper.PCM_Source_CreateFromFile([[{wav_in.as_posix()}]]))
+    reaper.SetMediaItemInfo_Value(it, "D_LENGTH", 0.5)
+    return base
+    """))
+
+    c_ro = e2e.client(["--read-only"])
+    c_ro_typed = e2e.client(["--surface", "typed", "--read-only"])
+    try:
+        ro_compact_names = {t["name"] for t in c_ro.tools_list()}
+        ro_typed_names = {t["name"] for t in c_ro_typed.tools_list()}
+        require("track_write" not in ro_typed_names and "project_get_info" in ro_typed_names,
+                f"read-only typed tools/list wrong filtering: track_write present={('track_write' in ro_typed_names)}")
+
+        def snap() -> dict[str, Any]:
+            vol = e2e.run_lua(c, f"return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, {ro_ti}), 'D_VOL')")
+            tc = e2e.run_lua(c, "return reaper.CountTracks(0)")
+            ic = e2e.run_lua(c, "return reaper.CountMediaItems(0)")
+            notes = bridge_direct_call(e2e, "lua", "project.get_notes", {})
+            return {"vol": vol, "tc": tc, "ic": ic, "notes": notes.get("data")}
+
+        before = snap()
+        attempts: list[tuple[str, Any]] = []
+        if "reaper_tool_call" in ro_compact_names:
+            attempts += [
+                ("meta project_set_notes", lambda: c_ro.call("reaper_tool_call", {"name": "project_set_notes", "arguments": {"notes": "SHOULD_NEVER_APPEAR_RO"}}, timeout=30)),
+                ("meta legacy track_set_volume", lambda: c_ro.call("reaper_tool_call", {"name": "track_set_volume", "arguments": {"track_index": ro_ti, "volume_db": -12.0}}, timeout=30)),
+                ("meta track_write", lambda: c_ro.call("reaper_tool_call", {"name": "track_write", "arguments": {"action": "volume", "track_index": ro_ti, "volume_db": -10.0}}, timeout=30)),
+            ]
+        attempts += [
+            ("typed track_write direct", lambda: c_ro_typed.call("track_write", {"action": "volume", "track_index": ro_ti, "volume_db": -11.0}, timeout=30)),
+            ("typed project_set_notes direct", lambda: c_ro_typed.call("project_set_notes", {"notes": "SHOULD_NEVER_APPEAR_RO"}, timeout=30)),
+        ]
+        modes: list[str] = []
+        for label, fn in attempts:
+            try:
+                body, is_err = fn()
+                ok_flag = isinstance(body, dict) and body.get("success") is True
+                require(not ok_flag, f"--read-only client MUTATED via {label}: {str(body)[:500]}")
+                modes.append(f"{label}: rejected (is_err={is_err}, code={(body.get('error') or {}).get('code') if isinstance(body, dict) else None})")
+            except RuntimeError as exc:
+                modes.append(f"{label}: rejected (rpc error)")
+            after = snap()
+            require(after == before, f"project state changed after --read-only attempt {label}: {before} -> {after}")
+
+        # Read-only calls must still succeed on both read-only clients.
+        pg1, e1 = c_ro_typed.call("project_get_info", {}, timeout=30)
+        require(not e1 and pg1.get("success") is True, f"read-only project_get_info failed on typed client: {pg1}")
+        if "reaper_tool_call" in ro_compact_names:
+            pg2, _ = e2e.call_meta(c_ro, "project_get_info", {}, timeout=30)
+            require(pg2.get("success") is True, f"read-only project_get_info via meta failed: {pg2}")
+
+        return {"mutating_attempts_rejected": len(attempts), "read_only_calls_work": True, "snapshot_unchanged": True, "modes": modes}
+    finally:
+        safe_delete_tracks(e2e, c, "E2E RO ")
+
+
+def run_live_dry_run_invariant(e2e: Any, c: Any) -> dict[str, Any]:
+    """Every selected tool declaring dry_run in its schema must not mutate project state (nor return DRY_RUN_UNSUPPORTED)."""
+    wav_in = e2e.work / "dry_tone.wav"
+    write_tone_wav(wav_in, seconds=2.5, gain=0.35)
+    # Create our own fixture tracks explicitly and add ReaEQ via native API for deterministic fx_index 0.
+    base = e2e.run_lua(c, f"""
+    local base = reaper.CountTracks(0)
+    reaper.InsertTrackAtIndex(base, true)
+    reaper.InsertTrackAtIndex(base + 1, true)
+    local a, b = reaper.GetTrack(0, base), reaper.GetTrack(0, base + 1)
+    reaper.GetSetMediaTrackInfo_String(a, "P_NAME", "E2E DryRun A", true)
+    reaper.GetSetMediaTrackInfo_String(b, "P_NAME", "E2E DryRun B", true)
+    local it = reaper.AddMediaItemToTrack(a)
+    local tk = reaper.AddTakeToMediaItem(it)
+    reaper.SetMediaItemTake_Source(tk, reaper.PCM_Source_CreateFromFile([[{wav_in.as_posix()}]]))
+    reaper.SetMediaItemInfo_Value(it, "D_POSITION", 0.0)
+    reaper.SetMediaItemInfo_Value(it, "D_LENGTH", 2.0)
+    local sidx = reaper.CreateTrackSend(a, b)
+    local fx0 = reaper.TrackFX_AddByName(a, "ReaEQ", false, -1)
+    reaper.AddProjectMarker2(0, false, 0.8, 0, "DryMark", 77, 0)
+    reaper.AddTempoTimeSigMarker(0, 0.0, 120.0, 4, 4, false)
+    local gi = -1
+    for g = 0, reaper.CountMediaItems(0) - 1 do
+      if reaper.GetMediaItem(0, g) == it then gi = g break end
+    end
+    return {{base = base, ti0 = base, ti1 = base + 1, gi = gi, send = sidx, fx = fx0}}
+    """)
+
+    try:
+        ti0, ti1, gi = int(base["ti0"]), int(base["ti1"]), int(base["gi"])
+
+        def snap() -> Any:
+            return e2e.run_lua(c, """
+            local tracks = {}
+            for i = 0, reaper.CountTracks(0) - 1 do
+              local tr = reaper.GetTrack(0, i)
+              local _, nm = reaper.GetTrackName(tr)
+              tracks[#tracks+1] = {n = nm, v = reaper.GetMediaTrackInfo_Value(tr, "D_VOL"), p = reaper.GetMediaTrackInfo_Value(tr, "D_PAN"), m = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE")}
+            end
+            local items = {}
+            for i = 0, reaper.CountMediaItems(0) - 1 do
+              local it = reaper.GetMediaItem(0, i)
+              items[#items+1] = {pos = reaper.GetMediaItemInfo_Value(it, "D_POSITION"), len = reaper.GetMediaItemInfo_Value(it, "D_LENGTH"), v = reaper.GetMediaItemInfo_Value(it, "D_VOL"), m = reaper.GetMediaItemInfo_Value(it, "B_MUTE"), tr = reaper.GetMediaTrackInfo_Value(reaper.GetMediaItemTrack(it), "IP_TRACKNUMBER")}
+            end
+            local markers = {}
+            for i = 0, reaper.CountProjectMarkers(0) - 1 do
+              local _, isr, pos, _, name, num = reaper.EnumProjectMarkers3(0, i)
+              markers[#markers+1] = {p = pos, n = name, num = num, r = isr and 1 or 0}
+            end
+            local _, rf = reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", "", false)
+            local ts, te = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+            local ls, le = reaper.GetSet_LoopTimeRange(false, true, 0, 0, false)
+            local _, notes_txt = reaper.GetSetProjectNotes(0, false, "")
+            return {
+              tc = reaper.CountTracks(0), ic = reaper.CountMediaItems(0), cur = reaper.GetCursorPosition(),
+              ts = ts, te = te, ls = ls, le = le, bpm = reaper.Master_GetTempo(),
+              tmc = reaper.CountTempoTimeSigMarkers(0), rf = rf or "", dirty = reaper.IsProjectDirty(0),
+              notes = notes_txt or "", tracks = tracks, items = items, markers = markers,
+            }
+            """, timeout=40)
+
+        candidates: list[tuple[str, dict[str, Any]]] = [
+            ("track_write", {"action": "volume", "track_index": ti0, "volume_db": -6.0}),
+            ("track_write", {"action": "pan", "track_index": ti1, "pan": 0.4}),
+            ("transport_control", {"action": "set_bpm", "bpm": 141.0}),
+            ("transport_control", {"action": "set_position", "seconds": 2.5}),
+            ("selection_write", {"action": "set_time", "start": 0.5, "end": 2.0}),
+            ("selection_write", {"action": "select_all_tracks"}),
+            ("envelope_batch_apply", {"writes": [{"track_index": ti0, "envelope_name": "Volume", "points": [{"time": 0.0, "value": 0.8}, {"time": 1.0, "value": 0.5}]}]}),
+            ("fx_envelope_set_points", {"track_index": ti0, "fx_index": 0, "param": 1, "points": [{"time": 0.0, "pt_value": 0.4}]}),
+            ("item_take_edit", {"action": "rename", "item_index": gi, "name": "ShouldNotStick"}),
+            ("item_batch_apply", {"entries": [{"item_index": gi, "move_to_track": ti1}]}),
+            ("marker_go_to", {"marker_index": 0}),
+            ("send_edit", {"track_index": ti0, "send_index": 0, "volume_db": -3.0}),
+            ("send_batch_edit", {"sends": [{"track_index": ti0, "send_index": 0, "volume_db": -4.0}]}),
+            ("tempo_clear_all", {}),
+            ("fx_batch_set_enabled", {"enabled": False, "track_indices": [ti0]}),
+            ("track_freeze_batch", {"track_indices": [ti0]}),
+            ("script_run", {"code": "reaper.InsertTrackAtIndex(reaper.CountTracks(0), true); return 99"}),
+            ("reaper_api_call", {"method": "SetEditCurPos", "args": [3.5, False, False]}),
+            ("view_zoom", {"mode": "project"}),
+        ]
+        successes: list[str] = []
+        soft_failures: list[dict[str, Any]] = []
+        for tool, args0 in candidates:
+            args = dict(args0)
+            args["dry_run"] = True
+            before = snap()
+            body, _ = e2e.call_meta(c, tool, args, timeout=90)
+            after = snap()
+            err_code = (body.get("error") or {}).get("code") if isinstance(body, dict) else None
+            require(err_code != "DRY_RUN_UNSUPPORTED",
+                    f"{tool} declares dry_run in schema but returned DRY_RUN_UNSUPPORTED: {str(body)[:400]}")
+            diffs = diff_values(before, after, path="$state", max_diffs=6)
+            require(not diffs,
+                    f"{tool} dry_run MUTATED project state: diffs={diffs}; response={str(body)[:500]}")
+            if body.get("success") is True:
+                successes.append(tool)
+            else:
+                soft_failures.append({"tool": tool, "code": err_code, "msg": (body.get("error") or {}).get("message")})
+        require(len(successes) >= 14,
+                f"expected >=14 successful dry_run plans on valid fixture, got {len(successes)}; non-success={json.dumps(soft_failures, ensure_ascii=False)[:1500]}")
+        return {
+            "dry_run_tools_checked": len(candidates),
+            "dry_run_plans_succeeded": len(successes),
+            "state_unchanged_on_all": True,
+            "soft_non_success_codes": sorted({x["code"] for x in soft_failures if x["code"]}),
+        }
+    finally:
+        safe_delete_tracks(e2e, c, "E2E DryRun ")

@@ -19485,3 +19485,179 @@ fn lua_issue37_render_stems_cfg_base64_and_format_effective() {
     }));
     assert_eq!(r_bad["ok"], false, "{r_bad}");
 }
+
+#[test]
+fn lua_item_glue_validates_sources_count_duplicates_and_dry_run_before_action() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(FIXED_LANE_ITEM_MOCK).exec().unwrap();
+    let ok_wav = temp.path().join("glue_src_ok.wav");
+    fs::write(&ok_wav, b"RIFF....WAVE").unwrap();
+    let ok_path = ok_wav.to_string_lossy().replace('\\', "/");
+
+    lua.load(format!(r#"
+        __reset_items()
+        local tr = __tracks[1]
+        local a = __make_item(tr, 0.0, 2.0, 0, 0.0, 1)
+        local b = __make_item(tr, 2.0, 3.0, 0, 0.0, 1)
+        local c = __make_item(tr, 10.0, 2.0, 0, 0.0, 1)
+        __ok_file = [[{ok_path}]]
+        __missing_file = [[{root}/does_not_exist.wav]]
+        a.take.src_file = __ok_file
+        b.take.src_file = __ok_file
+        c.take.src_file = __ok_file
+        __sel = {{}}
+        __glue_calls = 0
+        reaper.TakeIsMIDI = function() return false end
+        reaper.CountTakes = function() return 1 end
+        reaper.GetTake = function(it, i) if i == 0 then return it.take end return nil end
+        reaper.GetMediaItemTake_Source = function(tk) return {{ file = tk.src_file }} end
+        reaper.GetMediaSourceType = function() return "WAVE" end
+        reaper.GetMediaSourceParent = function() return nil end
+        reaper.GetMediaSourceFileName = function(src) return src.file end
+        reaper.SetMediaItemSelected = function(it, sel) if sel then __sel[it] = true else __sel[it] = nil end end
+        reaper.IsMediaItemSelected = function(it) return __sel[it] == true end
+        reaper.SelectAllMediaItems = function(_, sel)
+          for i = 0, reaper.CountMediaItems(0) - 1 do
+            local it = reaper.GetMediaItem(0, i)
+            if sel then __sel[it] = true else __sel[it] = nil end
+          end
+        end
+        reaper.CountSelectedMediaItems = function()
+          local n = 0
+          for _, s in pairs(__sel) do if s then n = n + 1 end end
+          return n
+        end
+        reaper.GetSelectedMediaItem = function(_, idx)
+          local n = 0
+          for i = 0, reaper.CountMediaItems(0) - 1 do
+            local it = reaper.GetMediaItem(0, i)
+            if __sel[it] then if n == idx then return it end n = n + 1 end
+          end
+          return nil
+        end
+        reaper.GetCursorPosition = function() return 0.0 end
+        reaper.SetEditCurPos = function() end
+        reaper.SetTrackSelected = function() end
+        reaper.Main_OnCommand = function(cmd, _)
+          if cmd == 40362 then
+            __glue_calls = __glue_calls + 1
+            local picked = {{}}
+            for i = 0, reaper.CountMediaItems(0) - 1 do
+              local it = reaper.GetMediaItem(0, i)
+              if __sel[it] then picked[#picked + 1] = it end
+            end
+            table.sort(picked, function(x, y) return x.D_POSITION < y.D_POSITION end)
+            if #picked == 0 then return end
+            local minp, maxe, trg, first_src = picked[1].D_POSITION, 0, picked[1].tr, picked[1].take.src_file
+            for _, it in ipairs(picked) do
+              local e = it.D_POSITION + it.D_LENGTH
+              if e > maxe then maxe = e end
+            end
+            local len = maxe - minp
+            for _, it in ipairs(picked) do reaper.DeleteTrackMediaItem(0, it) end
+            local glued = reaper.AddMediaItemToTrack(trg)
+            glued.D_POSITION = minp
+            glued.D_LENGTH = len
+            glued.take.src_file = first_src
+            __sel = {{ [glued] = true }}
+          end
+        end
+    "#, root = temp.path().to_string_lossy().replace('\\', "/"))).exec().unwrap();
+
+    let too_few = call_lua(&lua, temp.path(), "item.glue", json!({"item_indices": [0]}));
+    assert_eq!(too_few["ok"], false, "{too_few}");
+    assert!(too_few["error"]["message"].as_str().unwrap_or("").contains("Need at least 2"), "{too_few}");
+
+    let dup = call_lua(&lua, temp.path(), "item.glue", json!({"item_indices": [0, 0]}));
+    assert_eq!(dup["ok"], false, "{dup}");
+    assert!(dup["error"]["message"].as_str().unwrap_or("").contains("Duplicate item target"), "{dup}");
+
+    // Missing source file on item 1 must refuse BEFORE Main_OnCommand so nothing is glued into silence.
+    lua.load("b = nil; for i = 0, reaper.CountMediaItems(0) - 1 do local it = reaper.GetMediaItem(0, i) if it.D_POSITION == 2.0 then it.take.src_file = __missing_file end end").exec().unwrap();
+    let missing = call_lua(&lua, temp.path(), "item.glue", json!({"item_indices": [0, 1]}));
+    assert_eq!(missing["ok"], false, "{missing}");
+    let mmsg = missing["error"]["message"].as_str().unwrap_or("").to_string();
+    assert!(mmsg.contains("REAPER could not find") && mmsg.contains("silence"), "unexpected missing-source error: {mmsg}");
+    assert_eq!(lua.load("return __glue_calls").eval::<i64>().unwrap(), 0, "Main_OnCommand(40362) must never fire on missing source");
+    assert_eq!(lua.load("return reaper.CountMediaItems(0)").eval::<i64>().unwrap(), 3);
+
+    // Restore valid source and run dry_run: zero mutation, plan lists both global indices.
+    lua.load("for i = 0, reaper.CountMediaItems(0) - 1 do local it = reaper.GetMediaItem(0, i) if it.D_POSITION == 2.0 then it.take.src_file = __ok_file end end").exec().unwrap();
+    let dry = dry_run_lua(&lua, temp.path(), "item.glue", json!({"item_indices": [0, 1]}), "MCP: item_glue");
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["data"]["item_count"], 2, "{dry}");
+    assert_eq!(dry["data"]["item_indices"].as_array().map(Vec::len), Some(2), "{dry}");
+    assert_eq!(lua.load("return __glue_calls").eval::<i64>().unwrap(), 0, "dry_run must not execute glue action");
+    assert_eq!(lua.load("return reaper.CountMediaItems(0)").eval::<i64>().unwrap(), 3);
+
+    // Real run: Main_OnCommand(40362) glue simulation collapses two items into one of combined length 5.0.
+    let glued = call_lua(&lua, temp.path(), "item.glue", json!({"item_indices": [0, 1]}));
+    assert_eq!(glued["ok"], true, "{glued}");
+    assert_eq!(glued["data"]["count"], 1, "{glued}");
+    assert_eq!(lua.load("return reaper.CountMediaItems(0)").eval::<i64>().unwrap(), 2, "3 items - 2 glued + 1 result = 2");
+    assert_eq!(lua.load("return __glue_calls").eval::<i64>().unwrap(), 1);
+    let out_len = glued["data"]["items"][0]["length"].as_f64().unwrap_or(0.0);
+    assert!((out_len - 5.0).abs() < 1e-6, "glued item length should be 2+3=5s, got {out_len}");
+}
+
+#[test]
+fn lua_item_add_reverse_reverb_dry_run_plan_and_validation_gates() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(FIXED_LANE_ITEM_MOCK).exec().unwrap();
+    let wav = temp.path().join("rr_line.wav");
+    fs::write(&wav, b"RIFF....WAVE").unwrap();
+    let wpath = wav.to_string_lossy().replace('\\', "/");
+
+    lua.load(format!(r#"
+        __reset_items()
+        __make_item(__tracks[1], 1.0, 3.0, 0, 0.0, 1)
+        __make_item(__tracks[1], 7.0, 3.0, 0, 0.0, 1)
+        __wav_file = [[{wpath}]]
+        __inserted_tracks = 0
+        reaper.TakeIsMIDI = function() return false end
+        reaper.GetMediaItemTake_Source = function() return {{}} end
+        reaper.GetMediaSourceType = function() return "WAVE" end
+        reaper.GetMediaSourceParent = function() return nil end
+        reaper.GetMediaSourceSampleRate = function() return 48000 end
+        reaper.GetMediaSourceLength = function() return 3.0 end
+        reaper.GetMediaSourceFileName = function() return __wav_file end
+        reaper.CalculateNormalization = function() return 0.5 end
+        reaper.GetProjectPath = function() return [[{root}]] end
+        reaper.InsertTrackAtIndex = function() __inserted_tracks = __inserted_tracks + 1 end
+    "#, wpath = wpath, root = temp.path().to_string_lossy().replace('\\', "/"))).exec().unwrap();
+
+    let dry = dry_run_lua(&lua, temp.path(), "item.add_reverse_reverb", json!({
+        "track_index": 0, "words": [1.0, 7.0], "output_folder": temp.path().to_string_lossy(),
+    }), "MCP: rr_plan");
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["data"]["length_s"].as_f64().unwrap(), 5.0, "{dry}");
+    assert_eq!(dry["data"]["lead_in_s"].as_f64().unwrap(), 3.4, "{dry}");
+    assert_eq!(dry["data"]["words"].as_array().map(Vec::len), Some(2), "{dry}");
+    assert_eq!(dry["data"]["words"][1]["word_start"].as_f64().unwrap(), 7.0, "{dry}");
+    assert_eq!(lua.load("return __inserted_tracks").eval::<i64>().unwrap(), 0, "dry_run must never insert source/render tracks");
+
+    for (args, expect_sub) in [
+        (json!({"track_index": 0, "words": []}), "words must be a non-empty array"),
+        (json!({"track_index": 0, "words": [-1.0]}), "word time must be a finite number"),
+        (json!({"track_index": 0, "words": [1.0, 7.0], "lead_in_s": -1}), "lead_in_s must be > 0"),
+        (json!({"track_index": 0, "words": [1.0, 7.0], "lead_in_s": 6.0, "length_s": 5.0}), "lead_in_s must be shorter than length_s"),
+        (json!({"track_index": 0, "words": [1.0, 7.0], "highpass_hz": -5}), "Filter frequencies must be > 0"),
+        (json!({"track_index": 0, "words": [1.0, 7.0], "handoff": [{"time_s": 99.0, "level_db": -3}]}), "handoff entry 1 falls outside the swell"),
+        (json!({"track_index": 0, "words": [20.0]}), "No word start within"),
+        (json!({"track_index": 0, "words": [1.0, 2.0]}), "closer than length_s"),
+        (json!({"track_index": 0, "words": [3.0]}), "No audio item on the track at"), // snapped candidate? word 3 snaps to 1.0? dist 2>snap 1 -> no word start; test message below handled
+    ] {
+        let r = call_lua(&lua, temp.path(), "item.add_reverse_reverb", args);
+        assert_eq!(r["ok"], false, "expected validation failure: {r}");
+        let msg = r["error"]["message"].as_str().unwrap_or("").to_string();
+        if expect_sub == "No audio item on the track at" {
+            // Either no snapped candidate or no item under word — both are clean validation refusals.
+            assert!(msg.contains("No word start within") || msg.contains(expect_sub), "unexpected error message: {msg}");
+        } else {
+            assert!(msg.contains(expect_sub), "expected '{expect_sub}' in error '{msg}'");
+        }
+    }
+    assert_eq!(lua.load("return __inserted_tracks").eval::<i64>().unwrap(), 0, "all failing validations must refuse before rr_execute");
+}
