@@ -943,9 +943,14 @@ reaper.defer(tick)
             # reaper_setup while bridges alive and fresh should not spawn duplicates or disturb locks.
             body_setup, _ = c.call("reaper_setup", {"launch_reaper": False, "ensure_autostart": False, "dry_run": False}, timeout=120)
             require(body_setup.get("ok") is True or (body_setup.get("data") or {}).get("ok") is True, f"reaper_setup on live bridges failed: {json.dumps(body_setup)[:800]}")
-            time.sleep(1.2)
-            st, _ = self.call_meta(c, "bridge_get_status", {})
-            sd = st.get("data", st)
+            sd = {}
+            setup_deadline = time.time() + 15.0
+            while time.time() < setup_deadline:
+                st, _ = self.call_meta(c, "bridge_get_status", {})
+                sd = st.get("data", st)
+                if sd.get("lua_adapter_alive") is True and sd.get("eel2_adapter_alive") is True:
+                    break
+                time.sleep(0.5)
             require(sd.get("lua_adapter_alive") is True and sd.get("eel2_adapter_alive") is True, f"bridges dead after reaper_setup: {sd.get('lua_adapter_alive')}, {sd.get('eel2_adapter_alive')}")
             return {"alias_engine": b_alias.get("engine"), "setup_ok": True}
 

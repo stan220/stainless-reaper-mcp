@@ -1708,7 +1708,9 @@ mod tests {
         };
         let r = mix_stems_offline(&p).expect("bus mix ok");
         let bus_out = r["bus_stems"][0]["output_wav"].as_str().unwrap();
-        assert_eq!(bus_out, tmp.path().join("verb_bus.wav").to_string_lossy());
+        assert_eq!(Path::new(bus_out).file_name().and_then(|s| s.to_str()), Some("verb_bus.wav"), "bus file name");
+        assert_eq!(Path::new(bus_out).parent().and_then(Path::file_name), tmp.path().file_name(), "bus sits in same temp folder (canonical path form on Windows)");
+        assert!(Path::new(bus_out).is_file(), "bus WAV file exists at reported path");
         let (_, _, _, _, bch) = read_riff(&PathBuf::from(bus_out));
         assert!((bch[0][1000] - 1.6f32).abs() < 1e-4, "post-fader mode-0 send follows source fader delta (x4): got {}", bch[0][1000]);
 
