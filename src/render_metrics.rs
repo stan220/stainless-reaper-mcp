@@ -619,9 +619,10 @@ mod tests {
     fn spec_validation_rejects_missing_baseline_and_bad_normalize_before_render() {
         assert!(RenderAnalysisSpec::from_inputs(Some(true), None, None, None, None, None).unwrap().is_some());
         assert!(RenderAnalysisSpec::from_inputs(None, None, None, None, None, None).unwrap().is_none());
-        let err = RenderAnalysisSpec::from_inputs(None, None, Some(&json!("/tmp/does_not_exist_46.wav")), None, None, None).unwrap_err();
-        assert!(err.contains("not found"), "{err}");
         let dir = tempfile::tempdir().unwrap();
+        let missing_p = dir.path().join("does_not_exist_46.wav");
+        let err = RenderAnalysisSpec::from_inputs(None, None, Some(&json!(missing_p.to_string_lossy().to_string())), None, None, None).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
         let w = dir.path().join("base.wav");
         write_tone_wav(&w, 1.0, 440.0, 0.3, 0.0);
         let err2 = RenderAnalysisSpec::from_inputs(None, None, Some(&json!(w.to_string_lossy())), None, Some("power"), None).unwrap_err();
