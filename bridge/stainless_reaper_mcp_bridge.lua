@@ -3778,6 +3778,26 @@ local function render_restore_state(saved)
   reaper.UpdateArrange()
 end
 
+RENDER_TELEMETRY.unselected_audio_receive_tracks = function(chosen)
+  local out = {}
+  for i = 0, reaper.CountTracks(0) - 1 do
+    local tr = reaper.GetTrack(0, i)
+    local has_item = reaper.CountTrackMediaItems(tr) > 0
+    local is_chosen = false
+    for _, c in ipairs(chosen or {}) do if c.index == i then is_chosen = true break end end
+    if not has_item and not is_chosen and reaper.GetTrackNumSends and reaper.GetTrackNumSends(tr, -1) > 0
+      and reaper.GetMediaTrackInfo_Value(tr, "B_MUTE") < 0.5 then
+      local has_audio_in = false
+      for s = 0, reaper.GetTrackNumSends(tr, -1) - 1 do
+        local sc = reaper.GetTrackSendInfo_Value(tr, -1, s, "I_SRCCHAN")
+        if type(sc) == "number" and sc >= 0 then has_audio_in = true break end
+      end
+      if has_audio_in then out[#out + 1] = i end
+    end
+  end
+  return out
+end
+
 local function render_select_tracks(list)
   for i = 0, reaper.CountTracks(0) - 1 do
     reaper.SetTrackSelected(reaper.GetTrack(0, i), false)
@@ -4517,6 +4537,9 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
     render_bounds = rbounds,
     render_bounds_flag = rb_flag,
     through_master = through_master,
+    default_track_selection = (not has_val(args.track_indices) and not has_val(args.track_guids)) and "tracks with media items (CountTrackMediaItems > 0)" or nil,
+    unselected_audio_receive_tracks = (not has_val(args.track_indices) and not has_val(args.track_guids)) and RENDER_TELEMETRY.unselected_audio_receive_tracks(chosen) or nil,
+    selection_note = (not has_val(args.track_indices) and not has_val(args.track_guids)) and "Default selection includes only tracks with media items; item-less audio/MIDI return tracks fed by sends are NOT selected — pass track_indices explicitly for those returns (see unselected_audio_receive_tracks)." or nil,
     format_code = format_code,
     render_format_effective = render_format_readback,
     requested_sample_format = (type(args.sample_format) == "string" and args.sample_format ~= "") and args.sample_format or nil,
@@ -4696,6 +4719,20 @@ handlers["render.cli_prepare"] = function(request)
       expected_targets[1] = rargs.output_path
     end
 
+    local delay_s = (args.render_delay_seconds ~= nil and args.render_delay_seconds ~= json.null) and tonumber(args.render_delay_seconds) or 2.0
+    if type(delay_s) ~= "number" or delay_s ~= delay_s or math.abs(delay_s) == math.huge or delay_s < 0 or delay_s > 60 then
+      error("render_delay_seconds must be a finite number between 0 and 60 seconds", 0)
+    end
+    local rs_before_delay = math.floor(reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", 0, false) or 0)
+    local PRE_RENDER_DELAY_BIT = 16 << 16
+    if delay_s > 0 then
+      reaper.GetSetProjectInfo(0, "RENDER_DELAY", delay_s, true)
+      reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", rs_before_delay | PRE_RENDER_DELAY_BIT, true)
+    else
+      reaper.GetSetProjectInfo(0, "RENDER_DELAY", 0, true)
+      reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", rs_before_delay & ~PRE_RENDER_DELAY_BIT, true)
+    end
+
     local _, fmt_rb = reaper.GetSetProjectInfo_String(0, "RENDER_FORMAT", "", false)
     local bflag_rb = reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 0, false)
     local spos_rb = reaper.GetSetProjectInfo(0, "RENDER_STARTPOS", 0, false)
@@ -4755,6 +4792,10 @@ handlers["render.cli_prepare"] = function(request)
       format_code = format_code, render_format_effective = fmt_rb,
       requested_sample_format = (type(rargs.sample_format) == "string" and rargs.sample_format ~= "") and rargs.sample_format or nil,
       through_master = (kind == "render.stems" and rargs.through_master == true) or false,
+      render_delay_seconds = delay_s,
+      default_track_selection = (kind == "render.stems" and not has_val(rargs.track_indices) and not has_val(rargs.track_guids)) and "tracks with media items (CountTrackMediaItems > 0)" or nil,
+      unselected_audio_receive_tracks = (kind == "render.stems" and not has_val(rargs.track_indices) and not has_val(rargs.track_guids)) and RENDER_TELEMETRY.unselected_audio_receive_tracks(chosen) or nil,
+      selection_note = (kind == "render.stems" and not has_val(rargs.track_indices) and not has_val(rargs.track_guids)) and "Default selection includes only tracks with media items; item-less audio/MIDI return tracks fed by sends are NOT selected — pass track_indices explicitly for those returns (see unselected_audio_receive_tracks)." or nil,
       folder = folder,
       output = (kind == "render.project") and rargs.output_path or nil,
       tail_seconds = (kind == "render.project") and tail or nil,

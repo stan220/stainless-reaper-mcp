@@ -162,7 +162,7 @@ fn did_you_mean_suggests_closest_names() {
 #[test]
 fn every_typed_tool_name_ranks_first_for_exact_query() {
     let domain = ReaperUnifiedServer::domain_catalog();
-    assert_eq!(domain.len(), 270);
+    assert_eq!(domain.len(), 269);
     for t in &domain {
         let results = search_tools(&t.name, 5, &domain);
         assert!(!results.is_empty(), "no results for {}", t.name);

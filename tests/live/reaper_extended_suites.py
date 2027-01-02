@@ -1884,9 +1884,15 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
           reaper.SetMediaItemInfo_Value(it, "D_LENGTH", 3.0)
           out[#out + 1] = ti
         end
-        return {{ ti_a = out[1], ti_b = out[2] }}
+        local ret_idx = reaper.CountTracks(0)
+        reaper.InsertTrackAtIndex(ret_idx, true)
+        local rt = reaper.GetTrack(0, ret_idx)
+        reaper.GetSetMediaTrackInfo_String(rt, "P_NAME", "{prefix}Return", true)
+        reaper.CreateTrackSend(reaper.GetTrack(0, out[1]), rt)
+        return {{ ti_a = out[1], ti_b = out[2], ret_ti = ret_idx }}
         """)
         ti_a, ti_b = int(setup["ti_a"]), int(setup["ti_b"])
+        ret_ti = int(setup["ret_ti"])
 
         # 1. Bridge render_stems produces stems + stem_manifest.json on disk.
         stems_dir = e2e.work / "r43_stems"
@@ -2015,6 +2021,10 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
             require(fd.get("job_file") and Path(str(fd["job_file"])).is_file(), f"data.job_file missing/not on disk: {fd.keys()}")
             require(isinstance(fd.get("render_wall_seconds"), (int, float)), f"render_wall_seconds not hoisted to data: {list(fd.keys())}")
             require(fd.get("slow_render") is not None, f"slow_render advisory field missing on finished render: {list(fd.keys())}")
+            # #54: render_via_cli finished results must NOT flag startup/load-dominated wall time as slow_render.
+            require(fd.get("slow_render") is False, f"CLI finished job must have slow_render=false, got {fd.get('slow_render')}: {list(fd.keys())}")
+            require(fd.get("slow_render_warning") is None and fd.get("retry_advice") is None, f"CLI finished job must omit slow_render_warning/retry_advice: {fd.get('slow_render_warning')} {fd.get('retry_advice')}")
+            require(fd.get("render_speed_ratio_scope") == "end_to_end_child_including_startup_and_project_load", f"CLI render_speed_ratio_scope missing/wrong: {fd.get('render_speed_ratio_scope')}")
 
             # Independent RIFF check of CLI render output: float32 tag 3, non-silent, duration ~1.5s, peak comparable to bridge master render of same window.
             cinfo = wav_info(cli_out)
@@ -2044,6 +2054,41 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
                 require(wi["peak_linear"] > 0.005, f"CLI stem file silent: {entry} {wi}")
             require((cli_stems_dir / "stem_manifest.json").is_file(), "CLI stems render should also write stem_manifest.json")
 
+            # 4b. #53: item-less audio return track (0 media items, fed by receive from ti_a) renders non-silent via render_via_cli and close to bridge stem.
+            ret_br_folder = e2e.work / "r43_bridge_ret"
+            rbr, rbr_err = e2e.call_meta(c, "render_stems", {
+                "output_folder": str(ret_br_folder), "track_indices": [ret_ti], "start_time": 0.0, "end_time": 2.0,
+                "overwrite": True, "sample_format": "float32",
+            }, timeout=120)
+            require(not rbr_err and rbr.get("success") is True, f"bridge stem of item-less return failed: {str(rbr)[:600]}")
+            ret_br_info = wav_info(next(e for e in (rbr.get("data") or {}).get("stems") or [] if int(e["track_index"]) == ret_ti)["file"])
+            require(ret_br_info["peak_linear"] > 0.005, f"bridge return stem itself silent — fixture routing broken: {ret_br_info}")
+
+            ret_cli_folder = e2e.work / "r43_cli_ret"
+            rcr, rcr_err = e2e.call_meta(c, "render_stems", {
+                "output_folder": str(ret_cli_folder), "track_indices": [ret_ti], "start_time": 0.0, "end_time": 2.0,
+                "overwrite": True, "sample_format": "float32", "render_via_cli": True, "cli_timeout_seconds": 120,
+                "render_delay_seconds": 1.5,
+            }, timeout=90)
+            require(not rcr_err and rcr.get("success") is True, f"render_via_cli of item-less return failed: {str(rcr)[:800]}")
+            rc_data = rcr.get("data") or {}
+            ret_cli_entry = next(e for e in (rc_data.get("stems") or rc_data.get("files")) if int(e["track_index"]) == ret_ti)
+            ret_cli_info = wav_info(ret_cli_entry["file"])
+            require(ret_cli_info["peak_linear"] > 0.005 and ret_cli_entry.get("silent") is False, f"CLI item-less return stem silent (#53): {ret_cli_info} entry={ret_cli_entry}")
+            ret_delta_db = abs(20.0 * math.log10(ret_cli_info["peak_linear"] / max(1e-12, ret_br_info["peak_linear"])))
+            require(ret_delta_db < 1.0, f"item-less return CLI peak differs from bridge stem by {ret_delta_db:.2f} dB: cli={ret_cli_info}, bridge={ret_br_info}")
+            require(abs(float(rc_data.get("render_delay_seconds", 0.0)) - 1.5) < 1e-6, f"explicit render_delay_seconds=1.5 not echoed in result: {rc_data.get('render_delay_seconds')}")
+            require(rc_data.get("slow_render") is False and rc_data.get("slow_render_warning") is None and rc_data.get("retry_advice") is None, f"sync CLI slow_render advisory should be suppressed: {rc_data.get('slow_render')} {rc_data.get('slow_render_warning')}")
+
+            # Default selection hint: omitted track_indices selects item tracks only and reports item-less audio-receive tracks.
+            rdef, rdef_err = e2e.call_meta(c, "render_stems", {
+                "output_folder": str(e2e.work / "r43_def_stems"), "start_time": 0.0, "end_time": 0.5, "overwrite": True,
+            }, timeout=60)
+            require(not rdef_err and rdef.get("success") is True, f"default render_stems failed: {str(rdef)[:500]}")
+            rd_d = rdef.get("data") or {}
+            require(ret_ti in (rd_d.get("unselected_audio_receive_tracks") or []), f"item-less return must be listed in unselected_audio_receive_tracks: {rd_d.get('unselected_audio_receive_tracks')} ret_ti={ret_ti}")
+            require(isinstance(rd_d.get("selection_note"), str) and rd_d.get("selection_note"), f"selection_note missing on default render_stems: {list(rd_d.keys())}")
+
             # 5. track_job_cancel idempotency on finished CLI job.
             tc, tc_err = e2e.call_meta(c, "track_job_cancel", {"job_id": job_id})
             require(not tc_err and tc.get("success") is True and (tc.get("data") or {}).get("already_terminal") is True,
@@ -2071,6 +2116,8 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
             "live_bridge_unblocked_lock_preserved": True,
             "saw_wait_timeout_success_shape": saw_wait_success,
             "cli_sync_stems_and_cancel_idempotent": True,
+            "cli_itemless_return_peak_matches_bridge_db": round(ret_delta_db, 3),
+            "cli_render_delay_echoed_s": rc_data.get("render_delay_seconds"),
             "max_live_heartbeat_age_ms_during_cli": max_hb_age_ms,
             "max_live_lock_age_ms_during_cli": max_lock_age_ms,
         }
