@@ -20446,3 +20446,61 @@ fn reaper_api_call_named_args_aliases_and_side_effect_free_dry_run_preflight() {
     let calls_after_dry: i64 = lua.globals().get("__gt_calls").unwrap();
     assert_eq!(calls_after_dry, 0, "dry-run preflight must call ZERO ReaScript functions!");
 }
+
+fn b64dec_test(input: &str) -> Vec<u8> {
+    let table: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut map = [255u8; 256];
+    for (i, &c) in table.iter().enumerate() { map[c as usize] = i as u8; }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &c in input.as_bytes() {
+        if c == b'=' || c.is_ascii_whitespace() { continue; }
+        acc = (acc << 6) | map[c as usize] as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn render_fx_chain_source_returns_verbatim_fxchain_b64_and_master_support() {
+    let temp = tempfile::tempdir().unwrap();
+    let lua = start_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        reaper.GetTrackFXCountDummy = nil
+        reaper.TrackFX_GetCount = function(tr) return 2 end
+        reaper.GetMasterTrack = function() return "__MASTER_TR__" end
+        reaper.GetTrack = function(_, i) return "__TR_" .. tostring(i) .. "__" end
+        reaper.GetTrackStateChunk = function(tr)
+          local tag = tr == "__MASTER_TR__" and "MASTER" or "T0"
+          return true, "<TRACK\nNAME X\n<FXCHAIN\n  SHOW 0\n  BYPASS 0 0 0\n  <VST \"Demo_" .. tag .. "\">\n    payload\n  >\n>\n<ITEM\n  <SOURCE WAVE\n    FILE \"a.wav\"\n  >\n>\n>\n"
+        end
+        reaper.get_ini_file = function() return "/tmp/sim/reaper.ini" end
+        reaper.GetResourcePath = function() return "/tmp/sim" end
+        reaper.GetExePath = function() return "/tmp/sim/reaper" end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    let res = call_lua(&lua, temp.path(), "render.fx_chain_source", json!({"track_index": 0}));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["data"]["fx_count"], 2);
+    let b64 = res["data"]["fxchain_b64"].as_str().expect("fxchain_b64 string");
+    let raw = b64dec_test(b64);
+    let txt = String::from_utf8(raw).unwrap();
+    assert!(txt.starts_with("<FXCHAIN"), "{txt}");
+    assert!(txt.contains("Demo_T0") && !txt.contains("a.wav"), "FXCHAIN block only, excludes ITEM: {txt}");
+    assert_eq!(res["data"]["ini_file"], json!("/tmp/sim/reaper.ini"));
+
+    let mres = call_lua(&lua, temp.path(), "render.fx_chain_source", json!({"track_index": -1}));
+    assert_eq!(mres["ok"], true, "{mres}");
+    assert_eq!(mres["data"]["track_index"], -1);
+    let mtxt = String::from_utf8(b64dec_test(mres["data"]["fxchain_b64"].as_str().unwrap())).unwrap();
+    assert!(mtxt.contains("Demo_MASTER"), "{mtxt}");
+}

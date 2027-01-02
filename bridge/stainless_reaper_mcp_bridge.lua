@@ -3798,6 +3798,29 @@ RENDER_TELEMETRY.unselected_audio_receive_tracks = function(chosen)
   return out
 end
 
+RENDER_TELEMETRY.stem_track_sends = function(tr)
+  local out = {}
+  if not tr or not reaper.GetTrackNumSends then return out end
+  local ns = reaper.GetTrackNumSends(tr, 0) or 0
+  for s = 0, ns - 1 do
+    local dt = reaper.GetTrackSendInfo_Value(tr, 0, s, "P_DESTTRACK")
+    if dt and dt ~= 0 then
+      local di = math.floor((reaper.GetMediaTrackInfo_Value(dt, "IP_TRACKNUMBER") or 1) - 1)
+      local sv = reaper.GetTrackSendInfo_Value(tr, 0, s, "D_VOL") or 0
+      out[#out + 1] = {
+        dest_track_index = di,
+        dest_track_guid = (reaper.GetTrackGUID and reaper.GetTrackGUID(dt)) or "",
+        volume_db = db_from_vol(sv),
+        pan = reaper.GetTrackSendInfo_Value(tr, 0, s, "D_PAN") or 0,
+        src_chan = math.floor(reaper.GetTrackSendInfo_Value(tr, 0, s, "I_SRCCHAN") or 0),
+        mode = math.floor(reaper.GetTrackSendInfo_Value(tr, 0, s, "I_SENDMODE") or 0),
+        mute = (reaper.GetTrackSendInfo_Value(tr, 0, s, "B_MUTE") or 0) > 0.5,
+      }
+    end
+  end
+  return out
+end
+
 local function render_select_tracks(list)
   for i = 0, reaper.CountTracks(0) - 1 do
     reaper.SetTrackSelected(reaper.GetTrack(0, i), false)
@@ -4505,6 +4528,8 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
         volume_db = db_from_vol(reaper.GetMediaTrackInfo_Value(c.track, "D_VOL")),
         pan = reaper.GetMediaTrackInfo_Value(c.track, "D_PAN"),
         track_guid = (reaper.GetTrackGUID and reaper.GetTrackGUID(c.track)) or "",
+        item_count = (reaper.CountTrackMediaItems and reaper.CountTrackMediaItems(c.track)) or 0,
+        sends = RENDER_TELEMETRY.stem_track_sends(c.track),
       }
       local size = file_size_bytes(target_path)
       if not size or size == 0 then
@@ -4760,6 +4785,8 @@ handlers["render.cli_prepare"] = function(request)
           volume_db = db_from_vol(reaper.GetMediaTrackInfo_Value(c.track, "D_VOL")),
           pan = reaper.GetMediaTrackInfo_Value(c.track, "D_PAN"),
           track_guid = (reaper.GetTrackGUID and reaper.GetTrackGUID(c.track)) or "",
+          item_count = (reaper.CountTrackMediaItems and reaper.CountTrackMediaItems(c.track)) or 0,
+          sends = RENDER_TELEMETRY.stem_track_sends(c.track),
         }
         stems_base[k] = entry
         manifest_entries[k] = entry
@@ -6065,6 +6092,48 @@ handlers["track.get_state_chunk"] = function(request)
     out.chunk_base64 = json.b64_encode(chunk)
   end
   return out
+end
+
+handlers["render.fx_chain_source"] = function(request)
+  local args = request.args or {}
+  local track, tindex = nil, -1
+  if args.master == true or (args.track_index ~= nil and args.track_index == -1) then
+    track, tindex = reaper.GetMasterTrack(0), -1
+  else
+    local idx, ierr = checked_integer(args.track_index == nil and 0 or args.track_index, "track_index", -1)
+    if not idx then return nil, ierr end
+    if idx < 0 then track, tindex = reaper.GetMasterTrack(0), -1
+    else track, tindex = reaper.GetTrack(0, idx), idx end
+  end
+  if not track then return nil, "Track not found for render.fx_chain_source" end
+  local ok, chunk = reaper.GetTrackStateChunk(track, "", false)
+  if not ok or not chunk then return nil, "GetTrackStateChunk failed" end
+  local fx_lines, inside, depth = nil, false, 0
+  for line in (chunk .. "\n"):gmatch("(.-)\n") do
+    local s = line:gsub("^%s+", ""):gsub("%s+$", "")
+    if not inside then
+      if s == "<FXCHAIN" or s:sub(1, 9) == "<FXCHAIN " then
+        inside, depth, fx_lines = true, 1, { line }
+      end
+    else
+      if s:sub(1, 1) == "<" then depth = depth + 1 elseif s == ">" then depth = depth - 1 end
+      fx_lines[#fx_lines + 1] = line
+      if depth == 0 then break end
+    end
+  end
+  local fx_str = fx_lines and table.concat(fx_lines, "\n") or "<FXCHAIN\n  SHOW 0\n  LASTSEL 0\n  DOCKED 0\n>\n"
+  local ini_file = (reaper.get_ini_file and reaper.get_ini_file()) or nil
+  local res_path = (reaper.GetResourcePath and reaper.GetResourcePath()) or nil
+  local exe_path = (reaper.GetExePath and reaper.GetExePath()) or nil
+  return {
+    track_index = tindex,
+    fx_count = reaper.TrackFX_GetCount(track),
+    fxchain_b64 = json.b64_encode(fx_str),
+    fxchain_bytes = #fx_str,
+    ini_file = (type(ini_file) == "string" and ini_file ~= "") and ini_file or nil,
+    resource_path = (type(res_path) == "string" and res_path ~= "") and res_path or nil,
+    exe_path = (type(exe_path) == "string" and exe_path ~= "") and exe_path or nil,
+  }
 end
 
 handlers["track.template_save"] = mutating("MCP: track_template_save", function(request)

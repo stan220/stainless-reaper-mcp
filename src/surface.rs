@@ -45,6 +45,10 @@ pub struct ToolDescribeParams {
     /// Also return `result_schema` per tool (declared output_schema or documented envelope schema; default false).
     #[serde(default)]
     pub include_result_schema: Option<bool>,
+
+    /// Token-saving compact describe (default false): per tool returns short_description (<=200 chars), required list and slim `properties` map (type/enum/default/min/max and short description <=80 chars; supports_fields replaces repeated fields/exclude_fields entries) instead of full input_schema. Still unlocks mutating tools.
+    #[serde(default)]
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -85,13 +89,13 @@ pub struct ToolCallParams {
     /// Single `name` shorthand: set `arguments.dry_run = true` (enables dry_run preview gate without prior describe).
     #[serde(default)]
     pub dry_run: Option<bool>,
-    /// In `calls`: include full `results` bodies (default true; false = compact summary only).
+    /// Single or calls: include full results (default true; false = compact summary).
     #[serde(default)]
     pub include_results: Option<bool>,
-    /// In `calls`: write full results JSON to file and return results_path + summaries.
+    /// Single or calls: write full result(s) JSON to file, return results_path + compact view.
     #[serde(default)]
     pub output_results_json_path: Option<String>,
-    /// In `calls`: default dotted `pick` paths per step (per-step `pick` wins).
+    /// Single or calls: default dotted `pick` paths (in calls per-step `pick` wins).
     #[serde(default, alias = "fields")]
     pub pick: Option<Vec<String>>,
 }
@@ -729,6 +733,54 @@ fn synonyms(token: &str) -> &'static [&'static str] {
     }
 }
 
+pub fn short_description(text: &str, max_chars: usize) -> (String, bool) {
+    let t = text.trim();
+    if t.is_empty() || max_chars == 0 {
+        return (String::new(), false);
+    }
+    let mut cutoff_byte: Option<usize> = None;
+    let chars: Vec<(usize, char)> = t.char_indices().collect();
+    for (i, (byte_i, ch)) in chars.iter().enumerate() {
+        if *byte_i >= t.len() {
+            break;
+        }
+        let char_pos = i + 1;
+        if char_pos > max_chars {
+            break;
+        }
+        if (*ch == '.' || *ch == '!' || *ch == '?')
+            && (i + 1 == chars.len() || chars[i + 1].1.is_whitespace())
+        {
+            cutoff_byte = Some(byte_i + ch.len_utf8());
+            break;
+        }
+    }
+    let full_count = t.chars().count();
+    if let Some(end_b) = cutoff_byte {
+        let s = t[..end_b].trim();
+        let is_trunc = end_b < t.len();
+        return (s.to_string(), is_trunc);
+    }
+    if full_count <= max_chars {
+        return (t.to_string(), false);
+    }
+    let mut end_byte = t.len();
+    for (i, (b, _)) in chars.iter().enumerate() {
+        if i >= max_chars {
+            end_byte = *b;
+            break;
+        }
+    }
+    let mut prefix = t[..end_byte].trim_end().to_string();
+    if let Some(sp) = prefix.rfind(char::is_whitespace)
+        && sp >= max_chars / 2
+    {
+        prefix.truncate(sp);
+    }
+    prefix.push_str("...");
+    (prefix, true)
+}
+
 pub fn compact_tool_summary(tool: &Tool) -> Value {
     let required: Vec<Value> = tool
         .input_schema
@@ -742,13 +794,20 @@ pub fn compact_tool_summary(tool: &Tool) -> Value {
         .and_then(Value::as_object)
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
-    json!({
+    let full_desc = tool.description.as_deref().unwrap_or("");
+    let (short_desc, truncated) = short_description(full_desc, 180);
+    let mut out = json!({
         "name": tool.name,
-        "description": tool.description,
+        "description": short_desc,
         "read_only": tool_is_read_only(tool),
         "required": required,
         "properties": properties,
-    })
+    });
+    if truncated && let Some(obj) = out.as_object_mut() {
+        obj.insert("description_chars".into(), json!(full_desc.chars().count()));
+        obj.insert("description_truncated".into(), json!(true));
+    }
+    out
 }
 
 fn search_tools_ranked<'a>(query: &str, tools: &'a [Tool]) -> Vec<(&'a Tool, &'static str)> {

@@ -1853,6 +1853,7 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
     prefix = "E2E R43 "
     describe_tools(c, [
         "render_stems", "render_project", "track_job_status", "track_job_cancel", "mix_stems_offline",
+        "render_fx_chain_to_file",
         "project_get_info", "compare_audio_files",
     ])
     safe_delete_tracks(e2e, c, prefix)
@@ -1923,6 +1924,36 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
         require(0.47 <= ratio <= 0.53, f"offline -6.0206 dB gain peak ratio expected ~0.5, got {ratio:.4f} ({stem_a_info} -> {half_info})")
         require(isinstance(((mx.get("data") or {}).get("metrics") or {}).get("integrated_lufs"), (int, float)), "offline metrics integrated_lufs missing")
 
+        # 2b. #58: manifest carries sends; mix_stems_offline v2 guid override + LTI post-fader send bus + variants batch.
+        a_entry_m = next(s for s in manifest["stems"] if int(s["track_index"]) == ti_a)
+        sends_m = a_entry_m.get("sends")
+        require(isinstance(sends_m, list) and any(int(sd.get("dest_track_index", -1)) == ret_ti for sd in sends_m),
+                f"manifest source stem ti_a must list sends to return track {ret_ti}: {str(sends_m)[:500]}")
+        guid_a = a_entry_m.get("track_guid")
+        require(isinstance(guid_a, str) and len(guid_a) > 3, f"manifest track_guid present: {a_entry_m}")
+        v_batch, v_batch_err = e2e.call_meta(c, "mix_stems_offline", {
+            "from_render_dir": str(stems_dir), "strict_overrides": True, "overwrite": True,
+            "output_wav": str(e2e.work / "r43_v58" / "base.wav"),
+            "variants": [
+                {"label": "base_send", "overrides": [{"track_index": ti_b, "mute": True}]},
+                {"label": "up6_send", "overrides": [{"track_index": ti_b, "mute": True}, {"track_guid": guid_a, "volume_delta_db": 6.020599913279624}]},
+            ],
+            "buses": [{"bus_track_index": ret_ti, "label": "ret_pre_bus", "include_sends": True, "include_metrics": True}],
+            "format": "float32", "include_metrics": True,
+        }, timeout=60)
+        require(not v_batch_err and v_batch.get("success") is True, f"mix_stems_offline variants+buses failed: {str(v_batch)[:1000]}")
+        vb_d = v_batch.get("data") or {}
+        v_list = vb_d.get("variants") or []
+        require(len(v_list) == 2 and (vb_d.get("bus_stems") is None), f"variants envelope shape unexpected: {str(vb_d)[:400]}")
+        b0 = (v_list[0].get("bus_stems") or [{}])[0]
+        b1 = (v_list[1].get("bus_stems") or [{}])[0]
+        require(b0.get("output_wav") and b1.get("output_wav") and Path(b0["output_wav"]).is_file() and Path(b1["output_wav"]).is_file(),
+                f"bus_stems WAV outputs must be written per variant: {b0} {b1}")
+        pk0 = wav_info(b0["output_wav"])["peak_linear"]
+        pk1 = wav_info(b1["output_wav"])["peak_linear"]
+        require(pk0 > 1e-4 and 1.95 <= (pk1 / pk0) <= 2.05,
+                f"+6.0206 dB source fader delta must double modeled post-fader send bus peak: pk0={pk0} pk1={pk1}")
+
         # 3. Reference bridge render captured FIRST on steady live audio engine (before any child REAPER opens/closes audio device).
         bridge_out = e2e.work / "r43_bridge_master.wav"
         br, br_err = e2e.call_meta(c, "render_project", {
@@ -1932,6 +1963,24 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
         require(not br_err and br.get("success") is True, f"reference bridge render failed: {str(br)[:600]}")
         binfo = wav_info(bridge_out)
         require(binfo["peak_linear"] > 0.01, f"reference bridge render itself produced silence: {binfo} br_meta={{k: br.get('data', {{}}).get(k) for k in ('peak_dbfs','silent','render_wall_seconds')}}")
+
+        # Bridge reference renders for routing checks are captured BEFORE any child REAPER opens/closes audio device (Windows audio device stability).
+        ret_br_folder = e2e.work / "r43_bridge_ret"
+        rbr, rbr_err = e2e.call_meta(c, "render_stems", {
+            "output_folder": str(ret_br_folder), "track_indices": [ret_ti], "start_time": 0.0, "end_time": 2.0,
+            "overwrite": True, "sample_format": "float32",
+        }, timeout=120)
+        require(not rbr_err and rbr.get("success") is True, f"bridge stem of item-less return failed: {str(rbr)[:600]}")
+        ret_br_info = wav_info(next(e for e in (rbr.get("data") or {}).get("stems") or [] if int(e["track_index"]) == ret_ti)["file"])
+        require(ret_br_info["peak_linear"] > 0.005, f"bridge return stem itself silent: {ret_br_info}")
+
+        rdef, rdef_err = e2e.call_meta(c, "render_stems", {
+            "output_folder": str(e2e.work / "r43_def_stems"), "start_time": 0.0, "end_time": 0.5, "overwrite": True,
+        }, timeout=60)
+        require(not rdef_err and rdef.get("success") is True, f"default render_stems failed: {str(rdef)[:500]}")
+        rd_d = rdef.get("data") or {}
+        require(ret_ti in (rd_d.get("unselected_audio_receive_tracks") or []), f"item-less return must be listed in unselected_audio_receive_tracks: {rd_d.get('unselected_audio_receive_tracks')} ret_ti={ret_ti}")
+        require(isinstance(rd_d.get("selection_note"), str) and rd_d.get("selection_note"), f"selection_note missing on default render_stems: {list(rd_d.keys())}")
 
         # render_via_cli async render_project on track_indices: live bridge must stay responsive and lock owner must not change.
         import threading as _threading
@@ -2054,16 +2103,7 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
                 require(wi["peak_linear"] > 0.005, f"CLI stem file silent: {entry} {wi}")
             require((cli_stems_dir / "stem_manifest.json").is_file(), "CLI stems render should also write stem_manifest.json")
 
-            # 4b. #53: item-less audio return track (0 media items, fed by receive from ti_a) renders non-silent via render_via_cli and close to bridge stem.
-            ret_br_folder = e2e.work / "r43_bridge_ret"
-            rbr, rbr_err = e2e.call_meta(c, "render_stems", {
-                "output_folder": str(ret_br_folder), "track_indices": [ret_ti], "start_time": 0.0, "end_time": 2.0,
-                "overwrite": True, "sample_format": "float32",
-            }, timeout=120)
-            require(not rbr_err and rbr.get("success") is True, f"bridge stem of item-less return failed: {str(rbr)[:600]}")
-            ret_br_info = wav_info(next(e for e in (rbr.get("data") or {}).get("stems") or [] if int(e["track_index"]) == ret_ti)["file"])
-            require(ret_br_info["peak_linear"] > 0.005, f"bridge return stem itself silent — fixture routing broken: {ret_br_info}")
-
+            # 4b. #53: item-less audio return track via render_via_cli compared to pre-captured bridge reference stem.
             ret_cli_folder = e2e.work / "r43_cli_ret"
             rcr, rcr_err = e2e.call_meta(c, "render_stems", {
                 "output_folder": str(ret_cli_folder), "track_indices": [ret_ti], "start_time": 0.0, "end_time": 2.0,
@@ -2079,15 +2119,6 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
             require(ret_delta_db < 1.0, f"item-less return CLI peak differs from bridge stem by {ret_delta_db:.2f} dB: cli={ret_cli_info}, bridge={ret_br_info}")
             require(abs(float(rc_data.get("render_delay_seconds", 0.0)) - 1.5) < 1e-6, f"explicit render_delay_seconds=1.5 not echoed in result: {rc_data.get('render_delay_seconds')}")
             require(rc_data.get("slow_render") is False and rc_data.get("slow_render_warning") is None and rc_data.get("retry_advice") is None, f"sync CLI slow_render advisory should be suppressed: {rc_data.get('slow_render')} {rc_data.get('slow_render_warning')}")
-
-            # Default selection hint: omitted track_indices selects item tracks only and reports item-less audio-receive tracks.
-            rdef, rdef_err = e2e.call_meta(c, "render_stems", {
-                "output_folder": str(e2e.work / "r43_def_stems"), "start_time": 0.0, "end_time": 0.5, "overwrite": True,
-            }, timeout=60)
-            require(not rdef_err and rdef.get("success") is True, f"default render_stems failed: {str(rdef)[:500]}")
-            rd_d = rdef.get("data") or {}
-            require(ret_ti in (rd_d.get("unselected_audio_receive_tracks") or []), f"item-less return must be listed in unselected_audio_receive_tracks: {rd_d.get('unselected_audio_receive_tracks')} ret_ti={ret_ti}")
-            require(isinstance(rd_d.get("selection_note"), str) and rd_d.get("selection_note"), f"selection_note missing on default render_stems: {list(rd_d.keys())}")
 
             # 5. track_job_cancel idempotency on finished CLI job.
             tc, tc_err = e2e.call_meta(c, "track_job_cancel", {"job_id": job_id})
@@ -2106,6 +2137,76 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
         require(sampler.hb_age_max < 5000.0, f"live REAPER main-thread heartbeat stalled during render_via_cli: max heartbeat age {sampler.hb_age_max:.0f} ms (limit 5000 ms) — issue #47 regression")
         max_hb_age_ms = int(round(sampler.hb_age_max))
         max_lock_age_ms = int(round(sampler.lock_age_max))
+
+        # 6. #59 render_fx_chain_to_file render_via_cli: isolated mini-.rpp child pass, variants stems batch, check_baseline.
+        fa59, fa59_err = e2e.call_meta(c, "fx_add", {"track_index": ti_a, "fx_name": "ReaEQ"})
+        require(not fa59_err and fa59.get("success") is True, f"#59 fx_add ReaEQ on source track failed: {str(fa59)[:500]}")
+        mfx_probe = """
+        local mt = reaper.GetMasterTrack(0)
+        local flags = {}
+        for i = 0, reaper.TrackFX_GetCount(mt) - 1 do flags[#flags + 1] = reaper.TrackFX_GetEnabled(mt, i) and "1" or "0" end
+        return { n = reaper.CountTracks(0), dirty = reaper.IsProjectDirty(0), mfx_n = reaper.TrackFX_GetCount(mt), mfx_en = table.concat(flags, ",") }
+        """
+        live_before59 = e2e.run_lua(c, mfx_probe)
+
+        fx_in = str(stem_a_entry["file"])
+        r59_single = e2e.work / "r59_single.wav"
+        single_v, single_err = e2e.call_meta(c, "render_fx_chain_to_file", {
+            "render_via_cli": True, "input_path": fx_in, "output_path": str(r59_single),
+            "source_track_index": ti_a, "start_time": 0.25, "end_time": 1.75,
+            "sample_format": "float32", "overwrite": True, "cli_timeout_seconds": 120,
+        }, timeout=150)
+        require(not single_err and single_v.get("success") is True, f"#59 single mini-CLI fx chain render failed: {str(single_v)[:1400]}")
+        sd59 = single_v.get("data") or {}
+        require(sd59.get("render_via_cli") is True and int(sd59.get("fx_count") or 0) >= 1, f"#59 fx_count>=1 expected in result data: {str(sd59)[:800]}")
+        sinfo59 = wav_info(r59_single)
+        sdur59 = sinfo59["data_bytes"] / float(sinfo59["sample_rate"] * sinfo59["channels"] * (sinfo59["bits"] // 8))
+        require(sinfo59["peak_linear"] > 0.001 and abs(sdur59 - 1.5) < 0.05,
+                f"#59 rendered WAV must be non-silent and ~1.5s slice: dur={sdur59} info={sinfo59}")
+        require(isinstance(sd59.get("lufs_i"), (int, float)), f"#59 lufs_i computed on mini CLI result: {str(sd59)[:600]}")
+        require(sd59.get("slow_render") is not True and not sd59.get("slow_render_warning"), f"#59 render_via_cli must not carry slow_render warning: {sd59.get('slow_render')} {sd59.get('slow_render_warning')}")
+
+        var_dir = e2e.work / "r59_variants"
+        var_v, var_err = e2e.call_meta(c, "render_fx_chain_to_file", {
+            "render_via_cli": True, "input_path": fx_in, "output_dir": str(var_dir),
+            "output_path": str(var_dir / "base.wav"), "source_track_index": ti_a,
+            "start_time": 0.25, "end_time": 1.75, "sample_format": "float32", "overwrite": True,
+            "cli_timeout_seconds": 120,
+            "variants": [{"label": "flat", "gain_db": 0.0}, {"label": "soft", "gain_db": -12.0}],
+            "check_baseline": {"baseline_wav": str(r59_single), "max_lufs_delta_db": 0.5, "max_zone_delta_db": 2.0},
+        }, timeout=150)
+        require(not var_err and var_v.get("success") is True, f"#59 variants mini-CLI batch failed: {str(var_v)[:1400]}")
+        vd59 = var_v.get("data") or {}
+        vrows59 = vd59.get("variants") or []
+        require(len(vrows59) == 2 and all(Path(v["output"]).is_file() for v in vrows59), f"#59 variants rows/outputs wrong: {str(vd59)[:800]}")
+        p0 = wav_info(vrows59[0]["output"])["peak_dbfs"]
+        p1 = wav_info(vrows59[1]["output"])["peak_dbfs"]
+        require(abs((p0 - p1) - 12.0) < 1.2, f"#59 variant gain_db -12 must drop peak by ~12 dB: p0={p0} p1={p1}")
+        require(vd59.get("fidelity_verified") is True, f"#59 variant[0] identical to single baseline must pass fidelity guard: {str(vd59.get('fidelity'))[:600]} warn={vd59.get('fidelity_warning')}")
+
+        # Async variant with deliberately wrong baseline (soft -12 dB file) -> fidelity_verified=False + warning after job finish.
+        soft_wav = vrows59[1]["output"]
+        as59, as_err = e2e.call_meta(c, "render_fx_chain_to_file", {
+            "render_via_cli": True, "async": True, "input_path": fx_in,
+            "output_path": str(e2e.work / "r59_async.wav"), "source_track_index": ti_a,
+            "start_time": 0.25, "end_time": 1.75, "sample_format": "float32", "overwrite": True,
+            "cli_timeout_seconds": 120,
+            "check_baseline": {"baseline_wav": soft_wav, "max_lufs_delta_db": 0.3, "max_zone_delta_db": 1.5},
+        }, timeout=30)
+        require(not as_err and as59.get("success") is True and (as59.get("data") or {}).get("job_id"), f"#59 async start failed: {str(as59)[:700]}")
+        j59_id = as59["data"]["job_id"]
+        jst, jst_err = e2e.call_meta(c, "track_job_status", {"job_id": j59_id, "wait": True, "timeout_seconds": 120}, timeout=150)
+        require(not jst_err and jst.get("success") is True, f"#59 async track_job_status failed: {str(jst)[:900]}")
+        jd59 = jst.get("data") or {}
+        res59 = jd59.get("result") or ((jd59.get("job") or {}).get("result") or {})
+        require(jd59.get("job_state") == "finished" and res59.get("fidelity_verified") is False and isinstance(res59.get("fidelity_warning"), str) and res59.get("fidelity_warning"),
+                f"#59 async finished result must carry fidelity_verified=false and fidelity_warning: state={jd59.get('job_state')} res_keys={list(res59.keys())} fw={res59.get('fidelity_warning')}")
+
+        live_after59 = e2e.run_lua(c, mfx_probe)
+        require(int(live_after59["n"]) == int(live_before59["n"]), f"#59 live track count changed: {live_before59} -> {live_after59}")
+        require(int(live_after59["mfx_n"]) == int(live_before59["mfx_n"]) and live_after59["mfx_en"] == live_before59["mfx_en"],
+                f"#59 live master FX count/enabled flags changed: {live_before59} -> {live_after59}")
+        require(bool(live_after59["dirty"]) == bool(live_before59["dirty"]), f"#59 IsProjectDirty changed: {live_before59} -> {live_after59}")
 
         return {
             "stems_manifest_written": True,
@@ -2849,9 +2950,57 @@ def run_plan_execute_live(e2e: Any, c: Any) -> dict[str, Any]:
         require(len(full_calls.get("results") or []) == 2 and isinstance(calls_f.get("results_path"), str),
                 f"full results file content wrong: {str(full_calls)[:500]}")
 
+        # 7. #57: script batch in one batch.execute round trip + rollback_on_error on expect fail restores real D_VOL.
+        ro_t, ro_terr = e2e.call_meta(c, "plan_execute", {
+            "preflight": False,
+            "steps": [
+                {"tool": "project_get_info", "args": {}},
+                {"tool": "project_get_info", "args": {}},
+            ],
+        }, timeout=30)
+        require(not ro_terr and ro_t.get("success") is True and (ro_t.get("stats") or {}).get("tool_batches") == 1,
+                f"#57 read-only tool batch must group into 1 tool_batch: {str(ro_t)[:800]}")
+
+        vb = float(e2e.run_lua(c, f"return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, {ti}), 'D_VOL')"))
+        try:
+            srb, srb_err = e2e.call_meta(c, "plan_execute", {
+                "rollback_on_error": True, "preflight": False,
+                "steps": [
+                    {"lua": "reaper.SetMediaTrackInfo_Value(reaper.GetTrack(0, args.ti), 'D_VOL', args.v); return 11",
+                     "args": {"ti": ti, "v": round(vb * 0.6, 6)}},
+                    {"lua": "reaper.SetMediaTrackInfo_Value(reaper.GetTrack(0, args.ti), 'D_VOL', args.v); return 42",
+                     "args": {"ti": ti, "v": round(vb * 0.4, 6)},
+                     "expect": {"path": "return_value", "op": "eq", "value": 999}},
+                ],
+            }, timeout=30)
+            require(srb_err and srb.get("success") is False and srb.get("rolled_back") is True
+                    and (srb.get("error") or {}).get("code") == "EXPECT_FAILED_ROLLED_BACK",
+                    f"#57 expected EXPECT_FAILED_ROLLED_BACK envelope: {str(srb)[:1000]}")
+            v_after_rb = float(e2e.run_lua(c, f"return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, {ti}), 'D_VOL')"))
+            require(abs(v_after_rb - vb) < 1e-5,
+                    f"#57 rollback_on_error did NOT restore D_VOL in REAPER: before={vb}, after={v_after_rb}")
+
+            lbatch, lbatch_err = e2e.call_meta(c, "plan_execute", {
+                "preflight": False,
+                "steps": [
+                    {"lua": "return 2 * (args.n or 1)", "args": {"n": 3}, "pick": ["return_value"]},
+                    {"lua": "return (args.n or 1) + 10", "args": {"n": 4}, "pick": ["return_value"]},
+                    {"lua": "return 7", "args": {}, "pick": ["return_value"]},
+                ],
+            }, timeout=30)
+            require(not lbatch_err and lbatch.get("success") is True
+                    and (lbatch.get("stats") or {}).get("script_batches") == 1
+                    and (lbatch.get("stats") or {}).get("lua_calls") == 3,
+                    f"#57 3 lua steps must run as 1 script_batch with 3 lua calls: {str(lbatch)[:1000]}")
+            rvs = [((st.get("summary") or {}).get("return_value")) for st in (lbatch.get("steps") or [])]
+            require(rvs == [6, 14, 7], f"#57 batched lua per-step return_value/pick mismatch: {lbatch.get('steps')}")
+        finally:
+            e2e.run_lua(c, f"reaper.SetMediaTrackInfo_Value(reaper.GetTrack(0, {ti}), 'D_VOL', {vb})")
+
         return {
             "reaper_api_call_named_args": True,
             "preflight_zero_side_effects_and_signature": True,
+            "issue57_tool_and_script_batches_and_rollback": True,
             "grouping_batches_cmds_stats": pst,
             "twenty_bridge_cmds_single_batch_wall_s": round(el20, 3),
             "continue_dependency_skip_and_expect": True,

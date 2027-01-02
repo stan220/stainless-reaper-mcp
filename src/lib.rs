@@ -7,6 +7,7 @@ pub mod config;
 pub mod consolidated;
 pub mod file_tools;
 pub mod fragment_compare;
+pub mod fx_chain_cli;
 pub mod guide;
 pub mod host;
 pub mod install;

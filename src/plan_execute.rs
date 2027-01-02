@@ -53,6 +53,9 @@ pub struct PlanStepInput {
     /// For lua steps: roll back partial edits on Lua error/timeout via bridge undo (default true).
     #[serde(default)]
     pub atomic_undo: Option<bool>,
+    /// For tool steps: shorthand for args.dry_run = true (validates that target tool supports dry_run). Steps with dry_run true are grouped with read-only tool batches.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -77,6 +80,15 @@ pub struct PlanExecuteParams {
     /// Max approximate compact JSON size of returned summary in bytes (default 8192, min 1024, max 65536). Middle success rows omitted with `omitted` count first; failure rows and errors kept first.
     #[serde(default)]
     pub max_response_chars: Option<usize>,
+    /// Greedy grouping of consecutive read-only / dry_run tool steps into internal tool batches without bridge undo blocks (default true; false disables). Pass batch_tools: true explicitly to ALSO group mutating tool steps into ONE shared bridge transaction/undo block that rolls back together on tool failure (and on expect failure when rollback_on_error=true).
+    #[serde(default)]
+    pub batch_tools: Option<bool>,
+    /// Greedy grouping of >=2 compatible consecutive lua/script_path steps into ONE batch.execute of script.run commands: 1 bridge round trip and 1 shared undo block (default true). Groups break on $ref, expect on non-last step, atomic/suppress_undo/atomic_undo mismatch. Inner script.run uses suppress_undo=true under atomic group so outer undo block is single.
+    #[serde(default)]
+    pub batch_scripts: Option<bool>,
+    /// Rollback groups and mutating single steps via bridge transaction.begin/transaction.end on step error OR failed expect (default false: expect failures keep previous non-auto-undo behavior). When true, expect failure returns error.code EXPECT_FAILED_ROLLED_BACK with rolled_back=true, undone_steps and rolled_back_count, and rolled-back sibling rows carry rolled_back=true instead of false success.
+    #[serde(default)]
+    pub rollback_on_error: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +111,9 @@ pub struct PreparedStep {
     pub atomic: bool,
     pub suppress_undo: bool,
     pub atomic_undo: bool,
+    pub tool_batchable: bool,
+    pub readonly_or_dry: bool,
+    pub script_batchable: bool,
 }
 
 impl PreparedStep {
@@ -412,26 +427,62 @@ pub fn collect_ref_roots(v: &Value, out: &mut HashSet<String>) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecGroup {
     BridgeBatch(Vec<usize>),
+    ToolBatch(Vec<usize>),
+    ScriptBatch(Vec<usize>),
     Single(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupKind {
+    Bridge,
+    Tool,
+    Script,
 }
 
 pub fn plan_execution_groups(steps: &[PreparedStep]) -> Vec<ExecGroup> {
     let mut groups = Vec::new();
     let mut pending: Vec<usize> = Vec::new();
+    let mut pending_kind: Option<GroupKind> = None;
     let mut pending_atomic = true;
+    let mut pending_suppress_undo = false;
+    let mut pending_atomic_undo = true;
 
-    let flush = |pending: &mut Vec<usize>, groups: &mut Vec<ExecGroup>| {
-        if !pending.is_empty() {
-            groups.push(ExecGroup::BridgeBatch(std::mem::take(pending)));
+    let flush = |pending: &mut Vec<usize>, kind: Option<GroupKind>, groups: &mut Vec<ExecGroup>| {
+        if pending.is_empty() {
+            return;
+        }
+        let idxs = std::mem::take(pending);
+        match kind {
+            Some(GroupKind::Bridge) => groups.push(ExecGroup::BridgeBatch(idxs)),
+            Some(GroupKind::Tool) if idxs.len() >= 2 => groups.push(ExecGroup::ToolBatch(idxs)),
+            Some(GroupKind::Script) if idxs.len() >= 2 => groups.push(ExecGroup::ScriptBatch(idxs)),
+            _ => {
+                for i in idxs {
+                    groups.push(ExecGroup::Single(i));
+                }
+            }
+        }
+    };
+
+    let kind_of = |st: &PreparedStep| -> Option<GroupKind> {
+        if st.is_bridge_batchable() {
+            Some(GroupKind::Bridge)
+        } else if matches!(st.target, StepTarget::Tool(_)) && st.tool_batchable {
+            Some(GroupKind::Tool)
+        } else if matches!(st.target, StepTarget::Script { .. }) && st.script_batchable {
+            Some(GroupKind::Script)
+        } else {
+            None
         }
     };
 
     for (j, st) in steps.iter().enumerate() {
-        if !st.is_bridge_batchable() {
-            flush(&mut pending, &mut groups);
+        let Some(kind) = kind_of(st) else {
+            flush(&mut pending, pending_kind, &mut groups);
+            pending_kind = None;
             groups.push(ExecGroup::Single(j));
             continue;
-        }
+        };
         if !pending.is_empty() {
             let last_idx = *pending.last().expect("pending non-empty");
             let last_expect = steps[last_idx].expect.is_some();
@@ -440,21 +491,31 @@ pub fn plan_execution_groups(steps: &[PreparedStep]) -> Vec<ExecGroup> {
             let intra_ref = refs.iter().any(|r| {
                 r == "prev"
                     || r == "results"
-                    || pending.iter().any(|k| {
-                        st_key_matches_step(r, &steps[*k])
-                    })
+                    || pending.iter().any(|k| st_key_matches_step(r, &steps[*k]))
             });
             let atomic_diff = st.atomic != pending_atomic;
-            if last_expect || intra_ref || atomic_diff || pending.len() >= 100 {
-                flush(&mut pending, &mut groups);
+            let script_undo_diff = kind == GroupKind::Script
+                && (st.suppress_undo != pending_suppress_undo || st.atomic_undo != pending_atomic_undo);
+            if pending_kind != Some(kind)
+                || last_expect
+                || intra_ref
+                || atomic_diff
+                || script_undo_diff
+                || pending.len() >= 100
+            {
+                flush(&mut pending, pending_kind, &mut groups);
+                pending_kind = None;
             }
         }
         if pending.is_empty() {
+            pending_kind = Some(kind);
             pending_atomic = st.atomic;
+            pending_suppress_undo = st.suppress_undo;
+            pending_atomic_undo = st.atomic_undo;
         }
         pending.push(j);
     }
-    flush(&mut pending, &mut groups);
+    flush(&mut pending, pending_kind, &mut groups);
     groups
 }
 
@@ -555,6 +616,9 @@ pub fn validate_local_steps(
     let mut seen_ids: HashMap<&str, usize> = HashMap::new();
     let mut prepared: Vec<PreparedStep> = Vec::with_capacity(n);
     let default_atomic = params.atomic.unwrap_or(true);
+    let readonly_tool_batch = params.batch_tools.unwrap_or(true);
+    let mutating_tool_batch = params.batch_tools == Some(true);
+    let script_batch_enabled = params.batch_scripts.unwrap_or(true);
 
     for (idx, st) in params.steps.iter().enumerate() {
         let label = format!("steps[{idx}]");
@@ -592,7 +656,10 @@ pub fn validate_local_steps(
             errors.push(json!({"step_index": idx, "code": "INVALID_PARAMETER", "message": msg}));
         }
 
-        let args_v = st.args.clone().unwrap_or_else(|| json!({}));
+        let mut args_v = st.args.clone().unwrap_or_else(|| json!({}));
+        let mut tool_batchable = false;
+        let mut readonly_or_dry = false;
+        let mut script_batchable = false;
         let target = if let Some(tname) = &st.tool {
             let req = tname.trim().to_string();
             if req.is_empty() || surface::is_meta_tool(&req) {
@@ -614,6 +681,18 @@ pub fn validate_local_steps(
                 errors.push(json!({"step_index": idx, "code": if surface.read_only { "READ_ONLY_PROFILE" } else { "TOOL_NOT_IN_PROFILE" }, "message": format!("Tool '{canonical}' not allowed by active surface/read-only profile")}));
                 continue;
             }
+            if st.dry_run == Some(true) {
+                let supports_dry = tool.input_schema.get("properties").and_then(Value::as_object).is_some_and(|m| m.contains_key("dry_run"));
+                if !supports_dry {
+                    errors.push(json!({"step_index": idx, "code": "DRY_RUN_UNSUPPORTED", "message": format!("{label}.dry_run=true but tool '{canonical}' does not declare dry_run support")}));
+                    continue;
+                }
+                if let Some(m) = args_v.as_object_mut() {
+                    m.insert("dry_run".to_string(), json!(true));
+                }
+            }
+            readonly_or_dry = target_ro || args_v.get("dry_run").and_then(Value::as_bool) == Some(true);
+            tool_batchable = (readonly_or_dry && readonly_tool_batch) || mutating_tool_batch;
             let Some(raw_map) = args_v.as_object() else {
                 errors.push(json!({"step_index": idx, "code": "INVALID_PARAMETER", "message": format!("{label}.args for tool step must be a JSON object")}));
                 continue;
@@ -661,12 +740,14 @@ pub fn validate_local_steps(
                 errors.push(json!({"step_index": idx, "code": "INVALID_PARAMETER", "message": format!("{label}.lua code must be non-empty")}));
                 continue;
             }
+            script_batchable = script_batch_enabled;
             StepTarget::Script { code: Some(code.clone()), path: None }
         } else if let Some(sp) = &st.script_path {
             if sp.trim().is_empty() {
                 errors.push(json!({"step_index": idx, "code": "INVALID_PARAMETER", "message": format!("{label}.script_path must be non-empty")}));
                 continue;
             }
+            script_batchable = script_batch_enabled;
             StepTarget::Script { code: None, path: Some(sp.clone()) }
         } else {
             unreachable!("target_count checked == 1 above");
@@ -683,6 +764,9 @@ pub fn validate_local_steps(
             atomic: st.atomic.unwrap_or(default_atomic),
             suppress_undo: st.suppress_undo.unwrap_or(false),
             atomic_undo: st.atomic_undo.unwrap_or(true),
+            tool_batchable,
+            readonly_or_dry,
+            script_batchable,
         });
     }
 
@@ -1067,6 +1151,7 @@ mod tests {
             PreparedStep {
                 index: i, id: Some(format!("s{i}")), target, args, expect: if expect { Some(json!({"path": "ok", "op": "truthy"})) } else { None },
                 pick: None, timeout_seconds: None, atomic: atomic.unwrap_or(true), suppress_undo: false, atomic_undo: true,
+                tool_batchable: false, readonly_or_dry: false, script_batchable: false,
             }
         };
         let steps = vec![
@@ -1123,6 +1208,51 @@ mod tests {
         let kept_rows = shaped["steps"].as_array().unwrap();
         assert!(kept_rows.iter().any(|r| r["ok"] == json!(false)), "failure rows kept");
         assert!(shaped["omitted"].as_u64().unwrap_or(0) > 0);
+    }
+
+
+    #[test]
+    fn grouping_tool_and_script_batches_and_boundaries() {
+        let base = |i: usize, target: StepTarget| PreparedStep {
+            index: i, id: None, target, args: json!({}), expect: None, pick: None,
+            timeout_seconds: None, atomic: true, suppress_undo: false, atomic_undo: true,
+            tool_batchable: false, readonly_or_dry: true, script_batchable: false,
+        };
+        let mut steps = vec![
+            base(0, StepTarget::Tool("project_get_info".into())),
+            base(1, StepTarget::Tool("project_get_info".into())),
+            base(2, StepTarget::Script { code: Some("return 1".into()), path: None }),
+            base(3, StepTarget::Script { code: Some("return 2".into()), path: None }),
+            base(4, StepTarget::Script { code: Some("return 3".into()), path: None }),
+            base(5, StepTarget::Script { code: Some("return 4".into()), path: None }),
+        ];
+        steps[0].tool_batchable = true;
+        steps[1].tool_batchable = true;
+        for s in steps.iter_mut().skip(2) { s.script_batchable = true; }
+        let groups = plan_execution_groups(&steps);
+        assert_eq!(groups, vec![
+            ExecGroup::ToolBatch(vec![0, 1]),
+            ExecGroup::ScriptBatch(vec![2, 3, 4, 5]),
+        ], "{groups:?}");
+
+        // Intra-group $ref breaks script group; singleton script falls back to Single.
+        steps[3].args = json!({"x": "$2.return_value"});
+        let g2 = plan_execution_groups(&steps);
+        assert_eq!(g2, vec![
+            ExecGroup::ToolBatch(vec![0, 1]),
+            ExecGroup::Single(2),
+            ExecGroup::ScriptBatch(vec![3, 4, 5]),
+        ], "{g2:?}");
+
+        // expect on non-last step breaks group; singleton script falls back to Single.
+        steps[3].args = json!({});
+        steps[2].expect = Some(json!({"path": "return_value"}));
+        let g3 = plan_execution_groups(&steps);
+        assert_eq!(g3, vec![
+            ExecGroup::ToolBatch(vec![0, 1]),
+            ExecGroup::Single(2),
+            ExecGroup::ScriptBatch(vec![3, 4, 5]),
+        ], "{g3:?}");
     }
 
     #[test]

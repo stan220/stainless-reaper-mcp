@@ -2150,6 +2150,228 @@ struct FxListPresetsParams {
     enumerate_names: bool,
 }
 
+fn tname_of(step: &crate::plan_execute::PreparedStep) -> &str {
+    match &step.target {
+        crate::plan_execute::StepTarget::Tool(t) => t.as_str(),
+        _ => "",
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+struct BridgeStatusParams {
+    /// Compact token-saving status dict (~424 B): alive, versions, heartbeat_age_ms, suspected_main_thread_stall, track/item counts, project_file_path, etc. Omits operation_log and hash prefixes. Default false returns full status.
+    #[serde(default)]
+    brief: Option<bool>,
+    /// Include operation_log summary object (default true; pass false to omit it on repeated health polls).
+    #[serde(default)]
+    include_operation_log: Option<bool>,
+}
+
+struct SingleCallShaping {
+    pick: Option<FieldProjection>,
+    include_results: bool,
+    output_path: Option<String>,
+}
+
+struct PlanGroupOutcome {
+    executed: bool,
+    skip_reason: &'static str,
+    body_v: Value,
+    failed_b: bool,
+    ou: bool,
+    err_override: Option<Value>,
+    expect_fails: Vec<Value>,
+    el_ms: u64,
+}
+
+struct PlanExecAcc {
+    step_results: Vec<Option<Value>>,
+    prev_ok_index: Option<usize>,
+    rows_by_index: Vec<Option<Value>>,
+    full_by_index: Vec<Option<crate::plan_execute::StepFullRecord>>,
+    errors: Vec<Value>,
+    failed_index: Option<usize>,
+    stop_plan: bool,
+    st_renders_done: usize,
+    rolled_back_steps: usize,
+    undone_steps: u64,
+    any_rollback: bool,
+}
+
+impl PlanExecAcc {
+    fn new(n: usize) -> Self {
+        Self {
+            step_results: vec![None; n],
+            prev_ok_index: None,
+            rows_by_index: vec![None; n],
+            full_by_index: vec![None; n],
+            errors: Vec::new(),
+            failed_index: None,
+            stop_plan: false,
+            st_renders_done: 0,
+            rolled_back_steps: 0,
+            undone_steps: 0,
+            any_rollback: false,
+        }
+    }
+
+    fn mark_skipped(&mut self, idx: usize, reason: &str, prepared: &[crate::plan_execute::PreparedStep]) {
+        let st = &prepared[idx];
+        let mut row = json!({"index": st.index, "ok": false, "skipped": true, "reason": reason});
+        if let Some(id) = &st.id {
+            row["id"] = json!(id);
+        }
+        self.rows_by_index[idx] = Some(row);
+        self.full_by_index[idx] = Some(crate::plan_execute::StepFullRecord {
+            index: st.index, id: st.id.clone(), ok: false, skipped: true,
+            reason: Some(reason.to_string()), elapsed_ms: 0, result: None, error: None, expect_failures: None,
+        });
+    }
+
+    fn mark_rolled_sibling(&mut self, idx: usize, body_v: &Value, el_ms: u64, prepared: &[crate::plan_execute::PreparedStep]) {
+        use crate::plan_execute as pe;
+        let step = &prepared[idx];
+        let mut row = pe::compact_step_row(step, false, Some(body_v), None);
+        row["skipped"] = json!(true);
+        row["reason"] = json!("rolled_back");
+        row["rolled_back"] = json!(true);
+        row["executed"] = json!(true);
+        self.rows_by_index[idx] = Some(row);
+        self.full_by_index[idx] = Some(pe::StepFullRecord {
+            index: step.index, id: step.id.clone(), ok: false, skipped: true,
+            reason: Some("rolled_back".into()), elapsed_ms: el_ms, result: Some(body_v.clone()), error: None, expect_failures: None,
+        });
+        self.step_results[idx] = None;
+        self.rolled_back_steps += 1;
+        self.any_rollback = true;
+    }
+
+    fn apply_outcomes(
+        &mut self,
+        prepared: &[crate::plan_execute::PreparedStep],
+        exec_indices: &[usize],
+        outcomes: Vec<PlanGroupOutcome>,
+        rows_rolled: bool,
+        on_error: &str,
+    ) {
+        use crate::plan_execute as pe;
+        for (pos, &idx) in exec_indices.iter().enumerate() {
+            let o = &outcomes[pos];
+            let step = &prepared[idx];
+            if !o.executed {
+                self.step_results[idx] = None;
+                if rows_rolled {
+                    let reason = if o.skip_reason == "batch_stopped" { "group_rolled_back" } else { o.skip_reason };
+                    let mut row = json!({"index": step.index, "ok": false, "skipped": true, "reason": reason, "rolled_back": true});
+                    if let Some(id) = &step.id {
+                        row["id"] = json!(id);
+                    }
+                    self.rows_by_index[idx] = Some(row);
+                    self.full_by_index[idx] = Some(pe::StepFullRecord {
+                        index: step.index, id: step.id.clone(), ok: false, skipped: true,
+                        reason: Some(reason.to_string()), elapsed_ms: 0, result: None, error: None, expect_failures: None,
+                    });
+                    self.rolled_back_steps += 1;
+                    self.any_rollback = true;
+                } else {
+                    self.mark_skipped(idx, o.skip_reason, prepared);
+                }
+                continue;
+            }
+            if o.failed_b {
+                let mut err_obj = o.err_override.clone().unwrap_or_else(|| {
+                    o.body_v.get("error").cloned().unwrap_or_else(|| json!({"message": o.body_v.to_string()}))
+                });
+                if rows_rolled && let Some(m) = err_obj.as_object_mut() {
+                    m.insert("rolled_back".to_string(), json!(true));
+                }
+                let mut row = pe::compact_step_row(step, false, Some(&o.body_v), Some(err_obj.clone()));
+                if rows_rolled {
+                    row["rolled_back"] = json!(true);
+                    self.rolled_back_steps += 1;
+                    self.any_rollback = true;
+                }
+                self.step_results[idx] = None;
+                self.errors.push(json!({"step_index": step.index, "id": step.id, "error": err_obj}));
+                self.rows_by_index[idx] = Some(row);
+                self.full_by_index[idx] = Some(pe::StepFullRecord {
+                    index: step.index, id: step.id.clone(), ok: false, skipped: false,
+                    reason: if rows_rolled { Some("rolled_back".into()) } else { None },
+                    elapsed_ms: o.el_ms, result: Some(o.body_v.clone()), error: Some(err_obj), expect_failures: None,
+                });
+                if self.failed_index.is_none() {
+                    self.failed_index = Some(step.index);
+                }
+                if on_error == "stop" || o.ou {
+                    self.stop_plan = true;
+                }
+            } else if !o.expect_fails.is_empty() {
+                let code = if rows_rolled { "EXPECT_FAILED_ROLLED_BACK" } else { "EXPECT_FAILED" };
+                let msg = if rows_rolled {
+                    "Post-step expect assertion failed; shared bridge transaction rolled back"
+                } else {
+                    "Post-step expect assertion failed after step executed (not auto-undone)"
+                };
+                let mut err_obj = json!({"code": code, "message": msg, "failures": o.expect_fails});
+                if rows_rolled {
+                    err_obj["rolled_back"] = json!(true);
+                    self.rolled_back_steps += 1;
+                    self.any_rollback = true;
+                }
+                let mut row = pe::compact_step_row(step, false, Some(&o.body_v), Some(err_obj.clone()));
+                row["executed"] = json!(true);
+                row["expect_failed"] = json!(true);
+                row["expect_failures"] = Value::Array(o.expect_fails.clone());
+                if rows_rolled {
+                    row["rolled_back"] = json!(true);
+                }
+                self.errors.push(json!({"step_index": step.index, "id": step.id, "error": err_obj}));
+                self.rows_by_index[idx] = Some(row);
+                self.full_by_index[idx] = Some(pe::StepFullRecord {
+                    index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: Some("expect_failed".into()),
+                    elapsed_ms: o.el_ms, result: Some(o.body_v.clone()),
+                    error: if rows_rolled { Some(err_obj) } else { None },
+                    expect_failures: Some(Value::Array(o.expect_fails.clone())),
+                });
+                self.step_results[idx] = if rows_rolled { None } else { Some(o.body_v.clone()) };
+                if !rows_rolled {
+                    self.prev_ok_index = Some(idx);
+                }
+                if self.failed_index.is_none() {
+                    self.failed_index = Some(step.index);
+                }
+                if on_error == "stop" {
+                    self.stop_plan = true;
+                }
+            } else if rows_rolled {
+                self.mark_rolled_sibling(idx, &o.body_v, o.el_ms, prepared);
+            } else {
+                let body_v = &o.body_v;
+                if body_v.get("data").and_then(|d| d.get("rendered")).and_then(Value::as_bool) == Some(true)
+                    || (matches!(&step.target, pe::StepTarget::Tool(t) if t.starts_with("render_"))
+                        && body_v.get("data").and_then(|d| d.get("files")).is_some())
+                {
+                    self.st_renders_done += 1;
+                }
+                self.step_results[idx] = Some(body_v.clone());
+                self.prev_ok_index = Some(idx);
+                self.rows_by_index[idx] = Some(pe::compact_step_row(step, true, Some(body_v), None));
+                self.full_by_index[idx] = Some(pe::StepFullRecord {
+                    index: step.index, id: step.id.clone(), ok: true, skipped: false, reason: None,
+                    elapsed_ms: o.el_ms, result: Some(body_v.clone()), error: None, expect_failures: None,
+                });
+            }
+        }
+        if rows_rolled {
+            self.errors.push(json!({
+                "step_index": exec_indices.first().map(|&i| prepared[i].index),
+                "group_rolled_back": true,
+                "rolled_back": true,
+            }));
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxEqBandsParams {
     /// Track index (0-based) or -1 for master.
@@ -5245,7 +5467,73 @@ struct RenderFxChainToFileParams {
     run_async: bool,
     /// Preview source chain/FX indices, bounds and cleanup plan without creating a temp track or rendering (also bypasses reaper_tool_call describe guard).
     #[serde(default)]
-    dry_run: bool,
+    pub dry_run: bool,
+    /// Render via an isolated mini-.rpp child process (`reaper -renderproject`) instead of modal live bridge render. Never creates a temp track on live project, never disables live master FX, never dirties live project and never blocks live bridge main thread. Live FX chain is extracted read-only via render.fx_chain_source (fxchain_b64 of verbatim <FXCHAIN>) and embedded verbatim. Single mode renders master mix of the 1-track mini project; `variants` mode renders N track stems in ONE child pass. Supports async:true (track_job_status/track_job_cancel). `start_time`/`end_time` here are input-file seconds mapped to output timeline 0. WAV output only (float32 default).
+    #[serde(default)]
+    pub render_via_cli: bool,
+    /// Output directory for auto-named variant WAVs in `variants` mode (`<safe_label>.wav`). Falls back to parent folder of `output_path`.
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    /// Batch FX chain variants rendered in ONE child pass (`render_via_cli: true` required). Each variant can override `input_path`, track `gain_db` (pre-FX track fader gain in mini .rpp) and/or full `fx_chain_rpp` (verbatim `<FXCHAIN>` replacement block, or raw BYPASS/FX blocks) or `fx_indices` subset of source chain. Binary plugin chunk param patching is intentionally NOT done inside SRM core.
+    #[serde(default)]
+    pub variants: Option<Vec<RenderFxChainVariantSpec>>,
+    /// Optional full `<FXCHAIN>` RPP block string (or raw BYPASS/FX block lines) to use as base chain instead of extracting from live track (mutually exclusive with fx_indices). Useful for offline/replayed FX chain RPP.
+    #[serde(default)]
+    pub fx_chain_rpp: Option<String>,
+    /// WAV sample format for render_via_cli: "float32" (default, preserves >0 dBFS peaks), "int24" or "int16" (or bit_depth 16/24/32).
+    #[serde(default)]
+    pub sample_format: Option<String>,
+    /// WAV bit depth override for render_via_cli: 16 (int16), 24 (int24) or 32 (float32, default); mutually exclusive with render_cfg_base64.
+    #[serde(default)]
+    pub bit_depth: Option<u32>,
+    /// Explicit RENDER_FORMAT base64 override for render_via_cli (mutually exclusive with sample_format/bit_depth).
+    #[serde(default)]
+    pub render_cfg_base64: Option<String>,
+    /// Output sample rate for mini project (default: sample rate of first input WAV).
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    /// Optional pre-render delay warmup seconds for mini project (default 0 = off; rounds to integer seconds for RENDER_QDELAY, sets pre-delay bit 16<<16 in RENDER_STEMS). Range 0..60.
+    #[serde(default)]
+    pub render_delay_seconds: Option<f64>,
+    /// Child process timeout in seconds for render_via_cli (default 600, 1..7200).
+    #[serde(default)]
+    pub cli_timeout_seconds: Option<f64>,
+    /// Baseline fidelity guard (render_via_cli only): after render, compares output (variant[0] by default, or all variants with check_all_variants=true) against baseline_wav via native Rust LUFS-I and 5-zone RMS metrics. Returns fidelity_verified bool, fidelity comparison details and fidelity_warning string on threshold breach (top-level render success stays true so outputs remain inspectable).
+    #[serde(default)]
+    pub check_baseline: Option<RenderFxChainBaselineSpec>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderFxChainVariantSpec {
+    /// Variant label (unique; used as track name and auto WAV filename `<safe_label>.wav` inside output_dir).
+    pub label: String,
+    /// Optional per-variant input WAV/audio file (default top-level input_path).
+    #[serde(default)]
+    pub input_path: Option<String>,
+    /// Pre-FX track fader gain in dB for this variant in mini .rpp (default 0 dB).
+    #[serde(default)]
+    pub gain_db: Option<f64>,
+    /// Optional full `<FXCHAIN>` RPP block (or raw BYPASS/FX block lines) for this variant (mutually exclusive with fx_indices).
+    #[serde(default)]
+    pub fx_chain_rpp: Option<String>,
+    /// Optional source chain FX indices subset for this variant (mutually exclusive with fx_chain_rpp).
+    #[serde(default)]
+    pub fx_indices: Option<Vec<i64>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderFxChainBaselineSpec {
+    /// Absolute path to cached reference WAV rendered with identical reference settings (make variant[0] the unchanged reference pass).
+    pub baseline_wav: String,
+    /// Max allowed |LUFS-I delta| in dB (default 0.3).
+    #[serde(default)]
+    pub max_lufs_delta_db: Option<f64>,
+    /// Max allowed absolute zone RMS delta across the 5 perceptual zones in dB (default 1.5).
+    #[serde(default)]
+    pub max_zone_delta_db: Option<f64>,
+    /// Also compare variants 1..N against baseline_wav (default false = compare variant[0] / single output only).
+    #[serde(default)]
+    pub check_all_variants: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -6466,6 +6754,9 @@ fn enhance_fx_chain_result_json(raw: String) -> String {
             data.insert("true_peak_dbtp".into(), l.get("true_peak_dbtp").cloned().unwrap_or(Value::Null));
             data.insert("flat_top_ratio".into(), l.get("flat_top_ratio").cloned().unwrap_or(Value::Null));
         }
+    }
+    if let Some(d) = payload.get_mut("data") {
+        crate::fx_chain_cli::enrich_fx_chain_cli_result_data(d);
     }
     serde_json::to_string_pretty(&payload).unwrap_or(enriched)
 }
@@ -8449,6 +8740,37 @@ impl ReaperUnifiedServer {
             .unwrap_or_else(|e| json!({"success": false, "error": {"code": "PARSE_ERROR", "message": e.to_string()}}))
     }
 
+    async fn plan_tx_begin(&self, undo_label: &str) -> Result<(), Value> {
+        let b = self
+            .execute_bridge_json_direct(
+                "transaction.begin",
+                json!({"undo_label": undo_label}),
+                Some(undo_label.to_string()),
+            )
+            .await;
+        if b.get("success").and_then(Value::as_bool) == Some(true) {
+            Ok(())
+        } else {
+            Err(b.get("error").cloned().unwrap_or(b))
+        }
+    }
+
+    async fn plan_tx_end(&self, committed: bool, undo_label: &str) -> (bool, u64, Value) {
+        let end_resp = self
+            .execute_bridge_json_direct(
+                "transaction.end",
+                json!({"committed": committed, "undo_label": undo_label}),
+                Some(undo_label.to_string()),
+            )
+            .await;
+        let end_data = end_resp.get("data").cloned().unwrap_or(Value::Null);
+        let rolled = !committed
+            && end_resp.get("success").and_then(Value::as_bool) == Some(true)
+            && end_data.get("rolled_back").and_then(Value::as_bool).unwrap_or(false);
+        let undone = end_data.get("undone_steps").and_then(Value::as_u64).unwrap_or(0);
+        (rolled, undone, end_resp)
+    }
+
     async fn execute_plan_execute(
         &self,
         params: crate::plan_execute::PlanExecuteParams,
@@ -8514,74 +8836,82 @@ impl ReaperUnifiedServer {
 
         let prev_undo = self.set_undo_label_override(Some(undo_label.clone()));
 
+        let rollback_on_error = params.rollback_on_error.unwrap_or(false);
         let (mut body, full_records) = async {
             let n_steps = prepared.len();
-            let mut step_results: Vec<Option<Value>> = vec![None; n_steps];
             let mut id_to_index = std::collections::HashMap::new();
             for st in &prepared {
                 if let Some(id) = &st.id {
                     id_to_index.insert(id.clone(), st.index);
                 }
             }
-            let mut prev_ok_index: Option<usize> = None;
-            let mut rows_by_index: Vec<Option<Value>> = vec![None; n_steps];
-            let mut full_by_index: Vec<Option<pe::StepFullRecord>> = vec![None; n_steps];
-            let mut errors: Vec<Value> = Vec::new();
-            let mut failed_index: Option<usize> = None;
+            let mut acc = PlanExecAcc::new(n_steps);
             let mut preflight_failed = false;
-            let mut stop_plan = false;
             let mut st_bridge_batches = 0usize;
             let mut st_bridge_cmds = 0usize;
             let mut st_tool_calls = 0usize;
             let mut st_lua_calls = 0usize;
-            let mut st_renders_done = 0usize;
             let mut st_preflight_batches = 0usize;
-
-            let mark_skipped = |idx: usize, reason: &str, prepared_ref: &[pe::PreparedStep], rows: &mut Vec<Option<Value>>, full: &mut Vec<Option<pe::StepFullRecord>>| {
-                let st = &prepared_ref[idx];
-                let mut row = json!({"index": st.index, "ok": false, "skipped": true, "reason": reason});
-                if let Some(id) = &st.id {
-                    row["id"] = json!(id);
-                }
-                rows[idx] = Some(row);
-                full[idx] = Some(pe::StepFullRecord {
-                    index: st.index, id: st.id.clone(), ok: false, skipped: true,
-                    reason: Some(reason.to_string()), elapsed_ms: 0, result: None, error: None, expect_failures: None,
-                });
-            };
+            let mut st_tool_batches = 0usize;
+            let mut st_script_batches = 0usize;
 
             let groups = pe::plan_execution_groups(&prepared);
             for group in groups {
-                if stop_plan {
+                if acc.stop_plan {
                     break;
                 }
                 match group {
                     pe::ExecGroup::Single(idx) => {
                         let step = &prepared[idx];
                         let resolved_args = {
-                            let ctx = pe::RefContext { step_results: &step_results, id_to_index: &id_to_index, prev_ok_index };
+                            let ctx = pe::RefContext { step_results: &acc.step_results, id_to_index: &id_to_index, prev_ok_index: acc.prev_ok_index };
                             pe::resolve_refs(&step.args, &ctx)
                         };
                         let resolved_args = match resolved_args {
                             Ok(v) => v,
                             Err(rf) => {
                                 if matches!(rf, pe::RefFailure::DependencyFailed(_)) && on_error == "continue" {
-                                    mark_skipped(idx, "dependency_failed", &prepared, &mut rows_by_index, &mut full_by_index);
+                                    acc.mark_skipped(idx, "dependency_failed", &prepared);
                                     continue;
                                 }
                                 let em = rf.message();
-                                let row = pe::compact_step_row(step, false, None, Some(json!({"code": "REF_ERROR", "message": em})));
-                                rows_by_index[idx] = Some(row);
-                                full_by_index[idx] = Some(pe::StepFullRecord {
+                                acc.rows_by_index[idx] = Some(pe::compact_step_row(step, false, None, Some(json!({"code": "REF_ERROR", "message": em}))));
+                                acc.full_by_index[idx] = Some(pe::StepFullRecord {
                                     index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: Some(rf.reason().to_string()),
                                     elapsed_ms: 0, result: None, error: Some(json!({"code": "REF_ERROR", "message": em})), expect_failures: None,
                                 });
-                                errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "REF_ERROR", "message": em}}));
-                                if failed_index.is_none() { failed_index = Some(step.index); }
-                                stop_plan = true;
+                                acc.errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "REF_ERROR", "message": em}}));
+                                if acc.failed_index.is_none() { acc.failed_index = Some(step.index); }
+                                acc.stop_plan = true;
                                 continue;
                             }
                         };
+
+                        let open_tx = rollback_on_error && match &step.target {
+                            pe::StepTarget::Tool(_) => !step.readonly_or_dry,
+                            pe::StepTarget::Script { .. } => true,
+                            _ => false,
+                        };
+                        let mut tx_opened = false;
+                        if open_tx {
+                            match self.plan_tx_begin(&undo_label).await {
+                                Ok(()) => tx_opened = true,
+                                Err(err_obj) => {
+                                    acc.apply_outcomes(
+                                        &prepared,
+                                        &[idx],
+                                        vec![PlanGroupOutcome {
+                                            executed: true, skip_reason: "transaction_failed",
+                                            body_v: json!({"success": false, "error": err_obj}), failed_b: true, ou: false,
+                                            err_override: None, expect_fails: Vec::new(), el_ms: 0,
+                                        }],
+                                        false,
+                                        "stop",
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
 
                         let st_exec = std::time::Instant::now();
                         let (body_v, failed_b) = match &step.target {
@@ -8607,90 +8937,82 @@ impl ReaperUnifiedServer {
                         let ou = body_v.get("outcome_unknown").and_then(Value::as_bool) == Some(true)
                             || body_v.get("error").and_then(|e| e.get("outcome_unknown")).and_then(Value::as_bool) == Some(true);
 
-                        if failed_b {
-                            step_results[idx] = None;
-                            let err_obj = body_v.get("error").cloned().unwrap_or_else(|| json!({"message": body_v.to_string()}));
-                            errors.push(json!({"step_index": step.index, "id": step.id, "error": err_obj}));
-                            if failed_index.is_none() { failed_index = Some(step.index); }
-                            rows_by_index[idx] = Some(pe::compact_step_row(step, false, Some(&body_v), Some(err_obj.clone())));
-                            full_by_index[idx] = Some(pe::StepFullRecord {
-                                index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: None,
-                                elapsed_ms: el_ms, result: Some(body_v), error: Some(err_obj), expect_failures: None,
-                            });
-                            if on_error == "stop" || ou {
-                                stop_plan = true;
+                        let expect_fails = if !failed_b {
+                            if let Some(ex) = &step.expect {
+                                acc.step_results[idx] = Some(body_v.clone());
+                                let ctx = pe::RefContext { step_results: &acc.step_results, id_to_index: &id_to_index, prev_ok_index: acc.prev_ok_index };
+                                pe::evaluate_expect(ex, &body_v, &ctx).unwrap_or_else(|e| vec![json!({"error": e})])
+                            } else {
+                                Vec::new()
                             }
                         } else {
-                            step_results[idx] = Some(body_v.clone());
-                            prev_ok_index = Some(idx);
-                            if body_v.get("data").and_then(|d| d.get("rendered")).and_then(Value::as_bool) == Some(true)
-                                || (matches!(&step.target, pe::StepTarget::Tool(t) if t.starts_with("render_")) && body_v.get("data").and_then(|d| d.get("files")).is_some())
-                            {
-                                st_renders_done += 1;
-                            }
-                            if let Some(ex) = &step.expect {
-                                let ctx = pe::RefContext { step_results: &step_results, id_to_index: &id_to_index, prev_ok_index };
-                                let fails = pe::evaluate_expect(ex, &body_v, &ctx).unwrap_or_else(|e| vec![json!({"error": e})]);
-                                if !fails.is_empty() {
-                                    let mut row = pe::compact_step_row(step, false, Some(&body_v), None);
-                                    row["executed"] = json!(true);
-                                    row["expect_failed"] = json!(true);
-                                    row["expect_failures"] = Value::Array(fails.clone());
-                                    rows_by_index[idx] = Some(row);
-                                    errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "EXPECT_FAILED", "message": "Post-step expect assertion failed after step executed (not auto-undone)", "failures": fails}}));
-                                    full_by_index[idx] = Some(pe::StepFullRecord {
-                                        index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: Some("expect_failed".into()),
-                                        elapsed_ms: el_ms, result: Some(body_v), error: None, expect_failures: Some(Value::Array(fails)),
-                                    });
-                                    if failed_index.is_none() { failed_index = Some(step.index); }
-                                    if on_error == "stop" {
-                                        stop_plan = true;
-                                    }
-                                } else {
-                                    rows_by_index[idx] = Some(pe::compact_step_row(step, true, Some(&body_v), None));
-                                    full_by_index[idx] = Some(pe::StepFullRecord {
-                                        index: step.index, id: step.id.clone(), ok: true, skipped: false, reason: None,
-                                        elapsed_ms: el_ms, result: Some(body_v), error: None, expect_failures: None,
-                                    });
-                                }
-                            } else {
-                                rows_by_index[idx] = Some(pe::compact_step_row(step, true, Some(&body_v), None));
-                                full_by_index[idx] = Some(pe::StepFullRecord {
-                                    index: step.index, id: step.id.clone(), ok: true, skipped: false, reason: None,
-                                    elapsed_ms: el_ms, result: Some(body_v), error: None, expect_failures: None,
-                                });
+                            Vec::new()
+                        };
+
+                        let mut tx_rolled = false;
+                        if tx_opened {
+                            let do_rb = rollback_on_error && (failed_b || !expect_fails.is_empty());
+                            let (rolled, undone, end_resp) = self.plan_tx_end(!do_rb, &undo_label).await;
+                            acc.undone_steps += undone;
+                            tx_rolled = rolled;
+                            if do_rb && !rolled {
+                                let warn = json!({"step_index": step.index, "rollback_warning": "Rollback requested but transaction.end did not restore pre-transaction undo top", "end_response": end_resp.get("error").cloned().unwrap_or(Value::Null)});
+                                acc.errors.push(warn);
                             }
                         }
+                        acc.apply_outcomes(
+                            &prepared,
+                            &[idx],
+                            vec![PlanGroupOutcome {
+                                executed: true, skip_reason: "batch_stopped", body_v, failed_b, ou,
+                                err_override: None, expect_fails, el_ms,
+                            }],
+                            tx_rolled,
+                            &on_error,
+                        );
                     }
 
-                    pe::ExecGroup::BridgeBatch(indices) => {
-                        // Resolve args refs for steps in this group against prior context only.
+                    pe::ExecGroup::BridgeBatch(ref indices)
+                    | pe::ExecGroup::ToolBatch(ref indices)
+                    | pe::ExecGroup::ScriptBatch(ref indices) => {
+                        let group_kind = match &group {
+                            pe::ExecGroup::BridgeBatch(_) => 0u8,
+                            pe::ExecGroup::ToolBatch(_) => 1u8,
+                            _ => 2u8,
+                        };
                         let mut exec_indices: Vec<usize> = Vec::new();
                         let mut resolved_args_by_idx: std::collections::HashMap<usize, Value> = std::collections::HashMap::new();
                         let mut abort_group_stop = false;
-                        for &idx in &indices {
-                            if stop_plan {
+                        for &idx in indices {
+                            if acc.stop_plan {
                                 abort_group_stop = true;
                                 break;
                             }
                             let step = &prepared[idx];
                             let r = {
-                                let ctx = pe::RefContext { step_results: &step_results, id_to_index: &id_to_index, prev_ok_index };
+                                let ctx = pe::RefContext { step_results: &acc.step_results, id_to_index: &id_to_index, prev_ok_index: acc.prev_ok_index };
                                 pe::resolve_refs(&step.args, &ctx)
                             };
                             match r {
                                 Ok(v) => {
-                                    if !v.is_object() && !matches!(&step.target, pe::StepTarget::Api(_)) {
-                                        let row = pe::compact_step_row(step, false, None, Some(json!({"code": "INVALID_PARAMETER", "message": "Resolved bridge args must be an object"})));
-                                        rows_by_index[idx] = Some(row);
-                                        errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "INVALID_PARAMETER", "message": "Resolved bridge args must be an object"}}));
-                                        if failed_index.is_none() { failed_index = Some(step.index); }
-                                        if on_error == "stop" { abort_group_stop = true; break; }
-                                    } else if matches!(&step.target, pe::StepTarget::Api(_)) && !(v.is_object() || v.is_array()) {
-                                        let row = pe::compact_step_row(step, false, None, Some(json!({"code": "INVALID_PARAMETER", "message": "Resolved api args must be object map or array"})));
-                                        rows_by_index[idx] = Some(row);
-                                        errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "INVALID_PARAMETER", "message": "Resolved api args must be object map or array"}}));
-                                        if failed_index.is_none() { failed_index = Some(step.index); }
+                                    let type_bad = match &step.target {
+                                        pe::StepTarget::Api(_) => !(v.is_object() || v.is_array()),
+                                        pe::StepTarget::Tool(_) | pe::StepTarget::Bridge(_) => !v.is_object(),
+                                        pe::StepTarget::Script { .. } => false,
+                                    };
+                                    if type_bad {
+                                        let msg = match &step.target {
+                                            pe::StepTarget::Api(_) => "Resolved api args must be object map or array",
+                                            pe::StepTarget::Bridge(_) => "Resolved bridge args must be an object",
+                                            _ => "Resolved tool args must be a JSON object",
+                                        };
+                                        acc.rows_by_index[idx] = Some(pe::compact_step_row(step, false, None, Some(json!({"code": "INVALID_PARAMETER", "message": msg}))));
+                                        acc.full_by_index[idx] = Some(pe::StepFullRecord {
+                                            index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: None,
+                                            elapsed_ms: 0, result: None, error: Some(json!({"code": "INVALID_PARAMETER", "message": msg})), expect_failures: None,
+                                        });
+                                        acc.errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "INVALID_PARAMETER", "message": msg}}));
+                                        if acc.failed_index.is_none() { acc.failed_index = Some(step.index); }
                                         if on_error == "stop" { abort_group_stop = true; break; }
                                     } else {
                                         resolved_args_by_idx.insert(idx, v);
@@ -8699,19 +9021,23 @@ impl ReaperUnifiedServer {
                                 }
                                 Err(rf) => {
                                     if matches!(rf, pe::RefFailure::DependencyFailed(_)) && on_error == "continue" {
-                                        mark_skipped(idx, "dependency_failed", &prepared, &mut rows_by_index, &mut full_by_index);
+                                        acc.mark_skipped(idx, "dependency_failed", &prepared);
                                     } else {
                                         let em = rf.message();
-                                        rows_by_index[idx] = Some(pe::compact_step_row(step, false, None, Some(json!({"code": "REF_ERROR", "message": em}))));
-                                        errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "REF_ERROR", "message": em}}));
-                                        if failed_index.is_none() { failed_index = Some(step.index); }
+                                        acc.rows_by_index[idx] = Some(pe::compact_step_row(step, false, None, Some(json!({"code": "REF_ERROR", "message": em}))));
+                                        acc.full_by_index[idx] = Some(pe::StepFullRecord {
+                                            index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: Some(rf.reason().to_string()),
+                                            elapsed_ms: 0, result: None, error: Some(json!({"code": "REF_ERROR", "message": em})), expect_failures: None,
+                                        });
+                                        acc.errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "REF_ERROR", "message": em}}));
+                                        if acc.failed_index.is_none() { acc.failed_index = Some(step.index); }
                                         if on_error == "stop" { abort_group_stop = true; break; }
                                     }
                                 }
                             }
                         }
                         if abort_group_stop {
-                            stop_plan = true;
+                            acc.stop_plan = true;
                             continue;
                         }
                         if exec_indices.is_empty() {
@@ -8720,8 +9046,7 @@ impl ReaperUnifiedServer {
 
                         let group_atomic = prepared[exec_indices[0]].atomic;
 
-                        // Side-effect-free dry-run preflight for `api` steps in group before running any command of group.
-                        if do_preflight {
+                        if group_kind == 0 && do_preflight {
                             let mut api_cmds = Vec::new();
                             let mut api_plan_indices: Vec<usize> = Vec::new();
                             for &idx in &exec_indices {
@@ -8769,140 +9094,248 @@ impl ReaperUnifiedServer {
                                         if let Some(sig) = em.rfind(" [").and_then(|pos| em[pos + 2..].strip_suffix(']')).filter(|s| s.contains("reaper.")) {
                                             err_obj["lua_signature"] = json!(sig);
                                         }
-                                        rows_by_index[*pidx] = Some(pe::compact_step_row(step, false, None, Some(err_obj.clone())));
-                                        errors.push(json!({"step_index": step.index, "id": step.id, "preflight": true, "error": err_obj}));
+                                        acc.rows_by_index[*pidx] = Some(pe::compact_step_row(step, false, None, Some(err_obj.clone())));
+                                        acc.errors.push(json!({"step_index": step.index, "id": step.id, "preflight": true, "error": err_obj}));
                                         if first_pf_idx.is_none() { first_pf_idx = Some(step.index); }
-                                        full_by_index[*pidx] = Some(pe::StepFullRecord {
+                                        acc.full_by_index[*pidx] = Some(pe::StepFullRecord {
                                             index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: Some("preflight_failed".into()),
                                             elapsed_ms: 0, result: None, error: Some(err_obj), expect_failures: None,
                                         });
                                     }
                                     for &idx in &exec_indices {
                                         if !fail_set.contains(&idx) {
-                                            mark_skipped(idx, "preflight_failed", &prepared, &mut rows_by_index, &mut full_by_index);
+                                            acc.mark_skipped(idx, "preflight_failed", &prepared);
                                         }
                                     }
-                                    if failed_index.is_none() { failed_index = first_pf_idx; }
+                                    if acc.failed_index.is_none() { acc.failed_index = first_pf_idx; }
                                     if on_error == "stop" {
-                                        stop_plan = true;
+                                        acc.stop_plan = true;
                                     }
                                     continue;
                                 }
                             }
                         }
 
-                        // Build and run batch.execute commands.
-                        let mut commands = Vec::with_capacity(exec_indices.len());
-                        for &idx in &exec_indices {
-                            let (bcmd, bargs) = match &prepared[idx].target {
-                                pe::StepTarget::Bridge(c) => (c.clone(), resolved_args_by_idx.get(&idx).cloned().unwrap_or_else(|| json!({}))),
-                                pe::StepTarget::Api(m) => ("reaper.api_call".to_string(), json!({
-                                    "method": m,
-                                    "args": resolved_args_by_idx.get(&idx).cloned().unwrap_or_else(|| json!({})),
-                                })),
-                                _ => unreachable!(),
-                            };
-                            commands.push(json!({"command": bcmd, "args": bargs}));
-                        }
-                        st_bridge_batches += 1;
-                        st_bridge_cmds += commands.len();
-                        let stop_on_err = group_atomic || on_error == "stop";
-                        let batch_timeout = exec_indices.iter().filter_map(|i| prepared[*i].timeout_seconds).fold(120.0_f64, f64::max).max(10.0) + 10.0;
-                        let bv = self
-                            .plan_exec_run_batch(commands, group_atomic, stop_on_err, false, &undo_label, batch_timeout)
-                            .await;
-                        let bd = bv.get("data").cloned().unwrap_or(Value::Null);
-                        let outer_ok = bv.get("success").and_then(Value::as_bool) == Some(true) && bd.is_object();
-
-                        if !outer_ok {
-                            let ou = bv.get("outcome_unknown").and_then(Value::as_bool) == Some(true)
-                                || bv.get("error").and_then(|e| e.get("outcome_unknown")).and_then(Value::as_bool) == Some(true);
-                            let err_obj = bv.get("error").cloned().unwrap_or_else(|| bv.clone());
-                            for (k_pos, &idx) in exec_indices.iter().enumerate() {
-                                let step = &prepared[idx];
-                                if k_pos == 0 {
-                                    rows_by_index[idx] = Some(pe::compact_step_row(step, false, None, Some(err_obj.clone())));
-                                    full_by_index[idx] = Some(pe::StepFullRecord {
-                                        index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: None,
+                        let group_mutating = group_kind != 1 || exec_indices.iter().any(|&i| !prepared[i].readonly_or_dry);
+                        let open_tx = match group_kind {
+                            1 => rollback_on_error || (group_mutating && group_atomic),
+                            _ => rollback_on_error,
+                        };
+                        let mut tx_opened = false;
+                        if open_tx {
+                            match self.plan_tx_begin(&undo_label).await {
+                                Ok(()) => tx_opened = true,
+                                Err(err_obj) => {
+                                    let first_idx = exec_indices[0];
+                                    let step0 = &prepared[first_idx];
+                                    acc.rows_by_index[first_idx] = Some(pe::compact_step_row(step0, false, None, Some(err_obj.clone())));
+                                    acc.full_by_index[first_idx] = Some(pe::StepFullRecord {
+                                        index: step0.index, id: step0.id.clone(), ok: false, skipped: false, reason: Some("transaction_begin_failed".into()),
                                         elapsed_ms: 0, result: None, error: Some(err_obj.clone()), expect_failures: None,
                                     });
-                                } else {
-                                    mark_skipped(idx, "batch_transport_error", &prepared, &mut rows_by_index, &mut full_by_index);
-                                }
-                            }
-                            errors.push(json!({"step_index": prepared[exec_indices[0]].index, "id": prepared[exec_indices[0]].id, "error": err_obj}));
-                            if failed_index.is_none() { failed_index = Some(prepared[exec_indices[0]].index); }
-                            stop_plan = true;
-                            let _ = ou;
-                            continue;
-                        }
-
-                        let batch_rolled_back = bd.get("rolled_back").and_then(Value::as_bool) == Some(true);
-                        let mut seen_positions: std::collections::HashSet<usize> = std::collections::HashSet::new();
-                        let mut any_group_failed = false;
-                        let mut first_group_failed_idx: Option<usize> = None;
-
-                        if let Some(res_arr) = bd.get("results").and_then(Value::as_array) {
-                            for r in res_arr {
-                                let pos = r.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
-                                if pos >= exec_indices.len() {
+                                    for &other in exec_indices.iter().skip(1) {
+                                        acc.mark_skipped(other, "transaction_begin_failed", &prepared);
+                                    }
+                                    acc.errors.push(json!({"step_index": step0.index, "id": step0.id, "error": err_obj}));
+                                    if acc.failed_index.is_none() { acc.failed_index = Some(step0.index); }
+                                    if on_error == "stop" { acc.stop_plan = true; }
                                     continue;
                                 }
-                                seen_positions.insert(pos);
-                                let idx = exec_indices[pos];
+                            }
+                        }
+
+                        let mut batch_rolled_back = false;
+                        let mut outcomes: Vec<PlanGroupOutcome> = (0..exec_indices.len()).map(|_| PlanGroupOutcome {
+                            executed: false, skip_reason: "batch_stopped", body_v: Value::Null,
+                            failed_b: false, ou: false, err_override: None, expect_fails: Vec::new(), el_ms: 0,
+                        }).collect();
+
+                        if group_kind == 1 {
+                            st_tool_batches += 1;
+                            for (pos, &idx) in exec_indices.iter().enumerate() {
+                                if acc.stop_plan {
+                                    outcomes[pos].skip_reason = "aborted";
+                                    break;
+                                }
                                 let step = &prepared[idx];
-                                let raw_ok = r.get("success").and_then(Value::as_bool) == Some(true);
-                                let ok_flag = raw_ok && !batch_rolled_back;
-                                let wrapped_body = json!({"success": ok_flag, "data": r.get("data").cloned().unwrap_or(Value::Null)});
-                                if ok_flag {
-                                    step_results[idx] = Some(wrapped_body.clone());
-                                    prev_ok_index = Some(idx);
-                                    if r.get("data").and_then(|d| d.get("rendered")).and_then(Value::as_bool) == Some(true) {
-                                        st_renders_done += 1;
+                                let rargs = resolved_args_by_idx.get(&idx).cloned().unwrap_or_else(|| json!({}));
+                                st_tool_calls += 1;
+                                let st_exec = std::time::Instant::now();
+                                let (body_v, failed_b) = self.plan_exec_tool_step(tname_of(step), rargs, step.timeout_seconds, context.clone()).await;
+                                let el_ms = st_exec.elapsed().as_millis() as u64;
+                                let ou = body_v.get("outcome_unknown").and_then(Value::as_bool) == Some(true)
+                                    || body_v.get("error").and_then(|e| e.get("outcome_unknown")).and_then(Value::as_bool) == Some(true);
+                                let expect_fails = if !failed_b {
+                                    if let Some(ex) = &step.expect {
+                                        acc.step_results[idx] = Some(body_v.clone());
+                                        let ctx = pe::RefContext { step_results: &acc.step_results, id_to_index: &id_to_index, prev_ok_index: acc.prev_ok_index };
+                                        pe::evaluate_expect(ex, &body_v, &ctx).unwrap_or_else(|e| vec![json!({"error": e})])
+                                    } else {
+                                        Vec::new()
                                     }
-                                    rows_by_index[idx] = Some(pe::compact_step_row(step, true, Some(&wrapped_body), None));
-                                    full_by_index[idx] = Some(pe::StepFullRecord {
-                                        index: step.index, id: step.id.clone(), ok: true, skipped: false, reason: None,
-                                        elapsed_ms: 0, result: Some(wrapped_body), error: None, expect_failures: None,
-                                    });
                                 } else {
-                                    any_group_failed = true;
-                                    step_results[idx] = None;
-                                    let row_err = r.get("error").map(|e| {
-                                        if e.is_string() { json!({"code": "BATCH_STEP_FAILED", "message": e}) } else { e.clone() }
-                                    }).unwrap_or_else(|| json!({"code": if batch_rolled_back { "BATCH_ROLLED_BACK" } else { "BATCH_STEP_FAILED" }, "message": "bridge batch step did not succeed (or group rolled back)"}));
-                                    if first_group_failed_idx.is_none() { first_group_failed_idx = Some(step.index); }
-                                    if !raw_ok {
-                                        errors.push(json!({"step_index": step.index, "id": step.id, "error": row_err}));
+                                    Vec::new()
+                                };
+                                let stop_group = failed_b && (group_atomic || on_error == "stop")
+                                    || (!expect_fails.is_empty() && on_error == "stop")
+                                    || ou;
+                                acc.step_results[idx] = if failed_b { None } else { Some(body_v.clone()) };
+                                outcomes[pos] = PlanGroupOutcome {
+                                    executed: true, skip_reason: "batch_stopped", body_v, failed_b, ou,
+                                    err_override: None, expect_fails, el_ms,
+                                };
+                                if stop_group {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let mut commands = Vec::with_capacity(exec_indices.len());
+                            for &idx in &exec_indices {
+                                let step = &prepared[idx];
+                                match &step.target {
+                                    pe::StepTarget::Bridge(c) => {
+                                        commands.push(json!({"command": c, "args": resolved_args_by_idx.get(&idx).cloned().unwrap_or_else(|| json!({}))}));
                                     }
-                                    let mut row = pe::compact_step_row(step, false, Some(&wrapped_body), Some(row_err.clone()));
-                                    if batch_rolled_back {
-                                        row["rolled_back"] = json!(true);
+                                    pe::StepTarget::Api(m) => {
+                                        commands.push(json!({"command": "reaper.api_call", "args": {
+                                            "method": m,
+                                            "args": resolved_args_by_idx.get(&idx).cloned().unwrap_or_else(|| json!({})),
+                                        }}));
                                     }
-                                    rows_by_index[idx] = Some(row);
-                                    full_by_index[idx] = Some(pe::StepFullRecord {
-                                        index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: if batch_rolled_back { Some("rolled_back".into()) } else { None },
-                                        elapsed_ms: 0, result: Some(wrapped_body), error: Some(row_err), expect_failures: None,
-                                    });
+                                    pe::StepTarget::Script { code, path } => {
+                                        let mut sargs = json!({
+                                            "args": resolved_args_by_idx.get(&idx).cloned().unwrap_or_else(|| json!({})),
+                                            "suppress_undo": group_atomic || step.suppress_undo,
+                                            "atomic_undo": if group_atomic { false } else { step.atomic_undo },
+                                        });
+                                        if let Some(c) = code {
+                                            sargs["code"] = json!(c);
+                                        } else if let Some(p) = path {
+                                            sargs["path"] = json!(p);
+                                        }
+                                        if let Some(t) = step.timeout_seconds {
+                                            sargs["timeout_seconds"] = json!(t);
+                                        }
+                                        commands.push(json!({"command": "script.run", "args": sargs}));
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            }
+                            st_bridge_batches += 1;
+                            st_bridge_cmds += commands.len();
+                            if group_kind == 2 {
+                                st_lua_calls += commands.len();
+                                st_script_batches += 1;
+                            }
+                            let stop_on_err = group_atomic || on_error == "stop";
+                            let batch_timeout = if group_kind == 2 {
+                                exec_indices.iter().map(|i| prepared[*i].timeout_seconds.unwrap_or(30.0)).sum::<f64>().clamp(30.0, 600.0) + 20.0
+                            } else {
+                                exec_indices.iter().filter_map(|i| prepared[*i].timeout_seconds).fold(120.0_f64, f64::max).max(10.0) + 10.0
+                            };
+                            let bv = self
+                                .plan_exec_run_batch(commands, group_atomic, stop_on_err, false, &undo_label, batch_timeout)
+                                .await;
+                            let bd = bv.get("data").cloned().unwrap_or(Value::Null);
+                            let outer_ok = bv.get("success").and_then(Value::as_bool) == Some(true) && bd.is_object();
+
+                            if !outer_ok {
+                                let mut tx_rb = false;
+                                if tx_opened {
+                                    let do_rb = rollback_on_error || group_atomic;
+                                    let (rolled, undone, _) = self.plan_tx_end(!do_rb, &undo_label).await;
+                                    tx_rb = rolled;
+                                    acc.undone_steps += undone;
+                                }
+                                let ou = bv.get("outcome_unknown").and_then(Value::as_bool) == Some(true)
+                                    || bv.get("error").and_then(|e| e.get("outcome_unknown")).and_then(Value::as_bool) == Some(true);
+                                let err_obj = bv.get("error").cloned().unwrap_or_else(|| bv.clone());
+                                let first_idx = exec_indices[0];
+                                let step0 = &prepared[first_idx];
+                                let mut row0 = pe::compact_step_row(step0, false, None, Some(err_obj.clone()));
+                                if tx_rb { row0["rolled_back"] = json!(true); }
+                                acc.rows_by_index[first_idx] = Some(row0);
+                                acc.full_by_index[first_idx] = Some(pe::StepFullRecord {
+                                    index: step0.index, id: step0.id.clone(), ok: false, skipped: false, reason: None,
+                                    elapsed_ms: 0, result: None, error: Some(err_obj.clone()), expect_failures: None,
+                                });
+                                for &other in exec_indices.iter().skip(1) {
+                                    acc.mark_skipped(other, if tx_rb { "group_rolled_back" } else { "batch_transport_error" }, &prepared);
+                                }
+                                acc.errors.push(json!({"step_index": step0.index, "id": step0.id, "error": err_obj}));
+                                if acc.failed_index.is_none() { acc.failed_index = Some(step0.index); }
+                                acc.any_rollback |= tx_rb;
+                                let _ = ou;
+                                acc.stop_plan = true;
+                                continue;
+                            }
+
+                            batch_rolled_back = bd.get("rolled_back").and_then(Value::as_bool) == Some(true);
+                            acc.undone_steps += bd.get("undone_steps").and_then(Value::as_u64).unwrap_or(0);
+
+                            if let Some(res_arr) = bd.get("results").and_then(Value::as_array) {
+                                for r in res_arr {
+                                    let pos = r.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+                                    if pos >= exec_indices.len() {
+                                        continue;
+                                    }
+                                    let idx = exec_indices[pos];
+                                    let step = &prepared[idx];
+                                    let raw_ok = r.get("success").and_then(Value::as_bool) == Some(true);
+                                    let ok_flag = raw_ok && !batch_rolled_back;
+                                    let wrapped_body = json!({"success": ok_flag, "data": r.get("data").cloned().unwrap_or(Value::Null)});
+                                    let failed_b = !raw_ok;
+                                    if !failed_b {
+                                        acc.step_results[idx] = Some(wrapped_body.clone());
+                                    }
+                                    let expect_fails = if !failed_b {
+                                        if let Some(ex) = &step.expect {
+                                            let ctx = pe::RefContext { step_results: &acc.step_results, id_to_index: &id_to_index, prev_ok_index: acc.prev_ok_index };
+                                            pe::evaluate_expect(ex, &wrapped_body, &ctx).unwrap_or_else(|e| vec![json!({"error": e})])
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let row_err = if failed_b {
+                                        Some(r.get("error").map(|e| {
+                                            if e.is_string() { json!({"code": "BATCH_STEP_FAILED", "message": e}) } else { e.clone() }
+                                        }).unwrap_or_else(|| json!({"code": if batch_rolled_back { "BATCH_ROLLED_BACK" } else { "BATCH_STEP_FAILED" }, "message": "batch step did not succeed"})))
+                                    } else {
+                                        None
+                                    };
+                                    outcomes[pos] = PlanGroupOutcome {
+                                        executed: true, skip_reason: "batch_stopped", body_v: wrapped_body,
+                                        failed_b, ou: false, err_override: row_err, expect_fails, el_ms: 0,
+                                    };
                                 }
                             }
                         }
 
-                        for (pos, &idx) in exec_indices.iter().enumerate() {
-                            if !seen_positions.contains(&pos) {
-                                mark_skipped(idx, "batch_stopped", &prepared, &mut rows_by_index, &mut full_by_index);
+                        let any_tool_fail = outcomes.iter().any(|o| o.executed && o.failed_b);
+                        let any_ex_fail = outcomes.iter().any(|o| o.executed && !o.expect_fails.is_empty());
+                        let mut tx_rolled = false;
+                        let mut tx_rb_warn: Option<Value> = None;
+                        if tx_opened {
+                            let do_rb = (rollback_on_error && (any_tool_fail || any_ex_fail))
+                                || (group_kind == 1 && group_mutating && group_atomic && any_tool_fail);
+                            let (rolled, undone, end_resp) = self.plan_tx_end(!do_rb, &undo_label).await;
+                            tx_rolled = rolled;
+                            acc.undone_steps += undone;
+                            if do_rb && !rolled {
+                                tx_rb_warn = Some(json!({
+                                    "step_index": prepared[exec_indices[0]].index,
+                                    "rollback_warning": "Rollback requested but transaction.end did not restore pre-transaction undo top; inspect project_undo",
+                                    "detail": end_resp.get("error").cloned().unwrap_or(Value::Null),
+                                }));
                             }
                         }
-
-                        if batch_rolled_back {
-                            errors.push(json!({"step_index": first_group_failed_idx.or_else(|| Some(prepared[exec_indices[0]].index)), "group_rolled_back": true, "undone_steps": bd.get("undone_steps").cloned().unwrap_or(Value::Null)}));
+                        let rows_rolled = tx_rolled || batch_rolled_back;
+                        if let Some(w) = tx_rb_warn {
+                            acc.errors.push(w);
                         }
-                        if any_group_failed {
-                            if failed_index.is_none() { failed_index = first_group_failed_idx; }
-                            if on_error == "stop" {
-                                stop_plan = true;
-                            }
-                        }
+                        acc.apply_outcomes(&prepared, &exec_indices, outcomes, rows_rolled, &on_error);
                     }
                 }
             }
@@ -8910,13 +9343,13 @@ impl ReaperUnifiedServer {
             let mut rows: Vec<Value> = Vec::with_capacity(n_steps);
             let mut full_records: Vec<pe::StepFullRecord> = Vec::with_capacity(n_steps);
             for i in 0..n_steps {
-                if rows_by_index[i].is_none() {
-                    mark_skipped(i, "aborted", &prepared, &mut rows_by_index, &mut full_by_index);
+                if acc.rows_by_index[i].is_none() {
+                    acc.mark_skipped(i, "aborted", &prepared);
                 }
-                if let Some(r) = rows_by_index[i].take() {
+                if let Some(r) = acc.rows_by_index[i].take() {
                     rows.push(r);
                 }
-                if let Some(fr) = full_by_index[i].take() {
+                if let Some(fr) = acc.full_by_index[i].take() {
                     full_records.push(fr);
                 }
             }
@@ -8926,9 +9359,15 @@ impl ReaperUnifiedServer {
             let failed = rows.iter().filter(|r| r.get("ok") != Some(&json!(true)) && r.get("skipped") != Some(&json!(true))).count();
             let success = failed == 0 && !preflight_failed;
             let elapsed_ms = t0.elapsed().as_millis() as u64;
-            let undo_hint = format!(
-                "Bridge groups ran via batch.execute with explicit atomic (default true) and shared undo label '{undo_label}'. Post-execution expect failures do NOT auto-undo already executed steps (check `executed: true` / `expect_failed` rows); revert via project_undo on the named undo label(s) or targeted undo steps."
-            );
+            let any_rollback = acc.any_rollback || rows.iter().any(|r| r.get("rolled_back") == Some(&json!(true)));
+            let undo_hint = if rollback_on_error {
+                format!("rollback_on_error=true: mutating groups/steps were wrapped in bridge transaction.begin/transaction.end and rolled back on step errors or failed expect (EXPECT_FAILED_ROLLED_BACK, rolled_back=true). Rolled-back steps were already reverted via undo — do NOT undo them again. Bridge/lua batches ran in batch.execute groups and read-only tool groups skipped extra undo blocks where possible (shared label '{undo_label}').")
+            } else if any_rollback {
+                format!("Some groups rolled back atomically via batch.execute atomic=true or shared transaction (rolled_back=true rows were undone). Other non-rolled-back expect failures keep executed changes (executed:true / expect_failed:true) — revert via project_undo on '{undo_label}' or targeted undo steps. Pass rollback_on_error=true to roll back expect failures automatically.")
+            } else {
+                format!("Bridge and script groups ran via batch.execute with explicit atomic (default true) and shared undo label '{undo_label}'. Post-execution expect failures do NOT auto-undo already executed steps by default (check `executed: true` / `expect_failed` rows; pass rollback_on_error=true for transactional rollback); revert via project_undo on the named undo label(s) or targeted undo steps.")
+            };
+            let first_error = acc.errors.iter().find_map(|e| e.get("error").cloned());
 
             let body = json!({
                 "success": success,
@@ -8936,19 +9375,25 @@ impl ReaperUnifiedServer {
                 "completed": completed,
                 "failed": failed,
                 "skipped": skipped,
-                "failed_index": failed_index,
+                "failed_index": acc.failed_index,
                 "preflight_failed": preflight_failed,
                 "elapsed_ms": elapsed_ms,
+                "rolled_back": any_rollback,
+                "rolled_back_count": acc.rolled_back_steps,
+                "undone_steps": acc.undone_steps,
                 "stats": {
                     "bridge_batches": st_bridge_batches,
                     "bridge_cmds": st_bridge_cmds,
+                    "tool_batches": st_tool_batches,
+                    "script_batches": st_script_batches,
                     "tool_calls": st_tool_calls,
                     "lua_calls": st_lua_calls,
-                    "renders_done": st_renders_done,
+                    "renders_done": acc.st_renders_done,
                     "preflight_batches": st_preflight_batches,
                 },
                 "undo_hint": undo_hint,
-                "errors": errors,
+                "error": if success { Value::Null } else { first_error.unwrap_or(Value::Null) },
+                "errors": acc.errors,
                 "steps": rows,
             });
             (body, full_records)
@@ -11471,12 +11916,16 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "render_fx_chain_to_file",
-        description = r#"Fast mastering/mixing iteration tool: render ONE existing audio file (a cached pre-master mix or stem group WAV) through a selected FX chain instead of re-rendering 35 live tracks and buses. Copies FX from `source_track_index` (-1 default = master chain, or any track index) or chosen `fx_indices` onto a temporary 1-track item render (temp track, item, master FX bypass changes and render settings are all cleaned up/restored afterwards in all cases, including errors), renders through `render_fx_chain_to_file` logic to `output_path`, and automatically returns LUFS-I (`lufs_i`), true peak (`true_peak_dbtp`), flat-top ratio (`flat_top_ratio`), exact sample `peak_dbfs` and measured render speed telemetry (`render_wall_seconds`, `render_speed_ratio`). Typical use: cache a full mix once via render_project, then iterate master EQ/limiter with render_fx_chain_to_file in seconds instead of minutes. Default `through_master: false` disables master FX during the pass so the copied chain is not applied twice. Supports `start_time`/`end_time` window, `tail_seconds`, `workrender` temporary override, `dry_run: true` preview, and `async: true` background job (poll with track_job_status)."#
+        description = r#"Mastering/mixing iteration tool: render ONE existing audio file through a selected FX chain without re-rendering all live tracks. Two modes: (A) default bridge mode (render_via_cli omitted/false): copies FX from `source_track_index` (-1 default = master chain) or `fx_indices` onto a temporary 1-track item render on live project with full cleanup, renders via bridge, returns LUFS-I (`lufs_i`), `true_peak_dbtp`, `flat_top_ratio`, `peak_dbfs` and render telemetry; `through_master: false` (default) disables live master FX during pass and restores them. (B) `render_via_cli: true` ISOLATED MINI-PROJECT mode: extracts FX chain READ-ONLY from live `source_track_index`/`fx_indices` (via read-only render.fx_chain_source bridge handler or uses provided `fx_chain_rpp`), builds a fresh minimal 1-track (or N-track for `variants`) `.rpp` in pure string/byte template with input slice placed at timeline 0 (`SOFFS = start_time`, `LENGTH = end_time - start_time`, so `start_time`/`end_time` are INPUT-FILE seconds) and verbatim `<FXCHAIN>` bytes (no plugin-specific parsing), and runs isolated child `reaper -renderproject` via existing render_via_cli supervisor (Dummy Audio child ini, bridges disabled via `.stainless_disable_bridge` and `STAINLESS_REAPER_MCP_DISABLE_BRIDGE=1`, jobs/<job_id>.json, cancel marker -> track_job_cancel and track_job_status work). Live master FX are NEVER toggled, NO temp track on live project, IsProjectDirty and undo untouched, live bridge main thread never blocks. Returns variant/single `lufs_i`/`true_peak_dbtp`/`flat_top_ratio`/`peak_dbfs` metrics and end-to-end child `render_wall_seconds`/`render_speed_ratio` (slow_render=false scope for render_via_cli). `variants: [{label, input_path?, gain_db?, fx_chain_rpp? | fx_indices?}]` (requires `render_via_cli: true`, `output_dir` or parent folder of `output_path`) renders N track stems in ONE child pass and returns `variants: [{label, output, lufs_i, ...}]` (files `<safe_label>.wav`). Binary plugin chunk parameter patching is NOT performed inside SRM — per-variant chain changes use `gain_db`, `fx_indices` or full verbatim `fx_chain_rpp`. Optional `check_baseline: {baseline_wav, max_lufs_delta_db?=0.3, max_zone_delta_db?=1.5, check_all_variants?=false}` compares variant[0]/output (or all variants) against baseline_wav with native Rust LUFS-I and 5-zone RMS deltas and sets `fidelity_verified` plus `fidelity_warning` when drifted (render `success` stays true so files remain inspectable). WAV output only in CLI mode (`sample_format` float32 default, int24/int16, or `render_cfg_base64`); `output_path` extension must be .wav. Optional `render_delay_seconds` (default 0, rounds to integer RENDER_QDELAY), `sample_rate` (default input SR), `cli_timeout_seconds` (default 600). `dry_run: true` returns extraction plan and targets without writing files or spawning child; `async: true` returns job_id immediately (poll track_job_status — on normal wait timeout it returns success=true with wait_timed_out=true, keep polling)."#
+
     )]
     async fn render_fx_chain_to_file(
         &self,
         Parameters(params): Parameters<RenderFxChainToFileParams>,
     ) -> String {
+        if params.render_via_cli {
+            return self.execute_fx_chain_via_cli(&params).await;
+        }
         let input_path = match host::safe_path(&params.input_path) {
             Ok(p) => p.to_string_lossy().into_owned(),
             Err(error) => return command_error("INVALID_PARAMETER", error),
@@ -11567,6 +12016,601 @@ impl ReaperUnifiedServer {
             )
             .await;
         enhance_fx_chain_result_json(raw)
+    }
+
+    async fn execute_fx_chain_via_cli(&self, params: &RenderFxChainToFileParams) -> String {
+        use crate::fx_chain_cli as fc;
+
+        if params.dry_run && params.run_async {
+            return command_error("INVALID_PARAMETER", "Give either async:true or dry_run:true, not both");
+        }
+        if params.through_master {
+            // Mini-project master bus intentionally has no live master FX copied; report rather than silently pretend.
+        }
+        if params.workrender.is_some() {
+            return command_error("INVALID_PARAMETER", "workrender is a live bridge render setting and is not used in render_via_cli mini-project mode (omit workrender)");
+        }
+        let timeout_s = params.cli_timeout_seconds.unwrap_or(600.0);
+        if !timeout_s.is_finite() || !(1.0..=7200.0).contains(&timeout_s) {
+            return command_error("INVALID_PARAMETER", "cli_timeout_seconds must be finite in 1..7200");
+        }
+        if let Some(sr) = params.sample_rate && !(8000..=768_000).contains(&sr) {
+            return command_error("INVALID_PARAMETER", "sample_rate must be in 8000..768000");
+        }
+        let src_ti = params.source_track_index.unwrap_or(-1);
+        if src_ti < -1 {
+            return command_error("VALUE_OUT_OF_RANGE", "source_track_index must be >= -1 (-1 = master)");
+        }
+        if params.fx_indices.as_ref().is_some_and(|v| v.is_empty() || v.iter().any(|i| *i < 0)) {
+            return command_error("INVALID_PARAMETER", "fx_indices must be non-empty non-negative integers when provided");
+        }
+        if params.fx_chain_rpp.is_some() && params.fx_indices.is_some() {
+            return command_error("INVALID_PARAMETER", "fx_chain_rpp and fx_indices are mutually exclusive");
+        }
+        let tail_s = params.tail_seconds.unwrap_or(0.0);
+        if !tail_s.is_finite() || tail_s < 0.0 || tail_s > 120.0 {
+            return command_error("INVALID_PARAMETER", "tail_seconds must be finite in 0..120");
+        }
+        if let (Some(st), Some(en)) = (params.start_time, params.end_time)
+            && st >= en
+        {
+            return command_error("INVALID_PARAMETER", "end_time must be greater than start_time");
+        }
+        if params.start_time.is_some_and(|s| !s.is_finite() || s < 0.0) || params.end_time.is_some_and(|e| !e.is_finite() || e < 0.0) {
+            return command_error("INVALID_PARAMETER", "start_time/end_time must be finite >= 0");
+        }
+        let qdelay_f = params.render_delay_seconds.unwrap_or(0.0);
+        if !qdelay_f.is_finite() || !(0.0..=60.0).contains(&qdelay_f) {
+            return command_error("INVALID_PARAMETER", "render_delay_seconds must be finite in 0..60");
+        }
+        let qdelay_s = qdelay_f.round() as u64;
+
+        if let Some(fmt) = &params.format {
+            match host::render_format_code(fmt) {
+                Ok("evaw") => {}
+                Ok(_) => return command_error("INVALID_FORMAT", "render_fx_chain_to_file render_via_cli mini-project mode writes WAV only (sample_format float32 default, int24, int16)"),
+                Err(e) => return command_error("INVALID_FORMAT", e),
+            }
+        }
+        if params.render_cfg_base64.is_some() && (params.sample_format.is_some() || params.bit_depth.is_some()) {
+            return command_error("INVALID_PARAMETER", "render_cfg_base64 is mutually exclusive with sample_format/bit_depth");
+        }
+        let (sf_label, cfg_b64) = if let Some(cf) = &params.render_cfg_base64 {
+            let c = cf.trim();
+            if c.is_empty() || !c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '+' || ch == '/' || ch == '=') {
+                return command_error("INVALID_PARAMETER", "render_cfg_base64 must be non-empty valid base64");
+            }
+            ("custom_cfg".to_string(), c.to_string())
+        } else {
+            match resolve_wav_sample_format(Some(params.sample_format.as_deref().unwrap_or("float32")), params.bit_depth) {
+                Ok(Some((lbl, tail, _bits))) => (lbl, encode_base64_std(&[101, 118, 97, 119, tail[0], tail[1], tail[2]])),
+                Ok(None) => ("float32".to_string(), encode_base64_std(&[101, 118, 97, 119, 32, 0, 1])),
+                Err(e) => return command_error("INVALID_PARAMETER", e),
+            }
+        };
+
+        let has_variants = params.variants.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+        if params.variants.as_ref().is_some_and(|v| v.is_empty()) {
+            return command_error("INVALID_PARAMETER", "variants must be a non-empty array when provided");
+        }
+        let n_variants = if has_variants { params.variants.as_ref().map(Vec::len).unwrap_or(0) } else { 1 };
+        if n_variants > 64 {
+            return command_error("INVALID_PARAMETER", "at most 64 variants per render_fx_chain_to_file call");
+        }
+        if !has_variants && params.input_path.trim().is_empty() {
+            return command_error("INVALID_PARAMETER", "input_path is required in single mode");
+        }
+
+        // Resolve input files per variant and read their durations/sample rates once.
+        let mut input_paths: Vec<String> = Vec::with_capacity(n_variants);
+        let mut labels: Vec<String> = Vec::with_capacity(n_variants);
+        let mut variant_gains: Vec<f64> = Vec::with_capacity(n_variants);
+        for i in 0..n_variants {
+            let (raw_in, lbl, gain_db) = if let Some(v) = params.variants.as_ref().and_then(|vs| vs.get(i)) {
+                let raw = v.input_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(params.input_path.trim()).to_string();
+                if raw.is_empty() {
+                    return command_error("INVALID_PARAMETER", format!("variants[{i}] has no input_path and top-level input_path is empty"));
+                }
+                if v.gain_db.is_some_and(|g| !g.is_finite() || g.abs() > 120.0) {
+                    return command_error("INVALID_PARAMETER", format!("variants[{i}].gain_db must be finite in -120..120"));
+                }
+                (raw, v.label.clone(), v.gain_db.unwrap_or(0.0))
+            } else {
+                (params.input_path.trim().to_string(), format!("variant_{i}"), 0.0)
+            };
+            let safe_in = match host::safe_path(&raw_in) {
+                Ok(p) if p.is_file() => p.to_string_lossy().into_owned(),
+                Ok(p) => return command_error("INVALID_PARAMETER", format!("input audio file not found on disk: {}", p.display())),
+                Err(e) => return command_error("INVALID_PARAMETER", format!("input_path[{i}]: {e}")),
+            };
+            if safe_in.contains('"') {
+                return command_error("INVALID_PARAMETER", "input_path must not contain double quotes");
+            }
+            input_paths.push(safe_in);
+            labels.push(lbl);
+            variant_gains.push(gain_db);
+        }
+
+        let unique_inputs: Vec<String> = {
+            let mut seen = std::collections::BTreeSet::new();
+            input_paths.iter().filter(|p| seen.insert((*p).clone())).cloned().collect()
+        };
+        let dur_map_res = tokio::task::spawn_blocking(move || -> Result<std::collections::HashMap<String, (f64, u32)>, String> {
+            let mut m = std::collections::HashMap::new();
+            for p in unique_inputs {
+                let wav = crate::audio_dsp::read_audio_file(&p).map_err(|e| format!("Cannot decode input audio {p}: {e}"))?;
+                if wav.channels.is_empty() || wav.sample_rate == 0 {
+                    return Err(format!("Input audio has no channels or invalid sample rate: {p}"));
+                }
+                let max_len = wav.channels.iter().map(Vec::len).max().unwrap_or(0);
+                let dur = max_len as f64 / wav.sample_rate as f64;
+                if dur <= 0.0 {
+                    return Err(format!("Input audio has zero length: {p}"));
+                }
+                m.insert(p, (dur, wav.sample_rate));
+            }
+            Ok(m)
+        }).await;
+        let dur_map = match dur_map_res {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => return command_error("INVALID_PARAMETER", e),
+            Err(e) => return command_error("FX_CHAIN_TASK_FAILED", format!("input probe task failed: {e}")),
+        };
+
+        let mut soffs_list: Vec<f64> = Vec::with_capacity(n_variants);
+        let mut item_len_list: Vec<f64> = Vec::with_capacity(n_variants);
+        for inp in &input_paths {
+            let (dur, _) = dur_map[inp];
+            let st = params.start_time.unwrap_or(0.0);
+            let en = params.end_time.unwrap_or(dur);
+            if st >= dur - 1e-6 || en > dur + 1e-3 || en <= st {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    format!("Source window [{st}, {en}] out of range for input '{inp}' duration {dur:.4}s (start_time/end_time are input-file seconds in render_via_cli mode)"),
+                );
+            }
+            let sl = (en.min(dur) - st).max(0.001);
+            soffs_list.push(st);
+            item_len_list.push(sl);
+        }
+        let max_slice = item_len_list.iter().copied().fold(0.0, f64::max);
+        let range_end_s = (max_slice + tail_s).max(0.01);
+        let out_sr = params.sample_rate.or_else(|| input_paths.first().and_then(|p| dur_map.get(p).map(|x| x.1))).unwrap_or(48_000);
+
+        // Resolve output folder, pattern and targets.
+        let (out_folder, pattern, source_bits, targets, safe_names): (String, String, u64, Vec<String>, Vec<String>) = if has_variants {
+            let out_dir_p: std::path::PathBuf = if let Some(od) = params.output_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                match host::safe_path(od) {
+                    Ok(p) => p,
+                    Err(e) => return command_error("INVALID_PARAMETER", format!("output_dir: {e}")),
+                }
+            } else if !params.output_path.trim().is_empty() {
+                match host::safe_path(&params.output_path) {
+                    Ok(p) => p.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from(".")),
+                    Err(e) => return command_error("INVALID_PARAMETER", format!("output_path: {e}")),
+                }
+            } else {
+                return command_error("INVALID_PARAMETER", "variants mode requires output_dir or output_path (whose parent folder is used)");
+            };
+            if out_dir_p.to_string_lossy().contains('"') {
+                return command_error("INVALID_PARAMETER", "output_dir must not contain double quotes");
+            }
+            let mut names = Vec::with_capacity(n_variants);
+            let mut seen_names = std::collections::BTreeSet::new();
+            for (i, lbl) in labels.iter().enumerate() {
+                let sn = fc::safe_track_name(lbl, &format!("variant_{i}"));
+                if !seen_names.insert(sn.clone()) {
+                    return command_error("INVALID_PARAMETER", format!("variant labels collide after filename sanitization: '{sn}' (rename labels to be distinct)"));
+                }
+                names.push(sn);
+            }
+            let tgs: Vec<String> = names.iter().map(|sn| out_dir_p.join(format!("{sn}.wav")).to_string_lossy().into_owned()).collect();
+            (out_dir_p.to_string_lossy().into_owned(), "$track".to_string(), 3u64, tgs, names)
+        } else {
+            if params.output_path.trim().is_empty() {
+                return command_error("INVALID_PARAMETER", "output_path is required in single mode");
+            }
+            let out_p = match host::safe_path(&params.output_path) {
+                Ok(p) => p,
+                Err(e) => return command_error("INVALID_PARAMETER", format!("output_path: {e}")),
+            };
+            let ext_ok = out_p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+            if !ext_ok {
+                return command_error("INVALID_FORMAT", "render_fx_chain_to_file render_via_cli mode requires output_path ending in .wav");
+            }
+            let folder = out_p.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."));
+            let stem = fc::path_stem_no_ext(&out_p);
+            if stem.contains('$') {
+                return command_error("INVALID_PARAMETER", "output filename must not contain '$' (REAPER pattern token)");
+            }
+            let target = folder.join(format!("{stem}.wav")).to_string_lossy().into_owned();
+            (folder.to_string_lossy().into_owned(), stem, 0u64, vec![target], vec![])
+        };
+        if out_folder.contains('"') {
+            return command_error("INVALID_PARAMETER", "output folder path must not contain double quotes");
+        }
+
+        // Resolve base and per-variant FX chains (read-only bridge chunk calls; zero live mutations).
+        let custom_base_fx = params.fx_chain_rpp.as_deref().map(|s| fc::extract_fxchain_from_any_rpp(s.as_bytes()).ok_or_else(|| "fx_chain_rpp did not contain a valid <FXCHAIN> block or BYPASS/VST blocks".to_string())).transpose();
+        let custom_base_fx = match custom_base_fx {
+            Ok(v) => v,
+            Err(e) => return command_error("INVALID_PARAMETER", e),
+        };
+
+        let base_from_live = custom_base_fx.is_none()
+            && (!has_variants || params.variants.as_ref().is_some_and(|vs| vs.iter().any(|v| v.fx_chain_rpp.is_none())));
+        let mut bridge_meta: Option<Value> = None;
+        let mut base_full_fxchain: Option<Vec<u8>> = None;
+        {
+            let resp = self.execute_bridge_json_direct(
+                "render.fx_chain_source",
+                json!({"track_index": src_ti}),
+                None,
+            ).await;
+            if resp.get("success").and_then(Value::as_bool) != Some(true) {
+                if base_from_live {
+                    let err_obj = resp.get("error").cloned().unwrap_or(resp);
+                    return serde_json::to_string_pretty(&json!({
+                        "success": false,
+                        "error": {"code": "FX_CHAIN_EXTRACT_FAILED", "message": "Read-only render.fx_chain_source failed while extracting live FX chain for render_via_cli — no child started and live project untouched", "details": err_obj, "retryable": true},
+                    })).unwrap_or_else(|_| r#"{"success":false}"#.into());
+                }
+            } else if let Some(d) = resp.get("data") {
+                bridge_meta = Some(d.clone());
+                if base_from_live {
+                    let raw_bytes: Option<Vec<u8>> = d.get("fxchain_b64").and_then(Value::as_str)
+                        .and_then(|s| decode_base64_std(s).ok())
+                        .or_else(|| d.get("chunk").and_then(Value::as_str).map(|s| s.as_bytes().to_vec()));
+                    base_full_fxchain = Some(match raw_bytes {
+                        Some(raw) => fc::extract_fxchain_from_any_rpp(&raw).unwrap_or_else(|| fc::wrap_fx_blocks_into_fxchain(&[])),
+                        None => fc::wrap_fx_blocks_into_fxchain(&[]),
+                    });
+                }
+            }
+        }
+        let base_fxchain_bytes: Vec<u8> = if let Some(cb) = &custom_base_fx {
+            cb.clone()
+        } else {
+            match fc::select_fx_indices_in_fxchain(base_full_fxchain.as_deref().unwrap_or(&[]), params.fx_indices.as_deref()) {
+                Ok(b) => b,
+                Err(e) => return command_error("INVALID_PARAMETER", e),
+            }
+        };
+        let base_fx_count = fc::count_fx_blocks(&base_fxchain_bytes);
+
+        let mut track_fxchains: Vec<Vec<u8>> = Vec::with_capacity(n_variants);
+        if let Some(vs) = &params.variants {
+            for (i, v) in vs.iter().enumerate() {
+                if v.fx_chain_rpp.is_some() && v.fx_indices.is_some() {
+                    return command_error("INVALID_PARAMETER", format!("variants[{i}] give either fx_chain_rpp or fx_indices, not both"));
+                }
+                if v.fx_indices.as_ref().is_some_and(|fi| fi.is_empty() || fi.iter().any(|x| *x < 0)) {
+                    return command_error("INVALID_PARAMETER", format!("variants[{i}].fx_indices must be non-empty non-negative indices"));
+                }
+                let fxc = if let Some(raw_c) = &v.fx_chain_rpp {
+                    match fc::extract_fxchain_from_any_rpp(raw_c.as_bytes()) {
+                        Some(b) => b,
+                        None => return command_error("INVALID_PARAMETER", format!("variants[{i}].fx_chain_rpp is not a valid <FXCHAIN> block or FX blocks")),
+                    }
+                } else if let Some(fi) = &v.fx_indices {
+                    if let Some(cb) = &custom_base_fx {
+                        // fx_indices on custom chain: filter its entries.
+                        match fc::select_fx_indices_in_fxchain(cb, Some(fi.as_slice())) {
+                            Ok(b) => b,
+                            Err(e) => return command_error("INVALID_PARAMETER", format!("variants[{i}]: {e}")),
+                        }
+                    } else {
+                        match fc::select_fx_indices_in_fxchain(base_full_fxchain.as_deref().unwrap_or(&[]), Some(fi.as_slice())) {
+                            Ok(b) => b,
+                            Err(e) => return command_error("INVALID_PARAMETER", format!("variants[{i}]: {e}")),
+                        }
+                    }
+                } else {
+                    base_fxchain_bytes.clone()
+                };
+                track_fxchains.push(fxc);
+            }
+        } else {
+            track_fxchains.push(base_fxchain_bytes.clone());
+        }
+
+        let mut mini_tracks = Vec::with_capacity(n_variants);
+        for i in 0..n_variants {
+            mini_tracks.push(fc::MiniTrackSpec {
+                name: if has_variants { safe_names[i].clone() } else { "fx_chain_src".to_string() },
+                guid: fc::guid_for_index(i),
+                gain_linear: 10f64.powf(variant_gains[i] / 20.0),
+                input_path: input_paths[i].clone(),
+                soffs_s: soffs_list[i],
+                item_len_s: item_len_list[i],
+                fxchain: track_fxchains[i].clone(),
+            });
+        }
+        let mini_spec = fc::MiniProjectSpec {
+            out_folder: out_folder.clone(),
+            pattern: pattern.clone(),
+            source_bits,
+            qdelay_s,
+            range_end_s,
+            sample_rate: out_sr,
+            render_cfg_b64: cfg_b64,
+            tracks: mini_tracks,
+        };
+        let mini_bytes = match fc::build_mini_fx_project_rpp(&mini_spec) {
+            Ok(b) => b,
+            Err(e) => return command_error("INVALID_PARAMETER", format!("mini project build failed: {e}")),
+        };
+
+        let mut fidelity_req: Option<Value> = None;
+        if let Some(cb) = &params.check_baseline {
+            let bp = match host::safe_path(&cb.baseline_wav) {
+                Ok(p) if p.is_file() => p.to_string_lossy().into_owned(),
+                Ok(p) => return command_error("INVALID_PARAMETER", format!("check_baseline.baseline_wav not found: {}", p.display())),
+                Err(e) => return command_error("INVALID_PARAMETER", format!("check_baseline.baseline_wav: {e}")),
+            };
+            let ml = cb.max_lufs_delta_db.unwrap_or(0.3);
+            let mz = cb.max_zone_delta_db.unwrap_or(1.5);
+            if !ml.is_finite() || ml < 0.0 || !mz.is_finite() || mz < 0.0 {
+                return command_error("INVALID_PARAMETER", "check_baseline thresholds must be finite >= 0");
+            }
+            fidelity_req = Some(json!({
+                "baseline_wav": bp, "max_lufs_delta_db": ml, "max_zone_delta_db": mz,
+                "check_all_variants": cb.check_all_variants.unwrap_or(false),
+            }));
+        }
+
+        if params.dry_run {
+            return serde_json::to_string_pretty(&json!({
+                "success": true,
+                "engine": "rust_cli_render",
+                "data": {
+                    "dry_run": true, "would_run": true, "render_via_cli": true, "fx_chain_cli": true,
+                    "mode": if has_variants { "variants_stems" } else { "single_master" },
+                    "source_track_index": src_ti, "fx_count_base": base_fx_count,
+                    "variants_count": n_variants, "targets": targets,
+                    "range_end_seconds": range_end_s, "max_slice_seconds": max_slice,
+                    "start_time_input_s": params.start_time.unwrap_or(0.0), "tail_seconds": tail_s,
+                    "sample_rate": out_sr, "requested_sample_format": sf_label,
+                    "render_delay_seconds": qdelay_s,
+                    "mini_project_bytes": mini_bytes.len(),
+                    "live_project_mutations": 0,
+                    "check_baseline": fidelity_req,
+                    "note": "Isolated mini-.rpp dry_run: zero files written, zero live project tracks/FX/master-FX changes, zero child spawned.",
+                }
+            })).unwrap_or_else(|_| r#"{"success":false}"#.into());
+        }
+
+        let bridge_root = self.bridge.lua_root().to_path_buf();
+        let job_id = uuid::Uuid::new_v4().simple().to_string();
+        let cli_temp_dir = bridge_root.join("cli_render_jobs").join(&job_id);
+        if let Err(e) = tokio::fs::create_dir_all(&cli_temp_dir).await {
+            return command_error("CLI_RENDER_IO", format!("Cannot create CLI job temp directory {}: {e}", cli_temp_dir.display()));
+        }
+
+        let backup_pairs = match crate::render_cli::prepare_existing_target_backups(&targets, params.overwrite, &cli_temp_dir) {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+                let code = if msg.starts_with("Render target already exists") { "RENDER_TARGET_EXISTS" } else { "CLI_RENDER_IO" };
+                return command_error(code, &msg);
+            }
+        };
+
+        let rpp_path = cli_temp_dir.join("mini_fx_chain.rpp");
+        if let Err(e) = tokio::fs::write(&rpp_path, &mini_bytes).await {
+            crate::render_cli::restore_backup_pairs(&backup_pairs);
+            let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+            return command_error("CLI_RENDER_IO", format!("Cannot write mini project {}: {e}", rpp_path.display()));
+        }
+
+        let md = bridge_meta.as_ref();
+        let ini_str = md.and_then(|m| m.get("ini_file")).and_then(Value::as_str);
+        let res_str = md.and_then(|m| m.get("resource_path")).and_then(Value::as_str);
+        let exe_str = md.and_then(|m| m.get("exe_path")).and_then(Value::as_str);
+
+        let child_cfg_file = match crate::render_cli::prepare_isolated_child_config(
+            &cli_temp_dir, ini_str, res_str, std::env::consts::OS,
+        ).await {
+            Ok(p) => p,
+            Err(e) => {
+                crate::render_cli::restore_backup_pairs(&backup_pairs);
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+                return command_error("CLI_RENDER_IO", format!("Cannot prepare isolated child reaper.ini: {e}"));
+            }
+        };
+
+        let exe_path = crate::render_cli::resolve_reaper_cli_executable(exe_str.map(std::path::Path::new));
+        let Some(exe_path) = exe_path else {
+            crate::render_cli::restore_backup_pairs(&backup_pairs);
+            let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+            return command_error("CLI_RENDER_EXE_NOT_FOUND", "Could not locate REAPER executable for out-of-process CLI render (set STAINLESS_REAPER_MCP_REAPER_EXE)");
+        };
+
+        let stderr_log = cli_temp_dir.join("stderr.log");
+        let stdout_log = cli_temp_dir.join("stdout.log");
+        let open_logs = (|| -> std::io::Result<(std::fs::File, std::fs::File)> {
+            let ef = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&stderr_log)?;
+            let of = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&stdout_log)?;
+            Ok((ef, of))
+        })();
+        let (err_file, out_file) = match open_logs {
+            Ok(f) => f,
+            Err(e) => {
+                crate::render_cli::restore_backup_pairs(&backup_pairs);
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+                return command_error("CLI_RENDER_IO", format!("Cannot open child log files: {e}"));
+            }
+        };
+
+        let cli_args = crate::render_cli::build_reaper_cli_args(Some(&child_cfg_file), &rpp_path);
+        let mut cmd = std::process::Command::new(&exe_path);
+        cmd.args(&cli_args)
+            .current_dir(&cli_temp_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(out_file))
+            .stderr(std::process::Stdio::from(err_file))
+            .env("REAPER_UNIFIED_BRIDGE_DIR", cli_temp_dir.join("child_bridge_root"))
+            .env("STAINLESS_REAPER_MCP_AUTO_SETUP", "0")
+            .env("STAINLESS_REAPER_MCP_DISABLE_BRIDGE", "1");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let spawn_res = cmd.spawn();
+        drop(cmd);
+        let child = match spawn_res {
+            Ok(c) => c,
+            Err(e) => {
+                crate::render_cli::restore_backup_pairs(&backup_pairs);
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+                return command_error("CLI_RENDER_SPAWN_FAILED", format!("Failed to spawn {}: {e}", exe_path.display()));
+            }
+        };
+        let child_pid = child.id();
+
+        let job_path = bridge_root.join("jobs").join(format!("{job_id}.json"));
+        let job_file_str = job_path.to_string_lossy().into_owned();
+        let cancel_marker_path = bridge_root.join("jobs").join(format!("{job_id}.cancel"));
+        let timeout_dur = Duration::from_secs_f64(timeout_s);
+
+        let files_arr: Vec<Value> = targets.iter().map(|t| json!({"file": t})).collect();
+        let mut result_base = json!({
+            "render_via_cli": true,
+            "fx_chain_cli": true,
+            "mini_project": true,
+            "source": "fx_chain_mini_project_cli",
+            "output": targets[0],
+            "files": files_arr,
+            "start_time": 0.0,
+            "end_time": range_end_s,
+            "source_start_time": params.start_time.unwrap_or(0.0),
+            "tail_seconds": tail_s,
+            "sample_rate": out_sr,
+            "fx_count": base_fx_count,
+            "requested_sample_format": sf_label,
+            "through_master": false,
+            "live_master_fx_touched": false,
+            "live_master_fx_copied_to_mini_master": false,
+        });
+        if has_variants {
+            let mut vrows = Vec::with_capacity(n_variants);
+            for i in 0..n_variants {
+                vrows.push(json!({
+                    "label": labels[i],
+                    "file_label": safe_names[i],
+                    "output": targets[i],
+                    "file": targets[i],
+                    "input_path": input_paths[i],
+                    "gain_db": variant_gains[i],
+                    "soffs_s": soffs_list[i],
+                    "slice_seconds": item_len_list[i],
+                }));
+            }
+            result_base["variants"] = Value::Array(vrows);
+        }
+        if let Some(fr) = &fidelity_req {
+            result_base["fidelity_request"] = fr.clone();
+        }
+
+        let sup_cfg = crate::render_cli::CliSupervisorConfig {
+            job_id: job_id.clone(),
+            job_path: job_path.clone(),
+            cancel_marker_path: cancel_marker_path.clone(),
+            temp_dir: cli_temp_dir.clone(),
+            stderr_log_path: stderr_log,
+            kind: "render.fx_chain_to_file".to_string(),
+            targets: targets.clone(),
+            result_base,
+            manifest_folder: None,
+            manifest_entries: Vec::new(),
+            audio_seconds: max_slice,
+            timeout: timeout_dur,
+            backup_pairs,
+            analysis_request: None,
+        };
+        std::thread::spawn(move || {
+            crate::render_cli::run_cli_supervisor(child, sup_cfg);
+        });
+
+        if params.run_async {
+            return serde_json::to_string_pretty(&json!({
+                "success": true,
+                "engine": "rust_cli_render",
+                "data": {
+                    "started": true, "job_id": job_id, "state": "rendering",
+                    "action": "render.fx_chain_to_file", "render_via_cli": true, "fx_chain_cli": true, "mini_project": true,
+                    "job_file": job_file_str, "status_tool": "track_job_status",
+                    "child_pid": child_pid, "timeout_seconds": timeout_s,
+                    "files_planned": targets,
+                    "note": "Isolated mini-.rpp child render running out-of-process; live REAPER transport, master FX and bridge heartbeat are untouched. Poll track_job_status(job_id) (wait timeout returns success=true/wait_timed_out=true — keep polling) or cancel with track_job_cancel(job_id).",
+                }
+            })).unwrap_or_else(|_| r#"{"success":true}"#.to_string());
+        }
+
+        let await_deadline = std::time::Instant::now() + Duration::from_secs_f64(timeout_s + 20.0);
+        let mut terminal_job: Option<Value> = None;
+        while std::time::Instant::now() < await_deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(text) = tokio::fs::read_to_string(&job_path).await
+                && let Ok(j) = serde_json::from_str::<Value>(&text)
+            {
+                let st = j.get("state").and_then(Value::as_str).unwrap_or("");
+                if matches!(st, "finished" | "failed") {
+                    terminal_job = Some(j);
+                    break;
+                }
+            }
+        }
+
+        match terminal_job {
+            Some(j) if j.get("state").and_then(Value::as_str) == Some("finished") => {
+                let res_v = j.get("result").cloned().unwrap_or(json!({}));
+                let wrapped = json!({"success": true, "engine": "rust_cli_render", "data": res_v}).to_string();
+                let mut out = enhance_fx_chain_result_json(wrapped);
+                if let Ok(mut payload) = serde_json::from_str::<Value>(&out)
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    if let Some(data) = obj.get_mut("data").and_then(Value::as_object_mut) {
+                        data.insert("job_file".into(), json!(job_file_str));
+                        data.insert("job_state".into(), json!("finished"));
+                    }
+                    out = serde_json::to_string_pretty(&payload).unwrap_or(out);
+                }
+                out
+            }
+            Some(j) => {
+                let cancelled = j.get("cancelled").and_then(Value::as_bool) == Some(true);
+                serde_json::to_string_pretty(&json!({
+                    "success": false,
+                    "engine": "rust_cli_render",
+                    "is_job_failure": true,
+                    "error": {
+                        "code": if cancelled { "CLI_RENDER_CANCELLED" } else { "CLI_RENDER_FAILED" },
+                        "message": j.get("error").and_then(Value::as_str).unwrap_or("mini-project CLI render failed"),
+                        "retryable": false,
+                        "cancelled": cancelled,
+                        "exit_code": j.get("exit_code").cloned().unwrap_or(Value::Null),
+                        "stderr_tail": j.get("stderr_tail").cloned().unwrap_or(Value::Null),
+                    },
+                    "job_id": job_id,
+                    "job_file": job_file_str,
+                    "render_via_cli": true,
+                    "fallback_suggested": false,
+                    "hint": "Mini-project isolated render failed; live project/master FX untouched. Do NOT retry blind loops; inspect error.stderr_tail. Use render_via_cli=false only if you explicitly accept modal bridge rendering on live session.",
+                })).unwrap_or_else(|_| r#"{"success":false}"#.into())
+            }
+            None => {
+                serde_json::to_string_pretty(&json!({
+                    "success": false,
+                    "engine": "rust_cli_render",
+                    "error": {"code": "CLI_RENDER_SYNC_TIMEOUT", "message": format!("Job {job_id} still running after {:.1}s local wait — job continues out-of-process; poll track_job_status, do NOT start duplicate render", timeout_s + 20.0), "retryable": false, "outcome_unknown": true},
+                    "job_id": job_id,
+                    "job_file": job_file_str,
+                    "state": "rendering",
+                })).unwrap_or_else(|_| r#"{"success":false}"#.into())
+            }
+        }
     }
 
     #[tool(
@@ -12140,7 +13184,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Offline pure-Rust sum of cached stems (never contacts REAPER bridge — works while REAPER renders or is closed; project read-only). Two input modes: explicit `stems: [{path, track_index?, volume_db?, volume_delta_db?, pan?, mute?}]` OR manifest from a prior `render_stems` run via `manifest_path` (path to stem_manifest.json) or `from_render_dir` (folder containing stem_manifest.json), plus per-track `overrides: [{track_index, volume_db?, volume_delta_db?, pan?, mute?}]` matched by track_index. Gain semantics: explicit `volume_db`/`volume_delta_db` scale file audio in dB (summed); on manifest stems `overrides.volume_db` sets absolute fader and converts to relative dB = override volume_db - stem's manifest volume_db (so caller need not know render fader), `overrides.volume_delta_db` adds relative dB directly. `pan` (-1..1, default 0 = unchanged stereo) is attenuation-only balance (cos taper mutes opposite side at extremes). `mute: true` skips stem. Optional `gain_automation: [{track_index, points: [[time_s, gain_db], ...]}]` piecewise-linear gain rides on the timeline basis. Window `start_time`/`end_time` (timeline seconds: project seconds for manifest stems, `stem_base_time` for explicit stems — sample 0 of file = manifest.start_time for manifest stems, 0 for explicit stems by default, override via `stem_base_time`); default window = full stem coverage. Writes stereo WAV `output_wav` (absolute path; `format`: `float32` default avoids clipping >0 dBFS, `int24`, `int16`; `overwrite` default false). Returns `source`: `cached_stem_sum`, `applied_relative_volume_db`, per-stem summary, optional compact `metrics` (LUFS-I, LRA, true peak dBTP, sample peak, short-term max, 5 zone RMS dBFS — `include_metrics` default true) and clear `boundary_note`: \"Pre-master-bus sum of cached post-track-FX stems; reflects only track fader/pan/mute (and passed gain_automation) changes. FX moves, MIDI/clip edits, track FX parameter changes or master-bus FX changes require a new render_stems/render_project pass. Always run one final live render for delivery/mastering decisions.\""
+        description = "Offline pure-Rust sum of cached stems (never contacts REAPER bridge — works while REAPER renders or is closed; project read-only). Inputs: explicit `stems: [{path, track_index?, track_guid?, volume_db?, volume_delta_db?, pan?, mute?, offset_ms?, delay_samples?, channels?}]` OR prior `render_stems` manifest via `manifest_path` or `from_render_dir`, plus `overrides` and `gain_automation: [{track_guid? | track_index?, points|...}]` matched by `track_guid` (preferred when given; if both track_guid and track_index given and disagree -> error) or `track_index`. Gain: on manifest stems `overrides.volume_db` converts to relative gain = override - manifest volume_db; on explicit stems volume_db/volume_delta_db scale file audio. Per-stem alignment: `offset_ms` (or `delay_samples`) shifts stem LATER in time for positive values (linear interpolation); `channels` maps output L/R from source channels: 1 index [c] = mono channel c duplicated to L/R, 2 indices [l,r] (e.g. [2,2] mono pin 3) — out-of-range indices error loudly. `strict_overrides: true` fails BEFORE writing any file if any override/automation selector matches zero stems (default false returns unmatched_overrides/unmatched_auto/unmatched_track_guids and warnings; per-stem summary includes track_guid). `buses: [{label?, bus_track_index?, bus_track_guid?, sources?: [{track_index?|track_guid?, gain_db?, src_chan?}], stems_from_indices?, stems_from_guids?, include_sends?, volume_delta_db?/bus_gain_delta_db?, output_wav?, include_metrics?}]` computes LTI bus pre-FX sums from cached stems and manifest sends (manifest now includes sends with dest_track_index/guid, volume_db, pan, src_chan I_SRCCHAN encoding 1024=mono flag, mode I_SENDMODE 0/1/3, mute): mode 0 post-fader sends scale sample-by-sample with source relative fader gain + gain_automation and respect mute; mode 1 pre-FX ignores fader delta and mute; mode 3 post-FX ignores fader delta and respects mute; send mute and D_PAN balance applied. Bus outputs returned in `bus_stems` with WAV paths and metrics so caller can feed top candidates to render_fx_chain_to_file; nonlinear bus compressor/master FX are NOT modeled (see boundary_note). Batch `variants: [{label, overrides?, gain_automation?, buses?, output_wav?, include_metrics?}]` decodes each input stem PCM ONCE across all candidates and returns `variants: [{label, output_wav, metrics, bus_stems, ...}]` (variant files auto-named `<safe_label>.wav` inside `output_dir` or base `output_wav` folder; labels must be unique). Window start_time/end_time on timeline basis (stem_base_time default = manifest.start_time or 0). `format`: float32 (default) / int24 / int16; `overwrite` default false. Returns source=cached_stem_sum (or mode=variants), per-stem summary and compact LUFS/LRA/TP/peak/zone metrics (include_metrics default true). Boundary note: Pre-master-bus sum of cached post-track-FX stems (with optional LTI modeled post-fader send buses in bus_stems); nonlinear bus FX, FX parameter moves and master FX changes are not modeled (see boundary_note field)."
     )]
     async fn mix_stems_offline(
         &self,
@@ -14540,10 +15584,11 @@ impl ReaperUnifiedServer {
             "has_more": has_more,
             "next_offset": next_offset,
             "tools": results,
-            "hint": if include_schema {
-                "input_schema is inline: call reaper_tool_call(name, arguments) directly (non-read-only tools require describe or dry_run=true/confirm=true, and search does not unlock describe)."
-            } else {
-                "Call reaper_tool_describe(name) for exact input_schema, then reaper_tool_call(name, arguments). Non-read-only tools require describe or dry_run=true. Or re-run search with include_schema=true."
+            "hint": match (include_schema, self.surface.surface) {
+                (true, crate::surface::ToolSurfaceMode::Typed) => "input_schema is inline: read-only tools can be called directly via tools/call(name, args) without describe; use reaper_tool_call only for mutating tools (need prior describe, dry_run=true or confirm=true) or outer pick/fields projection.",
+                (true, crate::surface::ToolSurfaceMode::Compact) => "input_schema is inline: call reaper_tool_call(name, arguments) (non-read-only tools require describe or dry_run=true/confirm=true). Trim large replies with pick (works in single and calls modes) or fields.",
+                (false, crate::surface::ToolSurfaceMode::Typed) => "Read-only/dry_run tools can be called directly via tools/call(name, args) without describe on typed surface. Use reaper_tool_describe(name, compact=true) only if unsure of arg names (or include_schema=true in search).",
+                (false, crate::surface::ToolSurfaceMode::Compact) => "Use reaper_tool_describe(name, compact=true) for token-lean schema (omit compact for full input_schema). Non-read-only tools require describe or dry_run=true. Trim replies with pick/fields on reaper_tool_call, or search include_schema=true.",
             },
         }))
         .unwrap_or_else(|e| format!(r#"{{"success":false,"error":"{e}"}}"#))
@@ -14551,7 +15596,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "reaper_tool_describe",
-        description = r#"Get exact description, inlined input_schema and read_only flag for domain tool name(s) (`name` or `names`, up to 20). Returns {count, tools, not_found, not_allowed}; disallowed tools appear in not_allowed without schemas. `include_result_schema: true` adds `result_schema` per entry. Legacy 1.4.0 names return replacement schema with argument_map. Describing unlocks mutating reaper_tool_call. Read-only."#
+        description = r#"Get description, inlined input_schema and read_only flag for domain tool name(s) (`name` or `names`, up to 20). Returns {count, tools, not_found, not_allowed}. Pass `compact: true` for token-lean output per tool: short_description (<=200 chars), required list and slim properties map (type/enum/default/min/max and description <=100 chars) instead of full input_schema (still unlocks mutating tools). `include_result_schema: true` adds `result_schema`. Legacy names include replacement info. Describing unlocks mutating reaper_tool_call. Read-only."#
     )]
     async fn reaper_tool_describe(
         &self,
@@ -14579,6 +15624,69 @@ impl ReaperUnifiedServer {
         }
         let domain = Self::domain_catalog();
         let meta = Self::meta_catalog();
+        let compact_mode = params.compact.unwrap_or(false);
+        let compact_entry = |t: &Tool| -> Value {
+            let mut props = serde_json::Map::new();
+            let mut supports_fields = false;
+            if let Some(src_props) = t.input_schema.get("properties").and_then(Value::as_object) {
+                for (k, pv) in src_props {
+                    if k == "fields" || k == "exclude_fields" {
+                        supports_fields = true;
+                        continue;
+                    }
+                    let mut slim = serde_json::Map::new();
+                    if let Some(ty) = pv.get("type") {
+                        slim.insert("type".into(), ty.clone());
+                    } else if let Some(any) = pv.get("anyOf").and_then(Value::as_array) {
+                        let ts: Vec<Value> = any
+                            .iter()
+                            .filter_map(|v| v.get("type").and_then(Value::as_str))
+                            .filter(|ty| *ty != "null")
+                            .map(|ty| Value::String(ty.to_string()))
+                            .collect();
+                        if ts.len() == 1 {
+                            slim.insert("type".into(), ts[0].clone());
+                        } else if !ts.is_empty() {
+                            slim.insert("type".into(), Value::Array(ts));
+                        }
+                    }
+                    for key in ["enum", "minimum", "maximum"] {
+                        if let Some(v) = pv.get(key) {
+                            slim.insert(key.to_string(), v.clone());
+                        }
+                    }
+                    if let Some(dv) = pv.get("default").filter(|d| !d.is_null()) {
+                        slim.insert("default".to_string(), dv.clone());
+                    }
+                    if let Some(d) = pv.get("description").and_then(Value::as_str)
+                        && !d.trim().is_empty()
+                    {
+                        let (sd, _) = crate::surface::short_description(d, 80);
+                        slim.insert("description".to_string(), json!(sd));
+                    }
+                    props.insert(k.clone(), Value::Object(slim));
+                }
+            }
+            let full_desc = t.description.as_deref().unwrap_or("");
+            let (sd, trunc) = crate::surface::short_description(full_desc, 200);
+            let required = t.input_schema.get("required").cloned().unwrap_or_else(|| json!([]));
+            let mut e = json!({
+                "name": t.name,
+                "read_only": crate::surface::tool_is_read_only(t),
+                "short_description": sd,
+                "required": required,
+                "properties": Value::Object(props),
+            });
+            if let Some(o) = e.as_object_mut() {
+                if trunc {
+                    o.insert("description_chars".into(), json!(full_desc.chars().count()));
+                }
+                if supports_fields {
+                    o.insert("supports_fields".into(), json!(true));
+                }
+            }
+            e
+        };
         let mut tools = Vec::new();
         let mut not_found = Vec::new();
         let mut not_allowed = Vec::new();
@@ -14592,13 +15700,17 @@ impl ReaperUnifiedServer {
                     if let Ok(mut described) = self.described_tools.lock() {
                         described.insert(name.clone());
                     }
-                    let mut entry = json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "read_only": crate::surface::tool_is_read_only(t),
-                        "input_schema": inlined_tool_schema(t),
-                        "annotations": t.annotations,
-                    });
+                    let mut entry = if compact_mode {
+                        compact_entry(t)
+                    } else {
+                        json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "read_only": crate::surface::tool_is_read_only(t),
+                            "input_schema": inlined_tool_schema(t),
+                            "annotations": t.annotations,
+                        })
+                    };
                     if params.include_result_schema.unwrap_or(false) {
                         entry["result_schema"] = result_schema_for_tool(t);
                     }
@@ -14607,13 +15719,17 @@ impl ReaperUnifiedServer {
                     not_allowed.push(name);
                 }
             } else if let Some(t) = meta.iter().find(|t| t.name == name) {
-                let mut entry = json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "read_only": crate::surface::tool_is_read_only(t),
-                    "input_schema": t.input_schema,
-                    "annotations": t.annotations,
-                });
+                let mut entry = if compact_mode {
+                    compact_entry(t)
+                } else {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "read_only": crate::surface::tool_is_read_only(t),
+                        "input_schema": t.input_schema,
+                        "annotations": t.annotations,
+                    })
+                };
                 if params.include_result_schema.unwrap_or(false) {
                     entry["result_schema"] = result_schema_for_tool(t);
                 }
@@ -14628,7 +15744,14 @@ impl ReaperUnifiedServer {
                         if let Ok(mut described) = self.described_tools.lock() {
                             described.insert(t.name.to_string());
                         }
-                        let mut entry = json!({
+                        let mut entry = if compact_mode {
+                            let mut e = compact_entry(t);
+                            if let Some(o) = e.as_object_mut() {
+                                o.insert("replaced_from".into(), json!(alias.old_name));
+                            }
+                            e
+                        } else {
+                        json!({
                             "name": t.name,
                             "requested_name": name,
                             "description": t.description,
@@ -14639,7 +15762,8 @@ impl ReaperUnifiedServer {
                             "deprecation_warning": format!("Tool '{}' is a legacy alias of '{}'; describe or call '{}' directly in new code.", alias.old_name, alias.new_name, alias.new_name),
                             "argument_map": crate::legacy_aliases::argument_map_value(alias),
                             "example_arguments": crate::legacy_aliases::example_target_arguments(alias),
-                        });
+                        })
+                        };
                         if params.include_result_schema.unwrap_or(false) {
                             entry["result_schema"] = result_schema_for_tool(t);
                         }
@@ -14654,19 +15778,24 @@ impl ReaperUnifiedServer {
                 not_found.push(name);
             }
         }
+        let hint = if compact_mode {
+            "compact=false for full input_schema. Tools with supports_fields=true also accept fields/exclude_fields projection."
+        } else {
+            "Domain tools accept optional fields (dotted allowlist like [\"tracks.name\",\"tracks.volume_db\"] or bare row keys like [\"name\",\"volume_db\"] auto-resolved to tracks.name) and exclude_fields (key names removed recursively, or dotted paths) in arguments — direct, in reaper_tool_call arguments, and each calls[] step. Advertised in typed inputSchema.properties and stripped before validation. Unmatched fields attach data.projection_warnings (with did_you_mean); zero matches keep original data."
+        };
         serde_json::to_string_pretty(&json!({
             "count": tools.len(),
             "tools": tools,
             "not_found": not_found,
             "not_allowed": not_allowed,
-            "projection_hint": "Domain tools accept optional fields (dotted allowlist like [\"tracks.name\",\"tracks.volume_db\"] or bare row keys like [\"name\",\"volume_db\"] auto-resolved to tracks.name) and exclude_fields (key names removed recursively, or dotted paths) in arguments — direct, in reaper_tool_call arguments, and each calls[] step. Advertised in typed inputSchema.properties and stripped before validation. Unmatched fields attach data.projection_warnings (with did_you_mean); zero matches keep original data.",
+            "projection_hint": hint,
         }))
         .unwrap_or_else(|e| format!(r#"{{"success":false,"error":"{e}"}}"#))
     }
 
     #[tool(
         name = "plan_execute",
-        description = r#"Declarative multi-step pipeline in ONE MCP call with $ref chaining, per-step expect/pick, preflight validation and greedy server-side bridge batching (avoids N MCP turns AND avoids N ~62 ms bridge inbox hops of sequential calls). Each step (1..200) has exactly one target: `tool` (+`args` domain args), `bridge` (+`args` dot bridge command run via batch.execute), `api` (+`args` named map or positional array for ReaScript method run via reaper.api_call with track_index/fx_index/param_index friendly aliases), or `lua`/`script_path` (+`args` passed to Lua global `args` via script.run with atomic_undo=true, suppress_undo=false defaults). Options per step: `id` (referenced as $id.path; $0/$1 index refs and $prev/$results also work; `${path}` interpolates inside strings, exact `$path` substitutes native JSON value without stringification; forgiving `data` unwrap so $step.files and $step.data.files both resolve), `expect` ({path, op, value, tol?}, array, or path string = truthy; ops eq, ne, gt, gte, lt, lte, abs_diff_lte (tol default 0.01), truthy, not_null, not_empty, contains, in, len_eq, len_gte; expect.value supports $ref), `pick` (dotted paths into compact summary), `timeout_seconds`, `atomic`, `suppress_undo`/`atomic_undo`. Greedy consecutive `bridge`/`api` grouping into batch.execute (<=100 commands/group, atomic default true passed explicitly with stop_on_error) breaks before steps referencing variables produced inside current group or $prev/$results, after any step with `expect`, and on `atomic` mismatch — so assertions and $ref chains run without losing batch speed. `on_error` "stop" (default) or "continue" (dependent steps skipped with reason dependency_failed). `preflight` (default true): local step/tool/command/api-name/id/arg-schema validation up front (executed_steps=0 on failure) PLUS side-effect-free batch.execute dry_run of `api` steps right before each group executes (reaper.api_call dry_run runs api_lua_validate_args before target call — checks types/track existence and includes Lua signature in preflight errors without calling ReaScript; arbitrary non-api bridge handlers are NOT dry-run invoked). Expect failure is post-execution: reports step executed OK + check failed and does NOT auto-undo already executed steps (undo_hint and undo labels provided). `output_results_json_path` optional (default <bridge_root>/logs/plan_execute_results/<uuid>.json) writes full per-step results + timings JSON atomically (on completion AND failure) and response returns compact summary bounded by `max_response_chars` (default 8192): {success, total_steps, completed, failed, skipped, failed_index, preflight_failed, elapsed_ms, stats: {bridge_batches, bridge_cmds, tool_calls, lua_calls, renders_done, preflight_batches}, results_path, results_bytes, undo_hint, errors, steps: [{index, id, ok, summary}], omitted?} (failure rows kept, middle success rows omitted with `omitted` count when budget exceeded)."#
+        description = r#"Declarative multi-step pipeline in ONE MCP call with $ref chaining, per-step expect/pick, preflight validation and greedy batching. Each step (1..200) has exactly one target: `tool` (+`args` domain args, or `dry_run: true` shorthand), `bridge` (+`args` dot bridge command), `api` (+`args` named map or positional array for reaper.api_call), or `lua`/`script_path` (+`args` passed to Lua global `args` via script.run). Per-step options: `id` ($id.path, $0, $prev, $results; ${path} string interpolation; exact $path native JSON substitution; forgiving `data` unwrap), `expect` ({path, op, value, tol?}, array or path string; 14 ops), `pick` (dotted summary paths), `timeout_seconds`, `atomic` (default plan atomic or true), `suppress_undo`/`atomic_undo` for lua. Greedy grouping (breaks on intra-group $ref/$prev/$results, expect on non-last step, atomic mismatch, >100 per group): consecutive `bridge`/`api` steps -> one batch.execute group (explicit atomic and stop_on_error); consecutive read-only or dry_run `tool` steps -> internal ToolBatch without transaction.begin (batch_tools=false disables); consecutive compatible `lua`/`script_path` steps (>=2, same suppress_undo/atomic_undo/atomic) -> ONE batch.execute of script.run commands = 1 bridge round trip and 1 shared undo block (batch_scripts=false disables; inner script.run gets suppress_undo=true under atomic group). Opt-in `batch_tools: true` ALSO groups mutating `tool` steps into one shared bridge transaction/undo block with rollback on tool failure. `on_error` "stop" (default) or "continue" (dependent steps skipped with dependency_failed). `preflight` (default true) validates locally up front (executed_steps=0 on failure) plus side-effect-free dry_run batch of `api` steps before each group. `rollback_on_error` (default false): wraps mutating tool groups, single mutating steps and all Bridge/Script batches in bridge transaction.begin/end and rolls back on step error OR failed expect — expect failures then report error.code EXPECT_FAILED_ROLLED_BACK, rolled_back=true, failed_index, undone_steps/rolled_back_count, rolled-back sibling rows carry rolled_back=true and are never reported as successful. With default rollback_on_error=false expect failures keep executed changes (expect_failed=true, executed=true, EXPECT_FAILED). Full results written atomically to `output_results_json_path` (default <bridge_root>/logs/plan_execute_results/<uuid>.json); response summary bounded by `max_response_chars` (default 8192) with stats {bridge_batches, bridge_cmds, tool_batches, script_batches, tool_calls, lua_calls, renders_done, preflight_batches}, rolled_back, undone_steps and undo_hint."#
     )]
     async fn plan_execute(
         &self,
@@ -14682,7 +15811,7 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "reaper_tool_call",
-        description = r#"Call domain tool by `name` with `arguments` (native object preferred), or batch `calls: [{name, arguments, pick?}]` (omit `name`). Mutating targets need prior reaper_tool_describe, `dry_run: true` (if schema supports it) or `confirm: true` (`DESCRIBE_REQUIRED` returns input_schema with zero side effects; `DRY_RUN_UNSUPPORTED` on tools without dry_run). Args schema-checked (`INVALID_PARAMETER` on unknown fields). Legacy names auto-translate. `calls` (1..100) pre-validates all steps up front, uses one shared undo label (`undo_label`, default "MCP: batch_call") with `atomic` rollback (default true; `stop_on_error` on atomic=false) — skips bridge undo transaction entirely for read-only/dry_run-only batches. Token-lean batch outputs: `include_results: false`, top-level/per-step `pick` dotted paths, or `output_results_json_path` (writes full results file and returns results_path + compact summaries)."#
+        description = r#"Call domain tool by `name` with `arguments` (native object preferred), or batch `calls: [{name, arguments, pick?}]` (omit `name`). Mutating targets need prior reaper_tool_describe, `dry_run: true` (if schema supports it) or `confirm: true` (`DESCRIBE_REQUIRED` returns input_schema with zero side effects; `DRY_RUN_UNSUPPORTED` on tools without dry_run). Args schema-checked (`INVALID_PARAMETER` on unknown fields). Legacy names auto-translate. `calls` (1..100) pre-validates all steps up front, uses one shared undo label (`undo_label`, default "MCP: batch_call") with `atomic` rollback (default true; `stop_on_error` on atomic=false) — skips bridge undo transaction entirely for read-only/dry_run-only batches. Token-lean outputs (single and calls): `pick` dotted paths, `include_results: false` and `output_results_json_path` (writes full results file and returns results_path + compact view)."#
     )]
     async fn reaper_tool_call(
         &self,
@@ -16787,16 +17916,43 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Read unified Rust server and bridge health status (adapter, alive flags, heartbeat ages, server/bridge versions, bridge build identity: lua/eel2 build_version, running script_sha256_prefix vs expected hashes, stale_lua_bridge/stale_eel2_bridge flags and bridge_identity, REAPER process count and operation log summary). Top-level project fields (project_name, track_count, item_count, edit_cursor_seconds, etc.) reflect the live heartbeat ONLY when alive=true: when alive=false they are null, snapshot_stale is true, and the last persisted on-disk values are grouped under cached_project. Does not change the REAPER project. Use bridge_ping for a minimal round-trip check. Read-only."#
+        description = r#"Read unified Rust server and bridge health status (adapter, alive flags, heartbeat ages, server/bridge versions, bridge build identity: lua/eel2 build_version, running script_sha256_prefix vs expected hashes, stale_lua_bridge/stale_eel2_bridge flags and bridge_identity, REAPER process count and operation log summary). Optional `brief: true` returns a compact ~424 B status subset (alive, bridge_identity, versions, heartbeat_age_ms, suspected_main_thread_stall, track_count, item_count, reaper_process_count, reaper_pids, project_file_path, plus stale_lua_bridge/stale_eel2_bridge when true) without operation_log or hash prefixes; `include_operation_log: false` omits just operation_log. Top-level project fields reflect live heartbeat ONLY when alive=true: when alive=false they are null, snapshot_stale is true, and last persisted on-disk values are grouped under cached_project. For minimal liveness ping use bridge_ping (~123 B); on-disk heartbeat.json also holds track_count/item_count/project_file_path without an RPC. Read-only."#
     )]
-    async fn bridge_get_status(&self) -> String {
-        let mut status = match serde_json::to_value(self.bridge.status().await) {
+    async fn bridge_get_status(&self, Parameters(p): Parameters<BridgeStatusParams>) -> String {
+        let status_val = match serde_json::to_value(self.bridge.status().await) {
             Ok(status) => status,
             Err(error) => {
                 return format!(r#"{{"ok":false,"error":"status serialization failed: {error}"}}"#);
             }
         };
-        status["operation_log"] = self.operation_logger.describe();
+        if p.brief == Some(true) {
+            let mut out = serde_json::Map::new();
+            for k in [
+                "alive", "bridge_identity", "bridge_version", "server_version",
+                "lua_bridge_build_version", "eel2_bridge_build_version", "heartbeat_age_ms",
+                "suspected_main_thread_stall", "track_count", "item_count", "reaper_process_count",
+                "reaper_pids", "project_file_path", "adapter", "lock_owner",
+            ] {
+                if let Some(v) = status_val.get(k) {
+                    out.insert(k.to_string(), v.clone());
+                }
+            }
+            for k in ["stale_lua_bridge", "stale_eel2_bridge"] {
+                if status_val.get(k).and_then(Value::as_bool) == Some(true) {
+                    out.insert(k.to_string(), json!(true));
+                }
+            }
+            if status_val.get("suspected_main_thread_stall").and_then(Value::as_bool) == Some(true)
+                && let Some(h) = status_val.get("stall_hint")
+            {
+                out.insert("stall_hint".to_string(), h.clone());
+            }
+            return serde_json::to_string_pretty(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string());
+        }
+        let mut status = status_val;
+        if p.include_operation_log != Some(false) {
+            status["operation_log"] = self.operation_logger.describe();
+        }
         serde_json::to_string_pretty(&status).unwrap_or_else(|error| {
             format!(r#"{{"ok":false,"error":"status serialization failed: {error}"}}"#)
         })
@@ -16856,6 +18012,7 @@ impl ServerHandler for ReaperUnifiedServer {
         let mut pre_blocked: Option<CallToolResponse> = None;
         let mut inner_projection: Option<FieldProjection> = None;
         let mut batch_plan: Option<TypedBatchPlan> = None;
+        let mut single_shaping: Option<SingleCallShaping> = None;
         let mut single_undo_label: Option<String> = None;
 
         if raw_tool == s::META_CALL {
@@ -16963,6 +18120,38 @@ impl ServerHandler for ReaperUnifiedServer {
                                     inner_projection =
                                         extract_projection_for_tool(&mut map, target);
                                     log_args = Value::Object(map.clone());
+                                    let pick_proj = p.pick.clone().and_then(|paths| {
+                                        let cleaned: Vec<String> = paths
+                                            .into_iter()
+                                            .map(|s| s.trim().strip_prefix("data.").unwrap_or(s.trim()).to_string())
+                                            .filter(|s| !s.is_empty())
+                                            .collect();
+                                        if cleaned.is_empty() {
+                                            None
+                                        } else {
+                                            Some(FieldProjection { include: Some(cleaned), exclude: None })
+                                        }
+                                    });
+                                    let mut sp_out: Option<String> = None;
+                                    if let Some(raw_out) = p.output_results_json_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                        match host::safe_path(raw_out) {
+                                            Ok(pb) => sp_out = Some(pb.to_string_lossy().into_owned()),
+                                            Err(e) => {
+                                                pre_blocked = Some(tool_error_json(
+                                                    "INVALID_PARAMETER",
+                                                    &format!("Invalid output_results_json_path: {e}"),
+                                                    None,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if pre_blocked.is_none() {
+                                        single_shaping = Some(SingleCallShaping {
+                                            pick: pick_proj,
+                                            include_results: p.include_results.unwrap_or(true),
+                                            output_path: sp_out,
+                                        });
+                                    }
                                     let target_supports_dry_run = target
                                         .input_schema
                                         .get("properties")
@@ -17193,6 +18382,51 @@ impl ServerHandler for ReaperUnifiedServer {
                 {
                     for p in &projections {
                         p.apply(&mut v);
+                    }
+                    if let Ok(serialized) = serde_json::to_string_pretty(&v) {
+                        t.text = serialized;
+                    }
+                }
+            }
+        }
+
+        if raw_tool == s::META_CALL
+            && let Some(sc) = &single_shaping
+            && let Ok(CallToolResponse::Complete(res)) = result.as_mut()
+            && res.is_error != Some(true)
+        {
+            for block in &mut res.content {
+                if let ContentBlock::Text(t) = block
+                    && let Ok(mut v) = serde_json::from_str::<Value>(&t.text)
+                    && v.get("success") != Some(&json!(false))
+                    && v.get("ok") != Some(&json!(false))
+                {
+                    let full_for_file = v.clone();
+                    if let Some(out_p) = &sc.output_path {
+                        let bytes = serde_json::to_vec_pretty(&full_for_file).map(|b| b.len()).unwrap_or(0);
+                        let path_buf = std::path::PathBuf::from(out_p);
+                        match crate::render_cli::write_job_json_atomic(&path_buf, &full_for_file) {
+                            Ok(()) => {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("results_path".into(), json!(out_p));
+                                    obj.insert("results_bytes".into(), json!(bytes));
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("results_write_error".into(), json!(format!("Could not write full result to {out_p}: {e}")));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pk) = &sc.pick {
+                        pk.apply(&mut v);
+                    }
+                    if !sc.include_results
+                        && let Some(obj) = v.as_object_mut()
+                    {
+                        obj.remove("data");
+                        obj.insert("results_omitted".into(), json!(true));
                     }
                     if let Ok(serialized) = serde_json::to_string_pretty(&v) {
                         t.text = serialized;
@@ -20271,6 +21505,7 @@ mod issue16_18_rust_feature_tests {
                     name: Some("item_batch_apply".into()),
                     names: None,
                     include_result_schema: None,
+                    compact: None,
                 }))
                 .await,
         )
@@ -20289,6 +21524,7 @@ mod issue16_18_rust_feature_tests {
                     name: Some("item_move".into()),
                     names: None,
                     include_result_schema: Some(true),
+                    compact: None,
                 }))
                 .await,
         )
@@ -20310,6 +21546,7 @@ mod issue16_18_rust_feature_tests {
                         "project_close".into(),
                     ]),
                     include_result_schema: None,
+                    compact: None,
                 }))
                 .await,
         )
@@ -23892,5 +25129,754 @@ mod generic_eq_dry_run_and_cli_render_tests {
             let r: Value = serde_json::from_str(&server.render_stems(Parameters(rs)).await).unwrap();
             assert_eq!(r["error"]["code"], json!("INVALID_PARAMETER"), "bad render_delay_seconds {bad} rejected: {r}");
         }
+    }
+}
+
+#[cfg(test)]
+mod issue55_56_tests {
+    use super::*;
+    use crate::bridge::protocol::{BridgeRequest, BridgeResponse};
+    use crate::surface::compact_tool_summary;
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct Pipe55 {
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        reader: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        next_id: i64,
+        server: ReaperUnifiedServer,
+        handles: Vec<tokio::task::JoinHandle<()>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for Pipe55 {
+        fn drop(&mut self) {
+            for h in &self.handles {
+                h.abort();
+            }
+        }
+    }
+
+    async fn start_pipe() -> Pipe55 {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("inbox")).unwrap();
+        std::fs::create_dir_all(root.join("outbox")).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        std::fs::write(
+            root.join("heartbeat.json"),
+            serde_json::to_string(&json!({
+                "alive_at_unix_ms": now_ms, "owner": "t55", "track_count": 3, "item_count": 5,
+                "project_file_path": "/tmp/proj.rpp"
+            })).unwrap(),
+        )
+        .unwrap();
+
+        let bc = BridgeClient::with_root(root.clone()).with_adapter(crate::bridge::BridgeAdapterMode::Lua);
+        let server = ReaperUnifiedServer::with_bridge_and_surface_config(
+            bc,
+            crate::surface::SurfaceConfig {
+                surface: crate::surface::ToolSurfaceMode::Compact,
+                ..Default::default()
+            },
+        );
+        let server_clone = server.clone();
+        let (cs, ss) = tokio::io::duplex(8 * 1024 * 1024);
+        let server_handle = tokio::spawn(async move {
+            let service = server.serve(ss).await.expect("mcp starts");
+            let _ = service.waiting().await;
+        });
+
+        let mock_root = root.clone();
+        let bridge_handle = tokio::spawn(async move {
+            loop {
+                if let Ok(rd) = std::fs::read_dir(mock_root.join("inbox")) {
+                    for ent in rd.filter_map(|e| e.ok()) {
+                        let p = ent.path();
+                        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                            continue;
+                        }
+                        let raw = match std::fs::read_to_string(&p) {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        let req: BridgeRequest = match serde_json::from_str(&raw) {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        if std::fs::remove_file(&p).is_err() {
+                            continue;
+                        }
+                        let data = match req.command.as_str() {
+                            "track.get_all" => json!({
+                                "track_count": 1,
+                                "tracks": [{"index": 0, "name": "Kick", "volume_db": -3.5, "color_r": 200}],
+                                "big_blob": "y".repeat(6000),
+                            }),
+                            "project.get_info" => json!({"name": "t", "track_count": 3, "big": "z".repeat(4000)}),
+                            _ => json!({}),
+                        };
+                        let resp = BridgeResponse {
+                            version: 4, id: req.id, ok: true, engine: Some("lua".into()),
+                            data: Some(data), error: None,
+                        };
+                        let outp = mock_root.join("outbox").join(format!("{}.json", req.id));
+                        let tmp = mock_root.join("outbox").join(format!(".{}.tmp", req.id));
+                        std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                        let _ = std::fs::rename(&tmp, &outp);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let (r, w) = tokio::io::split(cs);
+        let mut p = Pipe55 {
+            writer: w, reader: BufReader::new(r), next_id: 0, server: server_clone,
+            handles: vec![server_handle, bridge_handle], _dir: dir,
+        };
+        p.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t55", "version": "1"}})).await;
+        p.notify("notifications/initialized", json!({})).await;
+        p
+    }
+
+    impl Pipe55 {
+        async fn notify(&mut self, method: &str, params: Value) {
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "method": method, "params": params})).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+            loop {
+                let mut buf = String::new();
+                let n = tokio::time::timeout(Duration::from_secs(15), self.reader.read_line(&mut buf)).await.expect("timeout").unwrap();
+                assert!(n > 0, "server closed");
+                let v: Value = serde_json::from_str(buf.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "{v}");
+                    return v["result"].clone();
+                }
+            }
+        }
+
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool, usize) {
+            let res = self.request("tools/call", json!({"name": name, "arguments": args})).await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            let parsed: Value = serde_json::from_str(text).unwrap_or(json!({"raw": text}));
+            (parsed, is_err, text.len())
+        }
+    }
+
+    #[tokio::test]
+    async fn single_reaper_tool_call_supports_pick_include_results_and_output_path() {
+        let mut p = start_pipe().await;
+
+        // Exact #55 reproduction pattern: pick on bridge_get_status via single reaper_tool_call.
+        let (st_full, _, full_bytes) = p.call("reaper_tool_call", json!({
+            "name": "bridge_get_status", "arguments": {}
+        })).await;
+        assert_eq!(st_full["alive"], json!(true), "{st_full}");
+        assert!(st_full.get("operation_log").is_some(), "{st_full}");
+        let (st_pick, pk_err, pk_bytes) = p.call("reaper_tool_call", json!({
+            "name": "bridge_get_status", "arguments": {}, "pick": ["alive", "bridge_identity"]
+        })).await;
+        assert!(!pk_err, "{st_pick}");
+        assert_eq!(st_pick["alive"], json!(true), "pick on flat bridge_get_status keeps alive: {st_pick}");
+        assert!(st_pick.get("bridge_identity").is_some(), "{st_pick}");
+        assert!(st_pick.get("operation_log").is_none(), "unpicked operation_log omitted on single pick: {st_pick}");
+        assert!(st_pick.get("adapter").is_none(), "unpicked adapter omitted: {st_pick}");
+        assert!(pk_bytes * 3 < full_bytes, "single pick shrinks bridge_get_status reply: {pk_bytes} vs {full_bytes}");
+
+        // Dotted pick on track_read nested data.
+        let (tr_pick, tr_err, _) = p.call("reaper_tool_call", json!({
+            "name": "track_read", "arguments": {"action": "list"}, "pick": ["tracks.name", "track_count"]
+        })).await;
+        assert!(!tr_err && tr_pick["success"] == json!(true), "{tr_pick}");
+        assert_eq!(tr_pick["data"]["track_count"], json!(1), "{tr_pick}");
+        assert_eq!(tr_pick["data"]["tracks"][0]["name"], json!("Kick"), "{tr_pick}");
+        assert!(tr_pick["data"]["big_blob"].is_null(), "big_blob excluded by pick: {tr_pick}");
+        assert!(tr_pick["data"]["tracks"][0].get("volume_db").is_none(), "unpicked row field excluded: {tr_pick}");
+
+        // include_results: false omits data body on single mode.
+        let (inc_f, inc_err, _) = p.call("reaper_tool_call", json!({
+            "name": "track_read", "arguments": {"action": "list"}, "include_results": false
+        })).await;
+        assert!(!inc_err && inc_f["success"] == json!(true) && inc_f["results_omitted"] == json!(true), "{inc_f}");
+        assert!(inc_f.get("data").is_none(), "include_results=false omits data: {inc_f}");
+
+        // output_results_json_path writes full result to disk and returns compact view.
+        let out_file = p._dir.path().join("single_result.json");
+        let (out_v, out_err, _) = p.call("reaper_tool_call", json!({
+            "name": "track_read", "arguments": {"action": "list"},
+            "output_results_json_path": out_file.to_string_lossy(), "pick": ["track_count"]
+        })).await;
+        assert!(!out_err && out_v["success"] == json!(true), "{out_v}");
+        assert_eq!(out_v["data"]["track_count"], json!(1), "{out_v}");
+        assert!(out_v.get("results_path").is_some_and(|v| v.is_string()) && out_v["results_bytes"].as_u64().unwrap_or(0) > 1000, "{out_v}");
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+        assert!(written["data"]["big_blob"].as_str().is_some_and(|s| s.len() == 6000), "full unprojected body written to output file");
+
+        // Invalid relative output_results_json_path rejected up front without executing tool.
+        let (bad_p, bad_err, _) = p.call("reaper_tool_call", json!({
+            "name": "track_read", "arguments": {"action": "list"}, "output_results_json_path": "relative_out.json"
+        })).await;
+        assert!(bad_err && bad_p["error"]["code"] == json!("INVALID_PARAMETER"), "{bad_p}");
+    }
+
+    #[tokio::test]
+    async fn token_diet_search_compact_describe_and_bridge_status_brief() {
+        let long_desc = "First sentence of tool summary. Second sentence has a lot of extra detail that is helpful only when describing in full and should not be emitted on every search result row. ".repeat(6);
+        let tool: Tool = serde_json::from_value(json!({
+            "name": "demo_tool",
+            "description": long_desc,
+            "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}}}
+        })).unwrap();
+        let s = compact_tool_summary(&tool);
+        assert!(s["description"].as_str().unwrap().ends_with("summary."), "cuts at first sentence boundary: {s}");
+        assert_eq!(s["description_truncated"], json!(true));
+        assert_eq!(s["description_chars"], json!(long_desc.chars().count()));
+        let short_tool: Tool = serde_json::from_value(json!({
+            "name": "demo_tool",
+            "description": "Demo desc",
+            "inputSchema": {"type": "object", "properties": {}}
+        })).unwrap();
+        let short_s = compact_tool_summary(&short_tool);
+        assert_eq!(short_s["description"], json!("Demo desc"));
+        assert!(short_s.get("description_truncated").is_none());
+
+        let mut p = start_pipe().await;
+        let (sr, sr_err, _) = p.call("reaper_tool_search", json!({"query": "render project audio loudness mix tracks volume fx", "limit": 5})).await;
+        assert!(!sr_err, "{sr}");
+        for hit in sr["tools"].as_array().cloned().unwrap_or_default() {
+            assert!(hit["description"].as_str().unwrap_or("").chars().count() <= 185, "search descriptions bounded: {}", hit["description"]);
+        }
+
+        let (full_d, _, full_d_bytes) = p.call("reaper_tool_describe", json!({"names": ["compare_audio_files", "fx_eq_set_band", "bridge_get_status"]})).await;
+        let (comp_d, comp_err, comp_d_bytes) = p.call("reaper_tool_describe", json!({"names": ["compare_audio_files", "fx_eq_set_band", "bridge_get_status"], "compact": true})).await;
+        assert!(!comp_err && comp_d["count"] == json!(3), "{comp_d}");
+        for entry in comp_d["tools"].as_array().unwrap() {
+            assert!(entry.get("input_schema").is_none(), "compact describe omits full input_schema: {entry}");
+            assert!(entry["short_description"].as_str().unwrap().chars().count() <= 205, "{entry}");
+            assert!(entry["required"].is_array() && entry["properties"].is_object(), "{entry}");
+            for (_, pv) in entry["properties"].as_object().unwrap() {
+                if let Some(pd) = pv.get("description").and_then(Value::as_str) {
+                    assert!(pd.chars().count() <= 85, "slim prop description bounded <=80 (+...): {pd}");
+                }
+            }
+        }
+        assert!(comp_d_bytes * 3 < full_d_bytes, "compact describe must cut bytes >=3x: compact={comp_d_bytes} full={full_d_bytes}");
+        assert!(full_d["tools"][0].get("input_schema").is_some(), "default describe keeps full schema");
+        // compact describe still unlocks mutating reaper_tool_call target in described_tools
+        assert!(p.server.described_tools.lock().unwrap().contains("fx_eq_set_band"), "compact describe unlocks mutating target");
+
+        let (b_def, _, _) = p.call("bridge_get_status", json!({})).await;
+        assert!(b_def.get("operation_log").is_some(), "default bridge_get_status keeps operation_log for backward compat: {b_def}");
+        let (b_no_log, _, _) = p.call("bridge_get_status", json!({"include_operation_log": false})).await;
+        assert!(b_no_log.get("operation_log").is_none() && b_no_log.get("alive").is_some(), "{b_no_log}");
+        let (b_brief, b_err, b_bytes) = p.call("bridge_get_status", json!({"brief": true})).await;
+        assert!(!b_err, "{b_brief}");
+        assert_eq!(b_brief["alive"], json!(true), "{b_brief}");
+        assert_eq!(b_brief["track_count"], json!(3), "{b_brief}");
+        assert_eq!(b_brief["item_count"], json!(5), "{b_brief}");
+        assert!(b_brief.get("operation_log").is_none() && b_brief.get("expected_lua_sha256_prefix").is_none(), "{b_brief}");
+        assert!(b_bytes < 1000, "brief status compact (<1KB): {b_bytes} B -> {b_brief}");
+    }
+}
+
+#[cfg(test)]
+mod issue_57_plan_execute_v2_tests {
+    use super::*;
+    use crate::bridge::protocol::{BridgeErrorBody, BridgeRequest, BridgeResponse};
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    type UndoStack = Vec<(String, Vec<f64>)>;
+    type TxSnapshot = (Vec<f64>, UndoStack);
+
+    #[derive(Default)]
+    struct SimUndo {
+        vols: Vec<f64>,
+        undo: UndoStack,
+        tx: Option<TxSnapshot>,
+    }
+
+    fn script_effect(sim: &mut SimUndo, a: &Value) -> Result<Value, String> {
+        let ti = a.get("ti").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let val = a.get("val").and_then(Value::as_f64).unwrap_or(0.5);
+        if let Some(vol) = sim.vols.get_mut(ti) {
+            *vol = val;
+        }
+        if a.get("fail").and_then(Value::as_bool) == Some(true) {
+            return Err("simulated lua script failure after partial edit".to_string());
+        }
+        Ok(json!({"ran": true, "return_value": {"ti": ti, "vol": val}, "output": "", "return_count": 1}))
+    }
+
+    fn handle_bridge_57(req: &BridgeRequest, sim: &mut SimUndo, label_fallback: &str) -> (bool, Value, Value) {
+        let label = req.undo_label.as_deref().unwrap_or(label_fallback).to_string();
+        match req.command.as_str() {
+            "transaction.begin" => {
+                sim.tx = Some((sim.vols.clone(), sim.undo.clone()));
+                (true, json!({"started": true, "before_undo": "sim-before"}), Value::Null)
+            }
+            "transaction.end" => {
+                let committed = req.args.get("committed").and_then(Value::as_bool).unwrap_or(true);
+                if let Some((base_vols, base_undo)) = sim.tx.take() {
+                    if committed {
+                        let changed = sim.vols != base_vols;
+                        let after = sim.vols.clone();
+                        sim.undo = base_undo;
+                        if changed {
+                            sim.undo.push((label.clone(), after));
+                        }
+                        let n = sim.undo.len();
+                        (true, json!({"ended": true, "committed": true, "undo_created": changed, "top_undo": format!("undo-{n}"), "label": label}), Value::Null)
+                    } else {
+                        let undone = sim.undo.len().saturating_sub(base_undo.len());
+                        sim.vols = base_vols;
+                        sim.undo = base_undo;
+                        (true, json!({"ended": true, "committed": false, "rolled_back": true, "undone_steps": undone}), Value::Null)
+                    }
+                } else {
+                    (false, Value::Null, json!({"code": "NO_ACTIVE_TRANSACTION", "message": "no tx"}))
+                }
+            }
+            "project.get_info" => {
+                let n = sim.vols.len();
+                (true, json!({"track_count": n, "name": "SimProj", "bpm": 120.0}), Value::Null)
+            }
+            "track.set_volume" => {
+                let ti = req.args.get("track_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let vdb = req.args.get("volume_db").and_then(Value::as_f64).unwrap_or(0.0);
+                if !req.dry_run {
+                    if let Some(v) = sim.vols.get_mut(ti) {
+                        *v = vdb;
+                    }
+                    sim.undo.push((label.clone(), sim.vols.clone()));
+                }
+                (true, json!({"track_index": ti, "volume_db": vdb, "volume": 10f64.powf(vdb / 20.0), "verified": true}), Value::Null)
+            }
+            "track.get_info" => {
+                let ti = req.args.get("track_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let vdb = sim.vols.get(ti).copied().unwrap_or(0.0);
+                (true, json!({"track_index": ti, "index": ti, "volume_db": vdb, "volume": 10f64.powf(vdb / 20.0), "name": "SimTrack", "verified": true}), Value::Null)
+            }
+            "track.rename" => {
+                let ti = req.args.get("track_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let name = req.args.get("name").and_then(Value::as_str).unwrap_or("");
+                if !req.dry_run {
+                    if let Some(v) = sim.vols.get_mut(ti) {
+                        *v = name.len() as f64;
+                    }
+                    sim.undo.push((label.clone(), sim.vols.clone()));
+                }
+                (true, json!({"track_index": ti, "name": name, "verified": true}), Value::Null)
+            }
+            "script.run" => {
+                let sargs = &req.args;
+                let a = sargs.get("args").cloned().unwrap_or_else(|| json!({}));
+                let sup = sargs.get("suppress_undo").and_then(Value::as_bool).unwrap_or(false);
+                let before_v = sim.vols.clone();
+                let before_u = sim.undo.clone();
+                match script_effect(sim, &a) {
+                    Ok(d) => {
+                        if !sup && sim.vols != before_v {
+                            sim.undo.push((label.clone(), sim.vols.clone()));
+                        }
+                        (true, d, Value::Null)
+                    }
+                    Err(e) => {
+                        if !sup && sargs.get("atomic_undo").and_then(Value::as_bool).unwrap_or(true) {
+                            sim.vols = before_v;
+                            sim.undo = before_u;
+                        }
+                        (false, Value::Null, json!({"code": "SCRIPT_FAILED", "message": e}))
+                    }
+                }
+            }
+            "batch.execute" => {
+                let cmds = req.args.get("commands").and_then(Value::as_array).cloned().unwrap_or_default();
+                let atomic = req.args.get("atomic").and_then(Value::as_bool).unwrap_or(false);
+                let dry = req.args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                let stop_on_err = atomic || req.args.get("stop_on_error").and_then(Value::as_bool).unwrap_or(true);
+                if dry {
+                    let rows: Vec<Value> = cmds.iter().enumerate().map(|(i, c)| json!({
+                        "index": i, "command": c["command"], "success": true, "data": {"dry_run": true}
+                    })).collect();
+                    return (true, json!({"success": true, "results": rows, "completed": rows.len(), "dry_run": true}), Value::Null);
+                }
+                let base_vols = sim.vols.clone();
+                let base_undo = sim.undo.clone();
+                let mut rows = Vec::new();
+                let mut completed = 0usize;
+                let mut failed_at: Option<usize> = None;
+                for (i, c) in cmds.iter().enumerate() {
+                    let cmd = c.get("command").and_then(Value::as_str).unwrap_or("");
+                    let cargs = c.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let sub_req = BridgeRequest {
+                        version: req.version, id: req.id, command: cmd.to_string(),
+                        args: cargs.clone(), dry_run: false, undo_label: req.undo_label.clone(), expected_project_file: None,
+                    };
+                    let (ok, data, err) = if cmd == "batch.execute" {
+                        (false, Value::Null, json!({"message": "nested batch not allowed"}))
+                    } else {
+                        handle_bridge_57(&sub_req, sim, label_fallback)
+                    };
+                    if ok {
+                        completed += 1;
+                        rows.push(json!({"index": i, "command": cmd, "success": true, "data": data}));
+                    } else {
+                        let msg = err.get("message").and_then(Value::as_str).unwrap_or("step failed").to_string();
+                        rows.push(json!({"index": i, "command": cmd, "success": false, "error": msg}));
+                        if failed_at.is_none() { failed_at = Some(i); }
+                        if stop_on_err { break; }
+                    }
+                }
+                let mut undone_steps = 0usize;
+                let mut rolled_back = false;
+                if failed_at.is_some() && atomic {
+                    undone_steps = completed;
+                    sim.vols = base_vols;
+                    sim.undo = base_undo;
+                    rolled_back = true;
+                } else if sim.vols != base_vols {
+                    sim.undo.push((label.clone(), sim.vols.clone()));
+                }
+                let ok_all = failed_at.is_none();
+                (true, json!({
+                    "success": ok_all, "completed": completed, "total_steps": cmds.len(),
+                    "failed_index": failed_at, "results": rows, "atomic": atomic,
+                    "rolled_back": rolled_back, "undone_steps": undone_steps,
+                }), Value::Null)
+            }
+            "reaper.api_call" => {
+                let method = req.args.get("method").and_then(Value::as_str).unwrap_or("");
+                let a = req.args.get("args").cloned().unwrap_or_else(|| json!({}));
+                let ti = a.get("track_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if req.dry_run {
+                    return (true, json!({"dry_run": true, "mutating": false}), Value::Null);
+                }
+                if method == "SetMediaTrackInfo_Value" {
+                    let v = a.get("newvalue").and_then(Value::as_f64).unwrap_or(0.0);
+                    if let Some(vol) = sim.vols.get_mut(ti) { *vol = v; }
+                    sim.undo.push((label.clone(), sim.vols.clone()));
+                    (true, json!({"ret": v, "out": {}}), Value::Null)
+                } else {
+                    (true, json!({"ret": ti, "out": {"buf": format!("Track {ti}")}}), Value::Null)
+                }
+            }
+            _ => (true, json!({}), Value::Null),
+        }
+    }
+
+    struct Pipe57 {
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        reader: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        next_id: i64,
+        sim: Arc<std::sync::Mutex<SimUndo>>,
+        seen: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        handles: Vec<tokio::task::JoinHandle<()>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for Pipe57 {
+        fn drop(&mut self) {
+            for h in &self.handles { h.abort(); }
+        }
+    }
+
+    async fn start_57(vols: Vec<f64>) -> Pipe57 {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("inbox")).unwrap();
+        std::fs::create_dir_all(root.join("outbox")).unwrap();
+
+        let sim = Arc::new(std::sync::Mutex::new(SimUndo {
+            vols: vols.clone(),
+            undo: vec![("prior".to_string(), vols)],
+            tx: None,
+        }));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+
+        let bc = BridgeClient::with_root(root.clone()).with_adapter(crate::bridge::BridgeAdapterMode::Lua);
+        let server = ReaperUnifiedServer::with_bridge_and_surface_config(
+            bc,
+            crate::surface::SurfaceConfig::default(),
+        );
+        let (cs, ss) = tokio::io::duplex(8 * 1024 * 1024);
+        let server_handle = tokio::spawn(async move {
+            let service = server.serve(ss).await.expect("mcp starts");
+            let _ = service.waiting().await;
+        });
+
+        let sim_m = sim.clone();
+        let seen_m = seen.clone();
+        let mock_handle = tokio::spawn(async move {
+            loop {
+                if let Ok(rd) = std::fs::read_dir(root.join("inbox")) {
+                    for ent in rd.filter_map(|e| e.ok()) {
+                        let p = ent.path();
+                        if p.extension().and_then(|x| x.to_str()) != Some("json") { continue; }
+                        let Ok(raw) = std::fs::read_to_string(&p) else { continue };
+                        let Ok(req) = serde_json::from_str::<BridgeRequest>(&raw) else { continue };
+                        if std::fs::remove_file(&p).is_err() { continue; }
+                        seen_m.lock().unwrap().push((req.command.clone(), req.args.clone()));
+                        let (ok, data, err) = {
+                            let mut s = sim_m.lock().unwrap();
+                            handle_bridge_57(&req, &mut s, "MCP: sim")
+                        };
+                        let err_obj = if ok { None } else {
+                            Some(BridgeErrorBody {
+                                code: err.get("code").and_then(Value::as_str).unwrap_or("COMMAND_FAILED").to_string(),
+                                message: err.get("message").and_then(Value::as_str).unwrap_or("simulated bridge error").to_string(),
+                                retryable: false, details: None,
+                            })
+                        };
+                        let resp = BridgeResponse {
+                            version: 4, id: req.id, ok, engine: Some("lua".into()),
+                            data: if ok { Some(data) } else { None }, error: err_obj,
+                        };
+                        let outp = root.join("outbox").join(format!("{}.json", req.id));
+                        let tmp = root.join("outbox").join(format!(".{}.tmp", req.id));
+                        std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                        let _ = std::fs::rename(&tmp, &outp);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let (r, w) = tokio::io::split(cs);
+        let mut p = Pipe57 {
+            writer: w, reader: BufReader::new(r), next_id: 0, sim, seen,
+            handles: vec![server_handle, mock_handle], _dir: dir,
+        };
+        p.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t57", "version": "1"}})).await;
+        p.notify("notifications/initialized", json!({})).await;
+        p
+    }
+
+    impl Pipe57 {
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+            loop {
+                let mut buf = String::new();
+                let n = tokio::time::timeout(Duration::from_secs(15), self.reader.read_line(&mut buf)).await.expect("timeout").unwrap();
+                assert!(n > 0, "server closed");
+                let v: Value = serde_json::from_str(buf.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "{v}");
+                    return v["result"].clone();
+                }
+            }
+        }
+        async fn notify(&mut self, method: &str, params: Value) {
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "method": method, "params": params})).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+            let res = self.request("tools/call", json!({"name": name, "arguments": args})).await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            (serde_json::from_str(text).unwrap_or(json!({"raw": text})), is_err)
+        }
+    }
+
+    #[tokio::test]
+    async fn script_steps_batch_into_one_bridge_round_trip_and_one_undo_entry() {
+        let mut p = start_57(vec![1.0]).await;
+        let steps: Vec<Value> = (1..=4).map(|i| json!({
+            "lua": "reaper.SetMediaTrackInfo_Value(...)",
+            "args": {"op": "set_vol", "ti": 0, "val": i as f64 * 0.1, "step": i},
+            "pick": ["return_value.vol"],
+        })).collect();
+        let (v, is_err) = p.call("plan_execute", json!({"steps": steps})).await;
+        assert!(!is_err && v["success"] == json!(true), "4 script plan failed: {v}");
+        assert_eq!(v["completed"], json!(4), "{v}");
+        assert_eq!(v["stats"]["script_batches"], json!(1), "{v}");
+        assert_eq!(v["stats"]["bridge_batches"], json!(1), "{v}");
+        assert_eq!(v["stats"]["lua_calls"], json!(4), "{v}");
+        assert!((v["steps"][2]["summary"]["return_value"]["vol"].as_f64().unwrap_or(0.0) - 0.3).abs() < 1e-9, "per-script return_value preserved via pick: {v}");
+
+        {
+            let seen = p.seen.lock().unwrap();
+            let be: Vec<_> = seen.iter().filter(|(c, _)| c == "batch.execute").collect();
+            assert_eq!(be.len(), 1, "exactly ONE bridge batch.execute hop for 4 lua steps: {seen:?}");
+            assert_eq!(seen.iter().filter(|(c, _)| c == "script.run").count(), 0, "no standalone script.run bridge hops: {seen:?}");
+            let cmds = be[0].1["commands"].as_array().unwrap();
+            assert_eq!(cmds.len(), 4);
+            for c in cmds {
+                assert_eq!(c["args"]["suppress_undo"], json!(true), "inner script.run suppress_undo=true under atomic group: {c}");
+            }
+        }
+        {
+            let sim = p.sim.lock().unwrap();
+            assert!((sim.vols[0] - 0.4).abs() < 1e-9);
+            assert_eq!(sim.undo.len(), 2, "prior undo + exactly 1 shared group undo entry: {:?}", sim.undo.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>());
+        }
+
+
+    }
+
+    #[tokio::test]
+    async fn tool_batch_readonly_default_mutating_optin_and_batch_tools_false() {
+        let mut p = start_57(vec![1.0, 0.5]).await;
+
+        // Read-only tools batch by default without transaction.begin.
+        p.seen.lock().unwrap().clear();
+        let (v, is_err) = p.call("plan_execute", json!({
+            "steps": [
+                {"tool": "project_get_info", "args": {}},
+                {"tool": "project_get_info", "args": {}},
+                {"tool": "project_get_info", "args": {}}
+            ]
+        })).await;
+        assert!(!is_err && v["success"] == json!(true), "{v}");
+        assert_eq!(v["stats"]["tool_batches"], json!(1), "3 read-only tools -> 1 ToolBatch: {v}");
+        assert_eq!(v["stats"]["tool_calls"], json!(3), "{v}");
+        {
+            let seen = p.seen.lock().unwrap();
+            assert!(!seen.iter().any(|(c, _)| c == "transaction.begin"), "read-only ToolBatch skips transaction.begin: {seen:?}");
+        }
+
+        // Mutating tools NOT grouped by default -> 2 separate Single executions, 2 undo entries.
+        p.seen.lock().unwrap().clear();
+        let before_undo = p.sim.lock().unwrap().undo.len();
+        let (m0, _) = p.call("plan_execute", json!({
+            "steps": [
+                {"tool": "track_write", "args": {"action": "volume", "track_index": 0, "volume_db": 1.0}},
+                {"tool": "track_write", "args": {"action": "volume", "track_index": 0, "volume_db": 2.0}}
+            ]
+        })).await;
+        assert_eq!(m0["success"], json!(true), "{m0}");
+        assert_eq!(m0["stats"]["tool_batches"], json!(0), "mutating tools unbatched by default: {m0}");
+        let delta_default = p.sim.lock().unwrap().undo.len() - before_undo;
+
+        // With batch_tools: true mutating tools share ONE transaction and ONE undo entry.
+        p.seen.lock().unwrap().clear();
+        let before_undo2 = p.sim.lock().unwrap().undo.len();
+        let (m1, _) = p.call("plan_execute", json!({
+            "batch_tools": true,
+            "steps": [
+                {"tool": "track_write", "args": {"action": "volume", "track_index": 0, "volume_db": 3.0}},
+                {"tool": "track_write", "args": {"action": "volume", "track_index": 0, "volume_db": 4.0}}
+            ]
+        })).await;
+        assert_eq!(m1["success"], json!(true), "mutating batch_tools failed: {m1}");
+        assert_eq!(m1["stats"]["tool_batches"], json!(1), "{m1}");
+        let delta_batched = p.sim.lock().unwrap().undo.len() - before_undo2;
+        assert!(delta_batched < delta_default || (delta_default == 0 && delta_batched == 0),
+            "batched mutating tools must produce fewer undo entries than sequential: default={delta_default}, batched={delta_batched}");
+        assert_eq!(p.sim.lock().unwrap().vols[0], 4.0);
+        {
+            let seen = p.seen.lock().unwrap();
+            let tb = seen.iter().filter(|(c, _)| c == "transaction.begin").count();
+            assert_eq!(tb, 1, "one shared transaction.begin for batched mutating tool group: {seen:?}");
+            assert!(seen.iter().any(|(c, a)| c == "transaction.end" && a.get("committed") == Some(&json!(true))), "transaction committed: {seen:?}");
+        }
+
+        // batch_tools: false disables read-only tool batching too.
+        let (off, _) = p.call("plan_execute", json!({
+            "batch_tools": false,
+            "steps": [{"tool": "project_get_info", "args": {}}, {"tool": "project_get_info", "args": {}}]
+        })).await;
+        assert_eq!(off["stats"]["tool_batches"], json!(0), "{off}");
+    }
+
+    #[tokio::test]
+    async fn rollback_on_error_restores_state_on_expect_failure_and_default_keeps_changes() {
+        // Default rollback_on_error=false: expect failure on BridgeBatch last step leaves changes applied (backward compatible).
+        let mut p = start_57(vec![0.5]).await;
+        p.seen.lock().unwrap().clear();
+        let steps = json!([
+            {"bridge": "track.set_volume", "args": {"track_index": 0, "volume_db": -6.0}},
+            {"bridge": "track.set_volume", "args": {"track_index": 0, "volume_db": -3.0},
+             "expect": {"path": "verified", "op": "eq", "value": false}}
+        ]);
+        let (v_def, is_err_def) = p.call("plan_execute", json!({"steps": steps})).await;
+        assert!(is_err_def && v_def["success"] == json!(false), "{v_def}");
+        assert_eq!(v_def["rolled_back"], json!(false), "{v_def}");
+        assert_eq!(v_def["error"]["code"], json!("EXPECT_FAILED"), "top-level error.code and message: {v_def}");
+        assert_eq!(v_def["steps"][0]["ok"], json!(true), "sibling step 0 kept ok when not rolled back: {v_def}");
+        assert_eq!(v_def["steps"][1]["expect_failed"], json!(true), "{v_def}");
+        assert!((p.sim.lock().unwrap().vols[0] - (-3.0)).abs() < 1e-9, "volume_db -3 was applied and kept: {:?}", p.sim.lock().unwrap().vols);
+        assert!(!p.seen.lock().unwrap().iter().any(|(c, _)| c == "transaction.begin"), "no transaction.begin overhead by default: {:?}", p.seen.lock().unwrap());
+
+        // rollback_on_error=true: whole transaction rolled back on expect fail; sibling marked rolled_back not ok.
+        p.seen.lock().unwrap().clear();
+        {
+            let mut sm = p.sim.lock().unwrap();
+            sm.vols[0] = 0.5;
+            sm.undo = vec![("prior".to_string(), sm.vols.clone())];
+        }
+        let (v_rb, is_err_rb) = p.call("plan_execute", json!({"rollback_on_error": true, "steps": steps})).await;
+        assert!(is_err_rb && v_rb["success"] == json!(false), "{v_rb}");
+        assert_eq!(v_rb["rolled_back"], json!(true), "{v_rb}");
+        assert_eq!(v_rb["error"]["code"], json!("EXPECT_FAILED_ROLLED_BACK"), "{v_rb}");
+        assert_eq!(v_rb["steps"][1]["expect_failed"], json!(true), "{v_rb}");
+        assert_eq!(v_rb["steps"][0]["ok"], json!(false), "rolled-back sibling must NOT claim ok: {v_rb}");
+        assert_eq!(v_rb["steps"][0]["rolled_back"], json!(true), "{v_rb}");
+        assert_eq!(v_rb["completed"], json!(0), "no completed rows after full rollback: {v_rb}");
+        assert!((p.sim.lock().unwrap().vols[0] - 0.5).abs() < 1e-9, "volume restored to initial 0.5: {:?}", p.sim.lock().unwrap().vols);
+        assert_eq!(p.sim.lock().unwrap().undo.len(), 1, "undo history restored to pre-plan length: {v_rb}");
+        assert!(v_rb["undo_hint"].as_str().unwrap_or("").contains("do NOT undo them again"), "undo_hint must not tell user to re-undo: {v_rb}");
+
+        // Single mutating Tool step with rollback_on_error=true also rolls back on expect failure.
+        let (v_st, _) = p.call("plan_execute", json!({
+            "rollback_on_error": true,
+            "steps": [{"tool": "track_write", "args": {"action": "volume", "track_index": 0, "volume_db": -12.0},
+                       "expect": {"path": "verified", "op": "eq", "value": false}}]
+        })).await;
+        assert_eq!(v_st["success"], json!(false), "{v_st}");
+        assert_eq!(v_st["error"]["code"], json!("EXPECT_FAILED_ROLLED_BACK"), "{v_st}");
+        assert!((p.sim.lock().unwrap().vols[0] - 0.5).abs() < 1e-9, "single mutating tool rolled back: {:?}", p.sim.lock().unwrap().vols);
+    }
+
+    #[tokio::test]
+    async fn script_batch_partial_failure_rolls_back_whole_batch_atomically() {
+        let mut p = start_57(vec![0.5]).await;
+        let (v, is_err) = p.call("plan_execute", json!({
+            "steps": [
+                {"lua": "set 1", "args": {"op": "set_vol", "ti": 0, "val": -2.0}},
+                {"lua": "fail after partial edit", "args": {"op": "set_vol", "ti": 0, "val": -20.0, "fail": true}},
+                {"lua": "set 3", "args": {"op": "set_vol", "ti": 0, "val": -30.0}}
+            ]
+        })).await;
+        assert!(is_err && v["success"] == json!(false), "{v}");
+        assert_eq!(v["rolled_back"], json!(true), "atomic script batch rolls back on inner script error: {v}");
+        assert_eq!(v["failed"], json!(1), "only failing script counted as failed: {v}");
+        assert_eq!(v["skipped"], json!(2), "rolled-back sibling + never-executed script marked skipped with rolled_back: {v}");
+        assert_eq!(v["steps"][0]["rolled_back"], json!(true), "{v}");
+        assert_eq!(v["steps"][2]["rolled_back"], json!(true), "{v}");
+        assert!((p.sim.lock().unwrap().vols[0] - 0.5).abs() < 1e-9, "batch rollback restored pre-group volume: {:?}", p.sim.lock().unwrap().vols);
+
+        // rollback_on_error=true on script group with failing expect after Lua scripts.
+        let (v2, _) = p.call("plan_execute", json!({
+            "rollback_on_error": true,
+            "steps": [
+                {"lua": "set 1", "args": {"op": "set_vol", "ti": 0, "val": -4.0}},
+                {"lua": "return 123", "args": {"op": "set_vol", "ti": 0, "val": -8.0},
+                 "expect": {"path": "return_value", "op": "eq", "value": 999}}
+            ]
+        })).await;
+        assert_eq!(v2["success"], json!(false), "{v2}");
+        assert_eq!(v2["error"]["code"], json!("EXPECT_FAILED_ROLLED_BACK"), "{v2}");
+        assert!((p.sim.lock().unwrap().vols[0] - 0.5).abs() < 1e-9, "lua group expect rollback restored volume: {:?}", p.sim.lock().unwrap().vols);
     }
 }
