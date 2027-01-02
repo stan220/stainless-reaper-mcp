@@ -6392,7 +6392,7 @@ fn enhance_render_result_json_with(raw: String, slow_render_ratio: Option<f64>) 
                 let ratio = data
                     .get("render_speed_ratio")
                     .and_then(Value::as_f64)
-                    .unwrap_or_else(|| if w > 0.0 { audio / w } else { 0.0 });
+                    .unwrap_or(if w > 0.0 { audio / w } else { 0.0 });
                 data.insert(
                     "slow_render_warning".into(),
                     json!(format!("Rendered {audio:.2}s of audio in {w:.2}s wall time ({ratio:.2}x realtime) — abnormally slow render pass (threshold {threshold:.2}s).")),

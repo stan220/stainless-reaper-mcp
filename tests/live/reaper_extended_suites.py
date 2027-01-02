@@ -1917,7 +1917,17 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
         require(0.47 <= ratio <= 0.53, f"offline -6.0206 dB gain peak ratio expected ~0.5, got {ratio:.4f} ({stem_a_info} -> {half_info})")
         require(isinstance(((mx.get("data") or {}).get("metrics") or {}).get("integrated_lufs"), (int, float)), "offline metrics integrated_lufs missing")
 
-        # 3. render_via_cli async render_project on track_indices: live bridge must stay responsive and lock owner must not change.
+        # 3. Reference bridge render captured FIRST on steady live audio engine (before any child REAPER opens/closes audio device).
+        bridge_out = e2e.work / "r43_bridge_master.wav"
+        br, br_err = e2e.call_meta(c, "render_project", {
+            "output_path": str(bridge_out), "track_indices": [ti_a], "start_time": 0.2, "end_time": 1.7,
+            "sample_format": "float32", "overwrite": True,
+        }, timeout=120)
+        require(not br_err and br.get("success") is True, f"reference bridge render failed: {str(br)[:600]}")
+        binfo = wav_info(bridge_out)
+        require(binfo["peak_linear"] > 0.01, f"reference bridge render itself produced silence: {binfo} br_meta={{k: br.get('data', {{}}).get(k) for k in ('peak_dbfs','silent','render_wall_seconds')}}")
+
+        # render_via_cli async render_project on track_indices: live bridge must stay responsive and lock owner must not change.
         lock_owner_before = json.loads((e2e.bridge_root / "bridge.lock").read_text(encoding="utf-8"))["owner"]
         cli_out = e2e.work / "r43_cli_master.wav"
         t0 = time.time()
@@ -1967,13 +1977,6 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
         require(cinfo["peak_linear"] > 0.01, f"CLI render produced silent audio: {cinfo}")
         require(1.3 <= dur <= 1.8, f"CLI render window duration expected ~1.5s, got {dur:.3f}s ({cinfo})")
 
-        bridge_out = e2e.work / "r43_bridge_master.wav"
-        br, br_err = e2e.call_meta(c, "render_project", {
-            "output_path": str(bridge_out), "track_indices": [ti_a], "start_time": 0.2, "end_time": 1.7,
-            "sample_format": "float32", "overwrite": True,
-        }, timeout=120)
-        require(not br_err and br.get("success") is True, f"reference bridge render failed: {str(br)[:600]}")
-        binfo = wav_info(bridge_out)
         peak_delta_db = abs(20.0 * math.log10(cinfo["peak_linear"] / max(1e-12, binfo["peak_linear"])))
         require(peak_delta_db < 1.0, f"CLI render peak differs from bridge render by {peak_delta_db:.2f} dB (cli={cinfo}, bridge={binfo})")
 
