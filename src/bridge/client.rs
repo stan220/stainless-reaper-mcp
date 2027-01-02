@@ -254,11 +254,18 @@ pub struct BridgeStatus {
     pub edit_cursor_seconds: Option<f64>,
     pub project_length_seconds: Option<f64>,
     pub heartbeat_error: Option<String>,
+    pub suspected_main_thread_stall: bool,
+    pub lock_owner: Option<String>,
+    pub lock_project_file_path: Option<String>,
+    pub lock_alive_age_ms: Option<u64>,
+    pub stall_hint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Heartbeat {
     alive_at_unix_ms: u64,
+    #[serde(default)]
+    owner: Option<String>,
     #[serde(default)]
     bridge_version: Option<String>,
     #[serde(default)]
@@ -545,11 +552,18 @@ impl BridgeClient {
             snapshot_stale: true,
             cached_project: None,
             heartbeat_error: None,
+            suspected_main_thread_stall: false,
+            lock_owner: None,
+            lock_project_file_path: None,
+            lock_alive_age_ms: None,
+            stall_hint: None,
         };
 
+        let mut hb_owner: Option<String> = None;
         match heartbeat_raw {
             Ok(_) => match parsed {
                 Some(heartbeat) => {
+                    hb_owner = heartbeat.owner.clone();
                     let age = now_ms.saturating_sub(heartbeat.alive_at_unix_ms);
                     status.alive = age <= HEARTBEAT_STALE_MS;
                     status.heartbeat_age_ms = Some(age);
@@ -613,6 +627,40 @@ impl BridgeClient {
             eel_hb.as_ref(),
             eel_alive,
         );
+        let lock_val: Option<serde_json::Value> =
+            match tokio::fs::read_to_string(active_root.join("bridge.lock")).await {
+                Ok(raw) => serde_json::from_str(&raw).ok(),
+                Err(_) => None,
+            };
+        let lock_owner = lock_val
+            .as_ref()
+            .and_then(|v| v.get("owner"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        status.lock_owner = lock_owner.clone();
+        status.lock_project_file_path = lock_val
+            .as_ref()
+            .and_then(|v| v.get("project_file_path"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let lock_ts = lock_val
+            .as_ref()
+            .and_then(|v| v.get("alive_at_unix_ms"))
+            .and_then(Value::as_u64);
+        status.lock_alive_age_ms = lock_ts.map(|ts| now_ms.saturating_sub(ts));
+        status.suspected_main_thread_stall = compute_main_thread_stall(
+            now_ms,
+            status.alive,
+            hb_owner.as_deref(),
+            lock_ts,
+            lock_owner.as_deref(),
+        );
+        if status.suspected_main_thread_stall {
+            status.stall_hint = Some(
+                "Bridge loop frozen on REAPER main thread (main-thread stall suspected: heartbeat and bridge.lock timestamps stopped together, lock still owned by same bridge instance within 120s grace). Do NOT run reaper_setup and do NOT launch another REAPER — poll track_job_status / check modal state and wait for heartbeat recovery, then re-check bridge_get_status.".into(),
+            );
+        }
         status
     }
 
@@ -863,12 +911,41 @@ impl BridgeClient {
     }
 }
 
+fn compute_main_thread_stall(
+    now_ms: u64,
+    alive: bool,
+    hb_owner: Option<&str>,
+    lock_ts_ms: Option<u64>,
+    lock_owner: Option<&str>,
+) -> bool {
+    if alive {
+        return false;
+    }
+    let (Some(ts), Some(lo)) = (lock_ts_ms, lock_owner) else {
+        return false;
+    };
+    if lo.trim().is_empty() {
+        return false;
+    }
+    if let Some(ho) = hb_owner.filter(|s| !s.trim().is_empty())
+        && ho != lo
+    {
+        return false;
+    }
+    let age = now_ms.saturating_sub(ts);
+    age > HEARTBEAT_STALE_MS && age < 120_000
+}
+
 async fn read_expected_project_file(target_root: &Path) -> Option<String> {
     for attempt in 0..2 {
         for file_name in [HEARTBEAT_FILE, "bridge.lock"] {
             if let Ok(raw) = tokio::fs::read_to_string(target_root.join(file_name)).await
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
                 && let Some(p) = v.get("project_file_path").and_then(Value::as_str)
+                // Intentionally skip empty project_file_path: an unsaved user project legitimately has "",
+                // and forcing expected_project_file="" would trigger false PROJECT_MISMATCH on every command
+                // in an unsaved project. Lock owner/path diagnostics are exposed in bridge_get_status
+                // (lock_owner, lock_project_file_path) instead.
                 && !p.trim().is_empty()
             {
                 return Some(p.to_string());
@@ -1848,6 +1925,71 @@ mod tests {
 #[cfg(test)]
 mod bridge_identity_status_tests {
     use super::*;
+
+    #[test]
+    fn compute_main_thread_stall_criteria() {
+        let now = 10_000_000u64;
+        let stale_ts = now - 35_000;
+        assert!(compute_main_thread_stall(now, false, Some("o1"), Some(stale_ts), Some("o1")));
+        assert!(!compute_main_thread_stall(now, true, Some("o1"), Some(stale_ts), Some("o1")), "alive bridge is not stalled");
+        assert!(!compute_main_thread_stall(now, false, Some("o1"), Some(stale_ts), Some("o2")), "different lock owner means lock was reclaimed, not same-owner freeze");
+        assert!(!compute_main_thread_stall(now, false, Some("o1"), Some(now - 500_000), Some("o1")), "lock older than 120s grace is stale orphan, not active stall signal");
+        assert!(!compute_main_thread_stall(now, false, Some("o1"), Some(now - 2_000), Some("o1")), "fresh lock timestamp (<5s) is not stalled");
+        assert!(!compute_main_thread_stall(now, false, None, None, Some("o1")), "missing lock timestamp cannot signal stall");
+    }
+
+    #[tokio::test]
+    async fn status_reports_lock_owner_path_and_main_thread_stall_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("bridge_root");
+        std::fs::create_dir_all(&root).unwrap();
+        let client = BridgeClient::with_root(root.clone()).with_adapter(BridgeAdapterMode::Lua);
+        let now = unix_time_ms();
+        let stale = now - 35_000;
+        std::fs::write(
+            root.join("heartbeat.json"),
+            serde_json::to_string(&serde_json::json!({
+                "alive_at_unix_ms": stale, "owner": "lua_owner_1", "project_file_path": "/p/a.rpp"
+            })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("bridge.lock"),
+            serde_json::to_string(&serde_json::json!({
+                "owner": "lua_owner_1", "alive_at_unix_ms": stale, "project_file_path": ""
+            })).unwrap(),
+        )
+        .unwrap();
+
+        let st = client.status().await;
+        assert!(!st.alive, "{st:?}");
+        assert_eq!(st.lock_owner.as_deref(), Some("lua_owner_1"), "{st:?}");
+        assert_eq!(st.lock_project_file_path.as_deref(), Some(""), "Untitled lock project_file_path exposed as empty string for diagnostics: {st:?}");
+        assert!(st.lock_alive_age_ms.is_some_and(|a| a >= 35_000), "{st:?}");
+        assert!(st.suspected_main_thread_stall, "{st:?}");
+        let hint = st.stall_hint.as_deref().unwrap_or("");
+        assert!(hint.contains("do NOT run reaper_setup") || hint.contains("Do NOT run reaper_setup"), "{hint}");
+        assert!(hint.contains("track_job_status"), "{hint}");
+
+        let fresh = unix_time_ms();
+        std::fs::write(
+            root.join("heartbeat.json"),
+            serde_json::to_string(&serde_json::json!({
+                "alive_at_unix_ms": fresh, "owner": "lua_owner_1"
+            })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("bridge.lock"),
+            serde_json::to_string(&serde_json::json!({
+                "owner": "lua_owner_1", "alive_at_unix_ms": fresh, "project_file_path": "/p/a.rpp"
+            })).unwrap(),
+        )
+        .unwrap();
+        let st2 = client.status().await;
+        assert!(st2.alive && !st2.suspected_main_thread_stall, "{st2:?}");
+        assert!(st2.stall_hint.is_none(), "{st2:?}");
+    }
 
     fn hb(sha: Option<&str>, build_version: Option<&str>) -> Heartbeat {
         let mut v = serde_json::json!({"alive_at_unix_ms": unix_time_ms()});

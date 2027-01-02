@@ -152,8 +152,8 @@ fn visible_tools_compact_and_typed_shapes_and_read_only_filtering() {
     let meta = ReaperUnifiedServer::meta_catalog();
     assert_eq!(
         domain.len(),
-        269,
-        "expected 269 domain tools, got {}",
+        270,
+        "expected 270 domain tools, got {}",
         domain.len()
     );
     assert_eq!(meta.len(), 3);
@@ -164,7 +164,7 @@ fn visible_tools_compact_and_typed_shapes_and_read_only_filtering() {
         surface: ToolSurfaceMode::Typed,
     };
     let typed_list = visible_tools(&typed_all, &domain, &meta);
-    assert_eq!(typed_list.len(), 269);
+    assert_eq!(typed_list.len(), 270);
 
     let compact_all = SurfaceConfig::default();
     let compact_list = visible_tools(&compact_all, &domain, &meta);
@@ -200,6 +200,13 @@ fn visible_tools_compact_and_typed_shapes_and_read_only_filtering() {
         compact_bytes < 45_000,
         "compact list should be < 45 KB, got {compact_bytes}"
     );
+    let compact_fsp = compact_list.iter().find(|t| t.name == "fx_set_param").unwrap();
+    for prop in ["param", "value", "dry_run"] {
+        assert!(
+            compact_fsp.input_schema["properties"].get(prop).is_some(),
+            "compact anchor fx_set_param keeps property {prop}"
+        );
+    }
 
     let ro_compact = SurfaceConfig {
         profiles: vec![ProfileName::All],

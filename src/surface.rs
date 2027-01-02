@@ -565,6 +565,28 @@ pub fn visible_tools(config: &SurfaceConfig, domain: &[Tool], meta: &[Tool]) -> 
                         || (profile_extra_anchors && matches!(t.name.as_ref(), "script_run" | "fx_batch_set_params"))
                 })
                 .collect();
+            let (native_fields, native_excl) = crate::server::native_projection_keys();
+            for a in &mut anchors {
+                let aname = a.name.to_string();
+                if let Some(props) = std::sync::Arc::make_mut(&mut a.input_schema)
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    if !native_fields.contains(&aname) {
+                        props.remove("fields");
+                    }
+                    if !native_excl.contains(&aname) {
+                        props.remove("exclude_fields");
+                    }
+                    for pv in props.values_mut() {
+                        if let Some(pobj) = pv.as_object_mut()
+                            && pobj.get("default").is_some_and(Value::is_null)
+                        {
+                            pobj.remove("default");
+                        }
+                    }
+                }
+            }
             anchors.extend(meta.iter().cloned());
             anchors
         }

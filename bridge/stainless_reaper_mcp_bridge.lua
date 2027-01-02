@@ -27,6 +27,19 @@
 -- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 -- SOFTWARE.
 
+do
+  local disable_bridge = os.getenv("STAINLESS_REAPER_MCP_DISABLE_BRIDGE")
+  local rp_for_marker = (reaper and reaper.GetResourcePath) and reaper.GetResourcePath() or ""
+  local marker_fh = nil
+  if rp_for_marker ~= "" and io and io.open then
+    marker_fh = io.open(rp_for_marker .. "/.stainless_disable_bridge", "rb")
+    if marker_fh then marker_fh:close() end
+  end
+  if disable_bridge == "1" or disable_bridge == "true" or marker_fh ~= nil then
+    return
+  end
+end
+
 local json = {}
 local JSON_NULL = {}
 local OBJECT_METATABLE = {}
@@ -4723,7 +4736,11 @@ handlers["render.cli_prepare"] = function(request)
 
     local cfg_file = nil
     local rpath = reaper.GetResourcePath and reaper.GetResourcePath() or ""
-    if rpath ~= "" then
+    if reaper.get_ini_file then
+      local ok_ini, live_ini = pcall(reaper.get_ini_file)
+      if ok_ini and type(live_ini) == "string" and (file_size_bytes(live_ini) or 0) > 0 then cfg_file = live_ini end
+    end
+    if not cfg_file and rpath ~= "" then
       local candidate = rpath .. "/reaper.ini"
       if (file_size_bytes(candidate) or 0) > 0 then cfg_file = candidate end
     end

@@ -32816,6 +32816,15 @@ local(n_lock root_n owner_n ts_n age)
 
 // --- Startup ---
 GetResourcePath(#res_dir);
+strcpy(#disable_marker_p, #res_dir);
+strcat(#disable_marker_p, "/.stainless_disable_bridge");
+g_disable_bridge_flag = 0;
+g_disable_bridge_fp = fopen(#disable_marker_p, "rb");
+(g_disable_bridge_fp != 0) ? (
+  fclose(g_disable_bridge_fp);
+  g_disable_bridge_flag = 1;
+);
+g_disable_bridge_flag == 0 ? (
 strcpy(#main_root, #res_dir);
 strcat(#main_root, "/Scripts/reaper_unified_bridge_data");
 strcpy(#root_p, #main_root);
@@ -32852,3 +32861,4 @@ eel2_other_owner_fresh() == 0 ? (
   atexit("on_exit_cleanup_eel()");
   defer("eel2_main_loop()");
 ) : (0);
+);

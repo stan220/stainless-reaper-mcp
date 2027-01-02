@@ -2029,6 +2029,9 @@ struct FxSetParamParams {
     /// Quantized step tolerance (default 0.002 normalized).
     #[serde(default)]
     tolerance: Option<f64>,
+    /// Bridge dry_run preview without write or undo (also via reaper_tool_call dry_run=true).
+    #[serde(default)]
+    dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2151,7 +2154,7 @@ struct FxListPresetsParams {
 struct FxEqBandsParams {
     /// Track index (0-based) or -1 for master.
     track_index: i64,
-    /// ReaEQ FX index (0-based). Omit or pass -1 to find ReaEQ automatically (or add a default ReaEQ if none).
+    /// FX index (0-based) of ReaEQ or iZotope Neutron 5 Equalizer. Omit or pass -1 to find ReaEQ automatically (or Neutron 5 Equalizer when no ReaEQ is on the track; legacy fallback adds ReaEQ if neither exists).
     #[serde(default)]
     fx_index: Option<i64>,
 }
@@ -2160,45 +2163,118 @@ struct FxEqBandsParams {
 struct FxEqSetBandParams {
     /// Track index (0-based) or -1 for master.
     track_index: i64,
-    /// ReaEQ FX index (0-based). Omit or pass -1 to find ReaEQ automatically (or add a default ReaEQ if none).
+    /// FX index (0-based) of ReaEQ or iZotope Neutron 5 Equalizer. Omit or pass -1 to find automatically.
     #[serde(default)]
     fx_index: Option<i64>,
-    /// Band position in ReaEQ (0-based). Give either `band`/`band_index` or `bandtype`.
+    /// Band position (0-based): in ReaEQ matches fx_eq_get_bands bands[*].band_index; in Neutron 5 EQ band 0 maps to DSP State key "Band 1" (echoed as neutron_band=1).
     #[serde(default)]
     band: Option<i64>,
-    /// Clear alias for `band` (0-based band position 0..4).
+    /// Clear alias for `band` (0-based band position).
     #[serde(default)]
     band_index: Option<i64>,
-    /// ReaEQ band type for set_eq_band addressing: -1=master gain, 0=hipass, 1=loshelf, 2=band, 3=notch, 4=hishelf, 5=lopass, 6=bandpass, 7=parallel bandpass.
+    /// ReaEQ band type for set_eq_band addressing: -1=master gain, 0=hipass, 1=loshelf, 2=band, 3=notch, 4=hishelf, 5=lopass, 6=bandpass, 7=parallel bandpass. ReaEQ-only (use shape on Neutron).
     #[serde(default)]
     bandtype: Option<i64>,
-    /// Band index within bandtype (default 0). Prefer `band`/`band_index` to address by band position.
+    /// Band index within bandtype (default 0). Prefer `band`/`band_index` to address by band position. ReaEQ-only.
     #[serde(default)]
     bandidx: Option<i64>,
-    /// Parameter type for generic value: 0=frequency (Hz), 1=gain (dB), 2=bandwidth (octaves). Required with value; omit when using freq_hz/gain_db/bw_octaves.
+    /// Parameter type for generic value: 0=frequency (Hz), 1=gain (dB), 2=bandwidth (octaves). Required with value on ReaEQ; omit when using freq_hz/gain_db/bw_octaves.
     #[serde(default)]
     paramtype: Option<i64>,
-    /// Value in real units (Hz, dB, octaves) unless is_normalized=true.
+    /// Value in real units (Hz, dB, octaves) unless is_normalized=true (ReaEQ generic paramtype mode).
     #[serde(default)]
     value: Option<f64>,
-    /// Frequency in Hz (1..100000 unless is_normalized). Can be combined with gain_db, bw_octaves, band_type and enabled in one atomic call.
+    /// Frequency in Hz (1..100000 on ReaEQ unless is_normalized). Also used on Neutron 5 EQ (maps to Band N Frequency).
     #[serde(default)]
     freq_hz: Option<f64>,
-    /// Gain in dB. Can be combined with freq_hz, bw_octaves, band_type and enabled in one atomic call.
+    /// Gain in dB. On ReaEQ can combine with bw_octaves/band_type/enabled; on Neutron 5 EQ maps to Band N Gain.
     #[serde(default)]
     gain_db: Option<f64>,
-    /// Bandwidth in octaves (0..10 unless is_normalized). Can be combined with freq_hz, gain_db, band_type and enabled in one atomic call.
+    /// Bandwidth in octaves (0..10 unless is_normalized). ReaEQ-only — on Neutron 5 EQ pass `q` instead.
     #[serde(default)]
     bw_octaves: Option<f64>,
-    /// Write value directly as normalized 0..1 (default false).
+    /// Write value directly as normalized 0..1 (ReaEQ default false; not supported on Neutron DSP State JSON).
     #[serde(default)]
     is_normalized: bool,
-    /// Enable or disable the band.
+    /// Enable or disable the band (maps to Band N Enable on Neutron).
     #[serde(default)]
     enabled: Option<bool>,
-    /// Change band filter type: "Low Shelf", "High Shelf", "Band", "Low Pass", "High Pass", "Notch", "Band Pass", "All Pass", "Band (alt)", "Band (alt 2)", "Parallel Band Pass".
+    /// ReaEQ filter type name (Low Shelf, High Shelf, Low Pass, High Pass, Band, ...). On Neutron 5 EQ also accepted as alias for shape when `shape` omitted (use Neutron shape names/aliases like hp, lp, bell, ls, hs).
     #[serde(default)]
     band_type: Option<String>,
+    /// Preview without writing: on ReaEQ uses bridge request.dry_run plan (0 undo entries, 0 writes); on Neutron 5 EQ computes DSP State merge plan without calling fx.set_chunk. Also works via reaper_tool_call dry_run=true.
+    #[serde(default)]
+    dry_run: Option<bool>,
+    /// Neutron 5 EQ band Q factor (> 0; maps to "Band N Q"). Neutron-only (use bw_octaves on ReaEQ).
+    #[serde(default)]
+    q: Option<f64>,
+    /// Neutron 5 EQ shape: int 0..12 or name/alias (hp/High Pass -> 11, lp -> 9, ls -> 4 Baxandall Low Shelf, hs -> 7 Baxandall High Shelf, bell -> 1; map 0 Proportional Q, 1 Bell, 2 Band Shelf, 3 Analog Low Shelf, 4 Baxandall Low Shelf, 5 Vintage Low Shelf, 6 Analog High Shelf, 7 Baxandall High Shelf, 8 Vintage High Shelf, 9 Flat Lowpass, 10 Resonant Lowpass, 11 Flat Highpass, 12 Resonant Highpass). Neutron-only.
+    #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
+    shape: Option<Value>,
+    /// Neutron 5 EQ batch of band patches for ONE read-modify-write chunk cycle: array of {band|band_index (0-based) or neutron_band (1-based), enabled?, freq_hz?, gain_db?, q?, shape?}. Only listed bands and passed fields change. Mutually exclusive with single-band band+fields.
+    #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
+    bands: Option<Value>,
+    /// Neutron 5 EQ merge semantics (default true: only listed bands and passed fields change). merge=false also enables reset_others (disables unlisted bands) — prefer explicit reset_others.
+    #[serde(default)]
+    merge: Option<bool>,
+    /// Opt-in Neutron 5 EQ reset: disable (Enable=false) all bands not listed in patches. Default false (unlisted bands never touched).
+    #[serde(default)]
+    reset_others: Option<bool>,
+    /// Explicit Neutron 5 EQ Output Gain override in dB (sets "Output Gain"/"Gain" leaf only when passed; never touched by default).
+    #[serde(default)]
+    output_gain_db: Option<f64>,
+    /// Explicit Neutron 5 EQ Input Gain override in dB (sets "Input Gain"/"Gain" leaf only when passed; never touched by default).
+    #[serde(default)]
+    input_gain_db: Option<f64>,
+    /// Explicit Neutron 5 EQ Global Auto Gain toggle (sets "Global"/"Global Auto Gain" leaf only when passed; never touched by default).
+    #[serde(default)]
+    global_auto_gain: Option<bool>,
+    /// Escape hatch for additional EXISTING scalar keys of the Neutron EQ module Value map: map of exact key name -> bool or number. Only leaf Value is changed (Type preserved); unknown keys rejected. All changes verified on readback.
+    #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
+    extra_fields: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FxNeutronCompSetParams {
+    /// Track index (0-based or -1 master) holding the Neutron 5 Compressor slot.
+    track_index: i64,
+    /// Neutron Compressor FX slot index (0-based). Omit or -1 to locate a Neutron Compressor slot on the track via chain name and DSP State module.
+    #[serde(default)]
+    fx_index: Option<i64>,
+    /// Compressor band prefix number for "Band {b} Comp ..." keys (default 0 -> "Band 0 Comp Threshold" etc.; alias `band` also accepted).
+    #[serde(default, alias = "band")]
+    comp_band: Option<i64>,
+    /// Threshold in dB -> "Band {b} Comp Threshold" in Dynamics 0 Value map (only passed fields change).
+    #[serde(default)]
+    threshold_db: Option<f64>,
+    /// Compression ratio (> 0) -> "Band {b} Comp Ratio".
+    #[serde(default)]
+    ratio: Option<f64>,
+    /// Attack time in ms (> 0) -> "Band {b} Comp Attack".
+    #[serde(default)]
+    attack_ms: Option<f64>,
+    /// Release time in ms (> 0) -> "Band {b} Comp Release".
+    #[serde(default)]
+    release_ms: Option<f64>,
+    /// Soft knee value -> "Band {b} Comp Soft Knee" (alias knee_db accepted).
+    #[serde(default, alias = "knee_db")]
+    soft_knee: Option<f64>,
+    /// Makeup gain in dB -> "Global Gain" key inside Dynamics 0 Value map (alias global_gain_db accepted). Never touches EQ Input/Output Gain.
+    #[serde(default, alias = "global_gain_db")]
+    makeup_db: Option<f64>,
+    /// Accepted for clarity: compressor chunk edits are always merge-safe (only explicitly passed fields change; mode/knee/mix/etc. untouched). Pass true or omit (merge=false is rejected).
+    #[serde(default)]
+    merge: Option<bool>,
+    /// Escape hatch map of exact additional EXISTING scalar keys in Dynamics 0 Value map (e.g. sidechain HPF key) -> bool or number; only leaf Value changed, unknown keys rejected.
+    #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
+    extra_fields: Option<Value>,
+    /// Preview DSP State JSON edit plan without calling fx.set_chunk (0 bridge writes, 0 undo). With dry_run=true and no fields returns current compressor DSP values without writing.
+    #[serde(default)]
+    dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -5006,7 +5082,7 @@ struct RenderProjectParams {
     /// CLI child render timeout seconds (default 600, alias timeout_seconds).
     #[serde(default, alias = "timeout_seconds")]
     cli_timeout_seconds: Option<f64>,
-    /// Sync render_via_cli: fall back to live bridge render on CLI failure (default true).
+    /// render_via_cli: fall back to bridge render on CLI failure, including render.cli_prepare transport/UNKNOWN_COMMAND errors (default true; deterministic cli_prepare validation errors return fallback_suggested=false and never fall back; never on cancel).
     #[serde(default)]
     fallback_to_bridge: Option<bool>,
     /// Absolute output audio file path (.wav/.flac/.mp3/.ogg/.aiff).
@@ -5107,7 +5183,7 @@ struct RenderStemsParams {
     /// CLI child render timeout seconds (default 600, alias timeout_seconds).
     #[serde(default, alias = "timeout_seconds")]
     cli_timeout_seconds: Option<f64>,
-    /// Sync render_via_cli: fall back to live bridge render if CLI fails (default true; never on cancel).
+    /// render_via_cli: fall back to bridge render on CLI failure, including render.cli_prepare transport/UNKNOWN_COMMAND errors (default true; deterministic cli_prepare validation errors never fall back; never on cancel).
     #[serde(default)]
     fallback_to_bridge: Option<bool>,
     /// Absolute output folder path (created if needed).
@@ -6560,29 +6636,49 @@ fn schema_has_prop(tool: &Tool, key: &str) -> bool {
         .is_some_and(|m| m.contains_key(key))
 }
 
+pub(crate) fn native_projection_keys(
+) -> &'static (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    static NATIVE: std::sync::OnceLock<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )> = std::sync::OnceLock::new();
+    NATIVE.get_or_init(|| {
+        let mut fields = std::collections::HashSet::new();
+        let mut exclude = std::collections::HashSet::new();
+        for t in ReaperUnifiedServer::tool_router().list_all() {
+            if schema_has_prop(&t, "fields") {
+                fields.insert(t.name.to_string());
+            }
+            if schema_has_prop(&t, "exclude_fields") {
+                exclude.insert(t.name.to_string());
+            }
+        }
+        (fields, exclude)
+    })
+}
+
 fn extract_projection_from_map_flags(
     map: &mut serde_json::Map<String, Value>,
     allow_fields: bool,
     allow_excl: bool,
 ) -> FieldProjection {
     let mut out = FieldProjection::default();
-    if allow_fields
-        && let Some(v) = map.get("fields")
+    if allow_fields && let Some(v) = map.remove("fields")
         && !v.is_null()
-        && let Some(list) = parse_field_list_value(v)
+        && let Some(list) = parse_field_list_value(&v)
         && !list.is_empty()
     {
         out.include = Some(list);
-        map.remove("fields");
     }
-    if allow_excl
-        && let Some(v) = map.get("exclude_fields")
+    if allow_excl && let Some(v) = map.remove("exclude_fields")
         && !v.is_null()
-        && let Some(list) = parse_field_list_value(v)
+        && let Some(list) = parse_field_list_value(&v)
         && !list.is_empty()
     {
         out.exclude = Some(list);
-        map.remove("exclude_fields");
     }
     out
 }
@@ -6591,10 +6687,11 @@ fn extract_projection_for_tool(
     map: &mut serde_json::Map<String, Value>,
     tool: &Tool,
 ) -> Option<FieldProjection> {
+    let (native_fields, native_excl) = native_projection_keys();
     let p = extract_projection_from_map_flags(
         map,
-        !schema_has_prop(tool, "fields"),
-        !schema_has_prop(tool, "exclude_fields"),
+        !native_fields.contains(tool.name.as_ref()),
+        !native_excl.contains(tool.name.as_ref()),
     );
     if p.is_empty() { None } else { Some(p) }
 }
@@ -6606,7 +6703,10 @@ fn project_allow_value(val: &Value, parts: &[&str]) -> Option<Value> {
     if let Value::Array(arr) = val {
         let rows: Vec<Value> = arr
             .iter()
-            .filter_map(|el| project_allow_value(el, parts))
+            .map(|el| {
+                project_allow_value(el, parts)
+                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+            })
             .collect();
         return Some(Value::Array(rows));
     }
@@ -6618,6 +6718,89 @@ fn project_allow_value(val: &Value, parts: &[&str]) -> Option<Value> {
         return Some(Value::Object(m));
     }
     None
+}
+
+fn path_resolves(val: &Value, parts: &[&str]) -> bool {
+    if parts.is_empty() {
+        return true;
+    }
+    match val {
+        Value::Object(map) => map
+            .get(parts[0])
+            .is_some_and(|child| path_resolves(child, &parts[1..])),
+        Value::Array(arr) => arr.iter().any(|el| path_resolves(el, parts)),
+        _ => false,
+    }
+}
+
+fn resolve_include_path(target: &Value, clean: &str) -> Option<String> {
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.contains('.') {
+        let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+        if !parts.is_empty() && path_resolves(target, &parts) {
+            return Some(parts.join("."));
+        }
+        return None;
+    }
+    match target {
+        Value::Object(map) => {
+            if map.contains_key(clean) {
+                return Some(clean.to_string());
+            }
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                if let Value::Array(rows) = &map[k.as_str()]
+                    && rows.iter().any(|r| {
+                        r.as_object().is_some_and(|row| row.contains_key(clean))
+                    })
+                {
+                    return Some(format!("{k}.{clean}"));
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            if arr.iter().any(|r| {
+                r.as_object().is_some_and(|row| row.contains_key(clean))
+            }) {
+                return Some(clean.to_string());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_field_candidates(val: &Value, prefix: &str, out: &mut Vec<String>, depth: usize) {
+    if out.len() >= 200 || depth > 4 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k == "projection_warnings" {
+                    continue;
+                }
+                let p = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                out.push(p.clone());
+                collect_field_candidates(v, &p, out, depth + 1);
+            }
+        }
+        Value::Array(arr) => {
+            if let Some(first) = arr.iter().find(|v| v.is_object()) {
+                collect_field_candidates(first, prefix, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn merge_projected(dst: &mut Value, src: Value) {
@@ -6712,13 +6895,59 @@ impl FieldProjection {
         let target = if has_data {
             body.get_mut("data").expect("data checked above")
         } else {
-            body
+            &mut *body
         };
+        let mut warnings: Option<Value> = None;
         if let Some(inc) = &self.include
             && !inc.is_empty()
         {
-            let projected = project_allowlist(target, inc);
-            *target = projected;
+            let mut resolved: Vec<String> = Vec::new();
+            let mut unmatched: Vec<String> = Vec::new();
+            for raw in inc {
+                let clean = raw.strip_prefix("data.").unwrap_or(raw.as_str()).trim();
+                if let Some(p) = resolve_include_path(target, clean) {
+                    if !resolved.contains(&p) {
+                        resolved.push(p);
+                    }
+                } else {
+                    unmatched.push(raw.clone());
+                }
+            }
+            if !resolved.is_empty() {
+                let projected = project_allowlist(target, &resolved);
+                let empty_obj = projected
+                    .as_object()
+                    .is_some_and(|m| m.is_empty());
+                if !empty_obj {
+                    *target = projected;
+                }
+            }
+            if !unmatched.is_empty() || resolved.is_empty() {
+                let mut cands = Vec::new();
+                collect_field_candidates(target, "", &mut cands, 0);
+                let cand_refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+                let mut dym = serde_json::Map::new();
+                for u in &unmatched {
+                    let sugg = crate::surface::did_you_mean(u, &cand_refs, 4);
+                    if !sugg.is_empty() {
+                        dym.insert(u.clone(), json!(sugg));
+                    }
+                }
+                let mut w = serde_json::Map::new();
+                if !unmatched.is_empty() {
+                    w.insert("unmatched_fields".into(), json!(unmatched));
+                    if !dym.is_empty() {
+                        w.insert("did_you_mean".into(), Value::Object(dym));
+                    }
+                }
+                if resolved.is_empty() {
+                    w.insert(
+                        "note".into(),
+                        json!("No requested fields matched the response; original data preserved. Check projection_warnings.did_you_mean or use dotted paths such as tracks.name."),
+                    );
+                }
+                warnings = Some(Value::Object(w));
+            }
         }
         if let Some(excl) = &self.exclude {
             for pat in excl {
@@ -6731,6 +6960,19 @@ impl FieldProjection {
                 } else {
                     remove_key_recursive(target, pat);
                 }
+            }
+        }
+        if let Some(w) = warnings {
+            let has_data_now = body
+                .get("data")
+                .is_some_and(|d| d.is_object() || d.is_array());
+            let t2 = if has_data_now {
+                body.get_mut("data").expect("data checked above")
+            } else {
+                &mut *body
+            };
+            if let Value::Object(m) = t2 {
+                m.insert("projection_warnings".into(), w);
             }
         }
     }
@@ -7480,6 +7722,7 @@ impl ReaperUnifiedServer {
         static DOMAIN: std::sync::OnceLock<Vec<Tool>> = std::sync::OnceLock::new();
         DOMAIN
             .get_or_init(|| {
+                let (native_fields, native_excl) = native_projection_keys();
                 crate::surface::enrich_catalog(
                     Self::tool_router()
                         .list_all()
@@ -7487,6 +7730,31 @@ impl ReaperUnifiedServer {
                         .filter(|t| !crate::surface::is_meta_tool(&t.name))
                         .collect(),
                 )
+                .into_iter()
+                .map(|mut t| {
+                    let tname = t.name.to_string();
+                    if let Some(props) = std::sync::Arc::make_mut(&mut t.input_schema)
+                        .get_mut("properties")
+                        .and_then(Value::as_object_mut)
+                    {
+                        if !native_fields.contains(&tname) {
+                            props.entry("fields".to_string()).or_insert_with(|| json!({
+                                "type": ["array", "string"],
+                                "items": {"type": "string"},
+                                "description": "Optional response field allowlist (dotted paths like tracks.name or bare row keys like name, volume_db). Stripped server-side before validation; applied to data."
+                            }));
+                        }
+                        if !native_excl.contains(&tname) {
+                            props.entry("exclude_fields".to_string()).or_insert_with(|| json!({
+                                "type": ["array", "string"],
+                                "items": {"type": "string"},
+                                "description": "Optional response field exclusions (bare keys removed recursively or dotted paths like tracks.color_r). Stripped server-side before validation."
+                            }));
+                        }
+                    }
+                    t
+                })
+                .collect()
             })
             .clone()
     }
@@ -11035,7 +11303,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Render one stem file per selected track (or all tracks with items by default) into an output folder (data.stems array of {track_index, track_name, file, peak_dbfs, silent, bit_depth, sample_format, missing?} — also returned under alias key data.files for parity with render_project). Includes track FX, volume and pan; optional through_master pass. WAV `sample_format` (`float32` prevents clipping >0 dBFS peaks on stems; int16/int24) or `bit_depth` (32=float32) overrides are applied via RENDER_FORMAT and verified per stem header in `format_matches_requested` + `render_format_effective`; or pass `render_cfg_base64` (mutually exclusive with sample_format/bit_depth). Uses native array track_indices. Bounds: when start_time/end_time are given renders exact [start_time, end_time] (RENDER_BOUNDSFLAG=0). When omitted, `render_bounds` defaults to "project" (0..project length — avoids silently rendering a stale time selection and truncating tail); pass render_bounds="time_selection" to use current REAPER time selection (RENDER_BOUNDSFLAG=1). Response echoes `start_time`, `end_time`, `render_bounds` and `render_bounds_flag` actually rendered, plus measured `render_wall_seconds`, `audio_seconds`, `render_speed_ratio` (x realtime) and `workrender` temporary override. Peaks cross-checked via Rust PCM sample scan (0 dBFS never silent:true). NOTE: active plugin `Bypass` parameter envelope overrides SetEnabled during render — deactivate Bypass envelope first for FX-off reference renders; ReaEQ band-gain PARMENV can be inert in stems (verify with fx_envelope_set_points verify_audio=true). Rendering marks project dirty (`IsProjectDirty=1`) despite full settings restoration (REAPER dirty tracking). render_via_cli: true (with through_master=false) renders stems out-of-process in child `reaper -renderproject` (live bridge free; cli_timeout_seconds / timeout_seconds sets timeout). Supports async: true: returns job_id immediately and runs render on next bridge defer tick, writing jobs/<job_id>.json — poll track_job_status(job_id, wait=true, timeout_seconds=...) (reads disk JSON and Win32 modal state, so it works during modal stem renders; full-length stem renders with heavy VSTs can exceed 60 s)."#
+        description = r#"Render one stem file per selected track (or all tracks with items by default) into an output folder (data.stems array of {track_index, track_name, file, peak_dbfs, silent, bit_depth, sample_format, missing?} — also returned under alias key data.files for parity with render_project). Includes track FX, volume and pan; optional through_master pass. WAV `sample_format` (`float32` prevents clipping >0 dBFS peaks on stems; int16/int24) or `bit_depth` (32=float32) overrides are applied via RENDER_FORMAT and verified per stem header in `format_matches_requested` + `render_format_effective`; or pass `render_cfg_base64` (mutually exclusive with sample_format/bit_depth). Uses native array track_indices. Bounds: when start_time/end_time are given renders exact [start_time, end_time] (RENDER_BOUNDSFLAG=0). When omitted, `render_bounds` defaults to "project" (0..project length — avoids silently rendering a stale time selection and truncating tail); pass render_bounds="time_selection" to use current REAPER time selection (RENDER_BOUNDSFLAG=1). Response echoes `start_time`, `end_time`, `render_bounds` and `render_bounds_flag` actually rendered, plus measured `render_wall_seconds`, `audio_seconds`, `render_speed_ratio` (x realtime) and `workrender` temporary override. Peaks cross-checked via Rust PCM sample scan (0 dBFS never silent:true). NOTE: active plugin `Bypass` parameter envelope overrides SetEnabled during render — deactivate Bypass envelope first for FX-off reference renders; ReaEQ band-gain PARMENV can be inert in stems (verify with fx_envelope_set_points verify_audio=true). Rendering marks project dirty (`IsProjectDirty=1`) despite full settings restoration (REAPER dirty tracking). render_via_cli: true renders stems out-of-process in child `reaper -renderproject` (supports ONLY through_master=false — through_master=true returns INVALID_PARAMETER immediately; live bridge free; cli_timeout_seconds / timeout_seconds sets timeout; fallback_to_bridge default true falls back to bridge render on CLI or render.cli_prepare transport/UNKNOWN_COMMAND failure, with data.cli_render_fallback=true and data.fallback_reason). Supports async: true: returns job_id immediately and runs render on next bridge defer tick, writing jobs/<job_id>.json — poll track_job_status(job_id, wait=true, timeout_seconds=...) (reads disk JSON and Win32 modal state, so it works during modal stem renders; full-length stem renders with heavy VSTs can exceed 60 s)."#
     )]
     async fn render_stems(&self, Parameters(params): Parameters<RenderStemsParams>) -> String {
         let folder = match host::safe_path(&params.output_folder) {
@@ -12488,6 +12756,9 @@ impl ReaperUnifiedServer {
         for (k, v) in track_selector_fields(params.track_index, params.track_guid.as_deref(), params.track_name.as_deref()) {
             args[k] = v;
         }
+        if params.dry_run == Some(true) {
+            args["dry_run"] = json!(true);
+        }
         if params.track_guid.is_some() {
             args["track_index"] = Value::Null;
             args["track_guid"] = json!(params.track_guid);
@@ -12526,7 +12797,7 @@ impl ReaperUnifiedServer {
         if let Some(rv) = params.relative {
             args["relative"] = json!(rv);
         }
-        if params.verify_audio {
+        if params.verify_audio && params.dry_run != Some(true) {
             let Some(verify_track_index) = params.track_index else {
                 return command_error(
                     "INVALID_PARAMETER",
@@ -12559,7 +12830,8 @@ impl ReaperUnifiedServer {
         let raw = self
             .execute_mutation("fx.set_param", args.clone(), "fx_set_param")
             .await;
-        if let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
+        if params.dry_run != Some(true)
+            && let Ok(mut payload) = serde_json::from_str::<Value>(&raw)
             && payload.get("success").and_then(Value::as_bool) == Some(true)
             && payload["data"].get("pending_settle").and_then(Value::as_bool) == Some(true)
         {
@@ -12876,7 +13148,7 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = "Get ReaEQ band settings with unambiguous field semantics: `bands` (and identical `states`) is ONE entry PER BAND POSITION — `band_count == #bands` (`band_index` == `band` == band position 0..band_count-1, directly round-trippable into `fx_eq_set_band` `band_index`). Per-band fields: `bandtype`/`type` (same API bandtype int from GetEQParam: 0=hipass,1=loshelf,2=band,3=notch,4=hishelf...), `bandtype_name` (API short name e.g. `hishelf`), `type_name`/`band_type` (readable label string e.g. `High Shelf`), `config_bandtype` (raw BANDTYPE named-config enum, distinct from API bandtype), `bandidx` (index among bands of the same API bandtype, NOT position), `enabled`, `freq_hz`, `gain_db` (parsed from plugin `TrackFX_FormatParamValue` display — plugin display precision, round-trip safe, NOT approximate norm formula), `bw_octaves`, explicit `freq_param_index`/`gain_param_index`/`bw_param_index` and `*_formatted` strings. Flat VST parameter-slot list is in separate `params` key (`param_index` = VST slot, `band` = owning band position); `param_count` = raw VST param count (incl. global/wrapper params, so param_count > band_count is normal). Read-only."
+        description = "Get EQ band settings from ReaEQ (via bridge fx.eq_get_bands) OR iZotope Neutron 5 Equalizer (DSP State JSON read via fx.get_chunk — never cached VST getters — when target is Neutron 5 EQ, which returns plugin_kind='neutron_5_eq', engine_kind='rust_neutron_dsp'). ReaEQ `bands` (and `states`) is ONE entry per band position with band_index == band (0-based). Neutron `bands`/`states` also carry band_index/band (0-based, round-trippable into fx_eq_set_band band) plus neutron_band (1-based DSP State 'Band {N}' number), enabled, freq_hz, gain_db, q, shape (0..12 int) and shape_name; globals reports Output Gain/Input Gain/Global Auto Gain read-only. Read-only."
     )]
     async fn fx_eq_get_bands(&self, Parameters(params): Parameters<FxEqBandsParams>) -> String {
         if params.track_index < -1 || params.fx_index.is_some_and(|i| i < -1) {
@@ -12885,15 +13157,56 @@ impl ReaperUnifiedServer {
                 "track_index >= -1 and fx_index >= -1 required",
             );
         }
-        self.execute_read_only(
-            "fx.eq_get_bands",
-            json!({"track_index": params.track_index, "fx_index": params.fx_index}),
-        )
-        .await
+        let explicit_slot = params.fx_index.filter(|i| *i >= 0);
+        let try_neutron_only_first = if explicit_slot.is_some() {
+            false
+        } else {
+            let names = self.neutron_get_fx_chain_names(params.track_index).await;
+            let has_reaeq = names.iter().any(|(_, n)| n.to_ascii_lowercase().contains("reaeq"));
+            let has_neutron = names.iter().any(|(_, n)| n.to_ascii_lowercase().contains("neutron"));
+            has_neutron && !has_reaeq
+        };
+        if try_neutron_only_first
+            && let Some((fx_i, chunk0)) = self.neutron_find_eq_target(params.track_index, params.fx_index).await
+            && let Ok(mut nd) = crate::neutron_eq::read_neutron_eq_chunk(&chunk0)
+            && let Some(obj) = nd.as_object_mut()
+        {
+            obj.insert("track_index".into(), json!(params.track_index));
+            obj.insert("fx_index".into(), json!(fx_i));
+            return serde_json::to_string_pretty(&json!({
+                "success": true, "engine": "rust_neutron_dsp", "data": nd,
+            }))
+            .unwrap_or_else(|_| r#"{"success":true}"#.into());
+        }
+
+        let raw = self
+            .execute_read_only(
+                "fx.eq_get_bands",
+                json!({"track_index": params.track_index, "fx_index": params.fx_index}),
+            )
+            .await;
+        let is_ok = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .is_some_and(|v| v.get("success").and_then(Value::as_bool) == Some(true));
+        if is_ok {
+            return raw;
+        }
+        if let Some((fx_i, chunk0)) = self.neutron_find_eq_target(params.track_index, params.fx_index).await
+            && let Ok(mut nd) = crate::neutron_eq::read_neutron_eq_chunk(&chunk0)
+            && let Some(obj) = nd.as_object_mut()
+        {
+            obj.insert("track_index".into(), json!(params.track_index));
+            obj.insert("fx_index".into(), json!(fx_i));
+            return serde_json::to_string_pretty(&json!({
+                "success": true, "engine": "rust_neutron_dsp", "data": nd,
+            }))
+            .unwrap_or_else(|_| r#"{"success":true}"#.into());
+        }
+        raw
     }
 
     #[tool(
-        description = "Atomically update one ReaEQ band in ONE call and one undo step: give band (or band_index, 0-based position — matches fx_eq_get_bands `bands[*].band_index`) plus ANY combination of freq_hz (Hz), gain_db (dB), bw_octaves (octaves), band_type (shape name) and enabled. All fields are converted and validated up front (physical fields convert via readback-calibrated search; is_normalized=true writes 0..1 directly) before any write. Generic paramtype + value also works but is mutually exclusive with freq_hz/gain_db/bw_octaves (single matching paramtype alongside one physical field allowed). Returns overall verified + success plus per-field readback in fields[{field, paramtype, value_requested, display_after, normalized_after, units, verified}] and display_after_fields{freq_hz, gain_db, bw_octaves}; single-field calls also keep legacy top-level display_after/verified/paramtype/units. Positional writes use direct BANDTYPE/BANDENABLED named-config + SetParamNormalized on exact band*3+pt slots AFTER type change — never SetEQParam/SetEQBandEnabled with stale pre-change bandtype (which could spawn an extra band); guarded by `band_count_before`/`band_count_after` (if band count increases unexpectedly, returns success=false, verified=false + warning)."
+        description = "Update EQ band(s) on ReaEQ (existing bridge path) OR iZotope Neutron 5 Equalizer (merge-safe DSP State JSON chunk edit via fx.get_chunk -> edit JSON -> fx.set_chunk -> fx.get_chunk verification — never cached VST getters). ReaEQ: band/band_index (0-based) + freq_hz/gain_db/bw_octaves/band_type/enabled (or bandtype + paramtype/value), one undo step, verified field readback, supports dry_run: true. Neutron 5 EQ: pass band/band_index (0-based — band 0 maps to Neutron 'Band 1', echoed as neutron_band; optional neutron_band inside bands[] items accepted) OR bands[] batch of {band, enabled, freq_hz, gain_db, q, shape}; shape is int 0..12 or alias (hp/High Pass=11, lp=9, ls=4, hs=7, bell=1 etc.). Merge-safe by default: modifies ONLY listed bands and ONLY passed fields, never touching unlisted bands, Output Gain/Input Gain/Global Auto Gain (unless explicitly given via output_gain_db/input_gain_db/global_auto_gain), dynamic settings or other modules. Optional reset_others=true (opt-in) disables unlisted bands; extra_fields sets exact existing keys of the EQ module Value map. Verifies all expected fields AND entire DSP State.Value tree outside edited paths via fresh fx.get_chunk chunk JSON (epsilon 1e-4); on verification failure auto-restores original chunk and verifies restore (success=false with error.code NEUTRON_VERIFY_FAILED_ROLLED_BACK or NEUTRON_VERIFY_FAILED_ROLLBACK_UNCONFIRMED). dry_run: true returns diff/plan + before/preview bands without calling fx.set_chunk (also works via reaper_tool_call dry_run=true). Legacy ReaEQ bridge is tried first for classic ReaEQ args and only falls back to Neutron when bridge reports non-ReaEQ target (or Neutron-specific fields q/shape/bands are given)."
     )]
     async fn fx_eq_set_band(&self, Parameters(params): Parameters<FxEqSetBandParams>) -> String {
         if params.track_index < -1 || params.fx_index.is_some_and(|i| i < -1) {
@@ -12902,11 +13215,35 @@ impl ReaperUnifiedServer {
                 "track_index >= -1 and fx_index >= -1 required",
             );
         }
-        if params.band.is_some() && params.band_index.is_some() && params.band != params.band_index
-        {
+        if params.band.is_some() && params.band_index.is_some() && params.band != params.band_index {
             return command_error("INVALID_PARAMETER", "band and band_index disagree");
         }
+        if params.bandidx.is_some_and(|b| b < 0) {
+            return command_error("VALUE_OUT_OF_RANGE", "bandidx must be >= 0");
+        }
         let effective_band = params.band.or(params.band_index);
+
+        let neutron_specific = params.q.is_some()
+            || params.shape.is_some()
+            || params.bands.is_some()
+            || params.merge.is_some()
+            || params.reset_others.is_some_and(|r| r)
+            || params.output_gain_db.is_some()
+            || params.input_gain_db.is_some()
+            || params.global_auto_gain.is_some()
+            || params.extra_fields.is_some();
+
+        if neutron_specific {
+            if let Some((fx_i, chunk0)) = self.neutron_find_eq_target(params.track_index, params.fx_index).await {
+                return self.neutron_run_eq_set(params.track_index, fx_i, &chunk0, &params).await;
+            }
+            return command_error(
+                "INVALID_PARAMETER",
+                "q, shape, bands, merge, reset_others, output_gain_db, input_gain_db, global_auto_gain and extra_fields on fx_eq_set_band are supported only for iZotope Neutron 5 Equalizer targets (no Neutron EQ DSP State found on that FX slot). For ReaEQ use bw_octaves, band_type and single band per call (or reaper_tool_call calls[]).",
+            );
+        }
+
+        // Classic ReaEQ validation (identical semantics to previous fx_eq_set_band contract).
         if effective_band.is_none() && params.bandtype.is_none() {
             return command_error(
                 "INVALID_PARAMETER",
@@ -12917,9 +13254,6 @@ impl ReaperUnifiedServer {
             || params.bandtype.is_some_and(|b| !(-1..=7).contains(&b))
         {
             return command_error("VALUE_OUT_OF_RANGE", "Invalid band or bandtype (-1..7)");
-        }
-        if params.bandidx.is_some_and(|b| b < 0) {
-            return command_error("VALUE_OUT_OF_RANGE", "bandidx must be >= 0");
         }
         let physical = [params.freq_hz, params.gain_db, params.bw_octaves];
         let physical_count = physical.iter().filter(|v| v.is_some()).count();
@@ -12962,6 +13296,8 @@ impl ReaperUnifiedServer {
         {
             return command_error("VALUE_OUT_OF_RANGE", "value must be finite");
         }
+
+        let dry_run = params.dry_run.unwrap_or(false);
         let raw = self.execute_mutation(
             "fx.eq_set_band",
             json!({
@@ -12971,12 +13307,94 @@ impl ReaperUnifiedServer {
                 "paramtype": params.paramtype, "value": params.value,
                 "freq_hz": params.freq_hz, "gain_db": params.gain_db, "bw_octaves": params.bw_octaves,
                 "is_normalized": params.is_normalized, "enabled": params.enabled,
-                "band_type": params.band_type,
+                "band_type": params.band_type, "dry_run": params.dry_run,
             }),
             "fx_eq_set_band",
         )
         .await;
+        let is_ok = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .is_some_and(|v| v.get("success").and_then(Value::as_bool) == Some(true));
+        if is_ok {
+            if dry_run {
+                return raw;
+            }
+            return normalize_verified_false_outer_success(raw, "PARAM_READBACK_MISMATCH");
+        }
+
+        if let Some((fx_i, chunk0)) = self.neutron_find_eq_target(params.track_index, params.fx_index).await {
+            return self.neutron_run_eq_set(params.track_index, fx_i, &chunk0, &params).await;
+        }
+        if dry_run {
+            return raw;
+        }
         normalize_verified_false_outer_success(raw, "PARAM_READBACK_MISMATCH")
+    }
+
+    #[tool(
+        name = "fx_neutron_comp_set",
+        description = "Merge-safe named-parameter editor for iZotope Neutron 5 Compressor via DSP State JSON inside FX chunk (fx.get_chunk -> edit JSON -> fx.set_chunk -> fx.get_chunk JSON verification — never cached VST getters, never resets compressor mode/knee/mix or other modules). Edits 'Dynamics 0' (or detected Neutron comp module) Value keys: threshold_db -> 'Band {b} Comp Threshold', ratio -> 'Band {b} Comp Ratio', attack_ms -> 'Band {b} Comp Attack', release_ms -> 'Band {b} Comp Release', soft_knee (alias knee_db) -> 'Band {b} Comp Soft Knee' where b = comp_band (default 0 -> 'Band 0 Comp ...'); makeup_db (alias global_gain_db) -> 'Global Gain' key in Dynamics 0 Value map (makeup gain, NOT EQ Output/Input Gain). Only explicitly passed fields change; unknown keys rejected via extra_fields (map of exact existing scalar keys of Dynamics 0 Value, e.g. sidechain HPF key). Verifies expected values and that entire DSP State.Value outside edited paths is unchanged (epsilon 1e-4); auto-restores original chunk on mismatch. dry_run: true previews diff without fx.set_chunk (and with no fields returns current comp values — non-writing read). Always merge-safe (merge=false rejected). Returns FX_NOT_FOUND if slot is not a Neutron Compressor DSP State."
+    )]
+    async fn fx_neutron_comp_set(&self, Parameters(params): Parameters<FxNeutronCompSetParams>) -> String {
+        if params.track_index < -1 || params.fx_index.is_some_and(|i| i < -1) {
+            return command_error(
+                "VALUE_OUT_OF_RANGE",
+                "track_index >= -1 and fx_index >= -1 required",
+            );
+        }
+        if params.merge == Some(false) {
+            return command_error(
+                "INVALID_PARAMETER",
+                "fx_neutron_comp_set is always merge-safe (only explicitly passed fields change); omit merge or pass merge=true",
+            );
+        }
+        let comp_band = params.comp_band.unwrap_or(0);
+        if comp_band < 0 {
+            return command_error("VALUE_OUT_OF_RANGE", "comp_band must be >= 0");
+        }
+        let extra_fields = match &params.extra_fields {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => Some(m.clone()),
+            Some(other) => {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    format!("extra_fields must be an object map of key -> scalar value, got {other}"),
+                );
+            }
+        };
+        let dry_run = params.dry_run.unwrap_or(false);
+        let Some((fx_i, chunk0)) = self.neutron_find_comp_target(params.track_index, params.fx_index).await else {
+            return command_error(
+                "FX_NOT_FOUND",
+                format!(
+                    "No iZotope Neutron 5 Compressor DSP State found on track {} (fx_index {:?}). Pass explicit fx_index of the 'Neutron 5 Compressor' FX slot (DSP Elements module with 'Band 0 Comp Threshold').",
+                    params.track_index, params.fx_index
+                ),
+            );
+        };
+        let edit = crate::neutron_eq::NeutronCompEdit {
+            comp_band,
+            threshold_db: params.threshold_db,
+            ratio: params.ratio,
+            attack_ms: params.attack_ms,
+            release_ms: params.release_ms,
+            soft_knee: params.soft_knee,
+            makeup_db: params.makeup_db,
+            extra_fields,
+        };
+        let outcome = match crate::neutron_eq::edit_neutron_comp_chunk(&chunk0, &edit, dry_run) {
+            Ok(o) => o,
+            Err(e) => return command_error("INVALID_PARAMETER", e),
+        };
+        self.neutron_commit_outcome(
+            params.track_index,
+            fx_i,
+            &chunk0,
+            outcome,
+            dry_run,
+            Some(comp_band),
+        )
+        .await
     }
 
     #[tool(
@@ -14410,7 +14828,7 @@ impl ReaperUnifiedServer {
             "tools": tools,
             "not_found": not_found,
             "not_allowed": not_allowed,
-            "projection_hint": "All domain tools accept optional fields (dotted allowlist like [\"tracks.name\",\"tracks.volume_db\"]) and exclude_fields (key names removed recursively, or dotted paths) in arguments — also inside reaper_tool_call arguments and each calls[] step.",
+            "projection_hint": "Domain tools accept optional fields (dotted allowlist like [\"tracks.name\",\"tracks.volume_db\"] or bare row keys like [\"name\",\"volume_db\"] auto-resolved to tracks.name) and exclude_fields (key names removed recursively, or dotted paths) in arguments — direct, in reaper_tool_call arguments, and each calls[] step. Advertised in typed inputSchema.properties and stripped before validation. Unmatched fields attach data.projection_warnings (with did_you_mean); zero matches keep original data.",
         }))
         .unwrap_or_else(|e| format!(r#"{{"success":false,"error":"{e}"}}"#))
     }
@@ -17041,6 +17459,22 @@ impl ReaperUnifiedServer {
                 ),
             );
         }
+        let enhance = |raw: String| -> String {
+            let enh = enhance_render_result_json_with(raw, slow_ratio);
+            if is_wav_target
+                && let Some(sf) = expected_sf_label.as_deref()
+                && let Ok(mut payload) = serde_json::from_str::<Value>(&enh)
+                && payload.get("success").and_then(Value::as_bool) == Some(true)
+                && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
+            {
+                apply_format_match_check(data, sf, expected_sf_bits.unwrap_or(0));
+                if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                    return s;
+                }
+            }
+            enh
+        };
+
         let rpp_path = cli_temp_dir.join("snapshot.rpp");
         let prep_raw = self
             .execute_bridge_with_timeout(
@@ -17059,9 +17493,116 @@ impl ReaperUnifiedServer {
             Ok(v) if v.get("success").and_then(Value::as_bool) == Some(true) => {
                 v.get("data").cloned().unwrap_or(json!({}))
             }
+            Ok(v) => {
+                let err_obj = v.get("error").cloned().unwrap_or_else(|| json!({
+                    "code": "COMMAND_FAILED",
+                    "message": "render.cli_prepare failed without error details"
+                }));
+                let code = err_obj.get("code").and_then(Value::as_str).unwrap_or("");
+                let msg = err_obj.get("message").and_then(Value::as_str).unwrap_or("");
+                let msg_l = msg.to_ascii_lowercase();
+                let transport_or_unknown = code == "UNKNOWN_COMMAND"
+                    || code == "BRIDGE_TRANSPORT_ERROR"
+                    || code == "BRIDGE_UNAVAILABLE"
+                    || code == "BRIDGE_RESPONSE_ENCODING_ERROR"
+                    || code.contains("TIMEOUT")
+                    || msg_l.contains("unknown command")
+                    || msg_l.contains("unknown bridge command");
+                let reason = format!(
+                    "render.cli_prepare failed ({code}): {msg}"
+                );
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+
+                if fallback && transport_or_unknown {
+                    let label = if kind == "render.project" {
+                        "MCP: render_project".into()
+                    } else {
+                        "MCP: render_stems".into()
+                    };
+                    if run_async {
+                        let job_id = uuid::Uuid::new_v4().simple().to_string();
+                        let raw = self
+                            .execute_bridge_with_timeout(
+                                "render.job_start",
+                                json!({
+                                    "kind": kind,
+                                    "job_id": job_id,
+                                    "include_plan": false,
+                                    "render_args": render_args,
+                                    "analysis_request": analysis_spec.as_ref().and_then(|sp| serde_json::to_value(sp).ok()).unwrap_or(Value::Null),
+                                }),
+                                Some(label),
+                                Duration::from_secs(30),
+                            )
+                            .await;
+                        let fin = finalize_async_render_start_response(
+                            self.bridge.lua_root(),
+                            &job_id,
+                            raw,
+                            &analysis_spec,
+                        )
+                        .await;
+                        if let Ok(mut payload) = serde_json::from_str::<Value>(&fin) {
+                            if payload.get("success").and_then(Value::as_bool) == Some(true) {
+                                if let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) {
+                                    data.insert("cli_render_fallback".into(), json!(true));
+                                    data.insert("fallback_reason".into(), json!(reason));
+                                    data.insert("cli_error".into(), err_obj);
+                                }
+                            } else if let Some(obj) = payload.as_object_mut() {
+                                obj.insert("cli_prepare_error".into(), err_obj);
+                                obj.insert("fallback_suggested".into(), json!(false));
+                            }
+                            if let Ok(out) = serde_json::to_string_pretty(&payload) {
+                                return out;
+                            }
+                        }
+                        return fin;
+                    }
+                    let fb_timeout = if kind == "render.project" { 600 } else { 900 };
+                    let fb_raw = self
+                        .execute_bridge_with_timeout(kind, render_args, Some(label), Duration::from_secs(fb_timeout))
+                        .await;
+                    let out = enhance(fb_raw);
+                    let out = apply_analysis_to_raw_data(out, &analysis_spec, kind).await;
+                    if let Ok(mut payload) = serde_json::from_str::<Value>(&out) {
+                        if payload.get("success").and_then(Value::as_bool) == Some(true) {
+                            if let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) {
+                                data.insert("cli_render_fallback".into(), json!(true));
+                                data.insert("fallback_reason".into(), json!(reason));
+                                data.insert("cli_error".into(), err_obj);
+                            }
+                        } else if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("cli_prepare_error".into(), err_obj);
+                            obj.insert("fallback_suggested".into(), json!(false));
+                        }
+                        if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                            return s;
+                        }
+                    }
+                    return out;
+                }
+
+                let mut out_body = v;
+                if let Some(obj) = out_body.as_object_mut() {
+                    obj.insert("success".into(), json!(false));
+                    obj.entry("engine".to_string()).or_insert_with(|| json!("rust_cli_render"));
+                    if !obj.get("error").is_some_and(|e| e.is_object()) {
+                        obj.insert("error".into(), json!({"code": code, "message": msg}));
+                    }
+                    if let Some(eo) = obj.get_mut("error").and_then(Value::as_object_mut) {
+                        eo.insert("error_code".into(), json!("CLI_PREPARE_FAILED"));
+                        eo.insert("fallback_suggested".into(), json!(transport_or_unknown));
+                    }
+                    obj.insert("error_code".into(), json!("CLI_PREPARE_FAILED"));
+                    obj.insert("fallback_suggested".into(), json!(transport_or_unknown));
+                }
+                return serde_json::to_string_pretty(&out_body)
+                    .unwrap_or_else(|_| r#"{"success":false,"error_code":"CLI_PREPARE_FAILED"}"#.to_string());
+            }
             _ => {
                 let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
-                return prep_raw;
+                return command_error("CLI_PREPARE_FAILED", "render.cli_prepare returned unparseable bridge response");
             }
         };
         let targets: Vec<String> = d
@@ -17096,6 +17637,24 @@ impl ReaperUnifiedServer {
                 "CLI_RENDER_EXE_NOT_FOUND",
                 "Could not locate REAPER executable for out-of-process CLI render (set STAINLESS_REAPER_MCP_REAPER_EXE)",
             );
+        };
+
+        let child_cfg_file = match crate::render_cli::prepare_isolated_child_config(
+            &cli_temp_dir,
+            d.get("cfg_file").and_then(Value::as_str),
+            d.get("resource_path").and_then(Value::as_str),
+            std::env::consts::OS,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&cli_temp_dir).await;
+                return command_error(
+                    "CLI_RENDER_IO",
+                    format!("Cannot prepare isolated child reaper.ini in {}: {e}", cli_temp_dir.display()),
+                );
+            }
         };
 
         let backup_pairs = match crate::render_cli::prepare_existing_target_backups(
@@ -17145,12 +17704,7 @@ impl ReaperUnifiedServer {
             }
         };
 
-        let cfg_file = d
-            .get("cfg_file")
-            .and_then(Value::as_str)
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_file());
-        let cli_args = crate::render_cli::build_reaper_cli_args(cfg_file.as_deref(), &rpp_path);
+        let cli_args = crate::render_cli::build_reaper_cli_args(Some(&child_cfg_file), &rpp_path);
         let mut cmd = std::process::Command::new(&exe_path);
         cmd.args(&cli_args)
             .current_dir(&cli_temp_dir)
@@ -17161,7 +17715,8 @@ impl ReaperUnifiedServer {
                 "REAPER_UNIFIED_BRIDGE_DIR",
                 cli_temp_dir.join("child_bridge_root"),
             )
-            .env("STAINLESS_REAPER_MCP_AUTO_SETUP", "0");
+            .env("STAINLESS_REAPER_MCP_AUTO_SETUP", "0")
+            .env("STAINLESS_REAPER_MCP_DISABLE_BRIDGE", "1");
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -17321,22 +17876,6 @@ impl ReaperUnifiedServer {
             }
         }
 
-        let enhance = |raw: String| -> String {
-            let enh = enhance_render_result_json_with(raw, slow_ratio);
-            if is_wav_target
-                && let Some(sf) = expected_sf_label.as_deref()
-                && let Ok(mut payload) = serde_json::from_str::<Value>(&enh)
-                && payload.get("success").and_then(Value::as_bool) == Some(true)
-                && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
-            {
-                apply_format_match_check(data, sf, expected_sf_bits.unwrap_or(0));
-                if let Ok(s) = serde_json::to_string_pretty(&payload) {
-                    return s;
-                }
-            }
-            enh
-        };
-
         match terminal_job {
             Some(j) if j.get("state").and_then(Value::as_str) == Some("finished") => {
                 let res_v = j.get("result").cloned().unwrap_or(json!({}));
@@ -17376,10 +17915,15 @@ impl ReaperUnifiedServer {
                         && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
                     {
                         data.insert("cli_render_fallback".into(), json!(true));
+                        let cli_err_v = j.get("error").cloned().unwrap_or(Value::Null);
                         data.insert(
-                            "cli_error".into(),
-                            j.get("error").cloned().unwrap_or(Value::Null),
+                            "fallback_reason".into(),
+                            json!(format!(
+                                "out-of-process CLI render failed: {}",
+                                cli_err_v.as_str().unwrap_or("child render error")
+                            )),
                         );
+                        data.insert("cli_error".into(), cli_err_v);
                         return serde_json::to_string_pretty(&payload).unwrap_or(out);
                     }
                     return out;
@@ -17411,6 +17955,450 @@ impl ReaperUnifiedServer {
                         "message": "CLI render did not write terminal job file within timeout budget; cancel marker written to stop child. Query track_job_status(job_id) before doing anything else — do NOT start a duplicate render.",
                         "job_file": job_file_str, "job_id": job_id,
                     }
+                }))
+                .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
+            }
+        }
+    }
+}
+
+impl ReaperUnifiedServer {
+    async fn neutron_get_fx_chain_names(&self, track_index: i64) -> Vec<(i64, String)> {
+        let raw = self
+            .execute_read_only("fx.get_chain", json!({"track_index": track_index}))
+            .await;
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            return Vec::new();
+        };
+        if v.get("success").and_then(Value::as_bool) != Some(true) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(arr) = v.get("data").and_then(|d| d.get("fx_chain")).and_then(Value::as_array) {
+            for e in arr {
+                let idx = e.get("index").or_else(|| e.get("fx_index")).and_then(Value::as_i64);
+                let name = e.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                if let Some(i) = idx {
+                    out.push((i, name));
+                }
+            }
+        }
+        out
+    }
+
+    async fn neutron_read_chunk(&self, track_index: i64, fx_index: i64) -> Result<String, String> {
+        let raw = self
+            .execute_read_only("fx.get_chunk", json!({"track_index": track_index, "fx_index": fx_index}))
+            .await;
+        let v: Value = serde_json::from_str(&raw).map_err(|e| format!("fx.get_chunk response parse failed: {e}"))?;
+        if v.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(v["error"]["message"]
+                .as_str()
+                .unwrap_or("fx.get_chunk returned success=false")
+                .to_string());
+        }
+        let d = v.get("data").unwrap_or(&Value::Null);
+        if let Some(c) = d.get("chunk").and_then(Value::as_str)
+            && !d.get("chunk_non_utf8").and_then(Value::as_bool).unwrap_or(false)
+        {
+            return Ok(c.to_string());
+        }
+        if let Some(b64) = d.get("chunk_base64").and_then(Value::as_str) {
+            let bytes = decode_base64_std(b64)?;
+            return String::from_utf8(bytes).map_err(|e| format!("chunk_base64 not UTF-8: {e}"));
+        }
+        if let Some(c) = d.get("chunk").and_then(Value::as_str) {
+            return Ok(c.to_string());
+        }
+        Err("fx.get_chunk returned no inline chunk text".into())
+    }
+
+    fn neutron_candidate_slots(
+        names: &[(i64, String)],
+        fx_index_opt: Option<i64>,
+        comp: bool,
+    ) -> Vec<i64> {
+        if let Some(i) = fx_index_opt.filter(|v| *v >= 0) {
+            return vec![i];
+        }
+        let mut scored: Vec<(u8, i64)> = Vec::new();
+        for (idx, name) in names {
+            if *idx < 0 {
+                continue;
+            }
+            let nl = name.to_ascii_lowercase();
+            if !nl.contains("neutron") {
+                continue;
+            }
+            let prefer = if comp {
+                nl.contains("comp")
+            } else {
+                nl.contains("eq") || nl.contains("equalizer")
+            };
+            scored.push((if prefer { 0 } else { 1 }, *idx));
+        }
+        scored.sort();
+        scored.into_iter().map(|(_, i)| i).collect()
+    }
+
+    async fn neutron_find_eq_target(&self, track_index: i64, fx_index_opt: Option<i64>) -> Option<(i64, String)> {
+        let names = if fx_index_opt.filter(|i| *i >= 0).is_some() {
+            Vec::new()
+        } else {
+            self.neutron_get_fx_chain_names(track_index).await
+        };
+        for slot in Self::neutron_candidate_slots(&names, fx_index_opt, false) {
+            if let Ok(chunk) = self.neutron_read_chunk(track_index, slot).await
+                && crate::neutron_eq::is_neutron_eq_chunk(&chunk)
+            {
+                return Some((slot, chunk));
+            }
+        }
+        None
+    }
+
+    async fn neutron_find_comp_target(&self, track_index: i64, fx_index_opt: Option<i64>) -> Option<(i64, String)> {
+        let names = if fx_index_opt.filter(|i| *i >= 0).is_some() {
+            Vec::new()
+        } else {
+            self.neutron_get_fx_chain_names(track_index).await
+        };
+        for slot in Self::neutron_candidate_slots(&names, fx_index_opt, true) {
+            if let Ok(chunk) = self.neutron_read_chunk(track_index, slot).await
+                && crate::neutron_eq::is_neutron_comp_chunk(&chunk)
+            {
+                return Some((slot, chunk));
+            }
+        }
+        None
+    }
+
+    async fn neutron_run_eq_set(
+        &self,
+        track_index: i64,
+        fx_index: i64,
+        chunk0: &str,
+        params: &FxEqSetBandParams,
+    ) -> String {
+        if params.bandtype.is_some() || params.bandidx.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "bandtype/bandidx are ReaEQ addressing fields and not valid on Neutron 5 EQ — use band / band_index (0-based position) and shape",
+            );
+        }
+        if params.paramtype.is_some() || params.value.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "paramtype/value generic addressing is ReaEQ-only — on Neutron 5 EQ pass freq_hz, gain_db, q, shape or enabled directly",
+            );
+        }
+        if params.bw_octaves.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "bw_octaves is ReaEQ bandwidth in octaves — Neutron 5 EQ DSP State stores Q factor; pass q instead",
+            );
+        }
+        if params.is_normalized {
+            return command_error(
+                "INVALID_PARAMETER",
+                "is_normalized=true is not supported on Neutron DSP State JSON — pass real units (Hz, dB, Q)",
+            );
+        }
+        let effective_band = params.band.or(params.band_index);
+        let extra_fields = match &params.extra_fields {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => Some(m.clone()),
+            Some(other) => {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    format!("extra_fields must be an object map of key -> scalar value, got {other}"),
+                );
+            }
+        };
+
+        let mut patches = Vec::new();
+        if let Some(bv) = &params.bands {
+            let Some(arr) = bv.as_array() else {
+                return command_error("INVALID_PARAMETER", "bands must be an array of band patch objects");
+            };
+            if arr.is_empty() {
+                return command_error("INVALID_PARAMETER", "bands array must not be empty");
+            }
+            let single_also = effective_band.is_some()
+                || params.freq_hz.is_some()
+                || params.gain_db.is_some()
+                || params.enabled.is_some()
+                || params.q.is_some()
+                || params.shape.is_some()
+                || params.band_type.is_some();
+            if single_also {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    "Pass either top-level band + fields OR bands[] batch on Neutron 5 EQ, not both",
+                );
+            }
+            for (i, item) in arr.iter().enumerate() {
+                match crate::neutron_eq::parse_eq_band_patch(item, None) {
+                    Ok(p) => patches.push(p),
+                    Err(e) => return command_error("INVALID_PARAMETER", format!("bands[{i}]: {e}")),
+                }
+            }
+        } else {
+            let any_band_field = params.freq_hz.is_some()
+                || params.gain_db.is_some()
+                || params.enabled.is_some()
+                || params.q.is_some()
+                || params.shape.is_some()
+                || params.band_type.is_some();
+            if any_band_field && effective_band.is_none() {
+                return command_error(
+                    "INVALID_PARAMETER",
+                    "band or band_index (0-based) is required on Neutron 5 EQ when setting band fields (band 0 = Neutron Band 1)",
+                );
+            }
+            if let Some(bi) = effective_band {
+                let shape_v = params
+                    .shape
+                    .clone()
+                    .or_else(|| params.band_type.clone().map(Value::String));
+                let obj = json!({
+                    "band": bi,
+                    "enabled": params.enabled,
+                    "freq_hz": params.freq_hz,
+                    "gain_db": params.gain_db,
+                    "q": params.q,
+                    "shape": shape_v,
+                });
+                match crate::neutron_eq::parse_eq_band_patch(&obj, Some(bi)) {
+                    Ok(p) => {
+                        if p.field_count() == 0 {
+                            return command_error(
+                                "INVALID_PARAMETER",
+                                "Provide at least one of enabled, freq_hz, gain_db, q or shape for the band (or pass output_gain_db/reset_others/extra_fields without band fields)",
+                            );
+                        }
+                        patches.push(p);
+                    }
+                    Err(e) => return command_error("INVALID_PARAMETER", e),
+                }
+            }
+        }
+
+        let dry_run = params.dry_run.unwrap_or(false);
+        let edit = crate::neutron_eq::NeutronEqEdit {
+            patches,
+            reset_others: params.reset_others.unwrap_or(false) || params.merge == Some(false),
+            output_gain_db: params.output_gain_db,
+            input_gain_db: params.input_gain_db,
+            global_auto_gain: params.global_auto_gain.map(Value::Bool),
+            extra_fields,
+        };
+        let outcome = match crate::neutron_eq::edit_neutron_eq_chunk(chunk0, &edit, dry_run) {
+            Ok(o) => o,
+            Err(e) => return command_error("INVALID_PARAMETER", e),
+        };
+        self.neutron_commit_outcome(
+            track_index,
+            fx_index,
+            chunk0,
+            outcome,
+            dry_run,
+            None,
+        )
+        .await
+    }
+
+    async fn neutron_commit_outcome(
+        &self,
+        track_index: i64,
+        fx_index: i64,
+        chunk0: &str,
+        outcome: crate::neutron_eq::ChunkEditOutcome,
+        dry_run: bool,
+        comp_band: Option<i64>,
+    ) -> String {
+        let plugin_kind = if comp_band.is_some() { "neutron_5_comp" } else { "neutron_5_eq" };
+        let diff_json = Value::Array(outcome.diff.clone());
+        if dry_run {
+            return serde_json::to_string_pretty(&json!({
+                "success": true,
+                "engine": "rust_neutron_dsp",
+                "data": {
+                    "dry_run": true,
+                    "would_write": outcome.requested_fields > 0,
+                    "applied": [],
+                    "applied_fields": 0,
+                    "planned_fields": outcome.requested_fields,
+                    "plugin_kind": plugin_kind,
+                    "track_index": track_index,
+                    "fx_index": fx_index,
+                    "module_name": outcome.module_name,
+                    "band_index_base": 0,
+                    "diff": diff_json,
+                    "plan": diff_json,
+                    "before": outcome.before_bands,
+                    "after_preview": outcome.after_bands,
+                    "note": "dry_run: zero bridge writes and zero undo entries; merge plan computed from current fx.get_chunk DSP State JSON. Re-issue with dry_run omitted/false to apply.",
+                },
+            }))
+            .unwrap_or_else(|_| r#"{"success":true}"#.to_string());
+        }
+
+        let wr_raw = self.execute_bridge_with_timeout(
+            "fx.set_chunk",
+            json!({
+                "track_index": track_index,
+                "fx_index": fx_index,
+                "chunk": outcome.new_chunk,
+                "verify_mode": "auto",
+            }),
+            Some(format!("MCP: {plugin_kind} merge edit")),
+            Duration::from_secs(60),
+        )
+        .await;
+        let wr: Value = serde_json::from_str(&wr_raw)
+            .unwrap_or_else(|e| json!({"success": false, "error": {"code": "BRIDGE_TRANSPORT_ERROR", "message": e.to_string()}}));
+        if wr.get("success").and_then(Value::as_bool) != Some(true) {
+            let outcome_unknown = wr.get("outcome_unknown").and_then(Value::as_bool) == Some(true)
+                || wr["error"].get("outcome_unknown").and_then(Value::as_bool) == Some(true);
+            return serde_json::to_string_pretty(&json!({
+                "success": false,
+                "engine": "rust_neutron_dsp",
+                "data": {
+                    "written": false,
+                    "outcome_unknown": outcome_unknown,
+                    "auto_restore_attempted": false,
+                },
+                "error": {
+                    "code": if outcome_unknown { "NEUTRON_SET_CHUNK_OUTCOME_UNKNOWN" } else { "NEUTRON_SET_CHUNK_FAILED" },
+                    "message": wr["error"]["message"].as_str().unwrap_or("fx.set_chunk failed"),
+                    "outcome_unknown": outcome_unknown,
+                    "bridge_error": wr.get("error").cloned().unwrap_or(Value::Null),
+                    "hint": if outcome_unknown {
+                        "Write timed out without confirmation — poll fx_get_chunk and inspect DSP State before retrying; no blind auto-restore attempted on unknown-outcome write."
+                    } else {
+                        "fx.set_chunk rejected or failed write cleanly; no further writes attempted (bridge fx.set_chunk restores owner chunk itself on FX count mismatch)."
+                    },
+                },
+            }))
+            .unwrap_or_else(|_| r#"{"success":false}"#.to_string());
+        }
+
+        let rb_chunk_res = self.neutron_read_chunk(track_index, fx_index).await;
+        let verify_res = match &rb_chunk_res {
+            Ok(c) => crate::neutron_eq::verify_neutron_edit(
+                &outcome.before_doc,
+                c,
+                &outcome.expected,
+                &outcome.allowed_paths,
+            ),
+            Err(e) => Err(format!("post-write fx.get_chunk failed: {e}")),
+        };
+
+        match verify_res {
+            Ok(()) => {
+                let rb_state = rb_chunk_res.as_ref().ok().and_then(|c| {
+                    if plugin_kind == "neutron_5_eq" {
+                        crate::neutron_eq::read_neutron_eq_chunk(c).ok()
+                    } else {
+                        crate::neutron_eq::read_neutron_comp_chunk(c, comp_band.unwrap_or(0)).ok()
+                    }
+                });
+                let mut data = json!({
+                    "verified": true,
+                    "success": true,
+                    "written": true,
+                    "applied": outcome.requested_fields > 0,
+                    "applied_fields": outcome.requested_fields,
+                    "dry_run": false,
+                    "merge": true,
+                    "plugin_kind": plugin_kind,
+                    "track_index": track_index,
+                    "fx_index": fx_index,
+                    "module_name": outcome.module_name,
+                    "band_index_base": 0,
+                    "diff": diff_json,
+                    "before": outcome.before_bands,
+                    "after": outcome.after_bands,
+                    "merge_safe_unlisted_verified": true,
+                    "verification_source": "fresh fx.get_chunk DSP State JSON (edited expected fields within 1e-4 AND full DSP State.Value tree outside edited paths unchanged)",
+                    "bridge_chunk_write": {
+                        "written": wr["data"]["written"],
+                        "state_text_exact": wr["data"]["state_text_exact"],
+                        "bridge_text_verified": wr["data"]["verified"],
+                    },
+                });
+                if let Some(bj) = rb_state {
+                    if plugin_kind == "neutron_5_eq"
+                        && let Some(arr) = bj.get("bands")
+                    {
+                        data["bands"] = arr.clone();
+                        data["band_count"] = bj["band_count"].clone();
+                    }
+                    data["readback_state"] = bj;
+                }
+                serde_json::to_string_pretty(&json!({
+                    "success": true, "engine": "rust_neutron_dsp", "data": data,
+                }))
+                .unwrap_or_else(|_| r#"{"success":true}"#.to_string())
+            }
+            Err(verr) => {
+                let restore_raw = self.execute_bridge_with_timeout(
+                    "fx.set_chunk",
+                    json!({
+                        "track_index": track_index,
+                        "fx_index": fx_index,
+                        "chunk": chunk0,
+                        "verify_mode": "auto",
+                    }),
+                    Some(format!("MCP: {plugin_kind} auto-restore")),
+                    Duration::from_secs(60),
+                )
+                .await;
+                let restore_v: Value = serde_json::from_str(&restore_raw).unwrap_or(Value::Null);
+                let restore_bridge_ok =
+                    restore_v.get("success").and_then(Value::as_bool) == Some(true);
+                let mut restore_verified = false;
+                if restore_bridge_ok
+                    && let Ok(rb2) = self.neutron_read_chunk(track_index, fx_index).await
+                {
+                    restore_verified = crate::neutron_eq::verify_neutron_edit(
+                        &outcome.before_doc,
+                        &rb2,
+                        &[],
+                        &std::collections::HashSet::new(),
+                    )
+                    .is_ok();
+                }
+                let code = if restore_verified {
+                    "NEUTRON_VERIFY_FAILED_ROLLED_BACK"
+                } else {
+                    "NEUTRON_VERIFY_FAILED_ROLLBACK_UNCONFIRMED"
+                };
+                let hint = if restore_verified {
+                    "Post-write DSP State verification failed; original chunk was automatically restored and verified unchanged via fx.get_chunk readback."
+                } else {
+                    "Post-write verification failed AND automatic restore could NOT be confirmed — read fx_get_chunk immediately and restore manually via fx_set_chunk if needed before other FX edits."
+                };
+                serde_json::to_string_pretty(&json!({
+                    "success": false,
+                    "engine": "rust_neutron_dsp",
+                    "data": {
+                        "verified": false,
+                        "written": true,
+                        "rolled_back": restore_verified,
+                        "auto_restore_attempted": true,
+                        "restore_bridge_ok": restore_bridge_ok,
+                        "restore_verified": restore_verified,
+                        "before": outcome.before_bands,
+                        "diff": diff_json,
+                    },
+                    "error": {
+                        "code": code,
+                        "message": verr,
+                        "retryable": false,
+                        "hint": hint,
+                    },
                 }))
                 .unwrap_or_else(|_| r#"{"success":false}"#.to_string())
             }
@@ -17713,8 +18701,8 @@ mod tests {
         );
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 272);
-        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 269);
+        assert_eq!(router.list_all().len(), 273);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 270);
         let brs = router.get("bridge_run_script_file").unwrap();
         for f in ["script_path", "engine", "persist", "allow_bridge_script", "dry_run"] {
             assert!(brs.input_schema["properties"].get(f).is_some(), "missing {f}");
@@ -18299,7 +19287,7 @@ mod block11_tests {
             );
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 272);
+        assert_eq!(listed.len(), 273);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
@@ -18544,7 +19532,7 @@ mod surface_handler_tests {
             surface: ToolSurfaceMode::Typed,
         })
         .await;
-        assert_eq!(typed.list_tools().await.len(), 269);
+        assert_eq!(typed.list_tools().await.len(), 270);
     }
 
     #[tokio::test]
@@ -19386,7 +20374,13 @@ mod wave1_safety_tests {
             .keys()
             .cloned()
             .collect();
-        assert_eq!(schema_props, lua_keys, "reaper_api_list schema properties must match Lua allowed_keys exactly");
+        let mut domain_schema_props = schema_props.clone();
+        domain_schema_props.remove("fields");
+        domain_schema_props.remove("exclude_fields");
+        assert_eq!(domain_schema_props, lua_keys, "reaper_api_list native schema properties must match Lua allowed_keys (fields/exclude_fields are server-side projections stripped before bridge)");
+        assert!(schema_props.contains("fields") && schema_props.contains("exclude_fields"), "typed schema advertises universal fields/exclude_fields on reaper_api_list");
+        let (native_f, native_e) = native_projection_keys();
+        assert!(!native_f.contains("reaper_api_list") && !native_e.contains("reaper_api_list"));
 
         let mut fx = start_fake_bridge_env(SurfaceConfig {
             surface: crate::surface::ToolSurfaceMode::Typed,
@@ -19397,12 +20391,19 @@ mod wave1_safety_tests {
             "category": "track", "mutating": false, "method": "GetPlayState",
             "search": "Play", "query": "Play", "offset": 1, "limit": 5
         });
-        let (_body, _) = fx.pipe.call("reaper_api_list", args).await;
+        let (_body, _) = fx.pipe.call("reaper_api_list", args.clone()).await;
+        let mut args_with_proj = args.as_object().unwrap().clone();
+        args_with_proj.insert("fields".into(), json!(["name"]));
+        args_with_proj.insert("exclude_fields".into(), json!(["description"]));
+        let (_body2, _) = fx.pipe.call("reaper_api_list", Value::Object(args_with_proj)).await;
         let seen = fx.seen.lock().unwrap();
-        let req = seen.iter().find(|r| r.command == "reaper.api_list").expect("reaper.api_list bridge request");
+        let reqs: Vec<_> = seen.iter().filter(|r| r.command == "reaper.api_list").collect();
+        assert_eq!(reqs.len(), 2, "both reaper.api_list requests reached bridge");
+        let req = reqs[1];
         for k in req.args.as_object().unwrap().keys() {
             assert!(lua_keys.contains(k.as_str()), "Rust forwarded arg key '{k}' to reaper.api_list that Lua would reject as unknown");
         }
+        assert!(req.args.get("fields").is_none() && req.args.get("exclude_fields").is_none(), "fields/exclude_fields stripped before strict-allowed_keys handler: {:?}", req.args);
         assert_eq!(req.args["limit"], json!(5));
         assert_eq!(req.args["method"], json!("GetPlayState"));
         drop(seen);
@@ -22143,6 +23144,277 @@ mod issue_42_token_economy_tests {
     }
 
     #[tokio::test]
+    async fn render_via_cli_cli_prepare_failure_fallback_and_suggestion() {
+        use crate::bridge::protocol::{BridgeErrorBody, BridgeResponse};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("inbox")).unwrap();
+        std::fs::create_dir_all(root.join("outbox")).unwrap();
+        let wav_path = root.join("mix.wav");
+        write_tone_wav(&wav_path, 0.5);
+
+        // Scenario state shared with the fake bridge: code of failure for render.cli_prepare ("" = succeed).
+        let prep_code = Arc::new(std::sync::Mutex::new("UNKNOWN_COMMAND".to_string()));
+        let prep_code_t = prep_code.clone();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_t = seen.clone();
+        let wav_str = wav_path.to_string_lossy().into_owned();
+        let wav_for_mock = wav_str.clone();
+
+        let mock_root = root.clone();
+        let mock = tokio::spawn(async move {
+            loop {
+                if let Ok(rd) = std::fs::read_dir(mock_root.join("inbox")) {
+                    for ent in rd.filter_map(|e| e.ok()) {
+                        let p = ent.path();
+                        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                            continue;
+                        }
+                        let raw = match std::fs::read_to_string(&p) {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        let req: crate::bridge::protocol::BridgeRequest = match serde_json::from_str(&raw) {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        if std::fs::remove_file(&p).is_err() {
+                            continue;
+                        }
+                        seen_t.lock().unwrap().push(req.command.clone());
+                        let pc = prep_code_t.lock().unwrap().clone();
+                        let (ok, data, err) = match req.command.as_str() {
+                            "render.cli_prepare" if !pc.is_empty() => (
+                                false,
+                                Value::Null,
+                                Some(BridgeErrorBody {
+                                    code: pc,
+                                    message: "cli_prepare failed in test".to_string(),
+                                    retryable: false,
+                                    details: None,
+                                }),
+                            ),
+                            "render.project" => (
+                                true,
+                                json!({
+                                    "files": [{"file": wav_for_mock.as_str(), "track_index": 0}],
+                                    "output": wav_for_mock.as_str(),
+                                    "render_wall_seconds": 0.2,
+                                    "audio_seconds": 0.25,
+                                    "mutes_verified": true,
+                                }),
+                                None,
+                            ),
+                            "render.job_start" => (
+                                true,
+                                json!({
+                                    "job_id": req.args["job_id"],
+                                    "state": "queued",
+                                    "started": true,
+                                }),
+                                None,
+                            ),
+                            _ => (true, json!({}), None),
+                        };
+                        let resp = BridgeResponse {
+                            version: 4,
+                            id: req.id,
+                            ok,
+                            engine: Some("lua".into()),
+                            data: if ok { Some(data) } else { None },
+                            error: err,
+                        };
+                        let outp = mock_root.join("outbox").join(format!("{}.json", req.id));
+                        let tmp = mock_root.join("outbox").join(format!(".{}.tmp", req.id));
+                        std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                        let _ = std::fs::rename(&tmp, &outp);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        });
+
+        let bc = BridgeClient::with_root(root.clone()).with_adapter(crate::bridge::BridgeAdapterMode::Lua);
+        let server = ReaperUnifiedServer::with_bridge_and_surface_config(
+            bc,
+            crate::surface::SurfaceConfig::default(),
+        );
+
+        let calls = || {
+            seen.lock().unwrap().clone()
+        };
+        let reset = |code: &str| {
+            *prep_code.lock().unwrap() = code.to_string();
+            seen.lock().unwrap().clear();
+        };
+        let count_cmd = |name: &str| -> usize {
+            calls().iter().filter(|c| c.as_str() == name).count()
+        };
+
+        // 1. UNKNOWN_COMMAND with default fallback_to_bridge=true -> sync bridge render fallback.
+        reset("UNKNOWN_COMMAND");
+        let rp: RenderProjectParams = serde_json::from_value(json!({
+            "output_path": wav_str, "render_via_cli": true, "overwrite": true
+        })).unwrap();
+        let raw = server.render_project(Parameters(rp)).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["success"], json!(true), "{v}");
+        assert_eq!(v["data"]["cli_render_fallback"], json!(true), "{v}");
+        assert!(v["data"]["fallback_reason"].as_str().unwrap_or("").contains("UNKNOWN_COMMAND"), "{v}");
+        assert_eq!(v["data"]["cli_error"]["code"], json!("UNKNOWN_COMMAND"), "{v}");
+        assert_eq!(count_cmd("render.project"), 1, "fallback bridge render.project ran once: {:?}", calls());
+        let jobs_dir = root.join("cli_render_jobs");
+        let leftover = std::fs::read_dir(&jobs_dir).map(|rd| rd.count()).unwrap_or(0);
+        assert_eq!(leftover, 0, "cli temp dir cleaned up before fallback render");
+
+        // 2. UNKNOWN_COMMAND with fallback_to_bridge=false -> error with fallback_suggested=true, no bridge render.
+        reset("UNKNOWN_COMMAND");
+        let rp: RenderProjectParams = serde_json::from_value(json!({
+            "output_path": wav_str, "render_via_cli": true, "overwrite": true, "fallback_to_bridge": false
+        })).unwrap();
+        let raw = server.render_project(Parameters(rp)).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["success"], json!(false), "{v}");
+        assert_eq!(v["error_code"], json!("CLI_PREPARE_FAILED"), "{v}");
+        assert_eq!(v["error"]["error_code"], json!("CLI_PREPARE_FAILED"), "{v}");
+        assert_eq!(v["fallback_suggested"], json!(true), "{v}");
+        assert_eq!(v["error"]["fallback_suggested"], json!(true), "{v}");
+        assert_eq!(v["error"]["code"], json!("UNKNOWN_COMMAND"), "{v}");
+        assert_eq!(count_cmd("render.project"), 0, "fallback disabled -> render.project not called");
+
+        // 3. Deterministic validation failure COMMAND_FAILED -> NO fallback even when fallback_to_bridge=true.
+        reset("COMMAND_FAILED");
+        let rp: RenderProjectParams = serde_json::from_value(json!({
+            "output_path": wav_str, "render_via_cli": true, "overwrite": true
+        })).unwrap();
+        let raw = server.render_project(Parameters(rp)).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["success"], json!(false), "{v}");
+        assert_eq!(v["error_code"], json!("CLI_PREPARE_FAILED"), "{v}");
+        assert_eq!(v["fallback_suggested"], json!(false), "{v}");
+        assert_eq!(v["error"]["fallback_suggested"], json!(false), "{v}");
+        assert_eq!(count_cmd("render.project"), 0, "deterministic error must not bridge-fallback");
+
+        // 4. Async render_via_cli with UNKNOWN_COMMAND -> falls back to bridge render.job_start keeping job_id contract.
+        reset("UNKNOWN_COMMAND");
+        let rp: RenderProjectParams = serde_json::from_value(json!({
+            "output_path": wav_str, "render_via_cli": true, "async": true, "overwrite": true
+        })).unwrap();
+        let raw = server.render_project(Parameters(rp)).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["success"], json!(true), "{v}");
+        assert_eq!(v["data"]["cli_render_fallback"], json!(true), "{v}");
+        assert!(v["data"]["job_id"].as_str().is_some_and(|s| s.len() == 32), "{v}");
+        assert!(v["data"]["fallback_reason"].is_string(), "{v}");
+        assert_eq!(count_cmd("render.job_start"), 1, "async fallback queued via render.job_start: {:?}", calls());
+        assert_eq!(count_cmd("render.project"), 0, "async fallback does not run sync render.project");
+
+        // 5. render_stems render_via_cli + through_master=true rejected immediately with INVALID_PARAMETER before bridge.
+        reset("");
+        let rs: RenderStemsParams = serde_json::from_value(json!({
+            "output_folder": root.join("stems").to_string_lossy(),
+            "render_via_cli": true, "through_master": true
+        })).unwrap();
+        let raw = server.render_stems(Parameters(rs)).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["success"], json!(false), "{v}");
+        assert_eq!(v["error"]["code"], json!("INVALID_PARAMETER"), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap_or("").contains("through_master=false"), "{v}");
+        assert_eq!(count_cmd("render.cli_prepare"), 0, "through_master=true rejected before cli_prepare");
+
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn fields_exclude_fields_direct_and_bare_names_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pipe = Pipe::start(dir.path()).await;
+
+        let (ef, ef_err) = pipe
+            .call("track_read", json!({"action": "list", "exclude_fields": ["fixed_lanes"]}))
+            .await;
+        assert!(!ef_err && ef["success"] == json!(true), "direct exclude_fields must be accepted: {ef}");
+        let tracks0 = ef["data"]["tracks"][0].as_object().cloned().unwrap_or_default();
+        assert!(!tracks0.contains_key("fixed_lanes"), "exclude_fields removed fixed_lanes: {tracks0:?}");
+        assert!(tracks0.contains_key("name"), "other keys kept: {tracks0:?}");
+
+        let (bf, bf_err) = pipe
+            .call("track_read", json!({"action": "list", "fields": ["name", "volume_db"]}))
+            .await;
+        assert!(!bf_err && bf["success"] == json!(true), "{bf}");
+        let bt = bf["data"]["tracks"].as_array().cloned().unwrap_or_default();
+        assert!(!bt.is_empty() && bt[0]["name"].is_string() && bt[0]["volume_db"].is_number(),
+            "bare fields names should resolve onto tracks rows instead of data:{{}}: {bf}");
+
+        let (nf, _) = pipe
+            .call("track_read", json!({"action": "list", "fields": ["totally_missing_key_xyz_999"]}))
+            .await;
+        assert_eq!(nf["success"], json!(true), "{nf}");
+        assert!(nf["data"].get("projection_warnings").is_some(), "non-matching fields must attach projection_warnings instead of silent data:{{}}: {nf}");
+        assert!(nf["data"].get("tracks").is_some(), "on zero matches original data kept with warnings: {nf}");
+
+        let (pm, pm_err) = pipe
+            .call("track_read", json!({"action": "list", "fields": ["name", "totally_missing_col_abc"]}))
+            .await;
+        assert!(!pm_err && pm["success"] == json!(true), "{pm}");
+        assert!(pm["data"]["tracks"][0]["name"].is_string(), "matched field still projected: {pm}");
+        assert!(pm["data"]["tracks"][0].get("volume_db").is_none(), "unrequested field not leaked on partial match: {pm}");
+        assert!(pm["data"]["projection_warnings"]["unmatched_fields"].as_array().is_some_and(|a| a.len() == 1), "unmatched listed: {pm}");
+
+        let (dym, _) = pipe
+            .call("track_read", json!({"action": "list", "fields": ["nme"]}))
+            .await;
+        let w = &dym["data"]["projection_warnings"];
+        assert!(w["unmatched_fields"][0] == json!("nme"), "{dym}");
+        assert!(w["did_you_mean"]["nme"].as_array().is_some_and(|a| !a.is_empty()), "did_you_mean suggestions present: {dym}");
+
+        let (mv, mv_err) = pipe
+            .call("reaper_tool_call", json!({"name": "track_read", "arguments": {"action": "list", "fields": ["name", "volume_db"]}}))
+            .await;
+        assert!(!mv_err && mv["success"] == json!(true), "meta reaper_tool_call fields: {mv}");
+        assert!(mv["data"]["tracks"][0]["name"].is_string() && mv["data"]["tracks"][0]["volume_db"].is_number(), "meta fields projected: {mv}");
+        assert!(mv["data"]["tracks"][0].get("fixed_lanes").is_none(), "meta fields allowlist excludes other keys: {mv}");
+
+        let (bv, bv_err) = pipe
+            .call("reaper_tool_call", json!({
+                "calls": [
+                    {"name": "track_read", "arguments": {"action": "list", "fields": ["name"]}},
+                    {"name": "track_read", "arguments": {"action": "list", "exclude_fields": ["fixed_lanes"]}}
+                ]
+            }))
+            .await;
+        assert!(!bv_err, "batch with fields/exclude_fields passes schema validation: {bv}");
+        let btxt = serde_json::to_string(&bv).unwrap();
+        assert!(!btxt.contains("INVALID_PARAMETER"), "batch did not reject fields/exclude_fields: {bv}");
+        let bres = bv.get("results").or_else(|| bv["data"].get("results")).and_then(Value::as_array).cloned().unwrap_or_default();
+        assert_eq!(bres.len(), 2, "both batch steps executed: {bv}");
+        let r0 = &bres[0]["data"]["data"]["tracks"][0];
+        assert!(r0["name"].is_string() && r0["volume_db"].is_null(), "step 0 fields projected: {bv}");
+        let r1 = &bres[1]["data"]["data"]["tracks"][0];
+        assert!(r1["name"].is_string() && r1.get("fixed_lanes").is_none(), "step 1 exclude_fields applied: {bv}");
+
+        let cat = ReaperUnifiedServer::domain_catalog();
+        let tr = cat.iter().find(|t| t.name == "track_read").unwrap();
+        for k in ["fields", "exclude_fields"] {
+            assert!(tr.input_schema["properties"][k]["description"].is_string(), "typed domain_catalog schema exposes {k} with description: {tr:?}");
+        }
+        let mg = cat.iter().find(|t| t.name == "midi_get_events").unwrap();
+        assert!(mg.input_schema["properties"]["fields"].is_object(), "native fields preserved on midi_get_events");
+        let (native_f, native_e) = native_projection_keys();
+        assert!(native_f.contains("midi_get_events") && !native_f.contains("track_read"));
+        assert!(!native_e.contains("track_read"));
+
+        let compact_cfg = crate::surface::SurfaceConfig {
+            surface: crate::surface::ToolSurfaceMode::Compact,
+            ..Default::default()
+        };
+        let vis = crate::surface::visible_tools(&compact_cfg, &cat, &ReaperUnifiedServer::meta_catalog());
+        let ctr = vis.iter().find(|t| t.name == "track_read").unwrap();
+        assert!(ctr.input_schema["properties"].get("fields").is_none(), "compact tools/list keeps injected fields stripped for token economy");
+        assert!(ctr.input_schema["properties"].get("exclude_fields").is_none(), "compact tools/list keeps injected exclude_fields stripped");
+    }
+
+    #[tokio::test]
     async fn fx_chunk_file_modes_and_summary_only_keep_chunk_out_of_context() {
         let dir = tempfile::tempdir().unwrap();
         let mut pipe = Pipe::start(dir.path()).await;
@@ -22997,5 +24269,438 @@ mod issue_43_cli_mix_tools_tests {
         .unwrap();
         assert_eq!(job_after["state"], json!("failed"), "{job_after}");
         assert_eq!(job_after["cancelled"], json!(true), "{job_after}");
+    }
+}
+
+#[cfg(test)]
+mod issue50_neutron_tests {
+    use super::*;
+    use crate::bridge::protocol::{BridgeErrorBody, BridgeRequest, BridgeResponse};
+    use crate::neutron_eq::test_fixtures::{synth_comp_chunk, synth_eq_chunk};
+    use rmcp::ServiceExt;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct State {
+        eq_chunk: String,
+        comp_chunk: String,
+        corrupt_next_eq_write: bool,
+        reaeq_non_dry_writes: usize,
+        requests: Vec<(String, bool, Value)>,
+    }
+
+    struct Harness {
+        pipe_w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        pipe_r: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        next_id: i64,
+        state: Arc<Mutex<State>>,
+        handles: Vec<tokio::task::JoinHandle<()>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            for h in &self.handles {
+                h.abort();
+            }
+        }
+    }
+
+    fn reaeq_slot_chunk() -> String {
+        "BYPASS 0 0 0\n<VST \"VST: ReaEQ (Cockos)\" \"ReaEQ.vst.so\" 0 \"\"\nTUVJ\n>\nFXID {1111}\n".to_string()
+    }
+
+    async fn start_harness() -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("inbox")).unwrap();
+        std::fs::create_dir_all(root.join("outbox")).unwrap();
+
+        let state = Arc::new(Mutex::new(State {
+            eq_chunk: synth_eq_chunk(),
+            comp_chunk: synth_comp_chunk(),
+            corrupt_next_eq_write: false,
+            reaeq_non_dry_writes: 0,
+            requests: Vec::new(),
+        }));
+
+        let bc = BridgeClient::with_root(root.clone()).with_adapter(crate::bridge::BridgeAdapterMode::Lua);
+        let server = ReaperUnifiedServer::with_bridge_and_surface_config(
+            bc,
+            crate::surface::SurfaceConfig::default(),
+        );
+        let (cs, ss) = tokio::io::duplex(8 * 1024 * 1024);
+        let server_handle = tokio::spawn(async move {
+            let service = server.serve(ss).await.expect("mcp server starts");
+            let _ = service.waiting().await;
+        });
+
+        let st_t = state.clone();
+        let mock_root = root.clone();
+        let bridge_handle = tokio::spawn(async move {
+            loop {
+                if let Ok(rd) = std::fs::read_dir(mock_root.join("inbox")) {
+                    for ent in rd.filter_map(|e| e.ok()) {
+                        let p = ent.path();
+                        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                            continue;
+                        }
+                        let raw = match std::fs::read_to_string(&p) {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        let req: BridgeRequest = match serde_json::from_str(&raw) {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        if std::fs::remove_file(&p).is_err() {
+                            continue;
+                        }
+                        let (ok, data, err) = {
+                            let mut st = st_t.lock().unwrap();
+                            st.requests.push((req.command.clone(), req.dry_run, req.args.clone()));
+                            handle_fake_cmd(&mut st, &req)
+                        };
+                        let resp = BridgeResponse {
+                            version: 4,
+                            id: req.id,
+                            ok,
+                            engine: Some("lua".into()),
+                            data: if ok { Some(data) } else { None },
+                            error: err,
+                        };
+                        let outbox = mock_root.join("outbox");
+                        std::fs::create_dir_all(&outbox).unwrap();
+                        let outp = outbox.join(format!("{}.json", req.id));
+                        let tmp = outbox.join(format!(".{}.tmp", req.id));
+                        std::fs::write(&tmp, serde_json::to_vec(&resp).unwrap()).unwrap();
+                        let _ = std::fs::rename(&tmp, &outp);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let (r, w) = tokio::io::split(cs);
+        let mut h = Harness {
+            pipe_w: w,
+            pipe_r: BufReader::new(r),
+            next_id: 0,
+            state,
+            handles: vec![server_handle, bridge_handle],
+            _dir: dir,
+        };
+        h.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t50", "version": "1"}})).await;
+        h.notify("notifications/initialized", json!({})).await;
+        h
+    }
+
+    fn handle_fake_cmd(st: &mut State, req: &BridgeRequest) -> (bool, Value, Option<BridgeErrorBody>) {
+        let fx_index = req.args.get("fx_index").and_then(Value::as_i64);
+        match req.command.as_str() {
+            "fx.get_chain" => (
+                true,
+                json!({
+                    "fx_count": 6, "instrument_index": -1,
+                    "fx_chain": [
+                        {"index": 0, "name": "VST: ReaEQ (Cockos)", "enabled": true},
+                        {"index": 1, "name": "VST3: Bus FORCE (Arturia)", "enabled": true},
+                        {"index": 2, "name": "VST3: Pro-L 2 (FabFilter)", "enabled": true},
+                        {"index": 3, "name": "VST3: Neutron 5 Equalizer (iZotope)", "enabled": true},
+                        {"index": 4, "name": "VST3: Neutron 5 Compressor (iZotope)", "enabled": true},
+                        {"index": 5, "name": "VST: ReaComp (Cockos)", "enabled": true},
+                    ]
+                }),
+                None,
+            ),
+            "fx.get_chunk" => match fx_index {
+                Some(3) => (true, json!({"fx_index": 3, "name": "VST3: Neutron 5 Equalizer (iZotope)", "chunk": st.eq_chunk, "chunk_non_utf8": false, "param_count": 100}), None),
+                Some(4) => (true, json!({"fx_index": 4, "name": "VST3: Neutron 5 Compressor (iZotope)", "chunk": st.comp_chunk, "chunk_non_utf8": false, "param_count": 60}), None),
+                Some(0) => (true, json!({"fx_index": 0, "name": "VST: ReaEQ (Cockos)", "chunk": reaeq_slot_chunk(), "chunk_non_utf8": false}), None),
+                _ => (false, Value::Null, Some(BridgeErrorBody { code: "COMMAND_FAILED".into(), message: "fx_index out of range".into(), retryable: false, details: None })),
+            },
+            "fx.eq_get_bands" => {
+                let slot = fx_index.unwrap_or(0);
+                if slot == 0 {
+                    let bands = json!([{"band": 0, "band_index": 0, "enabled": true, "freq_hz": 100.0, "gain_db": 1.0, "bw_octaves": 1.0, "bandtype": 2}]);
+                    (true, json!({"track_index": req.args["track_index"], "fx_index": 0, "band_count": 1, "bands": bands, "states": bands, "param_count": 3}), None)
+                } else {
+                    (false, Value::Null, Some(BridgeErrorBody { code: "COMMAND_FAILED".into(), message: format!("FX {slot} is not a ReaEQ instance"), retryable: false, details: None }))
+                }
+            }
+            "fx.eq_set_band" => {
+                let slot = fx_index.unwrap_or(0);
+                if slot != 0 {
+                    return (false, Value::Null, Some(BridgeErrorBody { code: "COMMAND_FAILED".into(), message: format!("FX {slot} is not a ReaEQ instance"), retryable: false, details: None }));
+                }
+                if req.dry_run || req.args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    (true, json!({"dry_run": true, "command": "fx.eq_set_band", "fx_index": 0, "band": req.args["band"], "band_index": req.args["band"]}), None)
+                } else {
+                    st.reaeq_non_dry_writes += 1;
+                    (true, json!({"success": true, "verified": true, "fx_index": 0, "band": req.args["band"], "fields": []}), None)
+                }
+            }
+            "fx.set_param" => {
+                if req.dry_run || req.args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    (true, json!({"dry_run": true, "would_write": true, "param_index": 0, "target_norm": 0.25}), None)
+                } else {
+                    (true, json!({"verified": true, "success": true, "param_index": 0}), None)
+                }
+            }
+            "fx.set_chunk" => {
+                let chunk_in = req.args["chunk"].as_str().unwrap_or("").to_string();
+                match fx_index {
+                    Some(3) => {
+                        st.eq_chunk = chunk_in;
+                        if st.corrupt_next_eq_write {
+                            st.corrupt_next_eq_write = false;
+                            let mut doc = crate::neutron_eq::decode_neutron_chunk(&st.eq_chunk).unwrap().0;
+                            if let Some(mp) = doc.get_mut("DSP State")
+                                .and_then(|d| d.get_mut("Value"))
+                                .and_then(|v| v.get_mut("DSP Elements"))
+                                .and_then(|e| e.get_mut("Value"))
+                                .and_then(|m| m.get_mut("Output Gain"))
+                                .and_then(|m| m.get_mut("Value"))
+                                .and_then(|g| g.get_mut("Gain"))
+                            {
+                                mp["Value"] = json!(0.0);
+                            }
+                            st.eq_chunk = crate::neutron_eq::repack_neutron_chunk(&st.eq_chunk, &doc).unwrap();
+                        }
+                    }
+                    Some(4) => st.comp_chunk = chunk_in,
+                    _ => return (false, Value::Null, Some(BridgeErrorBody { code: "COMMAND_FAILED".into(), message: "no such fx".into(), retryable: false, details: None })),
+                }
+                // Simulate bridge's own <VST> text verify reporting verified=false due to recompression:
+                // server MUST rely on its own DSP JSON readback and still succeed when plugin params persisted.
+                (true, json!({"ok": true, "written": true, "verified": false, "state_text_exact": false, "fx_index": fx_index}), None)
+            }
+            _ => (true, json!({}), None),
+        }
+    }
+
+    impl Harness {
+        async fn notify(&mut self, method: &str, params: Value) {
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "method": method, "params": params})).unwrap();
+            line.push('\n');
+            self.pipe_w.write_all(line.as_bytes()).await.unwrap();
+            self.pipe_w.flush().await.unwrap();
+        }
+
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+            line.push('\n');
+            self.pipe_w.write_all(line.as_bytes()).await.unwrap();
+            self.pipe_w.flush().await.unwrap();
+            loop {
+                let mut buf = String::new();
+                let n = tokio::time::timeout(Duration::from_secs(20), self.pipe_r.read_line(&mut buf)).await.expect("rpc timeout").unwrap();
+                assert!(n > 0, "server closed pipe");
+                let v: Value = serde_json::from_str(buf.trim()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    assert!(v.get("error").is_none(), "rpc error: {v}");
+                    return v["result"].clone();
+                }
+            }
+        }
+
+        async fn call(&mut self, name: &str, args: Value) -> (Value, bool) {
+            let res = self.request("tools/call", json!({"name": name, "arguments": args})).await;
+            let is_err = res["isError"].as_bool().unwrap_or(false);
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            let parsed: Value = serde_json::from_str(text).unwrap_or(json!({"raw": text}));
+            (parsed, is_err)
+        }
+
+        fn cmd_stats(&self) -> (usize, usize, usize, usize) {
+            let st = self.state.lock().unwrap();
+            let set_chunk_n = st.requests.iter().filter(|r| r.0 == "fx.set_chunk").count();
+            let eq_set_n = st.requests.iter().filter(|r| r.0 == "fx.eq_set_band").count();
+            (set_chunk_n, eq_set_n, st.reaeq_non_dry_writes, st.requests.len())
+        }
+
+        fn clear_reqs(&self) {
+            self.state.lock().unwrap().requests.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn neutron_eq_get_set_merge_batch_dry_run_and_classic_fallback() {
+        let mut h = start_harness().await;
+
+        let (g, g_err) = h.call("fx_eq_get_bands", json!({"track_index": 22, "fx_index": 3})).await;
+        assert!(!g_err && g["success"] == json!(true), "{g}");
+        assert_eq!(g["data"]["plugin_kind"], json!("neutron_5_eq"), "{g}");
+        assert_eq!(g["data"]["band_count"], json!(5), "{g}");
+        assert_eq!(g["data"]["bands"][0]["band_index"], json!(0));
+        assert_eq!(g["data"]["bands"][0]["neutron_band"], json!(1));
+        assert!(g["data"]["bands"][0]["q"].is_number());
+
+        h.clear_reqs();
+        let (gr, gr_err) = h.call("fx_eq_get_bands", json!({"track_index": 22, "fx_index": 0})).await;
+        assert!(!gr_err && gr["success"] == json!(true), "{gr}");
+        assert_ne!(gr["data"]["plugin_kind"], json!("neutron_5_eq"));
+        assert_eq!(gr["data"]["bands"][0]["freq_hz"], json!(100.0));
+        assert_eq!(h.cmd_stats().3, 1, "ReaEQ fx_eq_get_bands makes single direct bridge call, no Neutron probing: {:?}", h.state.lock().unwrap().requests.iter().map(|r| &r.0).collect::<Vec<_>>());
+
+        // dry_run on Neutron via direct arguments dry_run: zero fx.set_chunk calls.
+        h.clear_reqs();
+        let (d1, d1_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 3, "band": 0, "freq_hz": 45.0, "shape": "hp", "enabled": true, "dry_run": true})).await;
+        assert!(!d1_err && d1["success"] == json!(true), "{d1}");
+        assert_eq!(d1["data"]["dry_run"], json!(true));
+        assert_eq!(d1["data"]["would_write"], json!(true));
+        assert_eq!(d1["data"]["applied_fields"], json!(0));
+        assert_eq!(h.cmd_stats().0, 0, "Neutron dry_run must never call fx.set_chunk");
+
+        // dry_run via reaper_tool_call top-level dry_run=true (bypasses describe gate cleanly).
+        h.clear_reqs();
+        let (dm, dm_err) = h.call("reaper_tool_call", json!({
+            "name": "fx_eq_set_band",
+            "arguments": {"track_index": 22, "fx_index": 3, "band": 0, "freq_hz": 45.0, "shape": "hp", "enabled": true},
+            "dry_run": true,
+        })).await;
+        assert!(!dm_err && dm["success"] == json!(true), "reaper_tool_call top-level dry_run on fx_eq_set_band: {dm}");
+        assert_eq!(h.cmd_stats().0, 0, "meta dry_run also writes nothing");
+
+        // Classic ReaEQ-shaped call on Neutron (only band + gain_db) falls back after fx.eq_set_band COMMAND_FAILED and succeeds via chunk merge.
+        h.clear_reqs();
+        let (c1, c1_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 3, "band": 0, "freq_hz": 45.0, "gain_db": 0.0, "enabled": true, "shape": "hp"})).await;
+        // shape is Neutron-specific so direct Neutron path; test pure classic (no shape) next:
+        assert!(!c1_err && c1["success"] == json!(true), "{c1}");
+        let (c2, c2_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 3, "band": 0, "gain_db": 0.5})).await;
+        assert!(!c2_err && c2["success"] == json!(true) && c2["data"]["verified"] == json!(true), "classic fallback to Neutron works: {c2}");
+        assert_eq!(c2["data"]["bands"][0]["gain_db"], json!(0.5));
+
+        // Pass 1: band 0 HP 45 Hz via shape field, band 1 Bell 260 -2.5 Q 1.2, band 3 HS 8000 +1.5 via bands[] batch.
+        let (p1a, p1a_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 3, "band": 0, "shape": "hp", "freq_hz": 45.0, "enabled": true})).await;
+        assert!(!p1a_err && p1a["success"] == json!(true) && p1a["data"]["verified"] == json!(true), "{p1a}");
+        assert_eq!(p1a["data"]["band_count"], json!(5), "5 bands still present (no band pool explosion)");
+        let (p1b, p1b_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 3, "bands": [
+            {"band": 1, "shape": "bell", "freq_hz": 260.0, "gain_db": -2.5, "q": 1.2},
+            {"neutron_band": 4, "shape": "hs", "freq_hz": 8000.0, "gain_db": 1.5}
+        ]})).await;
+        assert!(!p1b_err && p1b["success"] == json!(true), "bands[] merge batch: {p1b}");
+        assert_eq!(p1b["data"]["merge_safe_unlisted_verified"], json!(true));
+
+        let b1 = p1b["data"]["bands"].as_array().unwrap();
+        assert_eq!(b1[0]["freq_hz"], json!(45.0));
+        assert_eq!(b1[0]["shape"], json!(11));
+        assert_eq!(b1[0]["enabled"], json!(true));
+        assert_eq!(b1[1]["freq_hz"], json!(260.0));
+        assert_eq!(b1[1]["gain_db"], json!(-2.5));
+        assert_eq!(b1[1]["q"], json!(1.2));
+        assert_eq!(b1[3]["neutron_band"], json!(4));
+        assert_eq!(b1[3]["freq_hz"], json!(8000.0));
+        assert_eq!(b1[3]["gain_db"], json!(1.5));
+
+        // Pass 2: ONLY band 1 gain_db = -1.0; bands 0 and 3 must stay 100% intact, Output Gain global untouched.
+        let (p2, p2_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 3, "band": 1, "gain_db": -1.0})).await;
+        assert!(!p2_err && p2["success"] == json!(true) && p2["data"]["verified"] == json!(true), "{p2}");
+        let b2 = p2["data"]["bands"].as_array().unwrap();
+        assert_eq!(b2[1]["gain_db"], json!(-1.0));
+        for idx in [0usize, 3] {
+            for k in ["enabled", "freq_hz", "gain_db", "q", "shape"] {
+                assert_eq!(b2[idx][k], b1[idx][k], "pass 2 preserved band {idx} {k}: {p2}");
+            }
+        }
+        assert_eq!(p2["data"]["readback_state"]["globals"]["output_gain_db"], json!(3.25), "Output Gain never reset: {p2}");
+
+        // ReaEQ tool call on actual ReaEQ slot 0 remains ReaEQ path (no Neutron probe needed).
+        h.clear_reqs();
+        let (r1, r1_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 0, "band": 1, "gain_db": -3.0})).await;
+        assert!(!r1_err && r1["success"] == json!(true), "{r1}");
+        assert_eq!(h.cmd_stats(), (0, 1, 1, 1), "ReaEQ write hit bridge fx.eq_set_band exactly once without extra calls");
+
+        // Neutron-only field on ReaEQ slot returns clean INVALID_PARAMETER without writing.
+        let (badq, badq_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 0, "band": 1, "q": 1.5})).await;
+        assert!(badq_err && badq["success"] == json!(false), "{badq}");
+        assert_eq!(badq["error"]["code"], json!("INVALID_PARAMETER"), "{badq}");
+        assert_eq!(h.cmd_stats().2, 1, "no additional ReaEQ non-dry write happened");
+    }
+
+    #[tokio::test]
+    async fn neutron_eq_verify_failure_auto_restores_and_comp_merge_safe() {
+        let mut h = start_harness().await;
+        let original_eq_doc = crate::neutron_eq::decode_neutron_chunk(&synth_eq_chunk()).unwrap().0;
+
+        // Corrupt one unedited global (Output Gain) on first write -> readback verify must fail and auto-restore.
+        h.state.lock().unwrap().corrupt_next_eq_write = true;
+        h.clear_reqs();
+        let (v, is_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 3, "band": 0, "gain_db": -1.0})).await;
+        assert!(is_err, "verification failure must set MCP isError: {v}");
+        assert_eq!(v["success"], json!(false), "{v}");
+        assert_eq!(v["error"]["code"], json!("NEUTRON_VERIFY_FAILED_ROLLED_BACK"), "{v}");
+        assert_eq!(v["data"]["rolled_back"], json!(true), "{v}");
+        assert_eq!(v["data"]["restore_verified"], json!(true), "{v}");
+        assert_eq!(h.cmd_stats().0, 2, "exactly one write + one auto-restore fx.set_chunk call: {:?}", h.state.lock().unwrap().requests.iter().map(|r| &r.0).collect::<Vec<_>>());
+        let after_doc = crate::neutron_eq::decode_neutron_chunk(&h.state.lock().unwrap().eq_chunk).unwrap().0;
+        assert_eq!(after_doc["DSP State"]["Value"], original_eq_doc["DSP State"]["Value"], "restored chunk DSP State.Value identical to original before_doc");
+
+        // Comp tool: dry_run no fields reads values without writes; dry_run with fields plans without writes; live merge edits only listed.
+        h.clear_reqs();
+        let (cd0, cd0_err) = h.call("fx_neutron_comp_set", json!({"track_index": 22, "dry_run": true})).await;
+        assert!(!cd0_err && cd0["success"] == json!(true), "comp dry_run auto-locate slot 4: {cd0}");
+        assert_eq!(cd0["data"]["fx_index"], json!(4));
+        assert_eq!(cd0["data"]["before"]["threshold_db"], json!(-18.0));
+        assert_eq!(cd0["data"]["would_write"], json!(false));
+
+        let (cd1, cd1_err) = h.call("fx_neutron_comp_set", json!({"track_index": 22, "fx_index": 4, "threshold_db": -26.0, "ratio": 6.0, "dry_run": true})).await;
+        assert!(!cd1_err && cd1["success"] == json!(true), "{cd1}");
+        assert_eq!(cd1["data"]["would_write"], json!(true));
+        assert_eq!(h.cmd_stats().0, 0, "comp dry_run made 0 fx.set_chunk calls");
+
+        let eq_chunk_before_comp = h.state.lock().unwrap().eq_chunk.clone();
+        let (cl, cl_err) = h.call("fx_neutron_comp_set", json!({
+            "track_index": 22, "fx_index": 4,
+            "threshold_db": -26.0, "ratio": 6.0, "makeup_db": 2.0,
+            "extra_fields": {"Band 0 Comp Release": 110.0}
+        })).await;
+        assert!(!cl_err && cl["success"] == json!(true) && cl["data"]["verified"] == json!(true), "{cl}");
+        assert_eq!(h.state.lock().unwrap().eq_chunk, eq_chunk_before_comp, "comp edit did not touch EQ slot chunk at all");
+
+        let (cd_after, _) = h.call("fx_neutron_comp_set", json!({"track_index": 22, "fx_index": 4, "dry_run": true})).await;
+        let cur = &cd_after["data"]["before"];
+        assert_eq!(cur["threshold_db"], json!(-26.0));
+        assert_eq!(cur["ratio"], json!(6.0));
+        assert_eq!(cur["makeup_db"], json!(2.0));
+        assert_eq!(cur["release_ms"], json!(110.0));
+        assert_eq!(cur["attack_ms"], json!(10.0), "unlisted attack untouched");
+        assert_eq!(cur["soft_knee"], json!(6.0), "unlisted knee untouched");
+        assert_eq!(cur["values"]["Comp Mode"], json!(2), "comp mode untouched");
+
+        let before_bad = h.state.lock().unwrap().comp_chunk.clone();
+        let (bm, bm_err) = h.call("fx_neutron_comp_set", json!({"track_index": 22, "fx_index": 4, "threshold_db": -10.0, "merge": false})).await;
+        assert!(bm_err && bm["error"]["code"] == json!("INVALID_PARAMETER"), "{bm}");
+        let (bk, bk_err) = h.call("fx_neutron_comp_set", json!({"track_index": 22, "fx_index": 4, "extra_fields": {"Nope Key": 1.0}})).await;
+        assert!(bk_err && bk["success"] == json!(false), "{bk}");
+        assert_eq!(h.state.lock().unwrap().comp_chunk, before_bad, "invalid comp requests never wrote chunk");
+
+        let (nf, nf_err) = h.call("fx_neutron_comp_set", json!({"track_index": 22, "fx_index": 0, "threshold_db": -20.0})).await;
+        assert!(nf_err && nf["error"]["code"] == json!("FX_NOT_FOUND"), "{nf}");
+    }
+
+    #[tokio::test]
+    async fn reaeq_and_fx_set_param_dry_run_reach_bridge_as_request_dry_run_without_writes() {
+        let mut h = start_harness().await;
+
+        let (r1, r1_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 0, "band": 0, "gain_db": -2.0, "dry_run": true})).await;
+        assert!(!r1_err && r1["success"] == json!(true), "{r1}");
+        assert_eq!(r1["data"]["dry_run"], json!(true), "{r1}");
+
+        let (r2, r2_err) = h.call("fx_eq_set_band", json!({"track_index": 22, "fx_index": 0, "band": 0, "gain_db": -2.0, "freq_hz": 500.0})).await;
+        // r2 not dry run -> actual ReaEQ bridge write count increments (sanity for non-dry counter)
+        assert!(!r2_err && r2["success"] == json!(true), "{r2}");
+
+        let (ps, ps_err) = h.call("fx_set_param", json!({"track_index": 22, "fx_index": 0, "param": 0, "value": 0.25, "dry_run": true})).await;
+        assert!(!ps_err && ps["success"] == json!(true) && ps["data"]["dry_run"] == json!(true), "{ps}");
+
+        let st = h.state.lock().unwrap();
+        let eq_dry = st.requests.iter().find(|r| r.0 == "fx.eq_set_band" && r.1).expect("fx.eq_set_band request with BridgeRequest.dry_run == true");
+        assert_eq!(eq_dry.2["dry_run"], json!(true));
+        let ps_dry = st.requests.iter().find(|r| r.0 == "fx.set_param").expect("fx.set_param request");
+        assert!(ps_dry.1, "BridgeRequest.dry_run set for fx_set_param dry_run");
+        assert_eq!(st.reaeq_non_dry_writes, 1, "only the explicit non-dry call wrote ReaEQ");
     }
 }

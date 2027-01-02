@@ -1928,80 +1928,139 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
         require(binfo["peak_linear"] > 0.01, f"reference bridge render itself produced silence: {binfo} br_meta={{k: br.get('data', {{}}).get(k) for k in ('peak_dbfs','silent','render_wall_seconds')}}")
 
         # render_via_cli async render_project on track_indices: live bridge must stay responsive and lock owner must not change.
+        import threading as _threading
         lock_owner_before = json.loads((e2e.bridge_root / "bridge.lock").read_text(encoding="utf-8"))["owner"]
-        cli_out = e2e.work / "r43_cli_master.wav"
-        t0 = time.time()
-        rc, rc_err = e2e.call_meta(c, "render_project", {
-            "output_path": str(cli_out), "track_indices": [ti_a], "start_time": 0.2, "end_time": 1.7,
-            "sample_format": "float32", "overwrite": True, "render_via_cli": True, "async": True,
-            "cli_timeout_seconds": 180,
-        }, timeout=45)
-        start_elapsed = time.time() - t0
-        require(not rc_err and rc.get("success") is True, f"render_via_cli async start failed ({start_elapsed:.1f}s): {str(rc)[:900]}")
-        job_id = (rc.get("data") or {}).get("job_id")
-        require(job_id, f"no job_id from render_via_cli start: {rc}")
 
-        # Live bridge answers during/around child CLI render (no main-thread modal block on live REAPER).
-        pi, pi_err = e2e.call_meta(c, "project_get_info", {}, timeout=20)
-        require(not pi_err and pi.get("success") is True, f"live bridge project_get_info failed during CLI render: {str(pi)[:500]}")
+        class _LiveLoopSampler:
+            def __init__(self) -> None:
+                self.stop_evt = _threading.Event()
+                self.thread = _threading.Thread(target=self._run, daemon=True)
+                self.hb_age_max = 0.0
+                self.lock_age_max = 0.0
+                self.owners: set[str] = set()
+                self.samples = 0
 
-        # Poll to terminal via track_job_status (reads job JSON on disk).
-        final_st: dict[str, Any] = {}
-        deadline = time.time() + 120.0
-        saw_wait_success = False
-        while time.time() < deadline:
-            st, st_err = e2e.call_meta(c, "track_job_status", {"job_id": job_id, "wait": True, "timeout_seconds": 5}, timeout=20)
-            require(not st_err, f"track_job_status raised MCP isError during CLI job: {str(st)[:700]}")
-            d = st.get("data") or {}
-            require(st.get("success") is True, f"track_job_status returned success=false while polling CLI job: {str(st)[:800]}")
-            js = d.get("job_state")
-            if js == "finished":
-                final_st = st
-                break
-            if js == "failed":
-                raise AssertionError(f"CLI render job failed: {json.dumps(st)[:1500]}")
-            require(d.get("wait_timed_out") is True or js in ("queued", "rendering"), f"unexpected poll response: {str(st)[:500]}")
-            if d.get("wait_timed_out") is True:
-                saw_wait_success = True
-            time.sleep(0.5)
-        require(final_st, "CLI render job did not reach finished state within 120s")
-        fd = final_st.get("data") or {}
-        require(fd.get("job_file") and Path(str(fd["job_file"])).is_file(), f"data.job_file missing/not on disk: {fd.keys()}")
-        require(isinstance(fd.get("render_wall_seconds"), (int, float)), f"render_wall_seconds not hoisted to data: {list(fd.keys())}")
-        require(fd.get("slow_render") is not None, f"slow_render advisory field missing on finished render: {list(fd.keys())}")
+            def _run(self) -> None:
+                hb_p = e2e.bridge_root / "heartbeat.json"
+                lk_p = e2e.bridge_root / "bridge.lock"
+                while not self.stop_evt.is_set():
+                    now_ms = time.time() * 1000.0
+                    try:
+                        hb = json.loads(hb_p.read_text(encoding="utf-8"))
+                        ts = hb.get("alive_at_unix_ms")
+                        if isinstance(ts, (int, float)):
+                            self.hb_age_max = max(self.hb_age_max, now_ms - float(ts))
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        lk = json.loads(lk_p.read_text(encoding="utf-8"))
+                        own = lk.get("owner")
+                        if isinstance(own, str) and own:
+                            self.owners.add(own)
+                        lts = lk.get("alive_at_unix_ms")
+                        if isinstance(lts, (int, float)):
+                            self.lock_age_max = max(self.lock_age_max, now_ms - float(lts))
+                    except (OSError, ValueError):
+                        pass
+                    self.samples += 1
+                    self.stop_evt.wait(0.25)
 
-        # Independent RIFF check of CLI render output: float32 tag 3, non-silent, duration ~1.5s, peak comparable to bridge master render of same window.
-        cinfo = wav_info(cli_out)
-        dur = cinfo["data_bytes"] / float(cinfo["channels"] * (cinfo["bits"] // 8) * cinfo["sample_rate"])
-        require(cinfo["tag"] == 3 and cinfo["bits"] == 32, f"CLI WAV format header wrong: {cinfo}")
-        require(cinfo["peak_linear"] > 0.01, f"CLI render produced silent audio: {cinfo}")
-        require(1.3 <= dur <= 1.8, f"CLI render window duration expected ~1.5s, got {dur:.3f}s ({cinfo})")
+            def start(self) -> None:
+                self.thread.start()
 
-        peak_delta_db = abs(20.0 * math.log10(cinfo["peak_linear"] / max(1e-12, binfo["peak_linear"])))
-        require(peak_delta_db < 1.0, f"CLI render peak differs from bridge render by {peak_delta_db:.2f} dB (cli={cinfo}, bridge={binfo})")
+            def stop(self) -> None:
+                self.stop_evt.set()
+                self.thread.join(timeout=3.0)
 
-        # Live project path/lock unaffected and zero new BRIDGE_LOCK_LOST.
-        lock_owner_after = json.loads((e2e.bridge_root / "bridge.lock").read_text(encoding="utf-8"))["owner"]
-        require(lock_owner_after == lock_owner_before, "bridge.lock owner changed during CLI render")
-        lock_lost_after = bridge_log.read_text(encoding="utf-8", errors="replace").count("BRIDGE_LOCK_LOST") if bridge_log.exists() else 0
-        require(lock_lost_after == lock_lost_before, f"new BRIDGE_LOCK_LOST during CLI render: {lock_lost_before} -> {lock_lost_after}")
+        sampler = _LiveLoopSampler()
+        sampler.start()
+        try:
+            cli_out = e2e.work / "r43_cli_master.wav"
+            t0 = time.time()
+            rc, rc_err = e2e.call_meta(c, "render_project", {
+                "output_path": str(cli_out), "track_indices": [ti_a], "start_time": 0.2, "end_time": 1.7,
+                "sample_format": "float32", "overwrite": True, "render_via_cli": True, "async": True,
+                "cli_timeout_seconds": 180,
+            }, timeout=45)
+            start_elapsed = time.time() - t0
+            require(not rc_err and rc.get("success") is True, f"render_via_cli async start failed ({start_elapsed:.1f}s): {str(rc)[:900]}")
+            job_id = (rc.get("data") or {}).get("job_id")
+            require(job_id, f"no job_id from render_via_cli start: {rc}")
 
-        # 4. Sync render_stems via CLI (track_indices) writes stems + manifest.
-        cli_stems_dir = e2e.work / "r43_cli_stems"
-        scs, scs_err = e2e.call_meta(c, "render_stems", {
-            "output_folder": str(cli_stems_dir), "track_indices": [ti_a, ti_b], "start_time": 0.0, "end_time": 1.0,
-            "overwrite": True, "sample_format": "float32", "render_via_cli": True, "cli_timeout_seconds": 120,
-        }, timeout=90)
-        require(not scs_err and scs.get("success") is True, f"sync render_stems render_via_cli failed: {str(scs)[:900]}")
-        for entry in (scs.get("data") or {}).get("files") or []:
-            wi = wav_info(entry["file"])
-            require(wi["peak_linear"] > 0.005, f"CLI stem file silent: {entry} {wi}")
-        require((cli_stems_dir / "stem_manifest.json").is_file(), "CLI stems render should also write stem_manifest.json")
+            # Live bridge answers during/around child CLI render (no main-thread modal block on live REAPER).
+            pi, pi_err = e2e.call_meta(c, "project_get_info", {}, timeout=20)
+            require(not pi_err and pi.get("success") is True, f"live bridge project_get_info failed during CLI render: {str(pi)[:500]}")
 
-        # 5. track_job_cancel idempotency on finished CLI job.
-        tc, tc_err = e2e.call_meta(c, "track_job_cancel", {"job_id": job_id})
-        require(not tc_err and tc.get("success") is True and (tc.get("data") or {}).get("already_terminal") is True,
-                f"track_job_cancel on finished job should be idempotent success: {tc}")
+            # Poll to terminal via track_job_status (reads job JSON on disk).
+            final_st: dict[str, Any] = {}
+            deadline = time.time() + 120.0
+            saw_wait_success = False
+            while time.time() < deadline:
+                st, st_err = e2e.call_meta(c, "track_job_status", {"job_id": job_id, "wait": True, "timeout_seconds": 5}, timeout=20)
+                require(not st_err, f"track_job_status raised MCP isError during CLI job: {str(st)[:700]}")
+                d = st.get("data") or {}
+                require(st.get("success") is True, f"track_job_status returned success=false while polling CLI job: {str(st)[:800]}")
+                js = d.get("job_state")
+                if js == "finished":
+                    final_st = st
+                    break
+                if js == "failed":
+                    raise AssertionError(f"CLI render job failed: {json.dumps(st)[:1500]}")
+                require(d.get("wait_timed_out") is True or js in ("queued", "rendering"), f"unexpected poll response: {str(st)[:500]}")
+                if d.get("wait_timed_out") is True:
+                    saw_wait_success = True
+                time.sleep(0.5)
+            require(final_st, "CLI render job did not reach finished state within 120s")
+            fd = final_st.get("data") or {}
+            require(fd.get("job_file") and Path(str(fd["job_file"])).is_file(), f"data.job_file missing/not on disk: {fd.keys()}")
+            require(isinstance(fd.get("render_wall_seconds"), (int, float)), f"render_wall_seconds not hoisted to data: {list(fd.keys())}")
+            require(fd.get("slow_render") is not None, f"slow_render advisory field missing on finished render: {list(fd.keys())}")
+
+            # Independent RIFF check of CLI render output: float32 tag 3, non-silent, duration ~1.5s, peak comparable to bridge master render of same window.
+            cinfo = wav_info(cli_out)
+            dur = cinfo["data_bytes"] / float(cinfo["channels"] * (cinfo["bits"] // 8) * cinfo["sample_rate"])
+            require(cinfo["tag"] == 3 and cinfo["bits"] == 32, f"CLI WAV format header wrong: {cinfo}")
+            require(cinfo["peak_linear"] > 0.01, f"CLI render produced silent audio: {cinfo}")
+            require(1.3 <= dur <= 1.8, f"CLI render window duration expected ~1.5s, got {dur:.3f}s ({cinfo})")
+
+            peak_delta_db = abs(20.0 * math.log10(cinfo["peak_linear"] / max(1e-12, binfo["peak_linear"])))
+            require(peak_delta_db < 1.0, f"CLI render peak differs from bridge render by {peak_delta_db:.2f} dB (cli={cinfo}, bridge={binfo})")
+
+            # Live project path/lock unaffected and zero new BRIDGE_LOCK_LOST.
+            lock_owner_after = json.loads((e2e.bridge_root / "bridge.lock").read_text(encoding="utf-8"))["owner"]
+            require(lock_owner_after == lock_owner_before, "bridge.lock owner changed during CLI render")
+            lock_lost_after = bridge_log.read_text(encoding="utf-8", errors="replace").count("BRIDGE_LOCK_LOST") if bridge_log.exists() else 0
+            require(lock_lost_after == lock_lost_before, f"new BRIDGE_LOCK_LOST during CLI render: {lock_lost_before} -> {lock_lost_after}")
+
+            # 4. Sync render_stems via CLI (track_indices) writes stems + manifest.
+            cli_stems_dir = e2e.work / "r43_cli_stems"
+            scs, scs_err = e2e.call_meta(c, "render_stems", {
+                "output_folder": str(cli_stems_dir), "track_indices": [ti_a, ti_b], "start_time": 0.0, "end_time": 1.0,
+                "overwrite": True, "sample_format": "float32", "render_via_cli": True, "cli_timeout_seconds": 120,
+            }, timeout=90)
+            require(not scs_err and scs.get("success") is True, f"sync render_stems render_via_cli failed: {str(scs)[:900]}")
+            for entry in (scs.get("data") or {}).get("files") or []:
+                wi = wav_info(entry["file"])
+                require(wi["peak_linear"] > 0.005, f"CLI stem file silent: {entry} {wi}")
+            require((cli_stems_dir / "stem_manifest.json").is_file(), "CLI stems render should also write stem_manifest.json")
+
+            # 5. track_job_cancel idempotency on finished CLI job.
+            tc, tc_err = e2e.call_meta(c, "track_job_cancel", {"job_id": job_id})
+            require(not tc_err and tc.get("success") is True and (tc.get("data") or {}).get("already_terminal") is True,
+                    f"track_job_cancel on finished job should be idempotent success: {tc}")
+
+
+        finally:
+            sampler.stop()
+
+        sampler_stop_tail = time.time() + 3.0
+        while time.time() < sampler_stop_tail:
+            time.sleep(0.2)
+        require(sampler.samples >= 5, f"too few live heartbeat samples during CLI renders: {sampler.samples}")
+        require(sampler.owners == {lock_owner_before}, f"bridge.lock owner set changed during CLI renders: {sampler.owners} vs {lock_owner_before}")
+        require(sampler.hb_age_max < 5000.0, f"live REAPER main-thread heartbeat stalled during render_via_cli: max heartbeat age {sampler.hb_age_max:.0f} ms (limit 5000 ms) — issue #47 regression")
+        max_hb_age_ms = int(round(sampler.hb_age_max))
+        max_lock_age_ms = int(round(sampler.lock_age_max))
 
         return {
             "stems_manifest_written": True,
@@ -2012,6 +2071,8 @@ def run_cli_render_and_offline_mix_live(e2e: Any, c: Any) -> dict[str, Any]:
             "live_bridge_unblocked_lock_preserved": True,
             "saw_wait_timeout_success_shape": saw_wait_success,
             "cli_sync_stems_and_cancel_idempotent": True,
+            "max_live_heartbeat_age_ms_during_cli": max_hb_age_ms,
+            "max_live_lock_age_ms_during_cli": max_lock_age_ms,
         }
     finally:
         safe_delete_tracks(e2e, c, prefix)
@@ -2175,6 +2236,7 @@ def run_live_dry_run_invariant(e2e: Any, c: Any) -> dict[str, Any]:
 
     try:
         ti0, ti1, gi = int(base["ti0"]), int(base["ti1"]), int(base["gi"])
+        fx_eq = int(base.get("fx", 0))
 
         def snap() -> Any:
             return e2e.run_lua(c, """
@@ -2222,6 +2284,8 @@ def run_live_dry_run_invariant(e2e: Any, c: Any) -> dict[str, Any]:
             ("send_batch_edit", {"sends": [{"track_index": ti0, "send_index": 0, "volume_db": -4.0}]}),
             ("tempo_clear_all", {}),
             ("fx_batch_set_enabled", {"enabled": False, "track_indices": [ti0]}),
+            ("fx_eq_set_band", {"track_index": ti0, "fx_index": fx_eq, "band": 0, "freq_hz": 500.0, "gain_db": -2.0}),
+            ("fx_set_param", {"track_index": ti0, "fx_index": fx_eq, "param": 0, "normalized_value": 0.2}),
             ("track_freeze_batch", {"track_indices": [ti0]}),
             ("script_run", {"code": "reaper.InsertTrackAtIndex(reaper.CountTracks(0), true); return 99"}),
             ("reaper_api_call", {"method": "SetEditCurPos", "args": [3.5, False, False]}),

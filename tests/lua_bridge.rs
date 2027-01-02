@@ -232,6 +232,55 @@ fn mock_lua(root: &Path) -> mlua::Result<Lua> {
     Ok(lua)
 }
 
+#[test]
+fn bridge_kill_switch_env_and_marker_skip_startup_without_disk_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    {
+        let lua = mock_lua(root).unwrap();
+        lua.load(
+            r#"
+            local orig_getenv = os.getenv
+            os.getenv = function(k)
+              if k == "STAINLESS_REAPER_MCP_DISABLE_BRIDGE" then return "1" end
+              return orig_getenv(k)
+            end
+            __test_defer_calls = 0
+            __test_atexit_calls = 0
+            local orig_defer, orig_atexit = reaper.defer, reaper.atexit
+            reaper.defer = function(f) __test_defer_calls = __test_defer_calls + 1; return orig_defer(f) end
+            reaper.atexit = function(f) __test_atexit_calls = __test_atexit_calls + 1; return orig_atexit(f) end
+            "#,
+        )
+        .exec()
+        .unwrap();
+        lua.load(SCRIPT).exec().unwrap();
+        let g = lua.globals();
+        assert_eq!(g.get::<i64>("__test_defer_calls").unwrap(), 0, "disabled bridge must not register defer");
+        assert_eq!(g.get::<i64>("__test_atexit_calls").unwrap(), 0, "disabled bridge must not register atexit");
+        assert!(g.get::<mlua::Value>("__unified_test_deferred").unwrap().is_nil(), "no deferred loop scheduled");
+    }
+    assert!(!root.join("bridge.lock").exists(), "no bridge.lock written when disabled by env");
+    assert!(!root.join("heartbeat.json").exists(), "no heartbeat.json written when disabled by env");
+    assert!(!root.join("inbox").exists(), "no inbox dir created when disabled by env");
+
+    let temp2 = tempfile::tempdir().unwrap();
+    let root2 = temp2.path();
+    let res2 = root2.join("resource");
+    fs::create_dir_all(&res2).unwrap();
+    fs::write(res2.join(".stainless_disable_bridge"), b"marker").unwrap();
+    {
+        let lua = mock_lua(root2).unwrap();
+        let res_str = res2.to_string_lossy().into_owned();
+        let rp_fn = lua.create_function(move |_, ()| Ok(res_str.clone())).unwrap();
+        lua.globals().get::<mlua::Table>("reaper").unwrap().set("GetResourcePath", rp_fn).unwrap();
+        lua.load(SCRIPT).exec().unwrap();
+        assert!(lua.globals().get::<mlua::Value>("__unified_test_deferred").unwrap().is_nil(), "marker file disables defer loop");
+    }
+    assert!(!root2.join("bridge.lock").exists(), "no bridge.lock written when marker present");
+    assert!(!root2.join("heartbeat.json").exists(), "no heartbeat written when marker present");
+}
+
 fn start_lua(root: &Path) -> mlua::Result<Lua> {
     let lua = mock_lua(root)?;
     lua.load(SCRIPT)

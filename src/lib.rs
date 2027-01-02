@@ -16,6 +16,7 @@ pub mod logging;
 pub mod logs;
 pub mod mastering_dsp;
 pub mod music_theory;
+pub mod neutron_eq;
 pub mod render_cli;
 pub mod server;
 pub mod plan_execute;

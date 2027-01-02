@@ -79,10 +79,287 @@ pub fn build_reaper_cli_args(cfg_file: Option<&Path>, rpp_path: &Path) -> Vec<Os
         args.push(cfg.as_os_str().to_owned());
     }
     args.push(OsString::from("-nosplash"));
+    args.push(OsString::from("-ignoreerrors"));
     args.push(OsString::from("-newinst"));
     args.push(OsString::from("-renderproject"));
     args.push(rpp_path.as_os_str().to_owned());
     args
+}
+
+
+fn split_ini_kv(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with('[') || t.starts_with(';') || t.starts_with('#') {
+        return None;
+    }
+    t.split_once('=').map(|(k, v)| (k.trim(), v))
+}
+
+fn forced_ini_entries(os: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str, &'static str)> = vec![
+        ("reaper", "audiocfgopen", "0"),
+        ("reaper", "autosaveint", "0"),
+        ("reaper", "autosavemode", "0"),
+        ("reaper", "loadlastproj", "0"),
+        ("reaper", "projecttabs", "0"),
+        ("reaper", "lastproject", ""),
+        ("reaper", "verchk", "0"),
+        ("reaper", "vst_scan", "2"),
+    ];
+    match os {
+        "windows" => {
+            // REAPER 7.86 Windows Audio_Init mode switch maps [audioconfig] mode=4 to Dummy Audio.
+            out.push(("audioconfig", "mode", "4"));
+        }
+        "linux" => {
+            out.push(("audioconfig", "audiodev", "dummy"));
+            out.push(("audioconfig", "mode", "0"));
+            out.push(("reaper", "linux_audio_mode", "2"));
+        }
+        _ => {}
+    }
+    out
+}
+
+fn is_projecttab_index_key(kl: &str) -> bool {
+    kl.strip_prefix("projecttab")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn sanitize_ini_text_for_cli(source: &str, os: &str) -> String {
+    let forced = forced_ini_entries(os);
+    let sections_order: Vec<&str> = vec!["audioconfig", "reaper"];
+    let mut out: Vec<String> = Vec::new();
+    let mut cur_sec = String::new();
+    let mut written_here: Vec<String> = Vec::new();
+    let mut seen_sections: Vec<String> = Vec::new();
+
+    let flush_missing = |out: &mut Vec<String>, sec: &str, written: &[String]| {
+        if sec.is_empty() {
+            return;
+        }
+        for (ssec, key, val) in &forced {
+            if *ssec == sec && !written.iter().any(|w| w == key) {
+                out.push(format!("{key}={val}"));
+            }
+        }
+    };
+
+    for raw_line in source.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            flush_missing(&mut out, &cur_sec, &written_here);
+            written_here.clear();
+            cur_sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            if !seen_sections.iter().any(|s| s == &cur_sec) {
+                seen_sections.push(cur_sec.clone());
+            }
+            out.push(raw_line.to_string());
+            continue;
+        }
+        if let Some((k, _)) = split_ini_kv(raw_line) {
+            let kl = k.to_ascii_lowercase();
+            if cur_sec == "reaper" && is_projecttab_index_key(&kl) {
+                continue;
+            }
+            let forced_match = forced
+                .iter()
+                .find(|(ssec, fk, _)| *ssec == cur_sec && *fk == kl.as_str());
+            if let Some((_, fk, fv)) = forced_match {
+                if !written_here.iter().any(|w| w == fk) {
+                    out.push(format!("{fk}={fv}"));
+                    written_here.push((*fk).to_string());
+                }
+                continue;
+            }
+        }
+        out.push(raw_line.to_string());
+    }
+    flush_missing(&mut out, &cur_sec, &written_here);
+
+    for sec in sections_order {
+        if !seen_sections.iter().any(|s| s == sec) {
+            let entries: Vec<_> = forced.iter().filter(|(ssec, _, _)| *ssec == sec).collect();
+            if !entries.is_empty() {
+                out.push(format!("[{sec}]"));
+                for (_, key, val) in entries {
+                    out.push(format!("{key}={val}"));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    format!("{}\n", out.join("\n"))
+}
+
+pub fn sanitize_midihw_ini_for_cli(source: &str) -> String {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        if let Some((k, _)) = split_ini_kv(line) {
+            let kl = k.to_ascii_lowercase();
+            let is_dev_flag = kl
+                .strip_prefix("it")
+                .or_else(|| kl.strip_prefix("ot"))
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+            if is_dev_flag {
+                out.push(format!("{k}=0"));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out.join("\n"))
+    }
+}
+
+fn copy_dir_no_symlinks(
+    src: &Path,
+    dst: &Path,
+    budget_files: &mut usize,
+    budget_bytes: &mut u64,
+) -> io::Result<()> {
+    if *budget_files == 0 || *budget_bytes == 0 {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)?.filter_map(|e| e.ok()) {
+        if *budget_files == 0 || *budget_bytes == 0 {
+            break;
+        }
+        let ft = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_no_symlinks(&from, &to, budget_files, budget_bytes)?;
+        } else if ft.is_file() {
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if sz > *budget_bytes {
+                continue;
+            }
+            if fs::copy(&from, &to).is_ok() {
+                *budget_files -= 1;
+                *budget_bytes = budget_bytes.saturating_sub(sz);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn prepare_isolated_child_config(
+    cli_temp_dir: &Path,
+    live_cfg_file: Option<&str>,
+    live_resource_path: Option<&str>,
+    os: &str,
+) -> io::Result<PathBuf> {
+    tokio::fs::create_dir_all(cli_temp_dir).await?;
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(rp) = live_resource_path.map(str::trim).filter(|s| !s.is_empty()) {
+        search_dirs.push(PathBuf::from(rp));
+    }
+    if let Some(cf) = live_cfg_file.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(parent) = Path::new(cf).parent()
+        && !search_dirs.iter().any(|d| d == parent)
+    {
+        search_dirs.push(parent.to_path_buf());
+    }
+
+    let mut ini_src = String::new();
+    if let Some(cf) = live_cfg_file.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(cf);
+        if tokio::fs::metadata(&p).await.map(|m| m.len() > 0).unwrap_or(false) {
+            ini_src = tokio::fs::read_to_string(&p).await.unwrap_or_default();
+        }
+    }
+    if ini_src.is_empty() {
+        for d in &search_dirs {
+            let cand = d.join("reaper.ini");
+            let meta_ok = tokio::fs::metadata(&cand).await.map(|m| m.len() > 0).unwrap_or(false);
+            if meta_ok
+                && let Ok(t) = tokio::fs::read_to_string(&cand).await
+                && !t.trim().is_empty()
+            {
+                ini_src = t;
+                break;
+            }
+        }
+    }
+
+    let child_ini = cli_temp_dir.join("reaper.ini");
+    tokio::fs::write(&child_ini, sanitize_ini_text_for_cli(&ini_src, os)).await?;
+    tokio::fs::write(
+        cli_temp_dir.join(".stainless_disable_bridge"),
+        b"render_via_cli isolated child resource directory: bridges disabled\n",
+    )
+    .await?;
+
+    let skip_names = [
+        "reaper.ini",
+        "reaper-wndpos.ini",
+        "reaper-mouse.ini",
+        "reaper-reginfo.ini",
+        "reaper-reginfo2.ini",
+    ];
+    let mut copied_caches: Vec<String> = Vec::new();
+    for d in &search_dirs {
+        let mut rd = match tokio::fs::read_dir(d).await {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            let lower = fname.to_ascii_lowercase();
+            if !lower.starts_with("reaper-") || !lower.ends_with(".ini") {
+                continue;
+            }
+            let ft = match ent.file_type().await {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if !ft.is_file() || copied_caches.contains(&fname) {
+                continue;
+            }
+            let dst = cli_temp_dir.join(&fname);
+            if lower.starts_with("reaper-midihw") {
+                if let Ok(raw) = tokio::fs::read_to_string(ent.path()).await {
+                    let clean = sanitize_midihw_ini_for_cli(&raw);
+                    if tokio::fs::write(&dst, clean).await.is_ok() {
+                        copied_caches.push(fname);
+                    }
+                }
+            } else if !skip_names.contains(&lower.as_str())
+                && tokio::fs::copy(ent.path(), &dst).await.is_ok()
+            {
+                copied_caches.push(fname);
+            }
+        }
+    }
+
+    for d in &search_dirs {
+        let src_fx = d.join("Effects");
+        if tokio::fs::metadata(&src_fx).await.map(|m| m.is_dir()).unwrap_or(false) {
+            let dst_fx = cli_temp_dir.join("Effects");
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut files = 10_000usize;
+                let mut bytes = 128u64 * 1024 * 1024;
+                copy_dir_no_symlinks(&src_fx, &dst_fx, &mut files, &mut bytes)
+            })
+            .await;
+            break;
+        }
+    }
+
+    Ok(child_ini)
 }
 
 pub fn write_job_json_atomic(path: &Path, v: &Value) -> io::Result<()> {
@@ -583,6 +860,7 @@ mod tests {
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
         assert!(strs.iter().any(|s| s == "-nosplash"), "{strs:?}");
+        assert!(strs.iter().any(|s| s == "-ignoreerrors"), "{strs:?}");
         assert!(
             strs.iter().any(|s| s == "-newinst"),
             "must force -newinst so render never delegates into live GUI process: {strs:?}"
@@ -767,5 +1045,97 @@ mod tests {
             "cancel marker cleaned"
         );
         assert!(!tmp.path().join("cli_work").exists());
+    }
+}
+
+#[cfg(test)]
+mod cli_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_ini_disables_audio_midi_startup_side_effects_and_keeps_plugin_paths() {
+        let src = "\
+[nag]\r\n\
+nag=ABC123\r\n\
+[reaper]\r\n\
+vstpath=C:\\VST2\r\n\
+vstpath64=C:\\VST64\r\n\
+clap_path_win64=C:\\CLAP64\r\n\
+projecttab1=C:\\Songs\\Song1.rpp\r\n\
+projecttab2=C:\\Songs\\Song2.rpp\r\n\
+projecttabs=3\r\n\
+lastproject=C:\\Songs\\Song1.rpp\r\n\
+loadlastproj=19\r\n\
+autosaveint=10\r\n\
+vst_scan=0\r\n\
+customkeep=42\r\n\
+[audioconfig]\r\n\
+mode=0\r\n\
+asio_driver_name=ASIO Rubix22\r\n\
+asio_bsize=256\r\n\
+";
+        let win = sanitize_ini_text_for_cli(src, "windows");
+        assert!(win.contains("vstpath64=C:\\VST64"), "{win}");
+        assert!(win.contains("clap_path_win64=C:\\CLAP64"), "{win}");
+        assert!(win.contains("customkeep=42"), "{win}");
+        assert!(win.contains("asio_driver_name=ASIO Rubix22"), "{win}");
+        assert!(win.contains("nag=ABC123"), "{win}");
+        assert!(!win.contains("Song1.rpp"), "projecttab/lastproject removed from child ini: {win}");
+        assert!(win.contains("projecttabs=0"), "{win}");
+        assert!(win.contains("autosaveint=0") && win.contains("autosavemode=0"), "{win}");
+        assert!(win.contains("loadlastproj=0") && win.contains("vst_scan=2"), "{win}");
+        assert!(win.contains("audiocfgopen=0") && win.contains("verchk=0"), "{win}");
+        assert!(win.contains("[audioconfig]\nmode=4\n") || win.contains("mode=4\n"), "windows Dummy mode=4: {win}");
+        assert_eq!(win.lines().filter(|l| l.starts_with("mode=")).count(), 1, "duplicate mode keys not emitted: {win}");
+        assert_eq!(sanitize_ini_text_for_cli(&win, "windows"), win, "idempotent");
+
+        let lin = sanitize_ini_text_for_cli(src, "linux");
+        assert!(lin.contains("audiodev=dummy") && lin.contains("mode=0") && lin.contains("linux_audio_mode=2"), "{lin}");
+        assert!(lin.contains("vstpath=C:\\VST2"), "{lin}");
+
+        let empty = sanitize_ini_text_for_cli("", "windows");
+        assert!(empty.contains("[audioconfig]") && empty.contains("mode=4") && empty.contains("[reaper]"), "{empty}");
+    }
+
+    #[test]
+    fn sanitize_midihw_zeroes_device_flags_and_keeps_names() {
+        let src = "[mididevcache]\not0=1\non0=Rubix MIDI\nit0=3\nin0=Rubix MIDI\not12=7\non12=Launchpad\nit12=1\n";
+        let clean = sanitize_midihw_ini_for_cli(src);
+        assert!(clean.contains("ot0=0\n") && clean.contains("it0=0\n"), "{clean}");
+        assert!(clean.contains("ot12=0\n") && clean.contains("it12=0\n"), "{clean}");
+        assert!(clean.contains("on0=Rubix MIDI\n") && clean.contains("in0=Rubix MIDI\n"), "{clean}");
+        assert!(clean.contains("on12=Launchpad\n"), "{clean}");
+    }
+
+    #[tokio::test]
+    async fn prepare_isolated_child_config_copies_caches_fx_and_disables_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("live_res");
+        fs::create_dir_all(live.join("Effects/custom")).unwrap();
+        fs::write(live.join("Effects/custom/myfx"), b"desc: Custom JSFX\n").unwrap();
+        fs::write(live.join("reaper.ini"), b"[reaper]\nvstpath64=D:\\VST3\nlastproject=D:\\live.rpp\n[audioconfig]\nmode=0\nasio_driver_name=Rubix\n").unwrap();
+        fs::write(live.join("reaper-vstplugins64.ini"), b"[vstcache]\nx=1\n").unwrap();
+        fs::write(live.join("reaper-clap-win64.ini"), b"[clapcache]\ny=1\n").unwrap();
+        fs::write(live.join("reaper-wndpos.ini"), b"[w]\nh=1\n").unwrap();
+        fs::write(live.join("reaper-midihw.ini"), b"[mididevcache]\nit0=1\not0=1\nin0=Rubix\n").unwrap();
+
+        let job = tmp.path().join("job1");
+        let p = prepare_isolated_child_config(
+            &job,
+            Some(&live.join("reaper.ini").to_string_lossy()),
+            Some(&live.to_string_lossy()),
+            "windows",
+        )
+        .await
+        .unwrap();
+        assert_eq!(p, job.join("reaper.ini"));
+        let ini = fs::read_to_string(&p).unwrap();
+        assert!(ini.contains("vstpath64=D:\\VST3") && ini.contains("mode=4") && !ini.contains("D:\\live.rpp"), "{ini}");
+        assert_eq!(fs::read_to_string(job.join("reaper-vstplugins64.ini")).unwrap(), "[vstcache]\nx=1\n");
+        assert!(job.join("reaper-clap-win64.ini").is_file(), "CLAP cache copied");
+        assert!(!job.join("reaper-wndpos.ini").exists(), "window positions cache skipped");
+        assert!(job.join(".stainless_disable_bridge").is_file(), "disable marker written");
+        assert!(fs::read_to_string(job.join("reaper-midihw.ini")).unwrap().contains("it0=0\not0=0\n"), "MIDI hw cache sanitized");
+        assert!(job.join("Effects/custom/myfx").is_file(), "custom JSFX copied into child resource dir");
     }
 }
