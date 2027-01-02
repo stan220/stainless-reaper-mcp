@@ -6,6 +6,8 @@ fn track_read_maps_actions_and_validates_index() {
     let p = |action, ti| TrackReadParams {
         action,
         track_index: ti,
+        track_guid: None,
+        track_name: None,
         compact: false,
     };
     assert_eq!(
@@ -45,6 +47,8 @@ fn tw(action: TrackWriteAction) -> TrackWriteParams {
     TrackWriteParams {
         action,
         track_index: Some(3),
+        track_guid: None,
+        track_name: None,
         volume_db: None,
         pan: None,
         mute: None,
@@ -442,6 +446,8 @@ fn track_get_allows_master_minus_one_and_transport_forwards_dry_run() {
     let g = plan_track_read(&TrackReadParams {
         action: TrackReadAction::Get,
         track_index: Some(-1),
+        track_guid: None,
+        track_name: None,
         compact: false,
     })
     .unwrap();
@@ -451,6 +457,8 @@ fn track_get_allows_master_minus_one_and_transport_forwards_dry_run() {
         plan_track_read(&TrackReadParams {
             action: TrackReadAction::Get,
             track_index: Some(-2),
+            track_guid: None,
+            track_name: None,
             compact: false,
         })
         .is_err()
@@ -482,4 +490,40 @@ fn track_get_allows_master_minus_one_and_transport_forwards_dry_run() {
             plan.args
         );
     }
+}
+
+#[test]
+fn track_read_and_write_accept_track_guid_selector_and_reject_ambiguous_pair() {
+    let tr = TrackReadParams {
+        action: TrackReadAction::Get,
+        track_index: None,
+        track_guid: Some("{GUID-TRACK-7}".into()),
+        track_name: None,
+        compact: false,
+    };
+    let p = plan_track_read(&tr).unwrap();
+    assert_eq!(p.command, "track.get_info");
+    assert_eq!(p.args, json!({"track_guid": "{GUID-TRACK-7}"}));
+
+    let both = TrackReadParams {
+        action: TrackReadAction::Get,
+        track_index: Some(7),
+        track_guid: Some("{GUID-TRACK-7}".into()),
+        track_name: None,
+        compact: false,
+    };
+    assert!(plan_track_read(&both).is_err());
+
+    let mut twp = tw(TrackWriteAction::Volume);
+    twp.track_index = None;
+    twp.track_guid = Some("{GUID-TRACK-9}".into());
+    twp.volume_db = Some(-3.5);
+    let wp = plan_track_write(&twp).unwrap();
+    assert_eq!(wp.command, "track.set_volume");
+    assert_eq!(wp.args["track_guid"], json!("{GUID-TRACK-9}"));
+    assert!(wp.args.get("track_index").is_none());
+
+    let mut no_sel = tw(TrackWriteAction::Volume);
+    no_sel.track_index = None;
+    assert!(plan_track_write(&no_sel).is_err());
 }

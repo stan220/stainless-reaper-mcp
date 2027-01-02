@@ -333,11 +333,34 @@ pub fn normalize_fx_remove_entries(input: &Value) -> Result<Value, String> {
         let Value::Object(object) = entry else {
             return Err(format!("{context} missing track_index"));
         };
-        let track_index = object
-            .get("track_index")
-            .and_then(Value::as_i64)
-            .filter(|value| *value >= -1)
-            .ok_or_else(|| format!("{context}: track_index must be an int >= -1"))?;
+        let has_guid = object.get("track_guid").is_some_and(Value::is_string);
+        let has_name = object.get("track_name").is_some_and(Value::is_string);
+        if has_guid && object.get("track_guid").and_then(Value::as_str).is_some_and(str::is_empty) {
+            return Err(format!("{context}: track_guid must be non-empty"));
+        }
+        let track_index = if has_guid || has_name {
+            if object.get("track_index").is_some_and(|v| !v.is_null()) {
+                return Err(format!("{context}: give either track_index or track_guid, not both"));
+            }
+            None
+        } else {
+            Some(
+                object
+                    .get("track_index")
+                    .and_then(Value::as_i64)
+                    .filter(|value| *value >= -1)
+                    .ok_or_else(|| format!("{context}: track_index must be an int >= -1 (or pass track_guid)"))?,
+            )
+        };
+        let put_sel = |obj: &mut serde_json::Map<String, Value>| {
+            if let Some(ti) = track_index {
+                obj.insert("track_index".into(), json!(ti));
+            } else if has_guid {
+                obj.insert("track_guid".into(), object.get("track_guid").cloned().unwrap_or(Value::Null));
+            } else {
+                obj.insert("track_name".into(), object.get("track_name").cloned().unwrap_or(Value::Null));
+            }
+        };
         let selectors = ["all", "fx_index", "fx_indices"]
             .into_iter()
             .filter(|key| object.contains_key(*key))
@@ -358,7 +381,7 @@ pub fn normalize_fx_remove_entries(input: &Value) -> Result<Value, String> {
         match selectors[0] {
             "all" if object.get("all") == Some(&Value::Bool(true)) => {
                 let mut obj = serde_json::Map::new();
-                obj.insert("track_index".into(), json!(track_index));
+                put_sel(&mut obj);
                 obj.insert("all".into(), json!(true));
                 obj.extend(extra);
                 normalized.push(Value::Object(obj));
@@ -371,7 +394,7 @@ pub fn normalize_fx_remove_entries(input: &Value) -> Result<Value, String> {
                     .filter(|value| *value >= 0)
                     .ok_or_else(|| format!("{context}: fx_index must be an int >= 0"))?;
                 let mut obj = serde_json::Map::new();
-                obj.insert("track_index".into(), json!(track_index));
+                put_sel(&mut obj);
                 obj.insert("fx_indices".into(), json!([fx_index]));
                 obj.extend(extra);
                 normalized.push(Value::Object(obj));
@@ -395,7 +418,7 @@ pub fn normalize_fx_remove_entries(input: &Value) -> Result<Value, String> {
                 indices.sort_unstable_by(|left, right| right.cmp(left));
                 indices.dedup();
                 let mut obj = serde_json::Map::new();
-                obj.insert("track_index".into(), json!(track_index));
+                put_sel(&mut obj);
                 obj.insert("fx_indices".into(), json!(indices));
                 obj.extend(extra);
                 normalized.push(Value::Object(obj));

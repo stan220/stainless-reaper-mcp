@@ -27,6 +27,7 @@ pub struct CliSupervisorConfig {
     pub timeout: Duration,
     /// `(original_target_path, backup_path_in_temp)` pairs moved before child launch; restored on failure/cancel/timeout.
     pub backup_pairs: Vec<(PathBuf, PathBuf)>,
+    pub analysis_request: Option<Value>,
 }
 
 fn reaper_exe_from_exe_path_or_dir(raw: &Path) -> Option<PathBuf> {
@@ -292,7 +293,7 @@ pub fn run_cli_supervisor(mut child: Child, cfg: CliSupervisorConfig) {
     let started = Instant::now();
     let start_wall_ms = unix_now_ms();
     let job_file_str = cfg.job_path.to_string_lossy().into_owned();
-    let base_job = json!({
+    let mut base_job = json!({
         "job_id": cfg.job_id,
         "kind": cfg.kind,
         "action": cfg.kind,
@@ -306,6 +307,9 @@ pub fn run_cli_supervisor(mut child: Child, cfg: CliSupervisorConfig) {
         "started_unix_ms": start_wall_ms,
         "timeout_seconds": cfg.timeout.as_secs_f64(),
     });
+    if let Some(ar) = &cfg.analysis_request {
+        base_job["analysis_request"] = ar.clone();
+    }
     if let Some(p) = cfg.cancel_marker_path.parent() {
         let _ = fs::create_dir_all(p);
     }
@@ -564,6 +568,7 @@ mod tests {
             audio_seconds: 2.0,
             timeout,
             backup_pairs: Vec::new(),
+            analysis_request: None,
         }
     }
 

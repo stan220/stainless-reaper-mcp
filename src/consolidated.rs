@@ -45,9 +45,15 @@ pub enum TrackReadAction {
 pub struct TrackReadParams {
     /// list = all tracks; get = one track by track_index; mixer_state = mixer snapshot; peak = peak meters for track_index; instruments = tracks with instrument FX. Read-only.
     pub action: TrackReadAction,
-    /// Zero-based track index (or -1 for master on action="get" and "peak"). Required for action="get" and "peak".
+    /// Track index (or -1 master) for get/peak; give track_index or track_guid.
     #[serde(default)]
     pub track_index: Option<i64>,
+    /// Track GUID alternative to track_index (resolved on bridge).
+    #[serde(default)]
+    pub track_guid: Option<String>,
+    /// Unique track name alternative (must match 1 track).
+    #[serde(default)]
+    pub track_name: Option<String>,
     /// Compact flat rows.
     #[serde(default)]
     pub compact: bool,
@@ -76,11 +82,17 @@ pub enum TrackWriteAction {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TrackWriteParams {
-    /// Which track property to set. Only the fields for the chosen action are used; provide them all in one call.
+    /// Track property to set (only fields for that action are used).
     pub action: TrackWriteAction,
-    /// Zero-based track index (for "automation_mode" and "width" -1 = master is allowed).
+    /// Track index (or -1 for automation_mode/width); give track_index or track_guid.
     #[serde(default)]
     pub track_index: Option<i64>,
+    /// Track GUID alternative to track_index (resolved on bridge).
+    #[serde(default)]
+    pub track_guid: Option<String>,
+    /// Unique track name alternative (must match 1 track).
+    #[serde(default)]
+    pub track_name: Option<String>,
     /// volume: dB value (0 = unity).
     #[serde(default)]
     pub volume_db: Option<f64>,
@@ -105,43 +117,43 @@ pub struct TrackWriteParams {
     /// Blue color channel integer 0..255 (0 = no blue, 255 = full blue).
     #[serde(default)]
     pub b: Option<i64>,
-    /// input: record input index.
+    /// input: hardware/MIDI input index for track.
     #[serde(default)]
     pub input_index: Option<i64>,
-    /// folder: folder nesting depth (-1 last child, 0 normal, 1+ parent folder, 2+ nested).
+    /// folder: depth offset (-1 last child, 0 normal, 1+ child).
     #[serde(default)]
     pub folder_depth: Option<i64>,
-    /// automation_mode: 0=trim/read, 1=read, 2=touch, 3=write, 4=latch (0..6).
+    /// automation_mode: 0..6 (0 trim/read, 1 read, 2 touch, 3 write, 4 latch).
     #[serde(default)]
     pub mode: Option<i64>,
-    /// display: track indices (-1 allowed for master), give at least one of show_in_arrange/show_in_mixer/height.
+    /// display: track indices (-1 master allowed) with show_in_arrange/show_in_mixer/height.
     #[serde(default)]
     pub track_indices: Option<Vec<i64>>,
-    /// When true, track is visible in the arrange track panel; false hides it from arrange view.
+    /// Show track in arrange panel.
     #[serde(default)]
     pub show_in_arrange: Option<bool>,
-    /// When true, track is visible in the mixer panel; false hides it from mixer view.
+    /// Show track in mixer panel.
     #[serde(default)]
     pub show_in_mixer: Option<bool>,
-    /// Track height in arrange view (pixels, integer >= 0).
+    /// Track height in arrange pixels (>= 0).
     #[serde(default)]
     pub height: Option<i64>,
     /// phase: invert polarity.
     #[serde(default)]
     pub invert: Option<bool>,
-    /// width: stereo width (0=mono, 1=stereo, 2=200%).
+    /// width: stereo width (0=mono, 1=100%, 2=200%).
     #[serde(default)]
     pub width: Option<f64>,
     /// channels: even channel count 2..64.
     #[serde(default)]
     pub channels: Option<i64>,
-    /// monitor: mode 0=off, 1=normal, 2=not when playing; or give device (0..63) for MIDI input device.
+    /// monitor: 0=off, 1=normal, 2=not when playing (or give device).
     #[serde(default)]
     pub monitor: Option<i64>,
-    /// Input/MIDI device identifier or index (0-based device index or name per tool description).
+    /// Input/MIDI device index or identifier for monitor.
     #[serde(default)]
     pub device: Option<i64>,
-    /// monitor: MIDI input channel 0..16 (0 = all channels).
+    /// monitor: MIDI channel 0..16 (0 = all).
     #[serde(default)]
     pub channel: Option<i64>,
     /// master_send: enable master/parent send.
@@ -323,23 +335,78 @@ fn req_f64(opt: Option<f64>, field: &str, action: &str) -> Result<f64, PlanError
     Ok(v)
 }
 
+fn track_selector_json(
+    track_index: Option<i64>,
+    track_guid: Option<&str>,
+    track_name: Option<&str>,
+    action: &str,
+    min_ti: i64,
+) -> Result<Value, PlanError> {
+    let has_g = track_guid.is_some();
+    let has_n = track_name.is_some();
+    if track_guid.is_some_and(|g| g.trim().is_empty()) {
+        return Err(PlanError::invalid("track_guid must be a non-empty string"));
+    }
+    if track_name.is_some_and(|n| n.trim().is_empty()) {
+        return Err(PlanError::invalid("track_name must be a non-empty string"));
+    }
+    let present = usize::from(track_index.is_some()) + usize::from(has_g) + usize::from(has_n);
+    if present > 1 {
+        return Err(PlanError::invalid(format!(
+            "Specify exactly one of track_index or track_guid (action={action})"
+        )));
+    }
+    if let Some(g) = track_guid {
+        return Ok(json!({ "track_guid": g }));
+    }
+    if let Some(n) = track_name {
+        return Ok(json!({ "track_name": n }));
+    }
+    let Some(ti) = track_index else {
+        return Err(PlanError::invalid(format!(
+            "track_index or track_guid is required for action={action}"
+        )));
+    };
+    if ti < min_ti {
+        return Err(PlanError::range(format!(
+            "track_index must be >= {min_ti} (action={action})"
+        )));
+    }
+    Ok(json!({ "track_index": ti }))
+}
+
+fn with_track_fields(tsel: &Value, mut rest: Value) -> Value {
+    if let (Some(ts), Some(rm)) = (tsel.as_object(), rest.as_object_mut()) {
+        for (k, v) in ts {
+            rm.insert(k.clone(), v.clone());
+        }
+    }
+    rest
+}
+
 pub fn plan_track_read(params: &TrackReadParams) -> Result<BridgePlan, PlanError> {
     let (command, args): (&'static str, Value) = match params.action {
         TrackReadAction::List => ("track.get_all", json!({})),
         TrackReadAction::Get => {
-            let ti = req_i64(params.track_index, "track_index", "get")?;
-            if ti < -1 {
-                return Err(PlanError::range("track_index must be >= -1 (-1 = master)"));
-            }
-            ("track.get_info", json!({"track_index": ti}))
+            let sel = track_selector_json(
+                params.track_index,
+                params.track_guid.as_deref(),
+                params.track_name.as_deref(),
+                "get",
+                -1,
+            )?;
+            ("track.get_info", sel)
         }
         TrackReadAction::MixerState => ("track.get_mixer_state", json!({})),
         TrackReadAction::Peak => {
-            let ti = req_i64(params.track_index, "track_index", "peak")?;
-            if ti < -1 {
-                return Err(PlanError::range("track_index must be >= -1 (-1 = master)"));
-            }
-            ("track.get_peak", json!({"track_index": ti}))
+            let sel = track_selector_json(
+                params.track_index,
+                params.track_guid.as_deref(),
+                params.track_name.as_deref(),
+                "peak",
+                -1,
+            )?;
+            ("track.get_peak", sel)
         }
         TrackReadAction::Instruments => ("track.get_instruments", json!({})),
     };
@@ -353,128 +420,65 @@ pub fn plan_track_read(params: &TrackReadParams) -> Result<BridgePlan, PlanError
 
 pub fn plan_track_write(params: &TrackWriteParams) -> Result<BridgePlan, PlanError> {
     use TrackWriteAction as A;
+    let sel = |act: &str, min_ti: i64| -> Result<Value, PlanError> {
+        track_selector_json(
+            params.track_index,
+            params.track_guid.as_deref(),
+            params.track_name.as_deref(),
+            act,
+            min_ti,
+        )
+    };
     let (command, args, undo): (&'static str, Value, String) = match params.action {
         A::Volume => {
-            let ti = req_i64(params.track_index, "track_index", "volume")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let v = req_f64(params.volume_db, "volume_db", "volume")?;
-            (
-                "track.set_volume",
-                json!({"track_index": ti, "volume_db": v}),
-                "track_set_volume".into(),
-            )
+            ("track.set_volume", with_track_fields(&sel("volume", 0)?, json!({"volume_db": v})), "track_set_volume".into())
         }
         A::Pan => {
-            let ti = req_i64(params.track_index, "track_index", "pan")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let v = req_f64(params.pan, "pan", "pan")?;
-            (
-                "track.set_pan",
-                json!({"track_index": ti, "pan": v}),
-                "track_set_pan".into(),
-            )
+            ("track.set_pan", with_track_fields(&sel("pan", 0)?, json!({"pan": v})), "track_set_pan".into())
         }
         A::Mute => {
-            let ti = req_i64(params.track_index, "track_index", "mute")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let v = params
                 .mute
                 .ok_or_else(|| PlanError::invalid("mute is required for action=mute"))?;
-            (
-                "track.set_mute",
-                json!({"track_index": ti, "mute": v}),
-                "track_set_mute".into(),
-            )
+            ("track.set_mute", with_track_fields(&sel("mute", 0)?, json!({"mute": v})), "track_set_mute".into())
         }
         A::Solo => {
-            let ti = req_i64(params.track_index, "track_index", "solo")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let v = params
                 .solo
                 .ok_or_else(|| PlanError::invalid("solo is required for action=solo"))?;
-            (
-                "track.set_solo",
-                json!({"track_index": ti, "solo": v}),
-                "track_set_solo".into(),
-            )
+            ("track.set_solo", with_track_fields(&sel("solo", 0)?, json!({"solo": v})), "track_set_solo".into())
         }
         A::RecordArm => {
-            let ti = req_i64(params.track_index, "track_index", "record_arm")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let v = params
                 .arm
                 .ok_or_else(|| PlanError::invalid("arm is required for action=record_arm"))?;
-            (
-                "track.set_record_arm",
-                json!({"track_index": ti, "arm": v}),
-                "track_set_record_arm".into(),
-            )
+            ("track.set_record_arm", with_track_fields(&sel("record_arm", 0)?, json!({"arm": v})), "track_set_record_arm".into())
         }
         A::Color => {
-            let ti = req_i64(params.track_index, "track_index", "color")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let r = req_i64(params.r, "r", "color")?;
             let g = req_i64(params.g, "g", "color")?;
             let b = req_i64(params.b, "b", "color")?;
             if ![r, g, b].iter().all(|c| (0..=255).contains(c)) {
                 return Err(PlanError::range("r, g and b must be integers 0..255"));
             }
-            (
-                "track.set_color",
-                json!({"track_index": ti, "r": r, "g": g, "b": b}),
-                "track_set_color".into(),
-            )
+            ("track.set_color", with_track_fields(&sel("color", 0)?, json!({"r": r, "g": g, "b": b})), "track_set_color".into())
         }
         A::Input => {
-            let ti = req_i64(params.track_index, "track_index", "input")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let ii = req_i64(params.input_index, "input_index", "input")?;
-            (
-                "track.set_input",
-                json!({"track_index": ti, "input_index": ii}),
-                "track_set_input".into(),
-            )
+            ("track.set_input", with_track_fields(&sel("input", 0)?, json!({"input_index": ii})), "track_set_input".into())
         }
         A::Folder => {
-            let ti = req_i64(params.track_index, "track_index", "folder")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let fd = req_i64(params.folder_depth, "folder_depth", "folder")?;
-            (
-                "track.set_folder",
-                json!({"track_index": ti, "folder_depth": fd}),
-                "track_set_folder".into(),
-            )
+            ("track.set_folder", with_track_fields(&sel("folder", 0)?, json!({"folder_depth": fd})), "track_set_folder".into())
         }
         A::AutomationMode => {
-            let ti = req_i64(params.track_index, "track_index", "automation_mode")?;
-            if ti < -1 {
-                return Err(PlanError::range("track_index must be >= -1 (-1 = master)"));
-            }
             let m = req_i64(params.mode, "mode", "automation_mode")?;
             if !(0..=6).contains(&m) {
                 return Err(PlanError::range("mode must be an integer 0-6"));
             }
-            (
-                "track.set_automation_mode",
-                json!({"track_index": ti, "mode": m}),
-                "track_set_automation_mode".into(),
-            )
+            ("track.set_automation_mode", with_track_fields(&sel("automation_mode", -1)?, json!({"mode": m})), "track_set_automation_mode".into())
         }
         A::Display => {
             let tis = params
@@ -505,50 +509,25 @@ pub fn plan_track_write(params: &TrackWriteParams) -> Result<BridgePlan, PlanErr
             )
         }
         A::Phase => {
-            let ti = req_i64(params.track_index, "track_index", "phase")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let inv = params
                 .invert
                 .ok_or_else(|| PlanError::invalid("invert is required for action=phase"))?;
-            (
-                "track.set_phase",
-                json!({"track_index": ti, "invert": inv}),
-                "track_set_phase".into(),
-            )
+            ("track.set_phase", with_track_fields(&sel("phase", 0)?, json!({"invert": inv})), "track_set_phase".into())
         }
         A::Width => {
-            let ti = req_i64(params.track_index, "track_index", "width")?;
-            if ti < -1 {
-                return Err(PlanError::range("track_index must be >= -1"));
-            }
             let w = req_f64(params.width, "width", "width")?;
-            (
-                "track.set_width",
-                json!({"track_index": ti, "width": w}),
-                "track_set_width".into(),
-            )
+            ("track.set_width", with_track_fields(&sel("width", -1)?, json!({"width": w})), "track_set_width".into())
         }
         A::Channels => {
-            let ti = req_i64(params.track_index, "track_index", "channels")?;
             let ch = req_i64(params.channels, "channels", "channels")?;
-            if ti < 0 || !(2..=64).contains(&ch) || ch % 2 != 0 {
+            if !(2..=64).contains(&ch) || ch % 2 != 0 {
                 return Err(PlanError::range(
                     "track_index >= 0 and even channels 2..64 required",
                 ));
             }
-            (
-                "track.set_channels",
-                json!({"track_index": ti, "channels": ch}),
-                "track_set_channels".into(),
-            )
+            ("track.set_channels", with_track_fields(&sel("channels", 0)?, json!({"channels": ch})), "track_set_channels".into())
         }
         A::Monitor => {
-            let ti = req_i64(params.track_index, "track_index", "monitor")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             if params.monitor.is_none() && params.device.is_none() {
                 return Err(PlanError::invalid("Give monitor or device"));
             }
@@ -563,38 +542,22 @@ pub fn plan_track_write(params: &TrackWriteParams) -> Result<BridgePlan, PlanErr
             }
             (
                 "track.set_monitor",
-                json!({"track_index": ti, "monitor": params.monitor, "device": params.device, "channel": params.channel, "arm": params.arm}),
+                with_track_fields(&sel("monitor", 0)?, json!({"monitor": params.monitor, "device": params.device, "channel": params.channel, "arm": params.arm})),
                 "track_set_monitor".into(),
             )
         }
         A::MasterSend => {
-            let ti = req_i64(params.track_index, "track_index", "master_send")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let en = params
                 .enabled
                 .ok_or_else(|| PlanError::invalid("enabled is required for action=master_send"))?;
-            (
-                "track.set_master_send",
-                json!({"track_index": ti, "enabled": en}),
-                "track_set_master_send".into(),
-            )
+            ("track.set_master_send", with_track_fields(&sel("master_send", 0)?, json!({"enabled": en})), "track_set_master_send".into())
         }
         A::Rename => {
-            let ti = req_i64(params.track_index, "track_index", "rename")?;
-            if ti < 0 {
-                return Err(PlanError::range("track_index must be >= 0"));
-            }
             let name = params
                 .name
                 .as_ref()
                 .ok_or_else(|| PlanError::invalid("name is required for action=rename"))?;
-            (
-                "track.rename",
-                json!({"track_index": ti, "name": name}),
-                "track_rename".into(),
-            )
+            ("track.rename", with_track_fields(&sel("rename", 0)?, json!({"name": name})), "track_rename".into())
         }
     };
     let mut obj = args.as_object().cloned().unwrap_or_default();

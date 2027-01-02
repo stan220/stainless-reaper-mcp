@@ -151,8 +151,12 @@ struct TrackUnfreezeBatchParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxBatchAddParams {
-    /// Target zero-based track indices (-1 allowed for master; 1-100 unique).
-    track_indices: Vec<i64>,
+    /// Target zero-based track indices (-1 allowed for master; 1-100 unique). Give track_indices or track_guids (exactly one).
+    #[serde(default)]
+    track_indices: Option<Vec<i64>>,
+    /// Target track GUIDs (1-100) alternative to track_indices — resolved on bridge right before adding FX.
+    #[serde(default)]
+    track_guids: Option<Vec<String>>,
     /// Plugin name to add to every track (or give fx_names).
     #[serde(default)]
     fx_name: Option<String>,
@@ -175,8 +179,12 @@ struct FxBatchAddParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct FxTargetEntry {
-    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
-    track_index: i64,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master). Give track_index or track_guid per target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_index: Option<i64>,
+    /// Stable track GUID selector alternative to track_index (resolved on bridge before any write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_guid: Option<String>,
     /// Zero-based FX index on the track's FX chain (0 = first FX; matches fx_get_chain `index`).
     fx_index: i64,
 }
@@ -186,6 +194,9 @@ struct FxBatchSetEnabledParams {
     /// Explicit {track_index, fx_index} targets (or use track_indices + fx_index / fx_name).
     #[serde(default)]
     targets: Option<Vec<FxTargetEntry>>,
+    /// Track GUIDs array alternative to track_indices (resolved on bridge at execution time).
+    #[serde(default)]
+    track_guids: Option<Vec<String>>,
     /// Track indices (-1 master allowed) when using fx_index or fx_name mode.
     #[serde(default)]
     track_indices: Option<Vec<i64>>,
@@ -207,6 +218,9 @@ struct FxBatchSetPresetParams {
     /// Explicit per-FX target entries [{track_index, fx_index}] to disambiguate exactly which plugin instance receives the preset (overrides track_indices/fx_name targeting).
     #[serde(default)]
     targets: Option<Vec<FxTargetEntry>>,
+    /// Track GUIDs array alternative to track_indices (resolved on bridge at execution time).
+    #[serde(default)]
+    track_guids: Option<Vec<String>>,
     /// Zero-based track indices array whose FX chain should be targeted (0-based track indices).
     #[serde(default)]
     track_indices: Option<Vec<i64>>,
@@ -231,8 +245,12 @@ struct FxBatchSetPresetParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct SendBatchEditEntry {
-    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
-    track_index: i64,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master). Give track_index or track_guid per send entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_index: Option<i64>,
+    /// Stable track GUID selector alternative to track_index (resolved on bridge before write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_guid: Option<String>,
     /// Zero-based send slot index on the source track (0 = first send; from send_get_all).
     send_index: i64,
     /// Volume/fader gain in decibels (dB) relative to unity: 0.0 dB = unity gain, -6 dB ≈ half amplitude, positive = boost. Omit to keep unchanged in batch entries.
@@ -272,8 +290,12 @@ struct SendBatchEditParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct SendBatchDeleteEntry {
-    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
-    track_index: i64,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master). Give track_index or track_guid per target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_index: Option<i64>,
+    /// Stable track GUID selector alternative to track_index (resolved on bridge before deletion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_guid: Option<String>,
     /// Zero-based send slot index on the source track (0 = first send; from send_get_all).
     send_index: i64,
 }
@@ -621,8 +643,12 @@ struct AutomationRangeInput {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct AutomationWriteSpec {
-    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
-    track_index: i64,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master). Give track_index or track_guid per write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_index: Option<i64>,
+    /// Stable track GUID selector alternative to track_index (resolved on bridge before envelope writes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_guid: Option<String>,
     /// Envelope selector name (e.g. "Volume", "Pan", "Mute", or FX parameter name for FX parameter envelopes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     envelope_name: Option<String>,
@@ -1009,8 +1035,12 @@ struct MidiInsertNoteParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct FxRemoveBatchEntrySpec {
-    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
-    track_index: i64,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master). Give track_index or track_guid per entry.
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Stable track GUID selector alternative to track_index (resolved on bridge before removal).
+    #[serde(default)]
+    track_guid: Option<String>,
     /// Set true to apply to all FX on the target track (instead of fx_index/fx_indices).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     all: Option<bool>,
@@ -1278,8 +1308,15 @@ struct MarkerListParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxTrackParams {
-    /// Zero-based track index, or -1 for the master track.
-    track_index: i64,
+    /// Zero-based track index, or -1 for the master track. Give track_index or track_guid (exactly one).
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Track GUID alternative to track_index (resolved on bridge at execution time).
+    #[serde(default)]
+    track_guid: Option<String>,
+    /// Unique track name alternative (must match exactly 1 track).
+    #[serde(default)]
+    track_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1356,8 +1393,15 @@ struct FxRenameParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxParamsParams {
-    /// Zero-based track index, or -1 for the master track.
-    track_index: i64,
+    /// Zero-based track index, or -1 for the master track. Give track_index or track_guid (exactly one).
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Track GUID alternative to track_index (resolved on bridge at execution time).
+    #[serde(default)]
+    track_guid: Option<String>,
+    /// Unique track name alternative (must match exactly 1 track).
+    #[serde(default)]
+    track_name: Option<String>,
     /// Zero-based FX chain index.
     fx_index: i64,
     /// Page size 1..2000 (default 64, safe for 300-650-param VSTs); 0 = all parameters.
@@ -1912,71 +1956,77 @@ fn default_reaeq_name() -> String {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxSetParamParams {
-    /// Track index (0-based) or -1 for master.
+    /// Track index (0-based or -1 master) for track FX; exclusive with track_guid.
     #[serde(default)]
     track_index: Option<i64>,
-    /// FX chain index (0-based).
+    /// Track GUID alternative to track_index (resolved on bridge at execution time).
+    #[serde(default)]
+    track_guid: Option<String>,
+    /// Unique track name alternative (must match exactly 1 track).
+    #[serde(default)]
+    track_name: Option<String>,
+    /// Zero-based FX chain index on track (or take FX when item_index given).
     fx_index: i64,
-    /// Parameter index (integer) or name/substring. Give `param` or `param_index` (not both).
+    /// Parameter index (integer) or name/substring (alias param_index; not both).
     #[serde(default)]
     #[schemars(schema_with = "fx_param_opt_schema")]
     param: Option<FxParamSelector>,
-    /// Alias for `param` (matches output `param_index` for round-trip).
+    /// Alias for param (index or name).
     #[serde(default)]
     #[schemars(schema_with = "fx_param_opt_schema")]
     param_index: Option<FxParamSelector>,
-    /// Default true. Set false for cached-getter VSTs (Neutron 5 modules, bypassed FX): write once, no settle/getter check (returns written=true, readback_verified=false).
+    /// Host readback verification after write (default true; false = write once).
     #[serde(default)]
     verify_readback: Option<bool>,
-    /// Parameter value in DISPLAY units (dB/Hz, e.g. 8.7 or "+8.70 dB") unless normalized=true or raw=true; or formatted label string ("Bell", "on"). Never pass a 0..1 position from raw_param_value here without normalized=true — use normalized_value.
+    /// DISPLAY value (dB/Hz) unless normalized/raw=true. One of value/normalized_value/formatted_value/relative.
     #[serde(default)]
     value: Option<FxParamInput>,
-    /// Explicit normalized value 0..1 (mutually exclusive with value/formatted_value/relative).
+    /// Normalized 0..1 value (exclusive with value/formatted_value/relative).
     #[serde(default)]
     normalized_value: Option<f64>,
-    /// Explicit formatted value string such as "-16 dB" or "80 Hz" (mutually exclusive with value/normalized_value/relative).
+    /// Formatted string like '-16 dB' or '80 Hz' ('.' or ',' decimals).
     #[serde(default)]
     formatted_value: Option<String>,
-    /// Relative normalized delta such as 0.05 or -0.1 applied to current normalized value (clamped to 0..1).
+    /// Relative normalized delta (e.g. 0.05 or -0.1) to current value.
     #[serde(default)]
     relative: Option<f64>,
-    /// When true, numeric `value` is treated as normalized 0..1 instead of formatted units.
+    /// When true, numeric value is normalized 0..1 position.
     #[serde(default)]
     normalized: bool,
-    /// When true, numeric `value` is written via raw SetParam instead of SetParamNormalized.
+    /// When true, numeric value is raw plugin PT via SetParam.
     #[serde(default)]
     raw: bool,
-    /// Optional global item index (from item_get_all) to address a take's FX chain instead of track FX.
+    /// Global item index for take FX instead of track FX.
     #[serde(default)]
     item_index: Option<i64>,
-    /// Stable item GUID (preferred over item_index when supplied). `guid` is also accepted.
+    /// Item GUID alternative to item_index for take FX.
     #[serde(default)]
     item_guid: Option<String>,
-    /// Alias for item_guid.
+    /// Alias of item_guid.
     #[serde(default)]
     guid: Option<String>,
-    /// Optional take index on the item (default -1 = active take) when item_index is given.
+    /// Take index on item (default -1 = active take).
     #[serde(default)]
     take_index: Option<i64>,
-    /// Render before/after windows to verify audible effect (adds metric_delta and warning if silent).
+    /// Render before/after windows to verify audible effect (metric_delta).
     #[serde(default)]
     verify_audio: bool,
-    /// Window start on project timeline in seconds for audio verification renders (give with verify_end_time; default computed from target items).
+    /// Project window start seconds for verify_audio (with verify_end_time).
     #[serde(default)]
     verify_start_time: Option<f64>,
-    /// Window end on project timeline in seconds for audio verification renders (must be > verify_start_time).
+    /// Project window end seconds for verify_audio.
     #[serde(default)]
     verify_end_time: Option<f64>,
-    /// Audio verification window length in seconds when explicit verify_start_time/end_time omitted (default 8, clamped 1..60).
+    /// Window seconds for verify_audio when start/end omitted (default 8).
     #[serde(default)]
     verify_seconds: Option<f64>,
-    /// When verify_audio finds no audible effect, revert parameter back to normalized_before and verify revert readback (fields reverted and revert_display).
+    /// Restore normalized_before when verify_audio finds no audible effect.
     #[serde(default)]
     revert_if_silent: bool,
-    /// Async settle budget in ms (default 2500, max 30000; 0 disables polling and returns PARAM_READBACK_MISMATCH immediately). Sleeps run in Rust between bridge polls; up to 3 exact-target rewrites at 650 ms spacing.
+    /// Async settle budget ms 0..30000 (default 2500, 0 = no settle polling).
     #[serde(default)]
     settle_timeout_ms: Option<u64>,
-    /// Quantized step tolerance (default 0.002 normalized, raw-span with raw=true; 0 = strict exact). Landing within tolerance returns success=true, verified=true, exact=false, quantized=true immediately without settle loop.
+    /// Quantized step tolerance (default 0.002 normalized).
     #[serde(default)]
     tolerance: Option<f64>,
 }
@@ -2197,6 +2247,12 @@ struct FxEnvelopeSetPointsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxBatchSetParamsParams {
+    /// Stable track GUID default selector alternative to top-level track_index (entries may also carry per-entry track_guid resolved on bridge at execution time).
+    #[serde(default)]
+    track_guid: Option<String>,
+    /// Unique track name default selector alternative (must be unique on project).
+    #[serde(default)]
+    track_name: Option<String>,
     /// Default track index (0-based or -1 master) for entries that omit their own track_index.
     #[serde(default)]
     track_index: Option<i64>,
@@ -2705,8 +2761,15 @@ struct FxBatchSetParamNormalizedValue {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FxBatchSetParamNormalizedParams {
-    /// Track index (0-based) or -1 for master.
-    track_index: i64,
+    /// Track index (0-based) or -1 for master. Give track_index or track_guid (exactly one).
+    #[serde(default)]
+    track_index: Option<i64>,
+    /// Track GUID alternative to track_index (resolved on bridge at execution time).
+    #[serde(default)]
+    track_guid: Option<String>,
+    /// Unique track name alternative (must match exactly 1 track).
+    #[serde(default)]
+    track_name: Option<String>,
     /// Zero-based FX chain index.
     fx_index: i64,
     /// 1..128 entries applied together in one undo point.
@@ -3044,10 +3107,18 @@ struct TrackClickParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct RoutingSendSpec {
-    /// Source zero-based track index for a routing send (0-based track number, >= 0).
-    pub source_track: i64,
-    /// Destination zero-based track index receiving the send/sidechain (0-based, >= 0).
-    pub dest_track: i64,
+    /// Source zero-based track index for a routing send (0-based track number, >= 0). Give source_track or source_track_guid (exactly one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_track: Option<i64>,
+    /// Destination zero-based track index receiving the send/sidechain (0-based, >= 0). Give dest_track or dest_track_guid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_track: Option<i64>,
+    /// Stable source track GUID alternative to source_track (resolved on bridge before creating sends).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_track_guid: Option<String>,
+    /// Stable destination track GUID alternative to dest_track (resolved on bridge before creating sends).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_track_guid: Option<String>,
     /// Volume/fader gain in decibels (dB) relative to unity: 0.0 dB = unity gain, -6 dB ≈ half amplitude, positive = boost. Omit to keep unchanged in batch entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume_db: Option<f64>,
@@ -3070,8 +3141,15 @@ struct RoutingApplyParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct TrackConfigEntry {
-    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master).
-    track_index: i64,
+    /// Zero-based track index on the project track list (0 = first track; -1 = master track where tool supports master). Give track_index or track_guid per entry (exactly one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_index: Option<i64>,
+    /// Track GUID alternative to track_index (resolved on bridge at execution time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_guid: Option<String>,
+    /// Unique track name selector alternative to track_index/track_guid (fails AMBIGUOUS_TRACK_NAME if not unique).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_name: Option<String>,
     /// Name string (track/item/marker/preset or property value depending on the tool — see tool description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
@@ -4922,80 +5000,103 @@ fn check_finite_min(value: Option<f64>, name: &str, minimum: f64) -> Result<(), 
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RenderProjectParams {
-    /// Render in child reaper -renderproject process (live bridge free).
+    /// Render in child reaper -renderproject on temp snapshot; live bridge stays free.
     #[serde(default)]
     render_via_cli: bool,
-    /// CLI timeout seconds (default 600, alias timeout_seconds).
+    /// CLI child render timeout seconds (default 600, alias timeout_seconds).
     #[serde(default, alias = "timeout_seconds")]
     cli_timeout_seconds: Option<f64>,
-    /// Sync CLI failure fallback to bridge (default true).
+    /// Sync render_via_cli: fall back to live bridge render on CLI failure (default true).
     #[serde(default)]
     fallback_to_bridge: Option<bool>,
-    /// Absolute output file path (its extension selects format unless format is given).
+    /// Absolute output audio file path (.wav/.flac/.mp3/.ogg/.aiff).
     output_path: String,
-    /// Start time in project seconds (>= 0; give together with end_time for exact RENDER_BOUNDSFLAG=0 range).
+    /// Render window start in project seconds (>= 0; pair with end_time).
     #[serde(default)]
     start_time: Option<f64>,
-    /// Range end in project seconds (> start_time; give together with start_time).
+    /// Render window end in project seconds (> start_time).
     #[serde(default)]
     end_time: Option<f64>,
-    /// Extra tail seconds after range end to capture reverb/release decay (default 0).
+    /// Extra tail seconds after end for reverb decay (default 0).
     #[serde(default)]
     tail_seconds: Option<f64>,
-    /// Overwrite existing file (default false fails).
+    /// Overwrite existing output file (default false).
     #[serde(default)]
     overwrite: bool,
-    /// Skip post-insertion cleanup/processing.
+    /// Skip render normalization/limiting post-processing.
     #[serde(default)]
     skip_postprocessing: bool,
-    /// Delay before render (0..300 s, default 0).
+    /// Optional pre-render delay in seconds 0..300 (default 0).
     #[serde(default)]
     delay_seconds: Option<f64>,
-    /// Format override: wav, mp3, ogg, flac, aiff (default from extension).
+    /// Output format override: wav, mp3, ogg, flac or aiff.
     #[serde(default)]
     format: Option<String>,
-    /// Silence threshold dB (default -60).
+    /// Silence threshold in dB (default -60).
     #[serde(default)]
     sound_threshold_db: Option<f64>,
-    /// Isolate tracks via I_SOLO=2 keeping send feeds (#24); restored after.
+    /// Solo-in-place track indices (>= 0; restored after). Exclusive with track_guids.
     #[serde(default)]
     track_indices: Option<Vec<i64>>,
-    /// Exclude these tracks from render (not track_indices).
+    /// Track GUIDs alternative to track_indices (resolved on bridge at execution time).
+    #[serde(default)]
+    track_guids: Option<Vec<String>>,
+    /// Tracks excluded from master render (exclusive with track_indices).
     #[serde(default)]
     exclude_track_indices: Option<Vec<i64>>,
-    /// Temporarily solo these tracks for render and restore prior solos after.
+    /// Tracks temporarily soloed during render and restored after.
     #[serde(default)]
     solo_tracks: Option<Vec<i64>>,
-    /// Temporarily mute these tracks on top of other settings and restore after.
+    /// Tracks temporarily muted during render and restored after.
     #[serde(default)]
     mute_tracks: Option<Vec<i64>>,
-    /// Bounds when start/end omitted: "project" (default) or "time_selection".
+    /// Bounds when start/end omitted: 'project' (default) or 'time_selection'.
     #[serde(default)]
     render_bounds: Option<String>,
-    /// Async job: returns job_id, poll track_job_status(wait=true).
+    /// Async job returning job_id for track_job_status (default false).
     #[serde(default, rename = "async")]
     run_async: bool,
     /// Temporary workrender 0..255 override (in-memory, restored after).
     #[serde(default)]
     workrender: Option<i64>,
-    /// WAV sample format: "float32" (32-bit, avoids clipping >0 dBFS peaks), "int16" or "int24" (WAV only, header-verified).
+    /// WAV sample format: 'float32' (32-bit), 'int16' or 'int24' (header-verified).
     #[serde(default)]
     sample_format: Option<String>,
-    /// WAV bit depth 16, 24 or 32 (32 = float32); verified in result bit_depth/channels.
+    /// WAV bit depth 16/24/32 (32=float32); exclusive with render_cfg_base64.
     #[serde(default)]
     bit_depth: Option<u32>,
     /// Base64 render sink config passthrough overriding default WAV/config (mutually exclusive with sample_format).
     #[serde(default)]
     render_cfg_base64: Option<String>,
-    /// Restore clean IsProjectDirty via net-zero undo block (never saves .rpp; see dirty_before/dirty_after).
+    /// Restore clean IsProjectDirty via net-zero undo (never saves .rpp).
     #[serde(default)]
     preserve_dirty: Option<bool>,
-    /// slow_render ratio threshold (default 3.0; slow when wall > max(20s, audio_s*ratio)).
+    /// slow_render ratio (default 3.0): slow when wall > max(20s, audio_s*ratio).
     #[serde(default)]
     slow_render_ratio: Option<f64>,
-    /// Include plan in async start (default false).
+    /// Include dry-run plan in async start response (default false).
     #[serde(default)]
     include_plan: Option<bool>,
+    /// Attach Rust loudness/TP/crest/zone metrics block (async computed once on poll).
+    #[serde(default)]
+    analyze: Option<bool>,
+    /// File-local analysis window in seconds (default full window minus tail_seconds).
+    #[serde(default)]
+    #[schemars(schema_with = "crate::render_metrics::analyze_window_schema")]
+    analyze_window: Option<crate::render_metrics::RenderAnalyzeWindow>,
+    /// Baseline WAV path(s) or {path,label?,start_time_b?,end_time_b?} for A/B compare (delta = render minus baseline).
+    #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
+    compare_to: Option<Value>,
+    /// Omit octave/stereo bands in comparison (default true).
+    #[serde(default)]
+    compare_compact: Option<bool>,
+    /// compare_to normalization: 'none' (default) or 'lufs'.
+    #[serde(default)]
+    compare_normalize: Option<String>,
+    /// Return only compact paths/timing/metrics/comparison/warnings/mutes_verified.
+    #[serde(default)]
+    metrics_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -5012,6 +5113,9 @@ struct RenderStemsParams {
     /// Absolute output folder path (created if needed).
     #[serde(alias = "output_dir")]
     output_folder: String,
+    /// Track GUIDs array alternative to track_indices (resolved on bridge at execution time; each stem already reports track_index + track_guid).
+    #[serde(default)]
+    track_guids: Option<Vec<String>>,
     /// Optional array of track indices (default: all tracks with items).
     #[serde(default)]
     track_indices: Option<Vec<i64>>,
@@ -5060,6 +5164,26 @@ struct RenderStemsParams {
     /// Include plan in async start (default false).
     #[serde(default)]
     include_plan: Option<bool>,
+    /// Attach Rust loudness/TP/crest/zone metrics per stem (async computed once on poll).
+    #[serde(default)]
+    analyze: Option<bool>,
+    /// File-local analysis window in seconds (default full stem window).
+    #[serde(default)]
+    #[schemars(schema_with = "crate::render_metrics::analyze_window_schema")]
+    analyze_window: Option<crate::render_metrics::RenderAnalyzeWindow>,
+    /// Baseline WAV path(s) or {path,label?,start_time_b?,end_time_b?} for A/B compare (delta = render minus baseline).
+    #[serde(default)]
+    #[schemars(schema_with = "crate::any_json_schema")]
+    compare_to: Option<Value>,
+    /// Omit octave/stereo bands in comparison (default true).
+    #[serde(default)]
+    compare_compact: Option<bool>,
+    /// compare_to normalization: 'none' (default) or 'lufs'.
+    #[serde(default)]
+    compare_normalize: Option<String>,
+    /// Return only compact paths/timing/metrics/comparison/warnings.
+    #[serde(default)]
+    metrics_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -6007,6 +6131,143 @@ fn copy_render_summary_fields(res_v: &Value, target: &mut serde_json::Map<String
             target.remove(k);
         }
     }
+    for k in [
+        "metrics",
+        "stem_metrics",
+        "comparison",
+        "comparisons",
+        "mutes_verified",
+        "warnings",
+    ] {
+        if let Some(v) = res_v.get(k).filter(|v| !v.is_null()) {
+            target.insert(k.to_string(), v.clone());
+        }
+    }
+}
+
+async fn apply_analysis_to_raw_data(
+    raw: String,
+    spec: &Option<crate::render_metrics::RenderAnalysisSpec>,
+    kind: &str,
+) -> String {
+    let Some(spec) = spec else { return raw };
+    if !spec.is_active() {
+        return raw;
+    }
+    let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else {
+        return raw;
+    };
+    if payload.get("success").and_then(Value::as_bool) != Some(true) {
+        return raw;
+    }
+    let Some(data) = payload.get("data").cloned().filter(Value::is_object) else {
+        return raw;
+    };
+    let enriched = crate::render_metrics::enrich_render_data(data, spec, kind).await;
+    payload["data"] = enriched;
+    serde_json::to_string_pretty(&payload).unwrap_or(raw)
+}
+
+async fn ensure_job_render_analysis(job_path: &std::path::Path, job: Value) -> Value {
+    if job.get("state").and_then(Value::as_str) != Some("finished") {
+        return job;
+    }
+    let Some(spec_v) = job.get("analysis_request").cloned() else {
+        return job;
+    };
+    let Ok(spec) = serde_json::from_value::<crate::render_metrics::RenderAnalysisSpec>(spec_v) else {
+        return job;
+    };
+    if !spec.is_active() {
+        return job;
+    }
+    if job.get("result").and_then(|r| r.get("analysis_done")).and_then(Value::as_bool) == Some(true) {
+        return job;
+    }
+    let mut out_job = job;
+    let res_v = out_job.get("result").cloned().unwrap_or_else(|| json!({}));
+    if !res_v.is_object() {
+        return out_job;
+    }
+    let kind = out_job
+        .get("kind")
+        .and_then(Value::as_str)
+        .or_else(|| out_job.get("action").and_then(Value::as_str))
+        .unwrap_or("render.project")
+        .to_string();
+    let wrapped = json!({"success": true, "data": res_v}).to_string();
+    let enhanced = enhance_render_result_json_with(wrapped, None);
+    let base_data = serde_json::from_str::<Value>(&enhanced)
+        .ok()
+        .and_then(|v| v.get("data").cloned())
+        .filter(Value::is_object)
+        .unwrap_or(res_v);
+    let mut enriched = crate::render_metrics::enrich_render_data(base_data, &spec, &kind).await;
+    if let Some(obj) = enriched.as_object_mut() {
+        obj.insert("analysis_done".into(), json!(true));
+    }
+    out_job["result"] = enriched;
+    let path_c = job_path.to_path_buf();
+    let write_c = out_job.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::render_cli::write_job_json_atomic(&path_c, &write_c)
+    })
+    .await;
+    out_job
+}
+
+async fn finalize_async_render_start_response(
+    lua_root: &std::path::Path,
+    job_id: &str,
+    raw: String,
+    spec: &Option<crate::render_metrics::RenderAnalysisSpec>,
+) -> String {
+    let Some(spec) = spec else { return raw };
+    if !spec.is_active() {
+        return raw;
+    }
+    let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else {
+        return raw;
+    };
+    if payload.get("success").and_then(Value::as_bool) != Some(true) {
+        return raw;
+    }
+    let job_path = lua_root.join("jobs").join(format!("{job_id}.json"));
+    let mut present = false;
+    for _ in 0..10 {
+        if let Ok(text) = tokio::fs::read_to_string(&job_path).await
+            && let Ok(v) = serde_json::from_str::<Value>(&text)
+            && v.get("analysis_request").is_some_and(Value::is_object)
+        {
+            present = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if let Some(d) = payload.get_mut("data").and_then(Value::as_object_mut) {
+        d.insert("analysis_on_finish".into(), json!(present));
+        if !present {
+            d.insert(
+                "analysis_warning".into(),
+                json!("analysis_request missing from job file; poll track_job_status and check job JSON before relying on cached metrics"),
+            );
+        }
+    }
+    serde_json::to_string_pretty(&payload).unwrap_or(raw)
+}
+
+fn strip_internal_analysis_keys(v: &mut Value) {
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(j) = obj.get_mut("job").and_then(Value::as_object_mut) {
+            j.remove("analysis_request");
+            if let Some(r) = j.get_mut("result").and_then(Value::as_object_mut) {
+                r.remove("analysis_done");
+            }
+        }
+        if let Some(r) = obj.get_mut("result").and_then(Value::as_object_mut) {
+            r.remove("analysis_done");
+        }
+    }
 }
 
 fn enhance_render_result_json_with(raw: String, slow_render_ratio: Option<f64>) -> String {
@@ -6773,11 +7034,70 @@ fn num_or_int(v: Option<&Value>, default: f64) -> Value {
     }
 }
 
+fn track_selector_fields(
+    ti: Option<i64>,
+    tg: Option<&str>,
+    tn: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    if let Some(g) = tg.filter(|s| !s.trim().is_empty()) {
+        m.insert("track_guid".into(), json!(g));
+    } else if let Some(n) = tn.filter(|s| !s.trim().is_empty()) {
+        m.insert("track_name".into(), json!(n));
+    } else if let Some(i) = ti {
+        m.insert("track_index".into(), json!(i));
+    }
+    m
+}
+
+fn merge_selector_map(base: Value, sel: serde_json::Map<String, Value>) -> Value {
+    let mut obj = base.as_object().cloned().unwrap_or_default();
+    for (k, v) in sel {
+        obj.insert(k, v);
+    }
+    Value::Object(obj)
+}
+
+fn validate_track_selector_opt(
+    ti: Option<i64>,
+    tg: Option<&str>,
+    tn: Option<&str>,
+    min_ti: i64,
+    label: &str,
+    required: bool,
+) -> Result<(), String> {
+    if tg.is_some_and(|g| g.trim().is_empty()) {
+        return Err(format!("{label}: track_guid must be a non-empty string"));
+    }
+    if tn.is_some_and(|n| n.trim().is_empty()) {
+        return Err(format!("{label}: track_name must be a non-empty string"));
+    }
+    let present = usize::from(ti.is_some()) + usize::from(tg.is_some()) + usize::from(tn.is_some());
+    if present > 1 {
+        return Err(format!(
+            "{label}: give exactly one of track_index, track_guid (or track_name), not multiple"
+        ));
+    }
+    if present == 0 {
+        return if required {
+            Err(format!("{label}: track_index or track_guid is required"))
+        } else {
+            Ok(())
+        };
+    }
+    if let Some(i) = ti
+        && i < min_ti
+    {
+        return Err(format!("{label}: track_index must be >= {min_ti}"));
+    }
+    Ok(())
+}
+
 fn build_tracks_configure_args(params: &TracksConfigureParams) -> Result<Value, String> {
     let t_non_empty = params.tracks.as_ref().filter(|v| !v.is_empty());
     let a_non_empty = params.append.as_ref().filter(|v| !v.is_empty());
     if t_non_empty.is_none() && a_non_empty.is_none() {
-        return Err("Provide non-empty `tracks` (explicit track_index specs) or `append` (entries appended at the end of the project).".into());
+        return Err("Provide non-empty `tracks` (explicit track_index or track_guid specs) or `append` (entries appended at the end of the project).".into());
     }
     let t_count = t_non_empty.map(Vec::len).unwrap_or(0);
     let a_count = a_non_empty.map(Vec::len).unwrap_or(0);
@@ -6786,11 +7106,7 @@ fn build_tracks_configure_args(params: &TracksConfigureParams) -> Result<Value, 
     }
     if let Some(tl) = t_non_empty {
         for (i, t) in tl.iter().enumerate() {
-            if t.track_index < 0 {
-                return Err(format!(
-                    "tracks[{i}].track_index must be >= 0 (use `append` to append at the end)"
-                ));
-            }
+            validate_track_selector_opt(t.track_index, t.track_guid.as_deref(), t.track_name.as_deref(), 0, &format!("tracks[{i}]"), true)?;
             if t.volume_db.is_some_and(|v| !v.is_finite()) || t.pan.is_some_and(|v| !v.is_finite())
             {
                 return Err(format!("tracks[{i}] volume_db/pan must be finite"));
@@ -7065,11 +7381,54 @@ fn command_error(code: &str, message: impl Into<String>) -> String {
     .unwrap_or_else(|error| format!(r#"{{"success":false,"error":"{error}"}}"#))
 }
 
+fn shape_calls_batch_results(mut body: Value, plan: &TypedBatchPlan) -> Value {
+    let results_arr = body.get("results").and_then(Value::as_array).cloned();
+    if let Some(out_p) = &plan.output_results_json_path {
+        let full_doc = json!({
+            "results": results_arr.clone().unwrap_or_default(),
+            "errors": body.get("errors").cloned().unwrap_or_else(|| json!([])),
+            "completed": body.get("completed").cloned().unwrap_or_else(|| json!([])),
+        });
+        let path_buf = std::path::PathBuf::from(out_p);
+        let full_bytes = serde_json::to_vec_pretty(&full_doc).map(|v| v.len()).unwrap_or(0);
+        match crate::render_cli::write_job_json_atomic(&path_buf, &full_doc) {
+            Ok(()) => {
+                let summary: Vec<Value> = results_arr
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|r| json!({
+                        "index": r.get("index").cloned().unwrap_or(Value::Null),
+                        "name": r.get("name").cloned().unwrap_or(Value::Null),
+                        "success": r.get("success").cloned().unwrap_or(json!(true)),
+                    }))
+                    .collect();
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("results".into(), Value::Array(summary));
+                    obj.insert("results_path".into(), json!(out_p));
+                    obj.insert("results_bytes".into(), json!(full_bytes));
+                }
+            }
+            Err(e) => {
+                body["results_write_error"] = json!(format!("Could not write full results to {out_p}: {e} (full results returned inline instead)"));
+            }
+        }
+        return body;
+    }
+    if !plan.include_results
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.remove("results");
+        obj.remove("completed");
+    }
+    body
+}
+
 struct TypedBatchStep {
     orig_index: usize,
     target_name: String,
     arguments: serde_json::Map<String, Value>,
     projection: Option<FieldProjection>,
+    step_pick: Option<FieldProjection>,
     direct_cmd: Option<String>,
     legacy_from: Option<String>,
 }
@@ -7079,6 +7438,9 @@ struct TypedBatchPlan {
     atomic: bool,
     stop_on_error: bool,
     undo_label: String,
+    needs_undo: bool,
+    include_results: bool,
+    output_results_json_path: Option<String>,
 }
 
 fn calltool_response_value(resp: &CallToolResponse) -> Value {
@@ -7275,6 +7637,7 @@ impl ReaperUnifiedServer {
         let domain = Self::domain_catalog();
 
         let mut steps = Vec::with_capacity(calls.len());
+        let mut needs_undo_any = false;
         let mut validation_errors: Vec<Value> = Vec::new();
         let mut describe_missing: Vec<(String, Value)> = Vec::new();
         let mut seen_describe: HashSet<String> = HashSet::new();
@@ -7411,11 +7774,27 @@ impl ReaperUnifiedServer {
             }
             let direct_cmd = alias.and_then(|a| a.direct_bridge_command.map(str::to_string));
             let legacy_from = alias.map(|a| a.old_name.to_string());
+            let step_needs_undo = !target_ro && !is_dry_run;
+            needs_undo_any = needs_undo_any || step_needs_undo;
+            let raw_pick = step.pick.clone().or_else(|| p.pick.clone());
+            let step_pick = raw_pick.and_then(|paths| {
+                let cleaned: Vec<String> = paths
+                    .into_iter()
+                    .map(|s| s.trim().strip_prefix("data.").unwrap_or(s.trim()).to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(FieldProjection { include: Some(cleaned), exclude: None })
+                }
+            });
             steps.push(TypedBatchStep {
                 orig_index: idx,
                 target_name,
                 arguments: map,
                 projection: step_projection,
+                step_pick,
                 direct_cmd,
                 legacy_from,
             });
@@ -7479,7 +7858,28 @@ impl ReaperUnifiedServer {
             return Err(Box::new(batch_call_response(&body, true)));
         }
 
-        Ok(TypedBatchPlan { steps, atomic, stop_on_error, undo_label })
+        let mut out_json_path = None;
+        if let Some(raw_p) = p.output_results_json_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match host::safe_path(raw_p) {
+                Ok(pb) => out_json_path = Some(pb.to_string_lossy().into_owned()),
+                Err(e) => {
+                    return Err(Box::new(tool_error_json(
+                        "INVALID_PARAMETER",
+                        &format!("Invalid output_results_json_path: {e}"),
+                        Some(json!({"pre_validation_failed": true, "executed_steps": 0})),
+                    )));
+                }
+            }
+        }
+        Ok(TypedBatchPlan {
+            steps,
+            atomic,
+            stop_on_error,
+            undo_label,
+            needs_undo: needs_undo_any,
+            include_results: p.include_results.unwrap_or(true),
+            output_results_json_path: out_json_path,
+        })
     }
 
     async fn run_tool_calls_batch(
@@ -7488,14 +7888,17 @@ impl ReaperUnifiedServer {
         context: RequestContext<RoleServer>,
     ) -> CallToolResponse {
         let _batch_guard = self.batch_lock.lock().await;
-        let begin_resp = self
-            .execute_bridge_json_direct(
+        let begin_resp = if plan.needs_undo {
+            self.execute_bridge_json_direct(
                 "transaction.begin",
                 json!({"undo_label": plan.undo_label}),
                 Some(plan.undo_label.clone()),
             )
-            .await;
-        if begin_resp.get("success").and_then(Value::as_bool) != Some(true) {
+            .await
+        } else {
+            json!({"success": true, "data": {}})
+        };
+        if plan.needs_undo && begin_resp.get("success").and_then(Value::as_bool) != Some(true) {
             let err_obj = begin_resp.get("error").cloned().unwrap_or_else(|| begin_resp.clone());
             return batch_call_response(
                 &json!({
@@ -7586,6 +7989,9 @@ impl ReaperUnifiedServer {
                 if let Some(proj) = &step.projection {
                     proj.apply(&mut b);
                 }
+                if let Some(sp) = &step.step_pick {
+                    sp.apply(&mut b);
+                }
                 results.push(json!({"index": step.orig_index, "name": step.target_name, "success": true, "data": b}));
             }
         }
@@ -7593,14 +7999,17 @@ impl ReaperUnifiedServer {
         self.set_undo_label_override(prev_undo_override);
 
         let has_failure = first_failed.is_some();
-        let do_rollback = has_failure && plan.atomic && !saw_outcome_unknown;
-        let end_resp = self
-            .execute_bridge_json_direct(
+        let do_rollback = has_failure && plan.atomic && plan.needs_undo && !saw_outcome_unknown;
+        let end_resp = if plan.needs_undo {
+            self.execute_bridge_json_direct(
                 "transaction.end",
                 json!({"committed": !do_rollback, "undo_label": plan.undo_label}),
                 Some(plan.undo_label.clone()),
             )
-            .await;
+            .await
+        } else {
+            json!({"success": true, "data": {}})
+        };
         let end_data = end_resp.get("data").cloned().unwrap_or_else(|| json!({}));
         let rolled_back = if do_rollback {
             end_data.get("rolled_back").and_then(Value::as_bool).unwrap_or(false)
@@ -7627,6 +8036,10 @@ impl ReaperUnifiedServer {
                 "atomic": plan.atomic,
                 "undo_label": plan.undo_label,
             });
+            if !plan.needs_undo {
+                body["committed"] = json!(false);
+                body["bridge_undo_block"] = json!(false);
+            }
             if !do_rollback && plan.atomic && saw_outcome_unknown {
                 body["outcome_unknown"] = json!(true);
                 body["hint"] = json!("Batch aborted after outcome_unknown timeout; partial changes are grouped in the named undo block and were NOT auto-undone (late execution may still land). Inspect project state with read tools before acting.");
@@ -7635,7 +8048,7 @@ impl ReaperUnifiedServer {
             } else if !rolled_back {
                 body["hint"] = json!("Rollback requested but undo stack did not return to pre-batch top (or transaction.end failed); inspect undo state via project_read section='undo_state' and project_undo if needed.");
             }
-            return batch_call_response(&body, true);
+            return batch_call_response(&shape_calls_batch_results(body, &plan), true);
         }
 
         if end_resp.get("success").and_then(Value::as_bool) != Some(true) {
@@ -7653,21 +8066,700 @@ impl ReaperUnifiedServer {
             );
         }
 
-        batch_call_response(
-            &json!({
-                "success": true,
-                "committed": true,
-                "rolled_back": false,
+        let mut ok_body = json!({
+            "success": true,
+            "committed": true,
+            "rolled_back": false,
+            "completed": completed,
+            "completed_count": completed_count,
+            "completed_indices": completed.iter().map(|c| c["index"].clone()).collect::<Vec<_>>(),
+            "total_steps": plan.steps.len(),
+            "results": results,
+            "atomic": plan.atomic,
+            "undo_label": plan.undo_label,
+        });
+        if !plan.needs_undo {
+            ok_body["bridge_undo_block"] = json!(false);
+            ok_body["hint"] = json!("Read-only / dry_run-only batch: skipped bridge undo transaction (no transaction.begin on bridge).");
+        }
+        batch_call_response(&shape_calls_batch_results(ok_body, &plan), false)
+    }
+}
+
+impl ReaperUnifiedServer {
+    async fn dispatch_plan_execute(
+        &self,
+        args_map: serde_json::Map<String, Value>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        let params: crate::plan_execute::PlanExecuteParams = match serde_json::from_value(Value::Object(args_map)) {
+            Ok(p) => p,
+            Err(e) => {
+                return tool_error_json(
+                    "INVALID_PARAMETER",
+                    &format!("Invalid plan_execute parameters: {e}"),
+                    Some(json!({"executed_steps": 0})),
+                );
+            }
+        };
+        let body = self.execute_plan_execute(params, context).await;
+        CallToolResponse::Complete(CallToolResult::success(vec![ContentBlock::text(body)]))
+    }
+
+    async fn plan_exec_tool_step(
+        &self,
+        name: &str,
+        args: Value,
+        timeout_s: Option<f64>,
+        context: RequestContext<RoleServer>,
+    ) -> (Value, bool) {
+        let mut inner_req = CallToolRequestParams::default();
+        inner_req.name = name.to_string().into();
+        inner_req.arguments = Some(args.as_object().cloned().unwrap_or_default());
+        let fut = async {
+            match Self::tool_router()
+                .call(ToolCallContext::new(self, inner_req, context))
+                .await
+            {
+                Ok(resp) => {
+                    let b = calltool_response_value(&resp);
+                    let flag_err = match &resp {
+                        CallToolResponse::Complete(r) => r.is_error == Some(true),
+                        _ => false,
+                    };
+                    let f = flag_err || response_body_is_failure(&b);
+                    (b, f)
+                }
+                Err(e) => (
+                    json!({"success": false, "error": {"code": "MCP_TOOL_ERROR", "message": e.message.to_string()}}),
+                    true,
+                ),
+            }
+        };
+        if let Some(t) = timeout_s {
+            match tokio::time::timeout(Duration::from_secs_f64(t), fut).await {
+                Ok(r) => r,
+                Err(_) => (
+                    json!({
+                        "success": false,
+                        "outcome_unknown": true,
+                        "error": {
+                            "code": "PLAN_STEP_TIMEOUT",
+                            "message": format!("Tool '{name}' step timed out after {t:.1}s locally; underlying bridge command may still land (outcome_unknown). Do NOT blind-retry; inspect project state first."),
+                            "retryable": false,
+                            "outcome_unknown": true,
+                        }
+                    }),
+                    true,
+                ),
+            }
+        } else {
+            fut.await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_exec_lua_step(
+        &self,
+        code: Option<&str>,
+        path: Option<&str>,
+        lua_args: Value,
+        timeout_s: Option<f64>,
+        suppress_undo: bool,
+        atomic_undo: bool,
+        undo_label: &str,
+    ) -> (Value, bool) {
+        let mut sargs = json!({
+            "args": lua_args,
+            "suppress_undo": suppress_undo,
+            "atomic_undo": atomic_undo,
+        });
+        if let Some(c) = code {
+            sargs["code"] = json!(c);
+        } else if let Some(p) = path {
+            sargs["path"] = json!(p);
+        }
+        if let Some(t) = timeout_s {
+            sargs["timeout_seconds"] = json!(t);
+        }
+        let outer_t = timeout_s.unwrap_or(60.0) + 15.0;
+        let raw = self
+            .execute_bridge_with_timeout(
+                "script.run",
+                sargs,
+                Some(undo_label.to_string()),
+                Duration::from_secs_f64(outer_t.max(15.0)),
+            )
+            .await;
+        let v = serde_json::from_str::<Value>(&raw)
+            .unwrap_or_else(|e| json!({"success": false, "error": {"code": "PARSE_ERROR", "message": e.to_string()}}));
+        let f = response_body_is_failure(&v);
+        (v, f)
+    }
+
+    async fn plan_exec_run_batch(
+        &self,
+        commands: Vec<Value>,
+        atomic: bool,
+        stop_on_error: bool,
+        dry_run: bool,
+        undo_label: &str,
+        timeout_s: f64,
+    ) -> Value {
+        let raw = self
+            .execute_bridge_with_timeout(
+                "batch.execute",
+                json!({
+                    "commands": commands,
+                    "atomic": atomic,
+                    "stop_on_error": stop_on_error,
+                    "dry_run": dry_run,
+                    "engine": "lua",
+                }),
+                Some(undo_label.to_string()),
+                Duration::from_secs_f64(timeout_s.max(5.0)),
+            )
+            .await;
+        serde_json::from_str::<Value>(&raw)
+            .unwrap_or_else(|e| json!({"success": false, "error": {"code": "PARSE_ERROR", "message": e.to_string()}}))
+    }
+
+    async fn execute_plan_execute(
+        &self,
+        params: crate::plan_execute::PlanExecuteParams,
+        context: RequestContext<RoleServer>,
+    ) -> String {
+        use crate::plan_execute as pe;
+
+        let t0 = std::time::Instant::now();
+        let max_chars = params.max_response_chars.unwrap_or(8192);
+        let on_error = params.on_error.as_deref().unwrap_or("stop").to_string();
+        let do_preflight = params.preflight.unwrap_or(true);
+        let undo_label = params
+            .undo_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) && s.chars().count() <= 120)
+            .unwrap_or("MCP: plan_execute")
+            .to_string();
+
+        let bridge_root = self.bridge.lua_root().to_path_buf();
+        let results_path_buf = if let Some(p) = params.output_results_json_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match host::safe_path(p) {
+                Ok(pb) => pb,
+                Err(e) => return command_error("INVALID_PARAMETER", format!("output_results_json_path: {e}")),
+            }
+        } else {
+            bridge_root
+                .join("logs")
+                .join("plan_execute_results")
+                .join(format!("plan-{}.json", uuid::Uuid::new_v4().simple()))
+        };
+        let results_path_str = results_path_buf.to_string_lossy().into_owned();
+
+        let domain = Self::domain_catalog();
+        let bridge_handlers = bridge_handler_names().clone();
+        let prepared = match pe::validate_local_steps(
+            &params,
+            &domain,
+            &self.surface,
+            &bridge_handlers,
+            |tn, m, tool| {
+                validate_reaper_tool_call_args(tn, m, tool).map(|resp| {
+                    let v = calltool_response_value(&resp);
+                    let e = v.get("error").cloned().unwrap_or(v);
+                    (
+                        e.get("code").and_then(Value::as_str).unwrap_or("INVALID_PARAMETER").to_string(),
+                        e.get("message").and_then(Value::as_str).unwrap_or("Invalid arguments").to_string(),
+                    )
+                })
+            },
+        ) {
+            Ok(p) => p,
+            Err(mut err_body) => {
+                let elapsed = t0.elapsed().as_millis() as u64;
+                err_body["elapsed_ms"] = json!(elapsed);
+                err_body["results_path"] = json!(results_path_str);
+                let doc = json!({"preflight_failed": true, "error": err_body.get("error").cloned(), "errors": err_body.get("errors").cloned(), "results": []});
+                let pbuf = results_path_buf.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::render_cli::write_job_json_atomic(&pbuf, &doc)).await;
+                return serde_json::to_string(&err_body).unwrap_or_else(|_| r#"{"success":false}"#.into());
+            }
+        };
+
+        let prev_undo = self.set_undo_label_override(Some(undo_label.clone()));
+
+        let (mut body, full_records) = async {
+            let n_steps = prepared.len();
+            let mut step_results: Vec<Option<Value>> = vec![None; n_steps];
+            let mut id_to_index = std::collections::HashMap::new();
+            for st in &prepared {
+                if let Some(id) = &st.id {
+                    id_to_index.insert(id.clone(), st.index);
+                }
+            }
+            let mut prev_ok_index: Option<usize> = None;
+            let mut rows_by_index: Vec<Option<Value>> = vec![None; n_steps];
+            let mut full_by_index: Vec<Option<pe::StepFullRecord>> = vec![None; n_steps];
+            let mut errors: Vec<Value> = Vec::new();
+            let mut failed_index: Option<usize> = None;
+            let mut preflight_failed = false;
+            let mut stop_plan = false;
+            let mut st_bridge_batches = 0usize;
+            let mut st_bridge_cmds = 0usize;
+            let mut st_tool_calls = 0usize;
+            let mut st_lua_calls = 0usize;
+            let mut st_renders_done = 0usize;
+            let mut st_preflight_batches = 0usize;
+
+            let mark_skipped = |idx: usize, reason: &str, prepared_ref: &[pe::PreparedStep], rows: &mut Vec<Option<Value>>, full: &mut Vec<Option<pe::StepFullRecord>>| {
+                let st = &prepared_ref[idx];
+                let mut row = json!({"index": st.index, "ok": false, "skipped": true, "reason": reason});
+                if let Some(id) = &st.id {
+                    row["id"] = json!(id);
+                }
+                rows[idx] = Some(row);
+                full[idx] = Some(pe::StepFullRecord {
+                    index: st.index, id: st.id.clone(), ok: false, skipped: true,
+                    reason: Some(reason.to_string()), elapsed_ms: 0, result: None, error: None, expect_failures: None,
+                });
+            };
+
+            let groups = pe::plan_execution_groups(&prepared);
+            for group in groups {
+                if stop_plan {
+                    break;
+                }
+                match group {
+                    pe::ExecGroup::Single(idx) => {
+                        let step = &prepared[idx];
+                        let resolved_args = {
+                            let ctx = pe::RefContext { step_results: &step_results, id_to_index: &id_to_index, prev_ok_index };
+                            pe::resolve_refs(&step.args, &ctx)
+                        };
+                        let resolved_args = match resolved_args {
+                            Ok(v) => v,
+                            Err(rf) => {
+                                if matches!(rf, pe::RefFailure::DependencyFailed(_)) && on_error == "continue" {
+                                    mark_skipped(idx, "dependency_failed", &prepared, &mut rows_by_index, &mut full_by_index);
+                                    continue;
+                                }
+                                let em = rf.message();
+                                let row = pe::compact_step_row(step, false, None, Some(json!({"code": "REF_ERROR", "message": em})));
+                                rows_by_index[idx] = Some(row);
+                                full_by_index[idx] = Some(pe::StepFullRecord {
+                                    index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: Some(rf.reason().to_string()),
+                                    elapsed_ms: 0, result: None, error: Some(json!({"code": "REF_ERROR", "message": em})), expect_failures: None,
+                                });
+                                errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "REF_ERROR", "message": em}}));
+                                if failed_index.is_none() { failed_index = Some(step.index); }
+                                stop_plan = true;
+                                continue;
+                            }
+                        };
+
+                        let st_exec = std::time::Instant::now();
+                        let (body_v, failed_b) = match &step.target {
+                            pe::StepTarget::Tool(tname) => {
+                                if !resolved_args.is_object() {
+                                    (json!({"success": false, "error": {"code": "INVALID_PARAMETER", "message": "Resolved tool args must be a JSON object"}}), true)
+                                } else {
+                                    st_tool_calls += 1;
+                                    self.plan_exec_tool_step(tname, resolved_args, step.timeout_seconds, context.clone()).await
+                                }
+                            }
+                            pe::StepTarget::Script { code, path } => {
+                                st_lua_calls += 1;
+                                self.plan_exec_lua_step(
+                                    code.as_deref(), path.as_deref(), resolved_args, step.timeout_seconds,
+                                    step.suppress_undo, step.atomic_undo, &undo_label,
+                                )
+                                .await
+                            }
+                            _ => (json!({"success": false, "error": {"code": "INTERNAL", "message": "unexpected group target"}}), true),
+                        };
+                        let el_ms = st_exec.elapsed().as_millis() as u64;
+                        let ou = body_v.get("outcome_unknown").and_then(Value::as_bool) == Some(true)
+                            || body_v.get("error").and_then(|e| e.get("outcome_unknown")).and_then(Value::as_bool) == Some(true);
+
+                        if failed_b {
+                            step_results[idx] = None;
+                            let err_obj = body_v.get("error").cloned().unwrap_or_else(|| json!({"message": body_v.to_string()}));
+                            errors.push(json!({"step_index": step.index, "id": step.id, "error": err_obj}));
+                            if failed_index.is_none() { failed_index = Some(step.index); }
+                            rows_by_index[idx] = Some(pe::compact_step_row(step, false, Some(&body_v), Some(err_obj.clone())));
+                            full_by_index[idx] = Some(pe::StepFullRecord {
+                                index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: None,
+                                elapsed_ms: el_ms, result: Some(body_v), error: Some(err_obj), expect_failures: None,
+                            });
+                            if on_error == "stop" || ou {
+                                stop_plan = true;
+                            }
+                        } else {
+                            step_results[idx] = Some(body_v.clone());
+                            prev_ok_index = Some(idx);
+                            if body_v.get("data").and_then(|d| d.get("rendered")).and_then(Value::as_bool) == Some(true)
+                                || (matches!(&step.target, pe::StepTarget::Tool(t) if t.starts_with("render_")) && body_v.get("data").and_then(|d| d.get("files")).is_some())
+                            {
+                                st_renders_done += 1;
+                            }
+                            if let Some(ex) = &step.expect {
+                                let ctx = pe::RefContext { step_results: &step_results, id_to_index: &id_to_index, prev_ok_index };
+                                let fails = pe::evaluate_expect(ex, &body_v, &ctx).unwrap_or_else(|e| vec![json!({"error": e})]);
+                                if !fails.is_empty() {
+                                    let mut row = pe::compact_step_row(step, false, Some(&body_v), None);
+                                    row["executed"] = json!(true);
+                                    row["expect_failed"] = json!(true);
+                                    row["expect_failures"] = Value::Array(fails.clone());
+                                    rows_by_index[idx] = Some(row);
+                                    errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "EXPECT_FAILED", "message": "Post-step expect assertion failed after step executed (not auto-undone)", "failures": fails}}));
+                                    full_by_index[idx] = Some(pe::StepFullRecord {
+                                        index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: Some("expect_failed".into()),
+                                        elapsed_ms: el_ms, result: Some(body_v), error: None, expect_failures: Some(Value::Array(fails)),
+                                    });
+                                    if failed_index.is_none() { failed_index = Some(step.index); }
+                                    if on_error == "stop" {
+                                        stop_plan = true;
+                                    }
+                                } else {
+                                    rows_by_index[idx] = Some(pe::compact_step_row(step, true, Some(&body_v), None));
+                                    full_by_index[idx] = Some(pe::StepFullRecord {
+                                        index: step.index, id: step.id.clone(), ok: true, skipped: false, reason: None,
+                                        elapsed_ms: el_ms, result: Some(body_v), error: None, expect_failures: None,
+                                    });
+                                }
+                            } else {
+                                rows_by_index[idx] = Some(pe::compact_step_row(step, true, Some(&body_v), None));
+                                full_by_index[idx] = Some(pe::StepFullRecord {
+                                    index: step.index, id: step.id.clone(), ok: true, skipped: false, reason: None,
+                                    elapsed_ms: el_ms, result: Some(body_v), error: None, expect_failures: None,
+                                });
+                            }
+                        }
+                    }
+
+                    pe::ExecGroup::BridgeBatch(indices) => {
+                        // Resolve args refs for steps in this group against prior context only.
+                        let mut exec_indices: Vec<usize> = Vec::new();
+                        let mut resolved_args_by_idx: std::collections::HashMap<usize, Value> = std::collections::HashMap::new();
+                        let mut abort_group_stop = false;
+                        for &idx in &indices {
+                            if stop_plan {
+                                abort_group_stop = true;
+                                break;
+                            }
+                            let step = &prepared[idx];
+                            let r = {
+                                let ctx = pe::RefContext { step_results: &step_results, id_to_index: &id_to_index, prev_ok_index };
+                                pe::resolve_refs(&step.args, &ctx)
+                            };
+                            match r {
+                                Ok(v) => {
+                                    if !v.is_object() && !matches!(&step.target, pe::StepTarget::Api(_)) {
+                                        let row = pe::compact_step_row(step, false, None, Some(json!({"code": "INVALID_PARAMETER", "message": "Resolved bridge args must be an object"})));
+                                        rows_by_index[idx] = Some(row);
+                                        errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "INVALID_PARAMETER", "message": "Resolved bridge args must be an object"}}));
+                                        if failed_index.is_none() { failed_index = Some(step.index); }
+                                        if on_error == "stop" { abort_group_stop = true; break; }
+                                    } else if matches!(&step.target, pe::StepTarget::Api(_)) && !(v.is_object() || v.is_array()) {
+                                        let row = pe::compact_step_row(step, false, None, Some(json!({"code": "INVALID_PARAMETER", "message": "Resolved api args must be object map or array"})));
+                                        rows_by_index[idx] = Some(row);
+                                        errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "INVALID_PARAMETER", "message": "Resolved api args must be object map or array"}}));
+                                        if failed_index.is_none() { failed_index = Some(step.index); }
+                                        if on_error == "stop" { abort_group_stop = true; break; }
+                                    } else {
+                                        resolved_args_by_idx.insert(idx, v);
+                                        exec_indices.push(idx);
+                                    }
+                                }
+                                Err(rf) => {
+                                    if matches!(rf, pe::RefFailure::DependencyFailed(_)) && on_error == "continue" {
+                                        mark_skipped(idx, "dependency_failed", &prepared, &mut rows_by_index, &mut full_by_index);
+                                    } else {
+                                        let em = rf.message();
+                                        rows_by_index[idx] = Some(pe::compact_step_row(step, false, None, Some(json!({"code": "REF_ERROR", "message": em}))));
+                                        errors.push(json!({"step_index": step.index, "id": step.id, "error": {"code": "REF_ERROR", "message": em}}));
+                                        if failed_index.is_none() { failed_index = Some(step.index); }
+                                        if on_error == "stop" { abort_group_stop = true; break; }
+                                    }
+                                }
+                            }
+                        }
+                        if abort_group_stop {
+                            stop_plan = true;
+                            continue;
+                        }
+                        if exec_indices.is_empty() {
+                            continue;
+                        }
+
+                        let group_atomic = prepared[exec_indices[0]].atomic;
+
+                        // Side-effect-free dry-run preflight for `api` steps in group before running any command of group.
+                        if do_preflight {
+                            let mut api_cmds = Vec::new();
+                            let mut api_plan_indices: Vec<usize> = Vec::new();
+                            for &idx in &exec_indices {
+                                if let pe::StepTarget::Api(method) = &prepared[idx].target {
+                                    let aargs = resolved_args_by_idx.get(&idx).cloned().unwrap_or_else(|| json!({}));
+                                    api_cmds.push(json!({"command": "reaper.api_call", "args": {"method": method, "args": aargs}}));
+                                    api_plan_indices.push(idx);
+                                }
+                            }
+                            if !api_cmds.is_empty() {
+                                st_preflight_batches += 1;
+                                let pv = self
+                                    .plan_exec_run_batch(api_cmds, false, false, true, &undo_label, 45.0)
+                                    .await;
+                                let pd = pv.get("data").cloned().unwrap_or(Value::Null);
+                                let mut pf_failures: Vec<(usize, String)> = Vec::new();
+                                if pv.get("success").and_then(Value::as_bool) != Some(true) {
+                                    let msg = pv.get("error").map(|e| e.to_string()).unwrap_or_else(|| "bridge preflight batch transport error".into());
+                                    for &pidx in &api_plan_indices {
+                                        pf_failures.push((pidx, msg.clone()));
+                                    }
+                                } else if let Some(res_arr) = pd.get("results").and_then(Value::as_array) {
+                                    for r in res_arr {
+                                        let pos = r.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                        let ok_step = r.get("success").and_then(Value::as_bool) == Some(true);
+                                        if !ok_step && let Some(&pidx) = api_plan_indices.get(pos) {
+                                            let em = r.get("error").map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string())).unwrap_or_else(|| "api preflight failed".into());
+                                            pf_failures.push((pidx, em));
+                                        }
+                                    }
+                                    if pd.get("success").and_then(Value::as_bool) == Some(false) && pf_failures.is_empty() {
+                                        for &pidx in &api_plan_indices {
+                                            pf_failures.push((pidx, pd.get("error").map(|e| e.to_string()).unwrap_or_else(|| "api preflight failed".into())));
+                                        }
+                                    }
+                                }
+                                if !pf_failures.is_empty() {
+                                    preflight_failed = true;
+                                    pf_failures.sort_by_key(|(pidx, _)| *pidx);
+                                    let fail_set: std::collections::HashSet<usize> = pf_failures.iter().map(|(p, _)| *p).collect();
+                                    let mut first_pf_idx = None;
+                                    for (pidx, em) in &pf_failures {
+                                        let step = &prepared[*pidx];
+                                        let mut err_obj = json!({"code": "PLAN_API_PREFLIGHT_FAILED", "message": em, "retryable": false});
+                                        if let Some(sig) = em.rfind(" [").and_then(|pos| em[pos + 2..].strip_suffix(']')).filter(|s| s.contains("reaper.")) {
+                                            err_obj["lua_signature"] = json!(sig);
+                                        }
+                                        rows_by_index[*pidx] = Some(pe::compact_step_row(step, false, None, Some(err_obj.clone())));
+                                        errors.push(json!({"step_index": step.index, "id": step.id, "preflight": true, "error": err_obj}));
+                                        if first_pf_idx.is_none() { first_pf_idx = Some(step.index); }
+                                        full_by_index[*pidx] = Some(pe::StepFullRecord {
+                                            index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: Some("preflight_failed".into()),
+                                            elapsed_ms: 0, result: None, error: Some(err_obj), expect_failures: None,
+                                        });
+                                    }
+                                    for &idx in &exec_indices {
+                                        if !fail_set.contains(&idx) {
+                                            mark_skipped(idx, "preflight_failed", &prepared, &mut rows_by_index, &mut full_by_index);
+                                        }
+                                    }
+                                    if failed_index.is_none() { failed_index = first_pf_idx; }
+                                    if on_error == "stop" {
+                                        stop_plan = true;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // Build and run batch.execute commands.
+                        let mut commands = Vec::with_capacity(exec_indices.len());
+                        for &idx in &exec_indices {
+                            let (bcmd, bargs) = match &prepared[idx].target {
+                                pe::StepTarget::Bridge(c) => (c.clone(), resolved_args_by_idx.get(&idx).cloned().unwrap_or_else(|| json!({}))),
+                                pe::StepTarget::Api(m) => ("reaper.api_call".to_string(), json!({
+                                    "method": m,
+                                    "args": resolved_args_by_idx.get(&idx).cloned().unwrap_or_else(|| json!({})),
+                                })),
+                                _ => unreachable!(),
+                            };
+                            commands.push(json!({"command": bcmd, "args": bargs}));
+                        }
+                        st_bridge_batches += 1;
+                        st_bridge_cmds += commands.len();
+                        let stop_on_err = group_atomic || on_error == "stop";
+                        let batch_timeout = exec_indices.iter().filter_map(|i| prepared[*i].timeout_seconds).fold(120.0_f64, f64::max).max(10.0) + 10.0;
+                        let bv = self
+                            .plan_exec_run_batch(commands, group_atomic, stop_on_err, false, &undo_label, batch_timeout)
+                            .await;
+                        let bd = bv.get("data").cloned().unwrap_or(Value::Null);
+                        let outer_ok = bv.get("success").and_then(Value::as_bool) == Some(true) && bd.is_object();
+
+                        if !outer_ok {
+                            let ou = bv.get("outcome_unknown").and_then(Value::as_bool) == Some(true)
+                                || bv.get("error").and_then(|e| e.get("outcome_unknown")).and_then(Value::as_bool) == Some(true);
+                            let err_obj = bv.get("error").cloned().unwrap_or_else(|| bv.clone());
+                            for (k_pos, &idx) in exec_indices.iter().enumerate() {
+                                let step = &prepared[idx];
+                                if k_pos == 0 {
+                                    rows_by_index[idx] = Some(pe::compact_step_row(step, false, None, Some(err_obj.clone())));
+                                    full_by_index[idx] = Some(pe::StepFullRecord {
+                                        index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: None,
+                                        elapsed_ms: 0, result: None, error: Some(err_obj.clone()), expect_failures: None,
+                                    });
+                                } else {
+                                    mark_skipped(idx, "batch_transport_error", &prepared, &mut rows_by_index, &mut full_by_index);
+                                }
+                            }
+                            errors.push(json!({"step_index": prepared[exec_indices[0]].index, "id": prepared[exec_indices[0]].id, "error": err_obj}));
+                            if failed_index.is_none() { failed_index = Some(prepared[exec_indices[0]].index); }
+                            stop_plan = true;
+                            let _ = ou;
+                            continue;
+                        }
+
+                        let batch_rolled_back = bd.get("rolled_back").and_then(Value::as_bool) == Some(true);
+                        let mut seen_positions: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                        let mut any_group_failed = false;
+                        let mut first_group_failed_idx: Option<usize> = None;
+
+                        if let Some(res_arr) = bd.get("results").and_then(Value::as_array) {
+                            for r in res_arr {
+                                let pos = r.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+                                if pos >= exec_indices.len() {
+                                    continue;
+                                }
+                                seen_positions.insert(pos);
+                                let idx = exec_indices[pos];
+                                let step = &prepared[idx];
+                                let raw_ok = r.get("success").and_then(Value::as_bool) == Some(true);
+                                let ok_flag = raw_ok && !batch_rolled_back;
+                                let wrapped_body = json!({"success": ok_flag, "data": r.get("data").cloned().unwrap_or(Value::Null)});
+                                if ok_flag {
+                                    step_results[idx] = Some(wrapped_body.clone());
+                                    prev_ok_index = Some(idx);
+                                    if r.get("data").and_then(|d| d.get("rendered")).and_then(Value::as_bool) == Some(true) {
+                                        st_renders_done += 1;
+                                    }
+                                    rows_by_index[idx] = Some(pe::compact_step_row(step, true, Some(&wrapped_body), None));
+                                    full_by_index[idx] = Some(pe::StepFullRecord {
+                                        index: step.index, id: step.id.clone(), ok: true, skipped: false, reason: None,
+                                        elapsed_ms: 0, result: Some(wrapped_body), error: None, expect_failures: None,
+                                    });
+                                } else {
+                                    any_group_failed = true;
+                                    step_results[idx] = None;
+                                    let row_err = r.get("error").map(|e| {
+                                        if e.is_string() { json!({"code": "BATCH_STEP_FAILED", "message": e}) } else { e.clone() }
+                                    }).unwrap_or_else(|| json!({"code": if batch_rolled_back { "BATCH_ROLLED_BACK" } else { "BATCH_STEP_FAILED" }, "message": "bridge batch step did not succeed (or group rolled back)"}));
+                                    if first_group_failed_idx.is_none() { first_group_failed_idx = Some(step.index); }
+                                    if !raw_ok {
+                                        errors.push(json!({"step_index": step.index, "id": step.id, "error": row_err}));
+                                    }
+                                    let mut row = pe::compact_step_row(step, false, Some(&wrapped_body), Some(row_err.clone()));
+                                    if batch_rolled_back {
+                                        row["rolled_back"] = json!(true);
+                                    }
+                                    rows_by_index[idx] = Some(row);
+                                    full_by_index[idx] = Some(pe::StepFullRecord {
+                                        index: step.index, id: step.id.clone(), ok: false, skipped: false, reason: if batch_rolled_back { Some("rolled_back".into()) } else { None },
+                                        elapsed_ms: 0, result: Some(wrapped_body), error: Some(row_err), expect_failures: None,
+                                    });
+                                }
+                            }
+                        }
+
+                        for (pos, &idx) in exec_indices.iter().enumerate() {
+                            if !seen_positions.contains(&pos) {
+                                mark_skipped(idx, "batch_stopped", &prepared, &mut rows_by_index, &mut full_by_index);
+                            }
+                        }
+
+                        if batch_rolled_back {
+                            errors.push(json!({"step_index": first_group_failed_idx.or_else(|| Some(prepared[exec_indices[0]].index)), "group_rolled_back": true, "undone_steps": bd.get("undone_steps").cloned().unwrap_or(Value::Null)}));
+                        }
+                        if any_group_failed {
+                            if failed_index.is_none() { failed_index = first_group_failed_idx; }
+                            if on_error == "stop" {
+                                stop_plan = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut rows: Vec<Value> = Vec::with_capacity(n_steps);
+            let mut full_records: Vec<pe::StepFullRecord> = Vec::with_capacity(n_steps);
+            for i in 0..n_steps {
+                if rows_by_index[i].is_none() {
+                    mark_skipped(i, "aborted", &prepared, &mut rows_by_index, &mut full_by_index);
+                }
+                if let Some(r) = rows_by_index[i].take() {
+                    rows.push(r);
+                }
+                if let Some(fr) = full_by_index[i].take() {
+                    full_records.push(fr);
+                }
+            }
+
+            let completed = rows.iter().filter(|r| r.get("ok") == Some(&json!(true))).count();
+            let skipped = rows.iter().filter(|r| r.get("skipped") == Some(&json!(true))).count();
+            let failed = rows.iter().filter(|r| r.get("ok") != Some(&json!(true)) && r.get("skipped") != Some(&json!(true))).count();
+            let success = failed == 0 && !preflight_failed;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            let undo_hint = format!(
+                "Bridge groups ran via batch.execute with explicit atomic (default true) and shared undo label '{undo_label}'. Post-execution expect failures do NOT auto-undo already executed steps (check `executed: true` / `expect_failed` rows); revert via project_undo on the named undo label(s) or targeted undo steps."
+            );
+
+            let body = json!({
+                "success": success,
+                "total_steps": n_steps,
                 "completed": completed,
-                "completed_count": completed_count,
-                "completed_indices": completed.iter().map(|c| c["index"].clone()).collect::<Vec<_>>(),
-                "total_steps": plan.steps.len(),
-                "results": results,
-                "atomic": plan.atomic,
-                "undo_label": plan.undo_label,
-            }),
-            false,
-        )
+                "failed": failed,
+                "skipped": skipped,
+                "failed_index": failed_index,
+                "preflight_failed": preflight_failed,
+                "elapsed_ms": elapsed_ms,
+                "stats": {
+                    "bridge_batches": st_bridge_batches,
+                    "bridge_cmds": st_bridge_cmds,
+                    "tool_calls": st_tool_calls,
+                    "lua_calls": st_lua_calls,
+                    "renders_done": st_renders_done,
+                    "preflight_batches": st_preflight_batches,
+                },
+                "undo_hint": undo_hint,
+                "errors": errors,
+                "steps": rows,
+            });
+            (body, full_records)
+        }
+        .await;
+
+        self.set_undo_label_override(prev_undo);
+
+        let full_doc = json!({
+            "tool": "plan_execute",
+            "success": body.get("success").cloned().unwrap_or(json!(false)),
+            "total_steps": body.get("total_steps").cloned().unwrap_or(json!(0)),
+            "elapsed_ms": body.get("elapsed_ms").cloned().unwrap_or(json!(0)),
+            "stats": body.get("stats").cloned().unwrap_or(json!({})),
+            "results": full_records,
+        });
+        let full_bytes = serde_json::to_vec_pretty(&full_doc).map(|v| v.len()).unwrap_or(0);
+        let write_res = tokio::task::spawn_blocking(move || {
+            crate::render_cli::write_job_json_atomic(&results_path_buf, &full_doc).map(|_| full_bytes)
+        })
+        .await;
+        match write_res {
+            Ok(Ok(bytes)) => {
+                body["results_path"] = json!(results_path_str);
+                body["results_bytes"] = json!(bytes);
+            }
+            Ok(Err(e)) => {
+                body["results_path"] = Value::Null;
+                body["results_write_error"] = json!(format!("Failed to write full results JSON: {e}"));
+            }
+            Err(e) => {
+                body["results_write_error"] = json!(format!("Results writer task failed: {e}"));
+            }
+        }
+        let shaped = pe::shape_plan_response(body, max_chars);
+        serde_json::to_string(&shaped).unwrap_or_else(|_| r#"{"success":false}"#.into())
     }
 }
 
@@ -8337,7 +9429,22 @@ impl ReaperUnifiedServer {
         description = r#"List insert FX plugins on a track's FX chain with names, enabled state, presets, parameter counts and instrument index (track_index=-1 for master). For FX attached to a media item's take use take_fx_get_list. Read-only."#
     )]
     async fn fx_get_chain(&self, Parameters(params): Parameters<FxTrackParams>) -> String {
-        self.execute_read_only("fx.get_chain", json!({"track_index": params.track_index}))
+        if let Err(e) = validate_track_selector_opt(
+            params.track_index,
+            params.track_guid.as_deref(),
+            params.track_name.as_deref(),
+            -1,
+            "fx_get_chain",
+            true,
+        ) {
+            return command_error("INVALID_PARAMETER", e);
+        }
+        let sel = track_selector_fields(
+            params.track_index,
+            params.track_guid.as_deref(),
+            params.track_name.as_deref(),
+        );
+        self.execute_read_only("fx.get_chain", merge_selector_map(json!({}), sel))
             .await
     }
 
@@ -8368,24 +9475,34 @@ impl ReaperUnifiedServer {
                 "max_results must be between 1 and 2000 (or pass 0 / all=true for all parameters)",
             );
         }
+        if let Err(e) = validate_track_selector_opt(
+            params.track_index,
+            params.track_guid.as_deref(),
+            params.track_name.as_deref(),
+            -1,
+            "fx_get_params",
+            true,
+        ) {
+            return command_error("INVALID_PARAMETER", e);
+        }
         let compact = params.compact.unwrap_or(false);
         let include_raw = params.raw.unwrap_or(false);
+        let gp_args = merge_selector_map(
+            json!({
+                "fx_index": params.fx_index,
+                "max_results": if all_params { Value::Null } else { json!(params.max_results) },
+                "all": all_params,
+                "param_indices": params.param_indices,
+                "param": params.param,
+                "name_contains": params.name_contains,
+                "offset": params.offset,
+                "min_index": params.min_index,
+                "max_index": params.max_index,
+            }),
+            track_selector_fields(params.track_index, params.track_guid.as_deref(), params.track_name.as_deref()),
+        );
         let raw = self
-            .execute_read_only(
-                "fx.get_params",
-                json!({
-                    "track_index": params.track_index,
-                    "fx_index": params.fx_index,
-                    "max_results": if all_params { Value::Null } else { json!(params.max_results) },
-                    "all": all_params,
-                    "param_indices": params.param_indices,
-                    "param": params.param,
-                    "name_contains": params.name_contains,
-                    "offset": params.offset,
-                    "min_index": params.min_index,
-                    "max_index": params.max_index,
-                }),
-            )
+            .execute_read_only("fx.get_params", gp_args)
             .await;
         let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else {
             return raw;
@@ -8484,23 +9601,37 @@ impl ReaperUnifiedServer {
 
     #[tool(description = "Add one FX (fx_name) or several FX in order (fx_names) to multiple tracks (-1 master allowed) in one named undo step. Optionally applies and verifies preset_name and sets enabled state on every added FX. All tracks validated before any add; returns actual new fx_index per added FX plus per-track added/errors lists. Prefer over repeated fx_add or bridge_batch_execute.")]
     async fn fx_batch_add(&self, Parameters(params): Parameters<FxBatchAddParams>) -> String {
-        if params.track_indices.is_empty() || params.track_indices.len() > 100 {
-            return command_error("INVALID_PARAMETER", "track_indices must contain 1-100 indices");
+        let ti_len = params.track_indices.as_ref().map(Vec::len);
+        let tg_len = params.track_guids.as_ref().map(Vec::len);
+        if (ti_len.is_some() == tg_len.is_some())
+            || ti_len.is_some_and(|n| n == 0 || n > 100)
+            || tg_len.is_some_and(|n| n == 0 || n > 100)
+        {
+            return command_error("INVALID_PARAMETER", "Give either track_indices or track_guids (exactly one, 1-100 items)");
+        }
+        if params.track_guids.as_ref().is_some_and(|gs| gs.iter().any(|g| g.trim().is_empty())) {
+            return command_error("INVALID_PARAMETER", "track_guids entries must be non-empty strings");
         }
         if params.fx_name.is_some() == params.fx_names.is_some() {
             return command_error("INVALID_PARAMETER", "Give exactly one of fx_name or fx_names");
         }
-        self.execute_mutation(
-            "fx.batch_add",
-            json!({
-                "track_indices": params.track_indices,
+        let mut badd_args = json!({
                 "fx_name": params.fx_name,
                 "fx_names": params.fx_names,
                 "preset_name": params.preset_name,
                 "enabled": params.enabled,
                 "continue_on_error": params.continue_on_error,
                 "dry_run": params.dry_run,
-            }),
+        });
+        if let Some(ti) = params.track_indices {
+            badd_args["track_indices"] = json!(ti);
+        }
+        if let Some(g) = params.track_guids {
+            badd_args["track_guids"] = json!(g);
+        }
+        self.execute_mutation(
+            "fx.batch_add",
+            badd_args,
             "fx_batch_add",
         )
         .await
@@ -8513,6 +9644,7 @@ impl ReaperUnifiedServer {
             json!({
                 "targets": params.targets,
                 "track_indices": params.track_indices,
+                "track_guids": params.track_guids,
                 "fx_index": params.fx_index,
                 "fx_name": params.fx_name,
                 "enabled": params.enabled,
@@ -8533,6 +9665,7 @@ impl ReaperUnifiedServer {
             json!({
                 "targets": params.targets,
                 "track_indices": params.track_indices,
+                "track_guids": params.track_guids,
                 "fx_index": params.fx_index,
                 "fx_name": params.fx_name,
                 "preset_name": params.preset_name,
@@ -9657,8 +10790,9 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
-        description = r#"Render master mix to file (wav/mp3/ogg/flac/aiff). Bounds: exact start_time+end_time (RENDER_BOUNDSFLAG=0) or render_bounds (default project). `track_indices` Solo-In-Place isolation (#24); also exclude/solo/mute_tracks. WAV `sample_format` float32/int16/int24 verified per header (`format_matches_requested`); `preserve_dirty: true` restores IsProjectDirty. `async: true` -> job_id for track_job_status; `render_via_cli: true` renders in child `reaper -renderproject` process so live bridge stays free (cancel via track_job_cancel). Returns peak_dbfs, silent, render_wall_seconds, render_speed_ratio, slow_render advisory. Marks project dirty unless preserve_dirty."#
+        description = r#"Render master mix to wav/mp3/ogg/flac/aiff (project window by default; exact start_time/end_time; track_indices SIP isolation restored after). Optional analyze/compare_to/metrics_only compute Rust loudness metrics and baseline comparison in one call; mutes_verified checks post-render mutes. async: true -> job_id (track_job_status); render_via_cli: true renders in child process without blocking live bridge. preserve_dirty restores clean dirty flag; sample_format float32/int16/int24 header-verified."#
     )]
+
     async fn render_project(&self, Parameters(params): Parameters<RenderProjectParams>) -> String {
         let path = match host::safe_path(&params.output_path) {
             Ok(p) => p.to_string_lossy().into_owned(),
@@ -9695,6 +10829,15 @@ impl ReaperUnifiedServer {
         };
         if delay > 0.0 {
             tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+        }
+        if params.track_indices.is_some() && params.track_guids.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give either track_indices or track_guids, not both",
+            );
+        }
+        if params.track_guids.as_ref().is_some_and(|g| g.is_empty() || g.iter().any(|s| s.trim().is_empty())) {
+            return command_error("INVALID_PARAMETER", "track_guids must be non-empty array of non-empty GUID strings");
         }
         if params.track_indices.is_some() && params.exclude_track_indices.is_some() {
             return command_error(
@@ -9768,6 +10911,17 @@ impl ReaperUnifiedServer {
         };
         let expected_sf_label = resolved_sf.as_ref().map(|x| x.0.clone());
         let expected_sf_bits = resolved_sf.as_ref().map(|x| x.2);
+        let analysis_spec = match crate::render_metrics::RenderAnalysisSpec::from_inputs(
+            params.analyze,
+            params.analyze_window.clone(),
+            params.compare_to.as_ref(),
+            params.compare_compact,
+            params.compare_normalize.as_deref(),
+            params.metrics_only,
+        ) {
+            Ok(s) => s,
+            Err(e) => return command_error("INVALID_PARAMETER", e),
+        };
         let render_args_job = json!({
             "output_path": path.clone(),
             "start_time": params.start_time,
@@ -9779,6 +10933,7 @@ impl ReaperUnifiedServer {
             "format_code": format_code,
             "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
             "track_indices": params.track_indices.clone(),
+            "track_guids": params.track_guids.clone(),
             "exclude_track_indices": params.exclude_track_indices.clone(),
             "solo_tracks": params.solo_tracks.clone(),
             "mute_tracks": params.mute_tracks.clone(),
@@ -9804,24 +10959,33 @@ impl ReaperUnifiedServer {
                     expected_sf_label.clone(),
                     expected_sf_bits,
                     is_wav_target,
+                    analysis_spec.clone(),
                 )
                 .await;
         }
         if params.run_async {
-            let render_args = render_args_job;
-            return self
+            let job_id = uuid::Uuid::new_v4().simple().to_string();
+            let raw = self
                 .execute_bridge_with_timeout(
                     "render.job_start",
                     json!({
                         "kind": "render.project",
-                        "job_id": uuid::Uuid::new_v4().simple().to_string(),
+                        "job_id": job_id,
                         "include_plan": params.include_plan,
-                        "render_args": render_args,
+                        "render_args": render_args_job,
+                        "analysis_request": analysis_spec.as_ref().and_then(|sp| serde_json::to_value(sp).ok()).unwrap_or(Value::Null),
                     }),
                     Some("MCP: render_project".into()),
                     Duration::from_secs(30),
                 )
                 .await;
+            return finalize_async_render_start_response(
+                self.bridge.lua_root(),
+                &job_id,
+                raw,
+                &analysis_spec,
+            )
+            .await;
         }
         let raw = self
             .execute_bridge_with_timeout(
@@ -9837,6 +11001,7 @@ impl ReaperUnifiedServer {
                     "format_code": format_code,
                     "sound_threshold_db": params.sound_threshold_db.unwrap_or(-60.0),
                     "track_indices": params.track_indices,
+                    "track_guids": params.track_guids,
                     "exclude_track_indices": params.exclude_track_indices,
                     "solo_tracks": params.solo_tracks,
                     "mute_tracks": params.mute_tracks,
@@ -9850,7 +11015,7 @@ impl ReaperUnifiedServer {
                 Duration::from_secs(600),
             )
             .await;
-        let enhanced = enhance_render_result_json_with(
+        let mut enhanced = enhance_render_result_json_with(
             raw,
             params
                 .slow_render_ratio
@@ -9862,9 +11027,11 @@ impl ReaperUnifiedServer {
             && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
         {
             apply_format_match_check(data, exp_sf, expected_sf_bits.unwrap_or(0));
-            return serde_json::to_string_pretty(&payload).unwrap_or(enhanced);
+            if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                enhanced = s;
+            }
         }
-        enhanced
+        apply_analysis_to_raw_data(enhanced, &analysis_spec, "render.project").await
     }
 
     #[tool(
@@ -9913,6 +11080,15 @@ impl ReaperUnifiedServer {
         if let Err(error) = check_finite_min(params.end_time, "end_time", 0.0) {
             return command_error("VALUE_OUT_OF_RANGE", error);
         }
+        if params.track_indices.is_some() && params.track_guids.is_some() {
+            return command_error(
+                "INVALID_PARAMETER",
+                "Give either track_indices or track_guids, not both",
+            );
+        }
+        if params.track_guids.as_ref().is_some_and(|g| g.is_empty() || g.iter().any(|s| s.trim().is_empty())) {
+            return command_error("INVALID_PARAMETER", "track_guids must be non-empty array of non-empty GUID strings");
+        }
         if params.track_indices.as_ref().is_some_and(Vec::is_empty) {
             return command_error(
                 "INVALID_PARAMETER",
@@ -9934,6 +11110,7 @@ impl ReaperUnifiedServer {
         let render_args_job = json!({
             "output_folder": folder.clone(),
             "track_indices": params.track_indices.clone(),
+            "track_guids": params.track_guids.clone(),
             "through_master": params.through_master,
             "start_time": params.start_time,
             "end_time": params.end_time,
@@ -9946,6 +11123,17 @@ impl ReaperUnifiedServer {
             "render_cfg_base64": render_cfg_b64.clone(),
             "sample_format": expected_sf_label.clone(),
         });
+        let analysis_spec = match crate::render_metrics::RenderAnalysisSpec::from_inputs(
+            params.analyze,
+            params.analyze_window.clone(),
+            params.compare_to.as_ref(),
+            params.compare_compact,
+            params.compare_normalize.as_deref(),
+            params.metrics_only,
+        ) {
+            Ok(s) => s,
+            Err(e) => return command_error("INVALID_PARAMETER", e),
+        };
         if params.render_via_cli {
             if params.through_master {
                 return command_error(
@@ -9968,24 +11156,33 @@ impl ReaperUnifiedServer {
                     expected_sf_label.clone(),
                     expected_sf_bits,
                     true,
+                    analysis_spec.clone(),
                 )
                 .await;
         }
         if params.run_async {
-            let render_args = render_args_job;
-            return self
+            let job_id = uuid::Uuid::new_v4().simple().to_string();
+            let raw = self
                 .execute_bridge_with_timeout(
                     "render.job_start",
                     json!({
                         "kind": "render.stems",
-                        "job_id": uuid::Uuid::new_v4().simple().to_string(),
+                        "job_id": job_id,
                         "include_plan": params.include_plan,
-                        "render_args": render_args,
+                        "render_args": render_args_job,
+                        "analysis_request": analysis_spec.as_ref().and_then(|sp| serde_json::to_value(sp).ok()).unwrap_or(Value::Null),
                     }),
                     Some("MCP: render_stems".into()),
                     Duration::from_secs(30),
                 )
                 .await;
+            return finalize_async_render_start_response(
+                self.bridge.lua_root(),
+                &job_id,
+                raw,
+                &analysis_spec,
+            )
+            .await;
         }
         let raw = self
             .execute_bridge_with_timeout(
@@ -9993,6 +11190,7 @@ impl ReaperUnifiedServer {
                 json!({
                     "output_folder": folder,
                     "track_indices": params.track_indices,
+                    "track_guids": params.track_guids,
                     "through_master": params.through_master,
                     "start_time": params.start_time,
                     "end_time": params.end_time,
@@ -10009,7 +11207,7 @@ impl ReaperUnifiedServer {
                 Duration::from_secs(900),
             )
             .await;
-        let enhanced = enhance_render_result_json_with(
+        let mut enhanced = enhance_render_result_json_with(
             raw,
             params
                 .slow_render_ratio
@@ -10021,9 +11219,11 @@ impl ReaperUnifiedServer {
             && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
         {
             apply_format_match_check(data, exp_sf, expected_sf_bits.unwrap_or(0));
-            return serde_json::to_string_pretty(&payload).unwrap_or(enhanced);
+            if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                enhanced = s;
+            }
         }
-        enhanced
+        apply_analysis_to_raw_data(enhanced, &analysis_spec, "render.stems").await
     }
 
     #[tool(
@@ -10410,6 +11610,7 @@ impl ReaperUnifiedServer {
             };
             match serde_json::from_str::<Value>(&text) {
                 Ok(mut job) => {
+                    job = ensure_job_render_analysis(&job_path, job).await;
                     let dialogs = crate::win32::find_reaper_modal_dialogs();
                     let mut data = json!({
                         "job_id": job_id, "job_state": job.get("state"),
@@ -10423,10 +11624,12 @@ impl ReaperUnifiedServer {
                             .get("kind")
                             .and_then(Value::as_str)
                             .or_else(|| job.get("action").and_then(Value::as_str))
-                            .unwrap_or("");
+                            .unwrap_or("")
+                            .to_string();
                         if job.get("state").and_then(Value::as_str) == Some("finished")
+                            && res_v.get("analysis_done").and_then(Value::as_bool) != Some(true)
                             && matches!(
-                                kind,
+                                kind.as_str(),
                                 "render.project" | "render.stems" | "render.fx_chain_to_file"
                             )
                         {
@@ -10446,6 +11649,11 @@ impl ReaperUnifiedServer {
                             }
                             data["job"] = job.clone();
                         }
+                        if res_v.get("analysis_done").and_then(Value::as_bool) == Some(true)
+                            && job.get("analysis_request").and_then(|a| a.get("metrics_only")).and_then(Value::as_bool) == Some(true)
+                        {
+                            res_v = crate::render_metrics::project_metrics_only(&res_v, &kind);
+                        }
                         if let Some(dobj) = data.as_object_mut() {
                             dobj.insert("result".into(), res_v.clone());
                             if let Some(files) = res_v.get("files").cloned() {
@@ -10460,6 +11668,7 @@ impl ReaperUnifiedServer {
                             copy_render_summary_fields(&res_v, dobj);
                         }
                     }
+                    strip_internal_analysis_keys(&mut data);
                     return serde_json::to_string_pretty(&json!({
                         "success": true, "engine": "rust_disk", "data": data,
                     }))
@@ -10480,7 +11689,7 @@ impl ReaperUnifiedServer {
                 && let Ok(j) = serde_json::from_str::<Value>(&text)
             {
                 last_job = Some(j.clone());
-                let state = j.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                let state = j.get("state").and_then(Value::as_str).unwrap_or("unknown").to_string();
                 let dialogs = crate::win32::find_reaper_modal_dialogs();
                 let err_dlg = dialogs.iter().find(|d| {
                     let t = d.title.to_ascii_lowercase();
@@ -10510,6 +11719,12 @@ impl ReaperUnifiedServer {
                 }
 
                 if state == "finished" || state == "failed" {
+                    let j = if state == "finished" {
+                        ensure_job_render_analysis(&job_path, j).await
+                    } else {
+                        j
+                    };
+                    let state = state.as_str();
                     let verified_flag = j.get("verified").and_then(Value::as_bool) == Some(true);
                     let mut file_size_stable: Option<bool> = None;
                     if state == "finished"
@@ -10567,10 +11782,12 @@ impl ReaperUnifiedServer {
                             .get("kind")
                             .and_then(Value::as_str)
                             .or_else(|| j.get("action").and_then(Value::as_str))
-                            .unwrap_or("");
+                            .unwrap_or("")
+                            .to_string();
                         if state == "finished"
+                            && res_v.get("analysis_done").and_then(Value::as_bool) != Some(true)
                             && matches!(
-                                kind,
+                                kind.as_str(),
                                 "render.project" | "render.stems" | "render.fx_chain_to_file"
                             )
                         {
@@ -10585,6 +11802,11 @@ impl ReaperUnifiedServer {
                             {
                                 res_v = d.clone();
                             }
+                        }
+                        if res_v.get("analysis_done").and_then(Value::as_bool) == Some(true)
+                            && j.get("analysis_request").and_then(|a| a.get("metrics_only")).and_then(Value::as_bool) == Some(true)
+                        {
+                            res_v = crate::render_metrics::project_metrics_only(&res_v, &kind);
                         }
                         if let Some(fm) = res_v.get("format_matches_requested").cloned() {
                             data_body["format_matches_requested"] = fm;
@@ -10606,6 +11828,7 @@ impl ReaperUnifiedServer {
                     if let Some(jerr) = j.get("error") {
                         data_body["job_error"] = jerr.clone();
                     }
+                    strip_internal_analysis_keys(&mut data_body);
                     return serde_json::to_string_pretty(&json!({
                         "success": success, "engine": "rust_disk", "data": data_body,
                     }))
@@ -11173,20 +12396,33 @@ impl ReaperUnifiedServer {
 
     #[tool(
         name = "fx_set_param",
-        description = r#"Set FX parameter with readback (or write-only `verify_readback: false`). Units: numeric `value` is DISPLAY (dB/Hz) unless normalized=true or raw=true; 0..1 position -> `normalized_value`. `formatted_value` and `value` accept both `.` and `,` decimal separators (locale displays like `0,71`). `param` = index or name (`param_index` alias; output returns both). Round-trip fx_get_params: `value`->`value`, `normalized_value`->`normalized_value`. Quantized steps within `tolerance` return `verified=true, exact=false, quantized=true, coerced=true` without settle. Async plugins (Ozone): never extrapolates; if immediate readback mismatches, polls `settle_timeout_ms` (default 2500, 0=off) until TWO consecutive post-write readbacks agree with target and each other (<=3 idempotent rewrites); timeout -> ASYNC_SETTLE_TIMEOUT. `verified` and `readback_verified` agree and all after-fields come from the same settled read. Cached-getter/bypassed VSTs (Neutron 5 modules): `verify_readback: false` writes once with no settle/getter check -> `success: true, written: true, readback_verified: false, readback_skipped: true` (verify via render + compare_audio_files). 1..128 writes in one undo: `fx_batch_set_params_normalized`. `verified` is host readback only; `verify_audio=true` renders before/after (`verify_seconds` or verify_start_time/end_time) for `audible_effect` (`revert_if_silent` restores). Track FX: track_index (-1=master); take FX: item_index."#
+        description = r#"Set FX parameter with host readback (verify_readback:false = write once). Numeric value is DISPLAY units (dB/Hz) unless normalized=true or raw=true; normalized_value is 0..1. param = index or name. Address track FX by track_index/track_guid or take FX by item_index/item_guid. Do not blind-retry after outcome_unknown timeout. For 1..128 batch writes use fx_batch_set_params_normalized. verify_audio renders before/after windows."#
     )]
+
     async fn fx_set_param(&self, Parameters(params): Parameters<FxSetParamParams>) -> String {
         if params.track_index.is_some_and(|t| t < -1) {
             return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1");
         }
+        if let Err(e) = validate_track_selector_opt(
+            params.track_index,
+            params.track_guid.as_deref(),
+            params.track_name.as_deref(),
+            -1,
+            "fx_set_param",
+            false,
+        ) {
+            return command_error("INVALID_PARAMETER", e);
+        }
         if params.track_index.is_none()
+            && params.track_guid.is_none()
+            && params.track_name.is_none()
             && params.item_index.is_none()
             && params.item_guid.is_none()
             && params.guid.is_none()
         {
             return command_error(
                 "INVALID_PARAMETER",
-                "track_index (or item_index/item_guid for take FX) is required",
+                "track_index (or track_guid / item_index / item_guid for take FX) is required",
             );
         }
         if params.fx_index < 0 {
@@ -11249,6 +12485,16 @@ impl ReaperUnifiedServer {
             "normalized": params.normalized, "raw": params.raw,
             "item_index": params.item_index, "item_guid": params.item_guid.as_ref().or(params.guid.as_ref()), "take_index": params.take_index,
         });
+        for (k, v) in track_selector_fields(params.track_index, params.track_guid.as_deref(), params.track_name.as_deref()) {
+            args[k] = v;
+        }
+        if params.track_guid.is_some() {
+            args["track_index"] = Value::Null;
+            args["track_guid"] = json!(params.track_guid);
+        } else if params.track_name.is_some() {
+            args["track_index"] = Value::Null;
+            args["track_name"] = json!(params.track_name);
+        }
         if let Some(v) = &params.value {
             args["value"] = match v {
                 FxParamInput::Number(n) => {
@@ -11284,7 +12530,7 @@ impl ReaperUnifiedServer {
             let Some(verify_track_index) = params.track_index else {
                 return command_error(
                     "INVALID_PARAMETER",
-                    "verify_audio requires explicit track_index",
+                    "verify_audio currently requires numeric track_index (not track_guid)",
                 );
             };
             let verify_req = crate::analysis_tools::FxAudioVerifyRequest {
@@ -11370,8 +12616,15 @@ impl ReaperUnifiedServer {
         &self,
         Parameters(params): Parameters<FxBatchSetParamNormalizedParams>,
     ) -> String {
-        if params.track_index < -1 {
-            return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1 (-1 = master)");
+        if let Err(e) = validate_track_selector_opt(
+            params.track_index,
+            params.track_guid.as_deref(),
+            params.track_name.as_deref(),
+            -1,
+            "fx_batch_set_params_normalized",
+            true,
+        ) {
+            return command_error("INVALID_PARAMETER", e);
         }
         if params.fx_index < 0 {
             return command_error("VALUE_OUT_OF_RANGE", "fx_index must be >= 0");
@@ -11404,12 +12657,11 @@ impl ReaperUnifiedServer {
         let raw = self
             .execute_mutation(
                 "fx.batch_set_params_normalized",
-                json!({
-                    "track_index": params.track_index,
+                merge_selector_map(json!({
                     "fx_index": params.fx_index,
                     "values": values_json,
                     "verify_readback": params.verify_readback,
-                }),
+                }), track_selector_fields(params.track_index, params.track_guid.as_deref(), params.track_name.as_deref())),
                 "fx_batch_set_params_normalized",
             )
             .await;
@@ -11935,6 +13187,9 @@ impl ReaperUnifiedServer {
         description = r#"Batched FX parameter writes in ONE bridge call and ONE undo block — ideal for ReaXComp band setups or 10-track mix passes (replaces 30-60 sequential fx_set_param roundtrips and settle sleeps). `entries` is a native array (or JSON string) of 1..500 objects `{track_index?, fx_index, param (index or name, or param_index), value (display units) | normalized_value (0..1) | formatted_value, raw?, normalized?, tolerance?, verify_readback?, item_index?}`. All entries are validated up front via pure planning — any invalid entry returns error with ZERO writes unless `allow_partial: true`. Applies direct writes with one immediate readback pass per entry (NO async settle-poll loops) and shared tolerance (default 0.002 normalized; per-entry `tolerance` overrides). `verify_readback: false` (top-level default or per-entry override) writes once with no getter comparison (`readback_skipped: true`, `success: true` on write completion) — use for cached-getter VST3s (Neutron modules) and verify via render. Top-level `success` is false whenever any entry fails (`data.success` false). Returns `{success, partial, total, applied, failed, exact_count, quantized_count, results, errors}`. For async plugins like Ozone where queued writes land later, use fx_set_param individually. Supports dry_run."#
     )]
     async fn fx_batch_set_params(&self, Parameters(params): Parameters<FxBatchSetParamsParams>) -> String {
+        if let Err(e) = validate_track_selector_opt(params.track_index, params.track_guid.as_deref(), params.track_name.as_deref(), -1, "fx_batch_set_params", false) {
+            return command_error("INVALID_PARAMETER", e);
+        }
         if params.track_index.is_some_and(|t| t < -1) {
             return command_error("VALUE_OUT_OF_RANGE", "track_index must be >= -1");
         }
@@ -11949,12 +13204,12 @@ impl ReaperUnifiedServer {
         let raw = self
             .execute_mutation(
                 "fx.batch_set_params",
-                json!({
-                    "track_index": params.track_index, "entries": params.entries,
+                merge_selector_map(json!({
+                    "entries": params.entries,
                     "tolerance": params.tolerance, "allow_partial": params.allow_partial,
                     "verify_readback": params.verify_readback,
                     "dry_run": params.dry_run,
-                }),
+                }), track_selector_fields(params.track_index, params.track_guid.as_deref(), params.track_name.as_deref())),
                 "fx_batch_set_params",
             )
             .await;
@@ -13161,8 +14416,24 @@ impl ReaperUnifiedServer {
     }
 
     #[tool(
+        name = "plan_execute",
+        description = r#"Declarative multi-step pipeline in ONE MCP call with $ref chaining, per-step expect/pick, preflight validation and greedy server-side bridge batching (avoids N MCP turns AND avoids N ~62 ms bridge inbox hops of sequential calls). Each step (1..200) has exactly one target: `tool` (+`args` domain args), `bridge` (+`args` dot bridge command run via batch.execute), `api` (+`args` named map or positional array for ReaScript method run via reaper.api_call with track_index/fx_index/param_index friendly aliases), or `lua`/`script_path` (+`args` passed to Lua global `args` via script.run with atomic_undo=true, suppress_undo=false defaults). Options per step: `id` (referenced as $id.path; $0/$1 index refs and $prev/$results also work; `${path}` interpolates inside strings, exact `$path` substitutes native JSON value without stringification; forgiving `data` unwrap so $step.files and $step.data.files both resolve), `expect` ({path, op, value, tol?}, array, or path string = truthy; ops eq, ne, gt, gte, lt, lte, abs_diff_lte (tol default 0.01), truthy, not_null, not_empty, contains, in, len_eq, len_gte; expect.value supports $ref), `pick` (dotted paths into compact summary), `timeout_seconds`, `atomic`, `suppress_undo`/`atomic_undo`. Greedy consecutive `bridge`/`api` grouping into batch.execute (<=100 commands/group, atomic default true passed explicitly with stop_on_error) breaks before steps referencing variables produced inside current group or $prev/$results, after any step with `expect`, and on `atomic` mismatch — so assertions and $ref chains run without losing batch speed. `on_error` "stop" (default) or "continue" (dependent steps skipped with reason dependency_failed). `preflight` (default true): local step/tool/command/api-name/id/arg-schema validation up front (executed_steps=0 on failure) PLUS side-effect-free batch.execute dry_run of `api` steps right before each group executes (reaper.api_call dry_run runs api_lua_validate_args before target call — checks types/track existence and includes Lua signature in preflight errors without calling ReaScript; arbitrary non-api bridge handlers are NOT dry-run invoked). Expect failure is post-execution: reports step executed OK + check failed and does NOT auto-undo already executed steps (undo_hint and undo labels provided). `output_results_json_path` optional (default <bridge_root>/logs/plan_execute_results/<uuid>.json) writes full per-step results + timings JSON atomically (on completion AND failure) and response returns compact summary bounded by `max_response_chars` (default 8192): {success, total_steps, completed, failed, skipped, failed_index, preflight_failed, elapsed_ms, stats: {bridge_batches, bridge_cmds, tool_calls, lua_calls, renders_done, preflight_batches}, results_path, results_bytes, undo_hint, errors, steps: [{index, id, ok, summary}], omitted?} (failure rows kept, middle success rows omitted with `omitted` count when budget exceeded)."#
+    )]
+    async fn plan_execute(
+        &self,
+        Parameters(params): Parameters<crate::plan_execute::PlanExecuteParams>,
+    ) -> String {
+        let _ = params;
+        command_error(
+            "INTERNAL_ROUTING",
+            "plan_execute is dispatched by ServerHandler::call_tool; call it through MCP tools/call or reaper_tool_call",
+        )
+    }
+
+
+    #[tool(
         name = "reaper_tool_call",
-        description = r#"Run a domain tool by exact `name` with `arguments` (native JSON object PREFERRED — no double-encoding of nested code/args; JSON string also accepted), or typed multi-tool transaction via `calls: [{name, arguments}, ...]` (omit `name`). `render_project` is a direct compact anchor; `script_run` is a direct compact anchor with `--profile mix`/`mixing`. Single mode: non-read-only targets need prior reaper_tool_describe, `dry_run: true` (in `arguments` or top-level), or `confirm: true`; unreviewed mutations return DESCRIBE_REQUIRED with input_schema and change nothing. dry_run on tools without dry_run in schema returns DRY_RUN_UNSUPPORTED. Arguments pre-checked against input_schema (INVALID_PARAMETER with unknown_fields/valid_properties; full input_schema only with include_schema=true). Respects profile/read_only gates. Legacy names auto-translate with deprecation_warning. Optional `undo_label`. `calls` mode: all steps schema-validated up front (zero steps run on error), one shared undo group (`undo_label`, default "MCP: batch_call"), `atomic: true` (default) rolls back on failure ({success:false, failed_index, rolled_back, error, completed}); `atomic: false` keeps completed steps (`stop_on_error` default true)."#
+        description = r#"Call domain tool by `name` with `arguments` (native object preferred), or batch `calls: [{name, arguments, pick?}]` (omit `name`). Mutating targets need prior reaper_tool_describe, `dry_run: true` (if schema supports it) or `confirm: true` (`DESCRIBE_REQUIRED` returns input_schema with zero side effects; `DRY_RUN_UNSUPPORTED` on tools without dry_run). Args schema-checked (`INVALID_PARAMETER` on unknown fields). Legacy names auto-translate. `calls` (1..100) pre-validates all steps up front, uses one shared undo label (`undo_label`, default "MCP: batch_call") with `atomic` rollback (default true; `stop_on_error` on atomic=false) — skips bridge undo transaction entirely for read-only/dry_run-only batches. Token-lean batch outputs: `include_results: false`, top-level/per-step `pick` dotted paths, or `output_results_json_path` (writes full results file and returns results_path + compact summaries)."#
     )]
     async fn reaper_tool_call(
         &self,
@@ -13186,10 +14457,15 @@ impl ReaperUnifiedServer {
             return command_error("INVALID_PARAMETER", "sends must be a non-empty array");
         }
         for (i, s) in params.sends.iter().enumerate() {
-            if s.source_track < 0 || s.dest_track < 0 || s.source_track == s.dest_track {
+            if let Err(e) = validate_track_selector_opt(s.source_track, s.source_track_guid.as_deref(), None, 0, &format!("sends[{i}].source_track"), true)
+                .and_then(|_| validate_track_selector_opt(s.dest_track, s.dest_track_guid.as_deref(), None, 0, &format!("sends[{i}].dest_track"), true))
+            {
+                return command_error("INVALID_PARAMETER", e);
+            }
+            if let (Some(st), Some(dt)) = (s.source_track, s.dest_track) && st == dt {
                 return command_error(
                     "VALUE_OUT_OF_RANGE",
-                    format!("sends[{i}]: source/dest track indices >= 0 and must differ"),
+                    format!("sends[{i}]: source/dest tracks must differ"),
                 );
             }
             if s.volume_db.is_some_and(|v| !v.is_finite())
@@ -13232,10 +14508,13 @@ impl ReaperUnifiedServer {
             return command_error("INVALID_PARAMETER", "sends must contain 1-200 entries");
         }
         for (i, s) in params.sends.iter().enumerate() {
-            if s.track_index < 0 || s.send_index < 0 {
+            if let Err(e) = validate_track_selector_opt(s.track_index, s.track_guid.as_deref(), None, 0, &format!("sends[{i}]"), true) {
+                return command_error("INVALID_PARAMETER", e);
+            }
+            if s.send_index < 0 {
                 return command_error(
                     "VALUE_OUT_OF_RANGE",
-                    format!("sends[{i}]: track_index and send_index must be >= 0"),
+                    format!("sends[{i}]: send_index must be >= 0"),
                 );
             }
             if s.volume_db.is_some_and(|v| !v.is_finite())
@@ -13261,10 +14540,13 @@ impl ReaperUnifiedServer {
             return command_error("INVALID_PARAMETER", "sends must contain 1-200 entries");
         }
         for (i, s) in params.sends.iter().enumerate() {
-            if s.track_index < 0 || s.send_index < 0 {
+            if let Err(e) = validate_track_selector_opt(s.track_index, s.track_guid.as_deref(), None, 0, &format!("sends[{i}]"), true) {
+                return command_error("INVALID_PARAMETER", e);
+            }
+            if s.send_index < 0 {
                 return command_error(
                     "VALUE_OUT_OF_RANGE",
-                    format!("sends[{i}]: track_index and send_index must be >= 0"),
+                    format!("sends[{i}]: send_index must be >= 0"),
                 );
             }
         }
@@ -14079,12 +15361,13 @@ impl ReaperUnifiedServer {
         }
         if let Some(args) = &params.args
             && !args.is_array()
+            && !args.is_object()
             && !args.is_string()
             && !args.is_null()
         {
             return command_error(
                 "INVALID_PARAMETER",
-                "args must be an array or a JSON array string",
+                "args must be a positional array, a named arguments object map (with friendly track_index/fx_index/param_index aliases) or a JSON string",
             );
         }
         let val = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
@@ -15560,9 +16843,16 @@ impl ServerHandler for ReaperUnifiedServer {
             project_before,
         );
 
+        let plan_exec_args = if effective_request.name.as_ref() == "plan_execute" {
+            Some(effective_request.arguments.clone().unwrap_or_default())
+        } else {
+            None
+        };
         let dispatch = std::panic::AssertUnwindSafe(async move {
             if let Some(resp) = pre_blocked {
                 Ok(resp)
+            } else if let Some(pe_args) = plan_exec_args {
+                Ok(self.dispatch_plan_execute(pe_args, context).await)
             } else if let Some(plan) = batch_plan {
                 Ok(self.run_tool_calls_batch(plan, context).await)
             } else if let Some((cmd, args, legacy_name)) = direct_exec {
@@ -15730,6 +17020,7 @@ impl ReaperUnifiedServer {
         expected_sf_label: Option<String>,
         expected_sf_bits: Option<u32>,
         is_wav_target: bool,
+        analysis_spec: Option<crate::render_metrics::RenderAnalysisSpec>,
     ) -> String {
         if !timeout_secs.is_finite() || timeout_secs < 1.0 {
             return command_error(
@@ -15904,6 +17195,8 @@ impl ReaperUnifiedServer {
             "render_format_effective",
             "render_bounds_flag",
             "tail_seconds",
+            "mutes_verified",
+            "resolved_tracks",
         ] {
             if let Some(v) = d.get(k).filter(|x| !x.is_null()) {
                 result_map.insert(k.to_string(), v.clone());
@@ -15977,13 +17270,18 @@ impl ReaperUnifiedServer {
             audio_seconds: audio_s,
             timeout: timeout_dur,
             backup_pairs,
+            analysis_request: if run_async {
+                analysis_spec.as_ref().and_then(|s| serde_json::to_value(s).ok())
+            } else {
+                None
+            },
         };
         std::thread::spawn(move || {
             crate::render_cli::run_cli_supervisor(child, sup_cfg);
         });
 
         if run_async {
-            return serde_json::to_string_pretty(&json!({
+            let mut out = json!({
                 "success": true,
                 "engine": "rust_cli_render",
                 "data": {
@@ -15999,8 +17297,12 @@ impl ReaperUnifiedServer {
                     "files_planned": targets,
                     "note": "Out-of-process `reaper -renderproject` child render started. Live REAPER main thread is NOT blocked. Poll track_job_status(job_id) — on poll timeout it returns success=true, wait_timed_out=true (keep polling, NEVER start another render for this window). Cancel cleanly with track_job_cancel(job_id).",
                 }
-            }))
-            .unwrap_or_else(|_| r#"{"success":true}"#.to_string());
+            });
+            if analysis_spec.is_some() {
+                out["data"]["analysis_on_finish"] = json!(true);
+            }
+            return serde_json::to_string_pretty(&out)
+                .unwrap_or_else(|_| r#"{"success":true}"#.to_string());
         }
 
         let await_deadline =
@@ -16041,6 +17343,7 @@ impl ReaperUnifiedServer {
                 let wrapped = json!({"success": true, "engine": "rust_cli_render", "data": res_v})
                     .to_string();
                 let out = enhance(wrapped);
+                let out = apply_analysis_to_raw_data(out, &analysis_spec, kind).await;
                 if let Ok(mut payload) = serde_json::from_str::<Value>(&out)
                     && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
                 {
@@ -16067,6 +17370,7 @@ impl ReaperUnifiedServer {
                         )
                         .await;
                     let out = enhance(fb_raw);
+                    let out = apply_analysis_to_raw_data(out, &analysis_spec, kind).await;
                     if let Ok(mut payload) = serde_json::from_str::<Value>(&out)
                         && payload.get("success").and_then(Value::as_bool) == Some(true)
                         && let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut)
@@ -16409,8 +17713,8 @@ mod tests {
         );
         assert!(router.get("bridge_get_operation_log").is_some());
         assert!(router.get("bridge_get_logs").is_some());
-        assert_eq!(router.list_all().len(), 271);
-        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 268);
+        assert_eq!(router.list_all().len(), 272);
+        assert_eq!(ReaperUnifiedServer::domain_catalog().len(), 269);
         let brs = router.get("bridge_run_script_file").unwrap();
         for f in ["script_path", "engine", "persist", "allow_bridge_script", "dry_run"] {
             assert!(brs.input_schema["properties"].get(f).is_some(), "missing {f}");
@@ -16995,7 +18299,7 @@ mod block11_tests {
             );
         }
         let listed = router.list_all();
-        assert_eq!(listed.len(), 271);
+        assert_eq!(listed.len(), 272);
         let mut names: Vec<_> = listed.iter().map(|t| t.name.as_ref().to_string()).collect();
         names.sort();
         names.dedup();
@@ -17240,7 +18544,7 @@ mod surface_handler_tests {
             surface: ToolSurfaceMode::Typed,
         })
         .await;
-        assert_eq!(typed.list_tools().await.len(), 268);
+        assert_eq!(typed.list_tools().await.len(), 269);
     }
 
     #[tokio::test]
@@ -20013,7 +21317,7 @@ mod issue_43_contract_tests {
         }
     }
 
-    fn write_tone_pcm16(path: &std::path::Path, sr: u32, secs: f64) {
+    pub(super) fn write_tone_pcm16(path: &std::path::Path, sr: u32, secs: f64) {
         let n = (sr as f64 * secs) as usize;
         let mut data = Vec::with_capacity(n * 2);
         for i in 0..n {
@@ -20463,8 +21767,230 @@ mod issue_42_token_economy_tests {
                 }],
                 "total_items": 1, "total_count": 1, "returned": 1, "truncated": false,
             }),
+            "batch.execute" => {
+                let empty = Vec::new();
+                let list = req.args.get("commands").and_then(Value::as_array).unwrap_or(&empty);
+                let is_dry = req.args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                let atomic = req.args.get("atomic").and_then(Value::as_bool).unwrap_or(false);
+                let stop_on_error = atomic || req.args.get("stop_on_error").and_then(Value::as_bool).unwrap_or(true);
+                let mut rows: Vec<Value> = Vec::new();
+                let mut errors: Vec<Value> = Vec::new();
+                let mut failed_at: Option<usize> = None;
+                let mut completed = 0usize;
+                for (pos, c) in list.iter().enumerate() {
+                    let cmd = c.get("command").and_then(Value::as_str).unwrap_or("");
+                    let cargs = c.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let mut step_err: Option<String> = None;
+                    let mut data = json!({});
+                    if cmd == "reaper.api_call" {
+                        let method = cargs.get("method").and_then(Value::as_str).unwrap_or("");
+                        let a = cargs.get("args").cloned().unwrap_or_else(|| json!({}));
+                        let ti = a.get(0).and_then(Value::as_i64).or_else(|| a.get("track_index").and_then(Value::as_i64)).unwrap_or(0);
+                        if is_dry && ti >= 9999 {
+                            step_err = Some(format!("track track not found [number reaper.{method}(MediaTrack track, integer fx, integer param)]"));
+                        } else if !is_dry && ti == 8888 {
+                            step_err = Some("simulated invalid track 8888".into());
+                        } else if is_dry {
+                            data = json!({"dry_run": true, "method": method, "mutating": method.starts_with("TrackFX_Set"), "lua_signature": format!("mock reaper.{method}(MediaTrack track)")});
+                        } else if method == "GetTrack" {
+                            data = json!({"method": method, "ret": ti + 10, "out": {}});
+                        } else {
+                            data = json!({"method": method, "ret": 1, "out": {}});
+                        }
+                    } else if cmd == "track.rename" {
+                        let ti = cargs.get("track_index").and_then(Value::as_i64).unwrap_or(-1);
+                        if ti == 8888 || ti < 0 {
+                            step_err = Some(format!("invalid track_index {ti}"));
+                        } else {
+                            data = json!({"track_index": ti, "name": cargs.get("name").cloned().unwrap_or(json!("")), "verified": true});
+                        }
+                    }
+                    if let Some(em) = step_err {
+                        let row = json!({"index": pos, "command": cmd, "success": false, "error": em});
+                        errors.push(json!({"index": pos, "command": cmd, "error": em}));
+                        rows.push(row);
+                        if failed_at.is_none() { failed_at = Some(pos); }
+                        if stop_on_error { break; }
+                    } else {
+                        completed += 1;
+                        rows.push(json!({"index": pos, "command": cmd, "success": true, "data": data}));
+                    }
+                }
+                json!({
+                    "success": failed_at.is_none(), "completed": completed,
+                    "total_steps": list.len(), "failed_index": failed_at,
+                    "results": rows, "atomic": atomic,
+                    "rolled_back": atomic && failed_at.is_some(),
+                    "undone_steps": if atomic && failed_at.is_some() { completed } else { 0 },
+                    "errors": errors,
+                })
+            }
+            "script.run" => {
+                let a = req.args.get("args").cloned().unwrap_or_else(|| json!({}));
+                let x = a.get("x").and_then(Value::as_i64).unwrap_or(0);
+                json!({"ran": true, "return_value": x + 1, "output": "", "return_count": 1})
+            }
             _ => json!({}),
         }
+    }
+
+
+    #[tokio::test]
+    async fn plan_execute_batches_refs_expects_lua_tool_and_writes_results_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut pipe = Pipe::start(root).await;
+        let wav = root.join("plan46_src.wav");
+        write_tone_wav(&wav, 0.3);
+
+        let args = json!({
+            "steps": [
+                {"api": "GetTrack", "id": "base", "args": {"track_index": 0}},
+                {"bridge": "track.rename", "args": {"track_index": 0, "name": "Grouped"}},
+                {"api": "GetTrack", "args": {"track_index": "$base.ret"}, "expect": {"path": "ret", "op": "eq", "value": 20}},
+                {"lua": "return args.x + 1", "args": {"x": "$0.data.ret"}, "expect": {"path": "return_value", "op": "eq", "value": 11}},
+                {"tool": "analyze_file", "args": {"path": wav.to_string_lossy()}, "pick": ["loudness.integrated_lufs"]}
+            ],
+            "max_response_chars": 20000
+        });
+        let (v, is_err) = pipe.call("plan_execute", args).await;
+        assert!(!is_err && v["success"] == json!(true), "plan_execute must succeed: {v}");
+        assert_eq!(v["total_steps"], json!(5), "{v}");
+        assert_eq!(v["completed"], json!(5), "{v}");
+        assert_eq!(v["failed"], json!(0), "{v}");
+        assert_eq!(v["skipped"], json!(0), "{v}");
+        assert_eq!(v["failed_index"], Value::Null, "{v}");
+        assert_eq!(v["preflight_failed"], json!(false), "{v}");
+        assert_eq!(v["stats"]["bridge_batches"], json!(2), "intra-group $ref must split into 2 groups: {v}");
+        assert_eq!(v["stats"]["bridge_cmds"], json!(3), "{v}");
+        assert_eq!(v["stats"]["tool_calls"], json!(1), "{v}");
+        assert_eq!(v["stats"]["lua_calls"], json!(1), "{v}");
+        assert_eq!(v["stats"]["preflight_batches"], json!(2), "api groups run side-effect-free preflight dry-run: {v}");
+        assert_eq!(v["steps"][0]["summary"]["ret"], json!(10), "{v}");
+        assert_eq!(v["steps"][2]["summary"]["ret"], json!(20), "{v}");
+        assert_eq!(v["steps"][3]["summary"]["return_value"], json!(11), "lua args via $ref resolved: {v}");
+        assert!(v["steps"][4]["summary"]["loudness"]["integrated_lufs"].is_number(), "pick extracts nested path: {v}");
+
+        let results_path = v["results_path"].as_str().expect("results_path string");
+        assert!(std::path::Path::new(results_path).is_file(), "results file written: {results_path}");
+        let disk: Value = serde_json::from_str(&std::fs::read_to_string(results_path).unwrap()).unwrap();
+        assert_eq!(disk["results"].as_array().map(Vec::len), Some(5), "{disk}");
+        assert_eq!(disk["results"][0]["result"]["data"]["ret"], json!(10), "full per-step result saved in file: {disk}");
+
+        {
+            let seen = pipe.seen.lock().unwrap();
+            let live_batches = seen.iter().filter(|(c, a)| c == "batch.execute" && a.get("dry_run") != Some(&json!(true))).count();
+            assert_eq!(live_batches, 2, "exactly 2 live batch.execute round-trips: {seen:?}");
+            assert!(
+                !seen.iter().any(|(c, _)| c == "track.rename"),
+                "bridge steps inside plan groups must run inside batch.execute, not individual bridge hops"
+            );
+        }
+
+        // Also verify dispatch through meta reaper_tool_call works identically (with confirm to skip describe gate).
+        pipe.seen.lock().unwrap().clear();
+        let (mv, merr) = pipe.call("reaper_tool_call", json!({
+            "name": "plan_execute", "confirm": true,
+            "arguments": {"steps": [{"bridge": "track.rename", "args": {"track_index": 1, "name": "MetaPath"}}], "preflight": false}
+        })).await;
+        assert!(!merr && mv["success"] == json!(true), "meta reaper_tool_call -> plan_execute dispatch: {mv}");
+    }
+
+    #[tokio::test]
+    async fn plan_execute_api_preflight_failure_executes_zero_live_group_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pipe = Pipe::start(dir.path()).await;
+        pipe.seen.lock().unwrap().clear();
+
+        let (v, is_err) = pipe.call("plan_execute", json!({
+            "preflight": true,
+            "steps": [
+                {"api": "TrackFX_GetParam", "args": {"track_index": 0, "fx_index": 0, "param_index": 0}},
+                {"api": "TrackFX_GetParam", "args": {"track_index": 9999, "fx_index": 0, "param_index": 0}}
+            ]
+        })).await;
+        assert!(is_err && v["success"] == json!(false), "preflight failure must report success=false/isError: {v}");
+        assert_eq!(v["preflight_failed"], json!(true), "{v}");
+        assert_eq!(v["completed"], json!(0), "zero steps completed when preflight fails: {v}");
+        assert_eq!(v["failed_index"], json!(1), "failed_index points to offending api step: {v}");
+        assert!(v["steps"][1]["error"]["lua_signature"].as_str().unwrap_or("").contains("TrackFX_GetParam"), "lua_signature included on preflight error: {v}");
+        assert_eq!(v["steps"][0]["skipped"], json!(true), "sibling step not executed on preflight failure: {v}");
+
+        {
+            let seen = pipe.seen.lock().unwrap();
+            assert!(
+                !seen.iter().any(|(c, a)| c == "batch.execute" && a.get("dry_run") != Some(&json!(true))),
+                "NO live batch.execute commands allowed when preflight fails: {seen:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_execute_continue_skips_failed_deps_and_expect_failure_and_calls_quick_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut pipe = Pipe::start(root).await;
+        let wav = root.join("p45.wav");
+        write_tone_wav(&wav, 0.25);
+
+        let (v, is_err) = pipe.call("plan_execute", json!({
+            "on_error": "continue", "preflight": false,
+            "steps": [
+                {"bridge": "track.rename", "id": "bad_step", "args": {"track_index": 8888, "name": "Bad"}},
+                {"bridge": "track.rename", "args": {"track_index": "$bad_step.track_index", "name": "Dep"}},
+                {"tool": "analyze_file", "args": {"path": wav.to_string_lossy()}, "expect": {"path": "loudness.no_such_field", "op": "not_null"}}
+            ]
+        })).await;
+        assert!(is_err && v["success"] == json!(false), "{v}");
+        assert_eq!(v["total_steps"], json!(3), "{v}");
+        assert_eq!(v["completed"], json!(0), "{v}");
+        assert_eq!(v["skipped"], json!(1), "dependent step skipped on dependency_failed: {v}");
+        assert_eq!(v["failed"], json!(2), "{v}");
+        assert_eq!(v["failed_index"], json!(0), "{v}");
+        assert_eq!(v["steps"][1]["skipped"], json!(true), "{v}");
+        assert_eq!(v["steps"][1]["reason"], json!("dependency_failed"), "{v}");
+        assert_eq!(v["steps"][2]["expect_failed"], json!(true), "{v}");
+        assert_eq!(v["steps"][2]["executed"], json!(true), "expect failure honestly marks step executed: {v}");
+        assert_eq!(v["skipped"].as_u64().unwrap_or(0) + v["failed"].as_u64().unwrap_or(0) + v["completed"].as_u64().unwrap_or(0), 3);
+
+        // Local preflight catches invalid tool args with zero executed steps.
+        pipe.seen.lock().unwrap().clear();
+        let (lp, lp_err) = pipe.call("plan_execute", json!({
+            "steps": [{"tool": "track_read", "args": {"action": "list", "nonexistent_arg_xyz": 1}}]
+        })).await;
+        assert!(lp_err && lp["preflight_failed"] == json!(true), "local schema preflight must catch unknown field: {lp}");
+        assert!(pipe.seen.lock().unwrap().is_empty(), "local preflight failure must touch zero bridge commands");
+
+        // Proposal 1: read-only / offline `calls` skip transaction.begin and support include_results:false / output_results_json_path / pick.
+        pipe.seen.lock().unwrap().clear();
+        let (c1, c1_err) = pipe.call("reaper_tool_call", json!({
+            "calls": [
+                {"name": "analyze_file", "arguments": {"path": wav.to_string_lossy()}},
+                {"name": "analyze_file", "arguments": {"path": wav.to_string_lossy()}}
+            ],
+            "include_results": false
+        })).await;
+        assert!(!c1_err && c1["success"] == json!(true), "read-only offline calls batch must succeed without bridge transaction: {c1}");
+        assert_eq!(c1["completed_count"], json!(2), "{c1}");
+        assert!(c1.get("results").is_none(), "include_results=false omits results bodies: {c1}");
+        assert_eq!(c1["bridge_undo_block"], json!(false), "{c1}");
+        assert!(
+            !pipe.seen.lock().unwrap().iter().any(|(c, _)| c == "transaction.begin"),
+            "transaction.begin must NOT be called for read-only calls batch"
+        );
+
+        let out_file = root.join("calls_full_results.json");
+        let (c2, c2_err) = pipe.call("reaper_tool_call", json!({
+            "calls": [
+                {"name": "analyze_file", "arguments": {"path": wav.to_string_lossy()}, "pick": ["loudness.integrated_lufs"]},
+            ],
+            "output_results_json_path": out_file.to_string_lossy(),
+        })).await;
+        assert!(!c2_err && c2["success"] == json!(true), "{c2}");
+        assert!(c2["results_path"].as_str().is_some(), "{c2}");
+        assert!(c2["results"][0].get("data").is_none(), "compact summary rows returned when writing full file to disk: {c2}");
+        let disk_c: Value = serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+        assert!(disk_c["results"][0]["data"]["data"]["loudness"]["integrated_lufs"].is_number(), "full results on disk retain inner body+data: {disk_c}");
     }
 
     fn decode_b64(s: &str) -> Vec<u8> {
@@ -20527,6 +22053,96 @@ mod issue_42_token_economy_tests {
     }
 
     #[tokio::test]
+    async fn render_metrics_params_validate_before_render_and_track_job_status_caches_analysis() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("jobs")).unwrap();
+        let wav = root.join("rendered.wav");
+        let base = root.join("baseline.wav");
+        super::issue_43_contract_tests::write_tone_pcm16(&wav, 44100, 1.0);
+        super::issue_43_contract_tests::write_tone_pcm16(&base, 44100, 1.2);
+
+        let mut pipe = Pipe::start(root).await;
+        pipe.seen.lock().unwrap().clear();
+        let (bad, bad_err) = pipe
+            .call(
+                "render_project",
+                json!({
+                    "output_path": root.join("out_bad.wav").to_string_lossy(),
+                    "compare_to": root.join("missing_baseline.wav").to_string_lossy(),
+                }),
+            )
+            .await;
+        assert!(bad_err && bad["success"] == json!(false), "{bad}");
+        assert_eq!(bad["error"]["code"], json!("INVALID_PARAMETER"), "{bad}");
+        assert!(
+            !pipe.seen.lock().unwrap().iter().any(|(c, _)| c == "render.project"),
+            "bridge render must not be called when compare_to invalid: {bad}"
+        );
+
+        let spec = json!({
+            "analyze": true, "analyze_window": null,
+            "compare_to": [{"path": base.to_string_lossy(), "label": null, "start_time_b": null, "end_time_b": null}],
+            "compare_multiple": false, "compare_compact": true, "compare_normalize": "none",
+            "metrics_only": false,
+        });
+        let job = json!({
+            "job_id": "j46lazy", "state": "finished", "verified": true,
+            "kind": "render.project", "action": "render.project", "completed": 1,
+            "result": {
+                "output": wav.to_string_lossy(), "files": [{"file": wav.to_string_lossy()}],
+                "render_wall_seconds": 0.5, "audio_seconds": 1.0,
+                "mutes_verified": {"ok": true, "tracks": [{"track_index": 1, "mute": false, "restored": true}]},
+                "verbose_extra": {"x": [1, 2, 3]},
+            },
+            "analysis_request": spec,
+        });
+        let job_path = root.join("jobs/j46lazy.json");
+        std::fs::write(&job_path, serde_json::to_string(&job).unwrap()).unwrap();
+
+        let (v1, e1) = pipe
+            .call("track_job_status", json!({"job_id": "j46lazy", "wait": false}))
+            .await;
+        assert!(!e1 && v1["success"] == json!(true), "{v1}");
+        let d1 = &v1["data"];
+        assert!(d1["metrics"]["lufs_i"].is_number(), "{d1}");
+        assert!(d1["metrics"]["true_peak_dbtp"].is_number(), "{d1}");
+        assert!(d1["comparison"]["lufs_delta_db"].is_number(), "{d1}");
+        assert_eq!(d1["mutes_verified"]["ok"], json!(true), "{d1}");
+        assert!(d1["job"].get("analysis_request").is_none(), "{d1}");
+        assert!(d1["job"]["result"].get("analysis_done").is_none(), "{d1}");
+
+        let disk: Value = serde_json::from_str(&std::fs::read_to_string(&job_path).unwrap()).unwrap();
+        assert!(disk["result"]["metrics"]["lufs_i"].is_number(), "job file must persist metrics in result: {disk}");
+        assert_eq!(disk["result"]["analysis_done"], json!(true), "{disk}");
+
+        let (v2, e2) = pipe
+            .call("track_job_status", json!({"job_id": "j46lazy", "wait": true, "timeout_seconds": 2}))
+            .await;
+        assert!(!e2 && v2["success"] == json!(true), "{v2}");
+        assert_eq!(v2["data"]["metrics"]["lufs_i"], d1["metrics"]["lufs_i"], "cached poll returns identical metrics: {v2}");
+
+        let mut spec_mo = spec.clone();
+        spec_mo["metrics_only"] = json!(true);
+        let job_mo = json!({
+            "job_id": "j46mo", "state": "finished", "verified": true,
+            "kind": "render.project", "action": "render.project", "completed": 1,
+            "result": {
+                "output": wav.to_string_lossy(), "files": [{"file": wav.to_string_lossy()}],
+                "render_wall_seconds": 0.5, "audio_seconds": 1.0, "verbose_extra": {"x": [1, 2, 3]},
+            },
+            "analysis_request": spec_mo,
+        });
+        std::fs::write(root.join("jobs/j46mo.json"), serde_json::to_string(&job_mo).unwrap()).unwrap();
+        let (vm, em) = pipe
+            .call("track_job_status", json!({"job_id": "j46mo", "wait": true, "timeout_seconds": 2}))
+            .await;
+        assert!(!em && vm["success"] == json!(true), "{vm}");
+        assert!(vm["data"]["metrics"]["lufs_i"].is_number(), "{vm}");
+        assert!(vm["data"]["result"]["verbose_extra"].is_null(), "metrics_only omits verbose extras: {vm}");
+    }
+
+    #[tokio::test]
     async fn fx_chunk_file_modes_and_summary_only_keep_chunk_out_of_context() {
         let dir = tempfile::tempdir().unwrap();
         let mut pipe = Pipe::start(dir.path()).await;
@@ -20545,9 +22161,14 @@ mod issue_42_token_economy_tests {
             g["data"]["chunk"].is_null() && g["data"]["chunk_base64"].is_null(),
             "chunk must not be inline: {g}"
         );
+        let reported_path = std::path::PathBuf::from(
+            g["data"]["path"]
+                .as_str()
+                .expect("path in fx_get_chunk output_path data"),
+        );
         assert_eq!(
-            g["data"]["path"].as_str(),
-            Some(out_file.to_string_lossy().as_ref())
+            std::fs::canonicalize(&reported_path).unwrap(),
+            std::fs::canonicalize(&out_file).unwrap(),
         );
         assert!(g["data"]["sha256"].as_str().is_some_and(|s| s.len() == 64));
         assert_eq!(g["data"]["fx_name"], json!("VST3i: Addictive Drums 2"));

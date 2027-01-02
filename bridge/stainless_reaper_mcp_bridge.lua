@@ -3523,9 +3523,224 @@ local function render_save_state()
   end
   for i = 0, reaper.CountTracks(0) - 1 do
     local t = reaper.GetTrack(0, i)
-    saved.tracks[#saved.tracks + 1] = { track = t, selected = reaper.IsTrackSelected(t) }
+    saved.tracks[#saved.tracks + 1] = { track = t, selected = reaper.IsTrackSelected(t), mute = reaper.GetMediaTrackInfo_Value(t, "B_MUTE") > 0.5 }
   end
   return saved
+end
+
+RENDER_TELEMETRY.mutes_verified_report = function(args, saved)
+  local want = {}
+  local any_sel = false
+  for _, key in ipairs({ "track_indices", "exclude_track_indices", "solo_tracks", "mute_tracks" }) do
+    local arr = args and args[key]
+    if type(arr) == "table" then
+      for _, idx in ipairs(arr) do
+        if type(idx) == "number" then want[idx] = true; any_sel = true end
+      end
+    end
+  end
+  if not any_sel then return nil end
+  local out_tracks = {}
+  local all_ok = true
+  for i, e in ipairs(saved.tracks or {}) do
+    local ti = i - 1
+    if want[ti] and e.track then
+      local valid = (not reaper.ValidatePtr2) or reaper.ValidatePtr2(0, e.track, "MediaTrack*")
+      if valid then
+        local cur = reaper.GetMediaTrackInfo_Value(e.track, "B_MUTE") > 0.5
+        local exp_m = e.mute and true or false
+        local ok_m = (cur == exp_m)
+        if not ok_m then all_ok = false end
+        out_tracks[#out_tracks + 1] = {
+          track_index = ti, track_guid = (reaper.GetTrackGUID and reaper.GetTrackGUID(e.track)) or "",
+          mute = cur, expected_mute = exp_m, restored = ok_m,
+        }
+      end
+    end
+  end
+  table.sort(out_tracks, function(a, b) return a.track_index < b.track_index end)
+  return { ok = all_ok and #out_tracks > 0, tracks = out_tracks }
+end
+
+RENDER_TELEMETRY.args_may_have_track_selector = function(args)
+  if type(args) ~= "table" then return false end
+  for _, k in ipairs({ "track_guid", "track_name", "track_guids", "source_track_guid", "dest_track_guid", "source_track_name", "dest_track_name" }) do
+    if has_val(args[k]) then return true end
+  end
+  for _, k in ipairs({ "tracks", "entries", "sends", "writes", "targets" }) do
+    local arr = args[k]
+    if type(arr) == "string" and (arr:find('"track_guid"', 1, true) or arr:find('"track_name"', 1, true) or arr:find('"_guid"', 1, true)) then
+      return true
+    end
+    if type(arr) == "table" and is_array(arr) then
+      for _, e in ipairs(arr) do
+        if type(e) == "table" then
+          if has_val(e.track_guid) or has_val(e.track_name) or has_val(e.source_track_guid) or has_val(e.dest_track_guid) or type(e.source_track) == "string" or type(e.dest_track) == "string" then
+            return true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+RENDER_TELEMETRY.resolve_track_selectors = function(args)
+  if type(args) ~= "table" then return true, nil, nil end
+  for _, k in ipairs({ "track_guid", "track_name", "track_guids", "source_track_guid", "dest_track_guid", "source_track_name", "dest_track_name" }) do
+    if args[k] ~= nil and not has_val(args[k]) then args[k] = nil end
+  end
+  if not RENDER_TELEMETRY.args_may_have_track_selector(args) then return true, nil, nil end
+
+  local n_tr = reaper.CountTracks(0)
+  local by_guid, exact_names, lower_names = {}, {}, {}
+  for i = 0, n_tr - 1 do
+    local tr = reaper.GetTrack(0, i)
+    local g = (reaper.GetTrackGUID and reaper.GetTrackGUID(tr)) or ""
+    local nm = select(2, reaper.GetTrackName(tr)) or ""
+    local ipt = reaper.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER")
+    local info = { track_index = i, track_guid = g, ip_tracknumber = ipt }
+    if g ~= "" then by_guid[g] = info end
+    exact_names[nm] = exact_names[nm] or {}
+    exact_names[nm][#exact_names[nm] + 1] = info
+    local ln = nm:lower()
+    lower_names[ln] = lower_names[ln] or {}
+    lower_names[ln][#lower_names[ln] + 1] = info
+  end
+  if reaper.GetMasterTrack then
+    local mtr = reaper.GetMasterTrack(0)
+    local mg = (mtr and reaper.GetTrackGUID) and reaper.GetTrackGUID(mtr) or ""
+    if mg ~= "" then by_guid[mg] = { track_index = -1, track_guid = mg, ip_tracknumber = 0 } end
+  end
+
+  local function fail(code, msg, details)
+    return nil, { code = code, message = msg, retryable = false, details = details }
+  end
+
+  local function resolve_one(tbl, idx_key, guid_key, name_key)
+    for _, k in ipairs({ idx_key, guid_key, name_key }) do
+      if k and tbl[k] ~= nil and not has_val(tbl[k]) then tbl[k] = nil end
+    end
+    if type(tbl[idx_key]) == "string" and tbl[guid_key] == nil and guid_key then
+      tbl[guid_key] = tbl[idx_key]
+      tbl[idx_key] = nil
+    end
+    local present = 0
+    if tbl[idx_key] ~= nil then present = present + 1 end
+    if tbl[guid_key] ~= nil then present = present + 1 end
+    if name_key and tbl[name_key] ~= nil then present = present + 1 end
+    if present > 1 then
+      local _, e = fail("INVALID_PARAMETER", ("Specify exactly one of %s or %s (not multiple)"):format(idx_key, guid_key or "track_guid"), nil)
+      return nil, e
+    end
+    if tbl[guid_key] ~= nil then
+      local g = tbl[guid_key]
+      if type(g) ~= "string" or g == "" then
+        local _, e = fail("INVALID_PARAMETER", guid_key .. " must be a non-empty GUID string", nil)
+        return nil, e
+      end
+      local info = by_guid[g]
+      if not info then
+        local _, e = fail("TRACK_GUID_NOT_FOUND", "Track GUID not found in current project: " .. g, { track_guid = g })
+        return nil, e
+      end
+      tbl[idx_key] = info.track_index
+      tbl[guid_key] = nil
+      if name_key then tbl[name_key] = nil end
+      return info, nil
+    end
+    if name_key and tbl[name_key] ~= nil then
+      local nm = tbl[name_key]
+      if type(nm) ~= "string" or nm == "" then
+        local _, e = fail("INVALID_PARAMETER", name_key .. " must be a non-empty string", nil)
+        return nil, e
+      end
+      local cands = exact_names[nm]
+      if not cands or #cands == 0 then cands = lower_names[nm:lower()] end
+      if not cands or #cands == 0 then
+        local _, e = fail("TRACK_NAME_NOT_FOUND", "No track matches " .. name_key .. ": " .. nm, { track_name = nm })
+        return nil, e
+      end
+      if #cands > 1 then
+        local short = {}
+        for _, ci in ipairs(cands) do short[#short + 1] = { track_index = ci.track_index, track_guid = ci.track_guid } end
+        local _, e = fail("AMBIGUOUS_TRACK_NAME", ("track_name '%s' matches %d tracks — use track_guid or track_index"):format(nm, #cands), { track_name = nm, candidates = short })
+        return nil, e
+      end
+      local info = cands[1]
+      tbl[idx_key] = info.track_index
+      tbl[name_key] = nil
+      tbl[guid_key] = nil
+      return info, nil
+    end
+    return nil, nil
+  end
+
+  local out_tracks = {}
+  local used = false
+  if has_val(args.track_guids) then
+    if has_val(args.track_indices) then
+      local _, e = fail("INVALID_PARAMETER", "Give either track_guids or track_indices, not both", nil)
+      return false, e, nil
+    end
+    local gs = args.track_guids
+    if type(gs) ~= "table" or not is_array(gs) or #gs == 0 or #gs > 1000 then
+      local _, e = fail("INVALID_PARAMETER", "track_guids must be a non-empty array (max 1000) of GUID strings", nil)
+      return false, e, nil
+    end
+    local indices = {}
+    for gi, g in ipairs(gs) do
+      if type(g) ~= "string" or g == "" or not by_guid[g] then
+        local _, e = fail("TRACK_GUID_NOT_FOUND", ("track_guids[%d] not found in current project: %s"):format(gi - 1, tostring(g)), { track_guid = g, position = gi - 1 })
+        return false, e, nil
+      end
+      indices[gi] = by_guid[g].track_index
+      out_tracks[#out_tracks + 1] = by_guid[g]
+    end
+    args.track_indices = indices
+    args.track_guids = nil
+    used = true
+  end
+
+  if has_val(args.track_guid) or has_val(args.track_name) or type(args.track_index) == "string" then
+    local info, err = resolve_one(args, "track_index", "track_guid", "track_name")
+    if err then return false, err, nil end
+    if info then out_tracks[#out_tracks + 1] = info; used = true end
+  end
+
+  for _, arr_key in ipairs({ "tracks", "entries", "sends", "writes", "targets" }) do
+    local arr = args[arr_key]
+    if type(arr) == "string" then
+      local trimmed = arr:match("^%s*(.-)%s*$") or ""
+      if trimmed:sub(1, 1) == "[" then
+        local okd, dec = pcall(json.decode, arr)
+        if okd and type(dec) == "table" then arr = dec; args[arr_key] = dec end
+      end
+    end
+    if type(arr) == "table" and is_array(arr) then
+      for _, e in ipairs(arr) do
+        if type(e) == "table" then
+          if has_val(e.track_guid) or has_val(e.track_name) or type(e.track_index) == "string" then
+            local info, err = resolve_one(e, "track_index", "track_guid", "track_name")
+            if err then return false, err, nil end
+            if info then out_tracks[#out_tracks + 1] = info; used = true end
+          end
+          if has_val(e.source_track_guid) or has_val(e.source_track_name) or type(e.source_track) == "string" then
+            local info, err = resolve_one(e, "source_track", "source_track_guid", "source_track_name")
+            if err then return false, err, nil end
+            if info then out_tracks[#out_tracks + 1] = info; used = true end
+          end
+          if has_val(e.dest_track_guid) or has_val(e.dest_track_name) or type(e.dest_track) == "string" then
+            local info, err = resolve_one(e, "dest_track", "dest_track_guid", "dest_track_name")
+            if err then return false, err, nil end
+            if info then out_tracks[#out_tracks + 1] = info; used = true end
+          end
+        end
+      end
+    end
+  end
+
+  return true, nil, { used = used, tracks = used and out_tracks or nil }
 end
 
 local function render_restore_state(saved)
@@ -3942,6 +4157,7 @@ local function run_master_render(request, start_t, end_t, tail, threshold_db)
   }
   for k, v in pairs(RENDER_TELEMETRY.speed_fields(wall_total, planned_bounds_end - bounds_s, 1)) do result[k] = v end
   if wr_applied ~= nil then result.workrender_override = wr_applied; result.workrender_before = wr_before end
+  result.mutes_verified = RENDER_TELEMETRY.mutes_verified_report(args, saved)
   if files[1].peak_dbfs ~= nil then result.peak_dbfs = files[1].peak_dbfs end
   if files[1].silent ~= nil then result.silent = files[1].silent end
   local dirty_after_num = (reaper.IsProjectDirty and reaper.IsProjectDirty(0)) or 0
@@ -3966,6 +4182,12 @@ end
 
 handlers["render.project"] = mutating("MCP: render_project", function(request)
   local args = request.args
+  local rp_sel_info = nil
+  if has_val(args.track_guids) then
+    local ok_rs, err_rs, info_rs = RENDER_TELEMETRY.resolve_track_selectors(args)
+    if not ok_rs then return nil, err_rs end
+    rp_sel_info = info_rs
+  end
   if type(args.output_path) ~= "string" or args.output_path == "" then
     return nil, "Missing or empty parameter: output_path"
   end
@@ -4032,7 +4254,9 @@ handlers["render.project"] = mutating("MCP: render_project", function(request)
     end
     s, e = ts_s, ts_e
   end
-  return run_master_render(request, s, e, tail, tonumber(args.sound_threshold_db) or -60)
+  local rp_res, rp_rerr = run_master_render(request, s, e, tail, tonumber(args.sound_threshold_db) or -60)
+  if type(rp_res) == "table" and rp_sel_info and rp_sel_info.tracks then rp_res.resolved_tracks = rp_sel_info.tracks end
+  return rp_res, rp_rerr
 end, false, false)
 
 local function resolve_region_targets(region_indices)
@@ -4093,6 +4317,12 @@ end, false, false)
 
 handlers["render.stems"] = mutating("MCP: render_stems", function(request)
   local args = request.args
+  local rs_sel_info = nil
+  if has_val(args.track_guids) then
+    local ok_rs, err_rs, info_rs = RENDER_TELEMETRY.resolve_track_selectors(args)
+    if not ok_rs then return nil, err_rs end
+    rs_sel_info = info_rs
+  end
   if type(args.output_folder) ~= "string" or args.output_folder == "" then
     return nil, "Missing or empty parameter: output_folder"
   end
@@ -4297,6 +4527,8 @@ handlers["render.stems"] = mutating("MCP: render_stems", function(request)
   }
   local ok_m = pcall(atomic_write_json, manifest_path, manifest)
   if ok_m then res.manifest_path = manifest_path end
+  res.mutes_verified = RENDER_TELEMETRY.mutes_verified_report(args, saved)
+  if rs_sel_info and rs_sel_info.tracks then res.resolved_tracks = rs_sel_info.tracks end
   return res
 end, false, false)
 
@@ -4314,6 +4546,9 @@ handlers["render.cli_prepare"] = function(request)
   if type(rargs) ~= "table" or is_array(rargs) then
     return nil, "render_args must be an object of render parameters"
   end
+  local ok_csel, err_csel, info_csel = RENDER_TELEMETRY.resolve_track_selectors(rargs)
+  if not ok_csel then return nil, err_csel end
+  local cli_sel_tracks = info_csel and info_csel.tracks or nil
   local function shallow_copy(t)
     local c = {}
     for k, v in pairs(t) do c[k] = v end
@@ -4552,6 +4787,8 @@ handlers["render.cli_prepare"] = function(request)
   prepared.project_file_unchanged = file_unchanged
   prepared.project_file_path = proj_fp_after or ""
   prepared.render_via_cli = true
+  prepared.mutes_verified = RENDER_TELEMETRY.mutes_verified_report(rargs, saved)
+  if cli_sel_tracks then prepared.resolved_tracks = cli_sel_tracks end
   return prepared
 end
 
@@ -4597,6 +4834,9 @@ handlers["render.job_start"] = function(request)
     project_dir = (reaper.GetProjectPath and reaper.GetProjectPath("")) or "",
     created_at = reaper.time_precise(), result = json.null,
   }
+  if type(args.analysis_request) == "table" and args.analysis_request ~= json.null then
+    job.analysis_request = args.analysis_request
+  end
   atomic_write_json(job_path, job)
 
   local function run_step()
@@ -20822,8 +21062,10 @@ end)()
         eargs = dec
       end
       if type(eargs) ~= "table" or is_array(eargs) then return nil, "args for commands[" .. (i - 1) .. "] must be an object" end
+      local ok_sel, err_sel, info_sel = RENDER_TELEMETRY.resolve_track_selectors(eargs)
+      if not ok_sel then return nil, err_sel end
       local step_dry = is_dry or entry.dry_run == true
-      plan[i] = { command = cmd, handler = h, args = eargs, dry_run = step_dry }
+      plan[i] = { command = cmd, handler = h, args = eargs, dry_run = step_dry, selector_tracks = (info_sel and info_sel.tracks) or nil }
     end
 
     if is_dry then
@@ -20834,6 +21076,7 @@ end)()
           command = step.command, args = step.args, dry_run = true,
           undo_label = request.undo_label or "MCP: batch_execute",
         })
+        if step.selector_tracks and type(data) == "table" then data.resolved_tracks = step.selector_tracks end
         local step_ok = ok and herr == nil and data ~= nil
         if step_ok then ok_count = ok_count + 1 elseif stop_on_error then
           results[#results + 1] = { index = i - 1, command = step.command, success = false, error = tostring(ok and herr or data) }
@@ -20859,6 +21102,7 @@ end)()
           command = step.command, args = step.args, dry_run = step.dry_run,
           undo_label = request.undo_label or "MCP: batch_execute",
         })
+        if step.selector_tracks and type(data) == "table" then data.resolved_tracks = step.selector_tracks end
         local step_ok = ok and herr == nil and data ~= nil
         if step_ok then
           completed = completed + 1
@@ -27336,6 +27580,65 @@ local function api_lua_clean_ret(v)
   return v
 end
 
+fxkit.api_normalize_args_map = function(entry, raw_args)
+  if type(raw_args) ~= "table" or is_array(raw_args) then return raw_args, nil end
+  if next(raw_args) == nil then return nil, "args must be a positional array (or JSON array string); empty {} object is not an args array — pass [] or named argument keys" end
+  local pos_arr = {}
+  local assigned_by_pos = {}
+  local exact_names = {}
+  local max_pos = 0
+  for _, in_spec in ipairs(entry.inputs or {}) do
+    exact_names[in_spec.name] = in_spec
+    if in_spec.position + 1 > max_pos then max_pos = in_spec.position + 1 end
+  end
+  for k, _ in pairs(raw_args) do
+    local in_spec = exact_names[k]
+    if in_spec then
+      pos_arr[in_spec.position + 1] = (raw_args[k] == nil and json.null or raw_args[k])
+      assigned_by_pos[in_spec.position] = k
+    end
+  end
+  local leftovers = {}
+  for k, _ in pairs(raw_args) do
+    if not exact_names[k] then leftovers[#leftovers + 1] = k end
+  end
+  table.sort(leftovers)
+  for _, k in ipairs(leftovers) do
+    local cands = {}
+    for _, in_spec in ipairs(entry.inputs or {}) do
+      local nm = in_spec.name
+      local m = false
+      if k == "track_index" then
+        m = (in_spec.kind == "track" or nm == "trackidx" or nm == "track_index")
+      elseif k == "fx_index" then
+        m = (nm == "fx" or nm == "fxidx" or nm == "fx_index") and in_spec.kind == "int"
+      elseif k == "param_index" then
+        m = (nm == "param" or nm == "paramidx" or nm == "param_index") and in_spec.kind == "int"
+      elseif k == "item_index" then
+        m = (in_spec.kind == "item" or nm == "itemidx" or nm == "item_index")
+      end
+      if m then cands[#cands + 1] = in_spec end
+    end
+    if #cands == 0 then
+      local names = {}
+      for _, s in ipairs(entry.inputs or {}) do names[#names + 1] = s.name end
+      return nil, ("Unknown argument '%s' for %s (valid inputs: %s; friendly aliases: track_index, fx_index, param_index, item_index)"):format(k, entry.name, table.concat(names, ", "))
+    end
+    if #cands > 1 then
+      return nil, ("Friendly alias '%s' is ambiguous for %s — pass exact input name"):format(k, entry.name)
+    end
+    local target_spec = cands[1]
+    if assigned_by_pos[target_spec.position] ~= nil then
+      return nil, ("Argument '%s' given twice (via '%s') in %s"):format(target_spec.name, assigned_by_pos[target_spec.position], entry.name)
+    end
+    pos_arr[target_spec.position + 1] = raw_args[k]
+  end
+  for i = 1, max_pos do
+    if pos_arr[i] == nil then pos_arr[i] = json.null end
+  end
+  return pos_arr, nil
+end
+
 local function api_lua_validate_args(entry, raw_args)
   if raw_args == nil then raw_args = {} end
   if type(raw_args) == "string" then
@@ -27526,12 +27829,22 @@ handlers["reaper.api_call"] = function(request)
   if not entry then
     return nil, "Unknown ReaScript API method: " .. args.method .. " (use reaper_api_list to discover methods)"
   end
-  local call_args, n_or_err = api_lua_validate_args(entry, args.args)
-  if not call_args then return nil, n_or_err end
+  local norm_args, map_err = fxkit.api_normalize_args_map(entry, args.args)
+  if map_err ~= nil then
+    local m = tostring(map_err)
+    if request.dry_run then m = m .. " [" .. tostring(entry.lua) .. "]" end
+    return nil, m
+  end
+  local call_args, n_or_err = api_lua_validate_args(entry, norm_args)
+  if not call_args then
+    local m = tostring(n_or_err)
+    if request.dry_run then m = m .. " [" .. tostring(entry.lua) .. "]" end
+    return nil, m
+  end
   local n_call = n_or_err
   if request.dry_run then
     return dry_run_result(request, {
-      method = entry.name, mutating = api_effective_mutating(entry, args.args),
+      method = entry.name, mutating = api_effective_mutating(entry, norm_args),
       lua_signature = entry.lua, eel2_signature = entry.eel,
     })
   end
@@ -27557,7 +27870,7 @@ handlers["reaper.api_call"] = function(request)
   elseif entry.ret_kind == "ptr_MediaItem_Take" then ret_val = api_lua_take_index(packed[2])
   end
   if ret_val == nil then ret_val = json.null end
-  if api_effective_mutating(entry, args.args) then
+  if api_effective_mutating(entry, norm_args) then
     pcall(reaper.Undo_OnStateChangeEx2, 0, request.undo_label or "MCP: reaper_api_call", -1, -1)
     reaper.UpdateArrange()
   end
@@ -28432,12 +28745,34 @@ local function process_file(filename)
     end
   end
 
+  local sel_used = false
+  local sel_tracks = nil
+  if type(request.args) == "table" then
+    local ok_sel, err_sel, info_sel = RENDER_TELEMETRY.resolve_track_selectors(request.args)
+    if not ok_sel then
+      local ebody = error_body(err_sel.code or "INVALID_PARAMETER", err_sel.message or "Track selector failed", false)
+      if err_sel.details ~= nil then ebody.details = err_sel.details end
+      write_response(id, false, ebody)
+      os.remove(processing_path)
+      return
+    end
+    if info_sel and info_sel.used then sel_used = true; sel_tracks = info_sel.tracks end
+  end
+
   local run_ok, data_or_error, handler_error = pcall(handler, request)
   if run_ok and handler_error ~= nil then
     run_ok = false
     data_or_error = handler_error
   end
   if run_ok then
+    if sel_used and sel_tracks and type(data_or_error) == "table" then
+      data_or_error.resolved_tracks = sel_tracks
+      if #sel_tracks == 1 then
+        if data_or_error.track_index == nil then data_or_error.track_index = sel_tracks[1].track_index end
+        if data_or_error.track_guid == nil then data_or_error.track_guid = sel_tracks[1].track_guid end
+        if data_or_error.ip_tracknumber == nil then data_or_error.ip_tracknumber = sel_tracks[1].ip_tracknumber end
+      end
+    end
     local response_ok, response_err = pcall(write_response, id, true, data_or_error)
     if not response_ok then
       write_response(id, false, error_body("RESULT_ENCODE_FAILED", response_err, false))

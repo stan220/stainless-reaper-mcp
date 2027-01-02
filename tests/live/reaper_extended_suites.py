@@ -2252,3 +2252,496 @@ def run_live_dry_run_invariant(e2e: Any, c: Any) -> dict[str, Any]:
         }
     finally:
         safe_delete_tracks(e2e, c, "E2E DryRun ")
+
+
+
+def run_track_guid_selectors_live(e2e: Any, c: Any) -> dict[str, Any]:
+    """#45 track_guid / track_name / track_guids resolved on bridge at execution time (even after track reorder)."""
+    prefix = "E2E G45 "
+    describe_tools(c, [
+        "track_read", "track_write", "track_batch_configure", "fx_get_chain", "fx_get_params",
+        "fx_set_param", "fx_batch_set_params_normalized", "fx_batch_add", "fx_batch_set_enabled",
+        "fx_remove_batch", "send_batch_create", "send_batch_edit", "send_batch_delete",
+        "render_stems", "fx_add", "reaper_api_call",
+    ])
+    safe_delete_tracks(e2e, c, prefix)
+    try:
+        created = e2e.run_lua(c, f"""
+        local out = {{}}
+        local names = {{ "{prefix}Alpha", "{prefix}Beta", "{prefix}Dup", "{prefix}Dup" }}
+        for _, nm in ipairs(names) do
+          local ti = reaper.CountTracks(0)
+          reaper.InsertTrackAtIndex(ti, true)
+          local tr = reaper.GetTrack(0, ti)
+          reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", nm, true)
+          reaper.SetMediaTrackInfo_Value(tr, "D_VOL", 1.0)
+          out[#out + 1] = {{ index = ti, guid = reaper.GetTrackGUID(tr), name = nm }}
+        end
+        return out
+        """)
+        require(isinstance(created, list) and len(created) == 4, f"expected 4 fixture tracks: {created}")
+        alpha_guid = created[0]["guid"]
+        beta_guid = created[1]["guid"]
+        alpha_orig_idx = int(created[0]["index"])
+
+        # Insert a new track at index 0 AFTER reading indices -> old cached index of Alpha now points to a different track.
+        e2e.run_lua(c, f"""
+        reaper.InsertTrackAtIndex(0, true)
+        local tr = reaper.GetTrack(0, 0)
+        reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "{prefix}InsertedFirst", true)
+        return reaper.CountTracks(0)
+        """)
+        alpha_cur_idx = alpha_orig_idx + 1
+
+        w, w_err = e2e.call_meta(c, "track_write", {
+            "action": "rename", "track_guid": alpha_guid, "name": prefix + "AlphaGUIDOk",
+        })
+        require(not w_err and w.get("success") is True, f"track_write by track_guid failed: {w}")
+        verify_pos = e2e.run_lua(c, f"""
+        local _, n_guid_track = reaper.GetTrackName(reaper.GetTrack(0, {alpha_cur_idx}))
+        local _, n_old_idx_track = reaper.GetTrackName(reaper.GetTrack(0, {alpha_orig_idx}))
+        local _, n_first = reaper.GetTrackName(reaper.GetTrack(0, 0))
+        return {{ n_guid = n_guid_track, n_old = n_old_idx_track, n_first = n_first }}
+        """)
+        require(verify_pos.get("n_guid") == prefix + "AlphaGUIDOk"
+                and verify_pos.get("n_old") != prefix + "AlphaGUIDOk"
+                and verify_pos.get("n_first") == prefix + "InsertedFirst",
+                f"track_guid write must land on GUID track ({alpha_cur_idx}) and NOT stale index ({alpha_orig_idx}): {verify_pos}")
+
+        tr_g, tr_g_err = e2e.call_meta(c, "track_read", {"action": "get", "track_guid": alpha_guid})
+        require(not tr_g_err and tr_g.get("success") is True, f"track_read by track_guid failed: {tr_g}")
+        tgd = tr_g.get("data") or {}
+        require(tgd.get("track_guid") == alpha_guid and (tgd.get("track_index") == alpha_cur_idx or tgd.get("index") == alpha_cur_idx),
+                f"track_read receipt track_guid/track_index mismatch: {tgd}")
+
+        tc, tc_err = e2e.call_meta(c, "track_batch_configure", {
+            "tracks": [{"track_guid": beta_guid, "volume_db": -5.0, "pan": 0.25}],
+        })
+        require(not tc_err and tc.get("success") is True, f"track_batch_configure entry track_guid failed: {str(tc)[:600]}")
+
+        beta_pos = e2e.run_lua(c, f"""
+        for i = 0, reaper.CountTracks(0) - 1 do
+          local tr = reaper.GetTrack(0, i)
+          if reaper.GetTrackGUID(tr) == [[{beta_guid}]] then
+            return {{ index = i, vol = reaper.GetMediaTrackInfo_Value(tr, "D_VOL"), pan = reaper.GetMediaTrackInfo_Value(tr, "D_PAN") }}
+          end
+        end
+        return nil
+        """)
+        beta_cur_idx = int(beta_pos["index"])
+        require(abs(beta_pos["vol"] - (10 ** (-5.0 / 20))) < 1e-3 and abs(beta_pos["pan"] - 0.25) < 1e-4,
+                f"track_batch_configure track_guid volume/pan wrong: {beta_pos}")
+
+        # FX tools by track_guid: get_chain, get_params, set_param, batch_set_params_normalized, batch_set_enabled, batch_add, remove_batch.
+        add_fx = e2e.call_meta(c, "fx_add", {"track_index": alpha_cur_idx, "fx_name": "ReaEQ"})
+        require(add_fx[0].get("success") is True, f"fx_add setup failed: {add_fx}")
+
+        fc, fc_err = e2e.call_meta(c, "fx_get_chain", {"track_guid": alpha_guid})
+        require(not fc_err and fc.get("success") is True, f"fx_get_chain track_guid failed: {str(fc)[:400]}")
+        gp, gp_err = e2e.call_meta(c, "fx_get_params", {"track_guid": alpha_guid, "fx_index": 0, "max_results": 4, "compact": True})
+        require(not gp_err and gp.get("success") is True and ((gp.get("data") or {}).get("rows") or []), f"fx_get_params compact track_guid failed: {str(gp)[:400]}")
+
+        sp, sp_err = e2e.call_meta(c, "fx_set_param", {
+            "track_guid": alpha_guid, "fx_index": 0, "param": 0, "normalized_value": 0.42, "verify_readback": False,
+        })
+        require(not sp_err and sp.get("success") is True, f"fx_set_param track_guid failed: {str(sp)[:600]}")
+        native_param = e2e.run_lua(c, f"""
+        local tr = reaper.GetTrack(0, {alpha_cur_idx})
+        return reaper.TrackFX_GetParamNormalized(tr, 0, 0)
+        """)
+        require(abs(float(native_param) - 0.42) < 0.03, f"fx_set_param track_guid did not land on expected FX param: got {native_param}")
+
+        bpn, bpn_err = e2e.call_meta(c, "fx_batch_set_params_normalized", {
+            "track_guid": alpha_guid, "fx_index": 0, "values": [{"param": 0, "normalized_value": 0.33}],
+        })
+        require(not bpn_err and bpn.get("success") is True, f"fx_batch_set_params_normalized track_guid failed: {str(bpn)[:600]}")
+
+        bse, bse_err = e2e.call_meta(c, "fx_batch_set_enabled", {
+            "targets": [{"track_guid": alpha_guid, "fx_index": 0}], "enabled": False,
+        })
+        require(not bse_err and bse.get("success") is True, f"fx_batch_set_enabled targets track_guid failed: {str(bse)[:600]}")
+        fx_en = e2e.run_lua(c, f"return reaper.TrackFX_GetEnabled(reaper.GetTrack(0, {alpha_cur_idx}), 0)")
+        require(fx_en is False or fx_en == 0, f"fx_batch_set_enabled track_guid did not disable FX on target track: {fx_en}")
+
+        ba, ba_err = e2e.call_meta(c, "fx_batch_add", {
+            "track_guids": [beta_guid], "fx_name": "ReaComp",
+        })
+        require(not ba_err and ba.get("success") is True, f"fx_batch_add track_guids failed: {str(ba)[:600]}")
+        beta_fx_cnt = e2e.run_lua(c, f"return reaper.TrackFX_GetCount(reaper.GetTrack(0, {beta_cur_idx}))")
+        require(int(beta_fx_cnt) == 1, f"fx_batch_add track_guids expected 1 FX on Beta, got {beta_fx_cnt}")
+
+        fr, fr_err = e2e.call_meta(c, "fx_remove_batch", {
+            "entries": [{"track_guid": beta_guid, "fx_index": 0}],
+        })
+        require(not fr_err and fr.get("success") is True, f"fx_remove_batch entry track_guid failed: {str(fr)[:600]}")
+        beta_fx_after_rm = e2e.run_lua(c, f"return reaper.TrackFX_GetCount(reaper.GetTrack(0, {beta_cur_idx}))")
+        require(int(beta_fx_after_rm) == 0, f"fx_remove_batch track_guid expected 0 FX left on Beta, got {beta_fx_after_rm}")
+
+        # Send batch tools with GUID selectors.
+        sc, sc_err = e2e.call_meta(c, "send_batch_create", {
+            "sends": [{"source_track_guid": alpha_guid, "dest_track_guid": beta_guid, "volume_db": -6.0}],
+        })
+        require(not sc_err and sc.get("success") is True, f"send_batch_create GUIDs failed: {str(sc)[:700]}")
+        send_check = e2e.run_lua(c, f"""
+        local src = reaper.GetTrack(0, {alpha_cur_idx})
+        local btr = reaper.GetTrack(0, {beta_cur_idx})
+        local _, bn = reaper.GetTrackName(btr)
+        local n = reaper.GetTrackNumSends(src, 0)
+        local dst = reaper.GetTrackSendInfo_Value(src, 0, 0, "P_DESTTRACK")
+        local _, dn = reaper.GetTrackName(dst)
+        local vol = reaper.GetTrackSendInfo_Value(src, 0, 0, "D_VOL")
+        return {{ n = n, dst_name = dn, beta_name = bn, vol = vol }}
+        """)
+        require(send_check.get("n") == 1 and send_check.get("dst_name") == send_check.get("beta_name"),
+                f"send_batch_create GUIDs wrong dest/count: {send_check}")
+        require(abs(send_check["vol"] - (10 ** (-6.0 / 20))) < 1e-3, f"send volume wrong: {send_check}")
+
+        se, se_err = e2e.call_meta(c, "send_batch_edit", {
+            "sends": [{"track_guid": alpha_guid, "send_index": 0, "volume_db": -12.0}],
+        })
+        require(not se_err and se.get("success") is True, f"send_batch_edit track_guid failed: {str(se)[:600]}")
+        sd, sd_err = e2e.call_meta(c, "send_batch_delete", {
+            "sends": [{"track_guid": alpha_guid, "send_index": 0}],
+        })
+        require(not sd_err and sd.get("success") is True, f"send_batch_delete track_guid failed: {str(sd)[:600]}")
+        after_sd = e2e.run_lua(c, f"return reaper.GetTrackNumSends(reaper.GetTrack(0, {alpha_cur_idx}), 0)")
+        require(int(after_sd) == 0, f"send_batch_delete track_guid did not delete send: {after_sd}")
+
+        # Unique track_name selector works; ambiguous track_name fails with candidates; exact-one-of enforced; bad GUID code.
+        tnu, tnu_err = e2e.call_meta(c, "track_write", {
+            "action": "volume", "track_name": prefix + "AlphaGUIDOk", "volume_db": -2.5,
+        })
+        require(not tnu_err and tnu.get("success") is True, f"unique track_name selector failed: {str(tnu)[:400]}")
+
+        both_b, both_err = e2e.call_meta(c, "track_write", {
+            "action": "volume", "track_index": alpha_cur_idx, "track_guid": alpha_guid, "volume_db": -10.0,
+        })
+        require(both_err and both_b.get("success") is False and (both_b.get("error") or {}).get("code") == "INVALID_PARAMETER",
+                f"track_index+track_guid both must fail INVALID_PARAMETER: {both_b}")
+
+        miss_b, miss_err = e2e.call_meta(c, "track_write", {
+            "action": "volume", "track_guid": "{00000000-0000-0000-0000-DEADBEEF0000}", "volume_db": -10.0,
+        })
+        require(miss_err and (miss_b.get("error") or {}).get("code") == "TRACK_GUID_NOT_FOUND",
+                f"missing GUID must fail TRACK_GUID_NOT_FOUND: {miss_b}")
+
+        amb_b, amb_err = e2e.call_meta(c, "track_write", {
+            "action": "volume", "track_name": prefix + "Dup", "volume_db": -10.0,
+        })
+        amb_details = (amb_b.get("error") or {}).get("details") or {}
+        cands = amb_details.get("candidates") or []
+        require(amb_err and (amb_b.get("error") or {}).get("code") == "AMBIGUOUS_TRACK_NAME" and len(cands) == 2,
+                f"ambiguous track_name must fail AMBIGUOUS_TRACK_NAME with 2 candidates: {amb_b}")
+
+        # render_stems track_guids (real short render) + render project track_guids validation.
+        wav_g = e2e.work / "g45_src.wav"
+        write_tone_wav(wav_g, seconds=1.5, freq=330.0, gain=0.4)
+        e2e.run_lua(c, f"""
+        for _, ti in ipairs({{{alpha_cur_idx}, {beta_cur_idx}}}) do
+          local tr = reaper.GetTrack(0, ti)
+          local it = reaper.AddMediaItemToTrack(tr)
+          local tk = reaper.AddTakeToMediaItem(it)
+          reaper.SetMediaItemTake_Source(tk, reaper.PCM_Source_CreateFromFile([[{wav_g.as_posix()}]]))
+          reaper.SetMediaItemInfo_Value(it, "D_POSITION", 0.0)
+          reaper.SetMediaItemInfo_Value(it, "D_LENGTH", 1.2)
+        end
+        return true
+        """)
+        rs_g, rs_g_err = e2e.call_meta(c, "render_stems", {
+            "output_folder": str(e2e.work / "g45_stems"), "track_guids": [alpha_guid, beta_guid],
+            "start_time": 0.0, "end_time": 1.0, "overwrite": True, "sample_format": "float32",
+        }, timeout=120)
+        require(not rs_g_err and rs_g.get("success") is True, f"render_stems track_guids failed: {str(rs_g)[:700]}")
+        rgd = rs_g.get("data") or {}
+        rt_list = rgd.get("resolved_tracks") or []
+        require(len(rt_list) == 2 and {t["track_guid"] for t in rt_list} == {alpha_guid, beta_guid},
+                f"render_stems track_guids resolved_tracks missing/wrong: {rgd}")
+
+        return {
+            "stale_index_survived_via_guid": True,
+            "fx_and_send_guid_tools_worked": True,
+            "guid_error_codes_and_candidates": True,
+            "render_stems_track_guids_resolved": rt_list,
+        }
+    finally:
+        safe_delete_tracks(e2e, c, prefix)
+
+
+def run_render_metrics_live(e2e: Any, c: Any) -> dict[str, Any]:
+    """#46 render_project analyze, compare_to, metrics_only, analyze_window, mutes_verified and async job result caching."""
+    prefix = "E2E M46 "
+    describe_tools(c, ["render_project", "render_stems", "track_job_status", "analyze_file"])
+    safe_delete_tracks(e2e, c, prefix)
+    try:
+        src_wav = e2e.work / "m46_src.wav"
+        base_wav = e2e.work / "m46_baseline.wav"
+        write_tone_wav(src_wav, seconds=4.0, freq=220.0, gain=0.35)
+        write_tone_wav(base_wav, seconds=3.0, freq=220.0, gain=0.16)
+
+        setup = e2e.run_lua(c, f"""
+        reaper.InsertTrackAtIndex(reaper.CountTracks(0), true)
+        local ti = reaper.CountTracks(0) - 1
+        local tr = reaper.GetTrack(0, ti)
+        reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "{prefix}Track", true)
+        local it = reaper.AddMediaItemToTrack(tr)
+        local tk = reaper.AddTakeToMediaItem(it)
+        local src = reaper.PCM_Source_CreateFromFile([[{src_wav.as_posix()}]])
+        reaper.SetMediaItemTake_Source(tk, src)
+        reaper.SetMediaItemInfo_Value(it, "D_POSITION", 0.0)
+        reaper.SetMediaItemInfo_Value(it, "D_LENGTH", 4.0)
+        return {{ ti = ti }}
+        """)
+        ti = int(setup["ti"])
+
+        # 1. Sync render with analyze + compare_to + mutes_verified.
+        out1 = e2e.work / "m46_r1.wav"
+        r1, r1_err = e2e.call_meta(c, "render_project", {
+            "output_path": str(out1), "track_indices": [ti], "start_time": 0.0, "end_time": 3.0,
+            "sample_format": "float32", "overwrite": True, "analyze": True,
+            "compare_to": str(base_wav), "compare_normalize": "none",
+        }, timeout=120)
+        require(not r1_err and r1.get("success") is True, f"render_project analyze/compare_to failed: {str(r1)[:900]}")
+        d1 = r1.get("data") or {}
+        m = d1.get("metrics") or {}
+        for k in ("lufs_i", "lufs_s_max", "lra", "true_peak_dbtp", "sample_peak_dbfs", "flat_top_ratio",
+                  "samples_over_0dbfs", "crest_factor_db", "micro_crest_20ms_median_db", "duration_s", "sr"):
+            require(isinstance(m.get(k), (int, float)), f"metrics.{k} missing/not number: {m}")
+        require(isinstance(m.get("clipping"), bool), f"metrics.clipping not bool: {m}")
+        pzs = m.get("perceptual_zones_share_pct") or {}
+        require(len(pzs) == 5, f"perceptual_zones_share_pct must have 5 zones: {pzs}")
+        cmp1 = d1.get("comparison") or {}
+        require(isinstance(cmp1.get("lufs_delta_db"), (int, float)) and cmp1["lufs_delta_db"] > 3.0,
+                f"comparison lufs_delta_db (render minus quieter baseline) expected > 3: {cmp1}")
+        st_text = cmp1.get("summary_text") or ""
+        require(len(st_text.strip().splitlines()) == 3, f"summary_text must be 3 lines: {st_text}")
+        mv1 = d1.get("mutes_verified") or {}
+        mv_tracks = mv1.get("tracks") or []
+        require(mv1.get("ok") is True and any(t.get("track_index") == ti and t.get("restored") is True for t in mv_tracks),
+                f"mutes_verified must confirm post-render mutes restored on track {ti}: {mv1}")
+
+        # 2. metrics_only: true (implies analyze=true when omitted) trims verbose fields.
+        out2 = e2e.work / "m46_r2.wav"
+        r2, r2_err = e2e.call_meta(c, "render_project", {
+            "output_path": str(out2), "track_indices": [ti], "start_time": 0.0, "end_time": 3.0,
+            "sample_format": "float32", "overwrite": True, "metrics_only": True,
+        }, timeout=120)
+        require(not r2_err and r2.get("success") is True, f"metrics_only render failed: {str(r2)[:600]}")
+        d2 = r2.get("data") or {}
+        require(isinstance((d2.get("metrics") or {}).get("lufs_i"), (int, float)), f"metrics_only missing metrics.lufs_i: {d2}")
+        require(d2.get("track_solo_states_changed") is None and d2.get("track_mute_states_changed") is None,
+                f"metrics_only leaked verbose fields: {list(d2.keys())}")
+        require(all(isinstance(x, str) for x in (d2.get("files") or [])), f"metrics_only files should be path strings: {d2.get('files')}")
+        require(d2.get("mutes_verified") is not None, f"metrics_only should preserve mutes_verified: {d2}")
+
+        # 3. analyze_window trim relative to rendered file.
+        out3 = e2e.work / "m46_r3.wav"
+        r3, r3_err = e2e.call_meta(c, "render_project", {
+            "output_path": str(out3), "track_indices": [ti], "start_time": 0.0, "end_time": 3.0,
+            "sample_format": "float32", "overwrite": True, "analyze": True, "metrics_only": True,
+            "analyze_window": {"start_seconds": 0.5, "end_seconds": 1.5},
+        }, timeout=120)
+        require(not r3_err and r3.get("success") is True, f"analyze_window render failed: {str(r3)[:600]}")
+        dur_m = ((r3.get("data") or {}).get("metrics") or {}).get("duration_s") or 0
+        require(0.92 <= dur_m <= 1.08, f"analyze_window duration_s expected ~1.0, got {dur_m}")
+
+        # 4. Invalid compare_to rejected BEFORE render with zero output file.
+        out_bad = e2e.work / "m46_should_not_exist.wav"
+        rb, rb_err = e2e.call_meta(c, "render_project", {
+            "output_path": str(out_bad), "start_time": 0.0, "end_time": 1.0, "overwrite": True,
+            "compare_to": str(e2e.work / "missing_baseline_m46.wav"),
+        }, timeout=30)
+        require(rb_err and rb.get("success") is False and (rb.get("error") or {}).get("code") == "INVALID_PARAMETER",
+                f"missing compare_to must fail INVALID_PARAMETER: {rb}")
+        require(not out_bad.exists(), "render output must not be produced when compare_to invalid")
+
+        # 5. Async render: metrics/comparison computed once and stored in jobs/<id>.json result, then cached.
+        out4 = e2e.work / "m46_async.wav"
+        ra, ra_err = e2e.call_meta(c, "render_project", {
+            "output_path": str(out4), "track_indices": [ti], "start_time": 0.0, "end_time": 2.0,
+            "sample_format": "float32", "overwrite": True, "async": True,
+            "analyze": True, "compare_to": str(base_wav), "metrics_only": True,
+        }, timeout=30)
+        require(not ra_err and ra.get("success") is True and (ra.get("data") or {}).get("job_id"),
+                f"async render analyze start failed: {str(ra)[:700]}")
+        job_id = ra["data"]["job_id"]
+        require(ra["data"].get("analysis_on_finish") is True, f"analysis_on_finish flag expected on async start: {ra['data']}")
+
+        final_st = None
+        deadline = time.time() + 120.0
+        while time.time() < deadline:
+            st, st_err = e2e.call_meta(c, "track_job_status", {"job_id": job_id, "wait": True, "timeout_seconds": 10}, timeout=30)
+            require(not st_err, f"track_job_status poll raised isError on async analysis render: {str(st)[:600]}")
+            js = (st.get("data") or {}).get("job_state")
+            if js == "finished":
+                final_st = st
+                break
+            require(js in ("queued", "rendering", "running"), f"job failed or unexpected state while polling: {str(st)[:800]}")
+        require(final_st is not None, "async analysis render did not finish within 120s")
+
+        fd = final_st["data"]
+        fres = fd.get("result") or {}
+        require(isinstance((fres.get("metrics") or {}).get("lufs_i"), (int, float)), f"async result.metrics missing on first poll: {list(fd.keys())}")
+        require(isinstance((fres.get("comparison") or {}).get("lufs_delta_db"), (int, float)), "async result.comparison missing")
+        require(fres.get("track_solo_states_changed") is None, "async metrics_only result should be compact")
+
+        job_disk_p = e2e.bridge_root / "jobs" / f"{job_id}.json"
+        job_disk = json.loads(job_disk_p.read_text(encoding="utf-8"))
+        jd_res = job_disk.get("result") or {}
+        require(isinstance((jd_res.get("metrics") or {}).get("lufs_i"), (int, float)) and jd_res.get("analysis_done") is True,
+                f"jobs/<id>.json result must contain cached metrics + analysis_done: {list(jd_res.keys())}")
+        require(fd.get("job", {}).get("analysis_request") is None and (fd.get("job", {}).get("result") or {}).get("analysis_done") is None,
+                "client data.job must not leak internal analysis_request/analysis_done markers")
+
+        st2, st2_err = e2e.call_meta(c, "track_job_status", {"job_id": job_id, "wait": False}, timeout=20)
+        require(not st2_err and ((st2.get("data") or {}).get("result") or {}).get("metrics", {}).get("lufs_i") == fres["metrics"]["lufs_i"],
+                f"second poll must return identical cached metrics from job JSON: {st2}")
+
+        return {
+            "sync_metrics_and_compare_lufs_delta": round(cmp1["lufs_delta_db"], 2),
+            "mutes_verified_ok": True,
+            "metrics_only_and_window_trim": dur_m,
+            "async_job_cached_metrics_in_result_file": True,
+        }
+    finally:
+        safe_delete_tracks(e2e, c, prefix)
+
+
+def run_plan_execute_live(e2e: Any, c: Any) -> dict[str, Any]:
+    """#44 plan_execute greedy bridge batching, $ref, expect, lua/tool steps, side-effect-free preflight, continue skip and calls quick wins."""
+    prefix = "E2E P44 "
+    describe_tools(c, ["plan_execute", "reaper_tool_call", "track_write", "analyze_file", "reaper_api_call"])
+    safe_delete_tracks(e2e, c, prefix)
+    try:
+        setup = e2e.run_lua(c, f"""
+        reaper.InsertTrackAtIndex(reaper.CountTracks(0), true)
+        local ti = reaper.CountTracks(0) - 1
+        local tr = reaper.GetTrack(0, ti)
+        reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "{prefix}Before", true)
+        reaper.SetMediaTrackInfo_Value(tr, "D_VOL", 0.8)
+        return {{ ti = ti, n_tracks = reaper.CountTracks(0) }}
+        """)
+        ti = int(setup["ti"])
+
+        # 1. Domain reaper_api_call accepts named args map with friendly track_index alias.
+        api_r, api_err = e2e.call_meta(c, "reaper_api_call", {
+            "method": "GetTrackName", "args": {"track_index": ti},
+        })
+        require(not api_err and api_r.get("success") is True and ((api_r.get("data") or {}).get("out") or {}).get("buf") == prefix + "Before",
+                f"reaper_api_call named args track_index alias failed: {api_r}")
+
+        # 2. Preflight failure on step 1 aborts group BEFORE mutating step 0 executes (native D_VOL unchanged).
+        pf, pf_err = e2e.call_meta(c, "plan_execute", {
+            "preflight": True,
+            "steps": [
+                {"api": "SetMediaTrackInfo_Value", "args": {"track_index": ti, "parmname": "D_VOL", "newvalue": 0.123}},
+                {"api": "SetMediaTrackInfo_Value", "args": {"track_index": 99999, "parmname": "D_VOL", "newvalue": 0.5}},
+            ],
+        }, timeout=60)
+        require(pf_err and pf.get("success") is False and pf.get("preflight_failed") is True,
+                f"expected plan preflight failure envelope: {str(pf)[:900]}")
+        require(pf.get("completed") == 0 and pf.get("failed_index") == 1, f"preflight counters wrong: {pf}")
+        sig1 = ((pf.get("steps") or [{}]) + [{}])[1].get("error", {}).get("lua_signature") or ""
+        require("SetMediaTrackInfo_Value" in sig1, f"preflight error row must include lua_signature: {str(pf)[:900]}")
+        vol_after_pf = e2e.run_lua(c, f"return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, {ti}), 'D_VOL')")
+        require(abs(float(vol_after_pf) - 0.8) < 1e-6,
+                f"mutating api step 0 must NOT execute when group preflight fails on step 1 (vol={vol_after_pf})")
+
+        # 3. Mixed pipeline: batched api+bridge group, $ref break into second group, expect, lua args $ref, offline tool.
+        wav_t = e2e.work / "p44_src.wav"
+        write_tone_wav(wav_t, seconds=1.5, freq=440.0, gain=0.3)
+        steps = [
+            {"api": "GetTrack", "args": {"track_index": ti}, "id": "trk", "expect": {"path": "ret", "op": "gte", "value": 0}},
+        ]
+        # Note: step 0 has expect -> group breaks AFTER step 0, so make explicit groups without expect on step 0:
+        steps = [
+            {"api": "GetTrack", "args": {"track_index": ti}, "id": "trk"},
+            {"bridge": "track.get_info", "args": {"track_index": ti}},
+            {"bridge": "track.get_info", "args": {"track_index": ti}},
+            {"bridge": "track.get_info", "args": {"track_index": ti}},
+            {"api": "GetTrackName", "args": {"track_index": "$trk.ret"}, "id": "nm",
+             "expect": {"path": "out.buf", "op": "eq", "value": prefix + "Before"}, "pick": ["out.buf"]},
+            {"lua": "return (args.n - args.base) + 77", "args": {"n": "$trk.ret", "base": ti},
+             "expect": {"path": "return_value", "op": "eq", "value": 77}},
+            {"tool": "analyze_file", "args": {"path": str(wav_t)}, "pick": ["loudness.integrated_lufs"]},
+        ]
+        pl, pl_err = e2e.call_meta(c, "plan_execute", {
+            "steps": steps, "max_response_chars": 30000,
+        }, timeout=60)
+        require(not pl_err and pl.get("success") is True and pl.get("completed") == 7 and pl.get("failed") == 0,
+                f"mixed plan_execute pipeline failed: {str(pl)[:1500]}")
+        pst = pl.get("stats") or {}
+        # Group 1 = steps 0..3 (4 cmds), Group 2 = step 4 only (intra-group ref $trk.ret broke group; api step 5 -> grouped? step 4 has expect -> break after 4, so group 2 = [4], then lua breaks). bridge_cmds = 4 + 1 = 5.
+        require(pst.get("bridge_batches") == 2 and pst.get("bridge_cmds") == 5,
+                f"expected 2 bridge groups / 5 bridge commands from grouping rules: {pst}")
+        require(pst.get("lua_calls") == 1 and pst.get("tool_calls") == 1, f"lua/tool stats wrong: {pst}")
+        summary_nm = pl["steps"][4].get("summary") or {}
+        require(summary_nm.get("out", {}).get("buf") == prefix + "Before", f"pick summary out.buf mismatch: {summary_nm}")
+        lufs_pick = ((pl["steps"][6].get("summary") or {}).get("loudness") or {}).get("integrated_lufs")
+        require(isinstance(lufs_pick, (int, float)), f"analyze_file pick loudness.integrated_lufs missing: {pl['steps'][6]}")
+
+        # 4. 20 bridge steps in ONE batch.execute round-trip.
+        t0 = time.time()
+        b20, b20_err = e2e.call_meta(c, "plan_execute", {
+            "preflight": False,
+            "steps": [{"bridge": "project.get_info", "args": {}} for _ in range(20)],
+        }, timeout=30)
+        el20 = time.time() - t0
+        require(not b20_err and b20.get("success") is True, f"20 bridge steps plan failed: {str(b20)[:800]}")
+        bst = b20.get("stats") or {}
+        require(bst.get("bridge_batches") == 1 and bst.get("bridge_cmds") == 20,
+                f"20 bridge steps must execute in exactly 1 batch.execute round-trip: {bst}")
+        require(el20 < 5.0, f"20 batched bridge commands took suspiciously long: {el20:.2f}s")
+
+        # 5. on_error=continue skips failed dependency cleanly while independent offline step still runs.
+        cont, cont_err = e2e.call_meta(c, "plan_execute", {
+            "on_error": "continue", "preflight": False,
+            "steps": [
+                {"bridge": "track.rename", "id": "bad", "args": {"track_index": 99999, "name": "Bad"}},
+                {"bridge": "track.rename", "args": {"track_index": "$bad.track_index", "name": "Dep"}},
+                {"tool": "analyze_file", "args": {"path": str(wav_t)}},
+            ],
+        }, timeout=60)
+        require(cont_err and cont.get("success") is False, f"plan with failed step should report success=false: {str(cont)[:800]}")
+        require(cont.get("completed") == 1 and cont.get("failed") == 1 and cont.get("skipped") == 1,
+                f"continue plan counters wrong: {str(cont)[:1000]}")
+        s1 = cont["steps"][1]
+        require(s1.get("skipped") is True and s1.get("reason") == "dependency_failed", f"dependency skip row wrong: {s1}")
+
+        # 6. calls quick wins: read-only skips bridge undo block, include_results=false and output_results_json_path work live.
+        calls_ro, calls_ro_err = c.call("reaper_tool_call", {
+            "calls": [
+                {"name": "project_get_info", "arguments": {}},
+                {"name": "project_get_info", "arguments": {}},
+                {"name": "project_get_info", "arguments": {}},
+            ],
+            "include_results": False,
+        }, timeout=30)
+        require(not calls_ro_err and calls_ro.get("success") is True and calls_ro.get("bridge_undo_block") is False,
+                f"read-only calls must skip bridge undo block: {str(calls_ro)[:700]}")
+        require("results" not in calls_ro and calls_ro.get("completed_count") == 3,
+                f"include_results=false shape wrong: {calls_ro}")
+
+        out_calls = e2e.work / "calls_full_44.json"
+        calls_f, calls_f_err = c.call("reaper_tool_call", {
+            "calls": [
+                {"name": "project_get_info", "arguments": {}, "pick": ["track_count"]},
+                {"name": "project_get_info", "arguments": {}, "pick": ["track_count"]},
+            ],
+            "output_results_json_path": str(out_calls),
+        }, timeout=30)
+        require(not calls_f_err and calls_f.get("success") is True and out_calls.is_file(),
+                f"calls output_results_json_path failed: {str(calls_f)[:700]}")
+        full_calls = json.loads(out_calls.read_text(encoding="utf-8"))
+        require(len(full_calls.get("results") or []) == 2 and isinstance(calls_f.get("results_path"), str),
+                f"full results file content wrong: {str(full_calls)[:500]}")
+
+        return {
+            "reaper_api_call_named_args": True,
+            "preflight_zero_side_effects_and_signature": True,
+            "grouping_batches_cmds_stats": pst,
+            "twenty_bridge_cmds_single_batch_wall_s": round(el20, 3),
+            "continue_dependency_skip_and_expect": True,
+            "calls_undo_skip_and_file_output": True,
+        }
+    finally:
+        safe_delete_tracks(e2e, c, prefix)

@@ -20121,3 +20121,279 @@ fn render_cli_prepare_writes_snapshot_without_live_render_or_retarget() {
         .unwrap();
     assert_eq!(opts2, vec![0]);
 }
+
+#[test]
+fn track_guid_and_track_name_selectors_resolve_on_bridge_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        reaper.GetTrackGUID = function(id) return "{GUID-" .. tostring(id) .. "}" end
+        reaper.GetMasterTrack = function(_) return 999 end
+        table.insert(__test_state.tracks, {
+            id = 103, name = "Vox", D_VOL = 1.0, D_PAN = 0.0, B_MUTE = 0.0,
+            I_SOLO = 0.0, I_RECARM = 0.0, I_CUSTOMCOLOR = 0.0, I_NCHAN = 2.0,
+            I_FOLDERDEPTH = 0.0, I_RECINPUT = 0.0, I_FXEN = 1.0, B_PHASE = 0.0,
+            selected = false,
+        })
+        __test_state.tracks[3].name = "Vox"
+        __test_state.tracks[4] = {
+            id = 104, name = "Vox", D_VOL = 1.0, D_PAN = 0.0, B_MUTE = 0.0,
+            I_SOLO = 0.0, I_RECARM = 0.0, I_CUSTOMCOLOR = 0.0, I_NCHAN = 2.0,
+            I_FOLDERDEPTH = 0.0, I_RECINPUT = 0.0, I_FXEN = 1.0, B_PHASE = 0.0,
+            selected = false,
+        }
+        __test_state.tracks[3] = { id = 103, name = "Vox", D_VOL = 1.0, D_PAN = 0.0, B_MUTE = 0.0, selected = false }
+        __test_state.tracks[4] = { id = 104, name = "Vox", D_VOL = 1.0, D_PAN = 0.0, B_MUTE = 0.0, selected = false }
+        reaper.GetMediaTrackInfo_Value = function(id, key)
+          if key == "IP_TRACKNUMBER" then
+            for i, tr in ipairs(__test_state.tracks) do if tr.id == id then return i end end
+          end
+          for _, tr in ipairs(__test_state.tracks) do if tr.id == id then return tr[key] end end
+          return 0
+        end
+        reaper.SetMediaTrackInfo_Value = function(id, key, value)
+          for _, tr in ipairs(__test_state.tracks) do
+            if tr.id == id then tr[key] = value; return end
+          end
+        end
+        reaper.GetSetMediaTrackInfo_String = function(id, key, value, set)
+          for _, tr in ipairs(__test_state.tracks) do
+            if tr.id == id then
+              if set and key == "P_NAME" then tr.name = value end
+              return true, tr.name
+            end
+          end
+          return false, ""
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // 1. track_guid resolves to fresh track_index on bridge; receipt carries track_guid + track_index + ip_tracknumber.
+    let r1 = call_lua(
+        &lua,
+        temp.path(),
+        "track.rename",
+        json!({"track_guid": "{GUID-102}", "name": "Bass Renamed By GUID"}),
+    );
+    assert_eq!(r1["ok"], json!(true), "{r1}");
+    assert_eq!(r1["data"]["track_index"], json!(1), "{r1}");
+    assert_eq!(r1["data"]["track_guid"], json!("{GUID-102}"), "{r1}");
+    assert_eq!(r1["data"]["ip_tracknumber"], json!(2), "{r1}");
+    let nm: String = lua
+        .load("local _, n = reaper.GetTrackName(reaper.GetTrack(0, 1)); return n")
+        .eval()
+        .unwrap();
+    assert_eq!(nm, "Bass Renamed By GUID");
+
+    // 2. track_index + track_guid together rejected with zero side effects.
+    let r2 = call_lua(
+        &lua,
+        temp.path(),
+        "track.set_volume",
+        json!({"track_index": 0, "track_guid": "{GUID-101}", "volume_db": -9.0}),
+    );
+    assert_eq!(r2["ok"], json!(false), "{r2}");
+    assert_eq!(r2["error"]["code"], json!("INVALID_PARAMETER"), "{r2}");
+
+    // 3. Unknown GUID -> TRACK_GUID_NOT_FOUND before handler runs.
+    let r3 = call_lua(
+        &lua,
+        temp.path(),
+        "track.set_volume",
+        json!({"track_guid": "{GUID-DOES-NOT-EXIST}", "volume_db": -9.0}),
+    );
+    assert_eq!(r3["ok"], json!(false), "{r3}");
+    assert_eq!(r3["error"]["code"], json!("TRACK_GUID_NOT_FOUND"), "{r3}");
+    let vol0: f64 = lua
+        .load("return reaper.GetMediaTrackInfo_Value(reaper.GetTrack(0, 0), 'D_VOL')")
+        .eval()
+        .unwrap();
+    assert_eq!(vol0, 1.0, "volume on track 0 must not change on failed selector");
+
+    // 4. Ambiguous track_name -> AMBIGUOUS_TRACK_NAME with track_index + track_guid candidates, zero writes.
+    let r4 = call_lua(
+        &lua,
+        temp.path(),
+        "track.set_volume",
+        json!({"track_name": "Vox", "volume_db": -12.0}),
+    );
+    assert_eq!(r4["ok"], json!(false), "{r4}");
+    assert_eq!(r4["error"]["code"], json!("AMBIGUOUS_TRACK_NAME"), "{r4}");
+    let cands = r4["error"]["details"]["candidates"].as_array().cloned().unwrap_or_default();
+    assert_eq!(cands.len(), 2, "{r4}");
+    assert!(cands[0]["track_index"].is_number() && cands[0]["track_guid"].is_string(), "{r4}");
+
+    // 5. Unique track_name resolves cleanly.
+    let r5 = call_lua(
+        &lua,
+        temp.path(),
+        "track.set_volume",
+        json!({"track_name": "Drums", "volume_db": -6.0}),
+    );
+    assert_eq!(r5["ok"], json!(true), "{r5}");
+
+    // 6. tracks.configure per-entry track_guid + batch.execute preflight atomic failure on bad GUID.
+    let r6 = call_lua(
+        &lua,
+        temp.path(),
+        "tracks.configure",
+        json!({"tracks": [{"track_guid": "{GUID-102}", "pan": 0.42}]}),
+    );
+    assert_eq!(r6["ok"], json!(true), "{r6}");
+
+    let before_names: (String, String) = lua
+        .load("local _, a = reaper.GetTrackName(reaper.GetTrack(0, 0)); local _, b = reaper.GetTrackName(reaper.GetTrack(0, 1)); return a, b")
+        .eval()
+        .unwrap();
+    let r7 = call_lua(
+        &lua,
+        temp.path(),
+        "batch.execute",
+        json!({
+            "atomic": true,
+            "commands": [
+                {"command": "track.rename", "args": {"track_guid": "{GUID-101}", "name": "SHOULD-NOT-APPLY"}},
+                {"command": "track.rename", "args": {"track_guid": "{MISSING-GUID}", "name": "BAD"}}
+            ]
+        }),
+    );
+    assert_eq!(r7["ok"], json!(false), "{r7}");
+    assert_eq!(r7["error"]["code"], json!("TRACK_GUID_NOT_FOUND"), "{r7}");
+    let after_names: (String, String) = lua
+        .load("local _, a = reaper.GetTrackName(reaper.GetTrack(0, 0)); local _, b = reaper.GetTrackName(reaper.GetTrack(0, 1)); return a, b")
+        .eval()
+        .unwrap();
+    assert_eq!(before_names, after_names, "batch preflight must not apply step 1 when step 2 GUID invalid");
+
+    // 7. Valid batch with GUIDs resolves all entries and reports resolved_tracks.
+    let r8 = call_lua(
+        &lua,
+        temp.path(),
+        "batch.execute",
+        json!({
+            "atomic": true,
+            "commands": [
+                {"command": "track.set_volume", "args": {"track_guid": "{GUID-101}", "volume_db": -3.0}},
+                {"command": "track.set_volume", "args": {"track_guid": "{GUID-102}", "volume_db": -4.0}}
+            ]
+        }),
+    );
+    assert_eq!(r8["ok"], json!(true), "{r8}");
+    assert_eq!(r8["data"]["completed"], json!(2), "{r8}");
+
+    // 8. render.stems track_guids dry_run reports resolved_tracks with both index and GUID.
+    let r9 = call_lua_with_options(
+        &lua,
+        temp.path(),
+        "render.stems",
+        json!({"output_folder": temp.path().join("st45").to_string_lossy(), "track_guids": ["{GUID-102}", "{GUID-101}"], "start_time": 0.0, "end_time": 1.0}),
+        true,
+        None,
+    );
+    assert_eq!(r9["ok"], json!(true), "{r9}");
+    let rt = r9["data"]["resolved_tracks"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rt.len(), 2, "{r9}");
+    assert_eq!(rt[0]["track_index"], json!(1), "{r9}");
+    assert_eq!(rt[0]["track_guid"], json!("{GUID-102}"), "{r9}");
+}
+
+#[test]
+fn reaper_api_call_named_args_aliases_and_side_effect_free_dry_run_preflight() {
+    let temp = tempfile::tempdir().unwrap();
+    let (lua, _, _) = mutation_lua(temp.path()).unwrap();
+    lua.load(
+        r#"
+        reaper.GetTrackGUID = function(id) return "{GUID-" .. tostring(id) .. "}" end
+        reaper.GetMasterTrack = function(_) return 99999 end
+        reaper.TrackFX_GetParam = function(tr, fx, p) return 0.25, 0.0, 1.0 end
+        reaper.TrackFX_SetParam = function(tr, fx, p, v) __test_command("setfx") end
+        local orig_gt = reaper.GetTrackName
+        __gt_calls = 0
+        reaper.GetTrackName = function(...)
+          __gt_calls = __gt_calls + 1
+          return orig_gt(...)
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    // 1. Named args with exact input name and friendly alias (track_index -> track kind track).
+    let r1 = call_lua(
+        &lua,
+        temp.path(),
+        "reaper.api_call",
+        json!({"method": "GetTrackName", "args": {"track_index": 1}}),
+    );
+    assert_eq!(r1["ok"], json!(true), "{r1}");
+    assert_eq!(r1["data"]["out"]["buf"], json!("Bass"), "friendly track_index alias mapped to `track` kind track: {r1}");
+
+    // 2. GetTrack uses `trackidx` kind int — friendly track_index alias still maps cleanly.
+    let r2 = call_lua(
+        &lua,
+        temp.path(),
+        "reaper.api_call",
+        json!({"method": "GetTrack", "args": {"track_index": 1}}),
+    );
+    assert_eq!(r2["ok"], json!(true), "{r2}");
+    assert_eq!(r2["data"]["ret"], json!(1), "GetTrack trackidx alias mapped: {r2}");
+
+    // 3. fx_index + param_index + track_index aliases on TrackFX_GetParam.
+    let r3 = call_lua(
+        &lua,
+        temp.path(),
+        "reaper.api_call",
+        json!({"method": "TrackFX_GetParam", "args": {"track_index": 0, "fx_index": 0, "param_index": 0}}),
+    );
+    assert_eq!(r3["ok"], json!(true), "{r3}");
+    assert_eq!(r3["data"]["ret"], json!(0.25), "TrackFX_GetParam named aliases mapped to track, fx, param positions: {r3}");
+
+    // 4. Positional array args still work unchanged; unknown named key rejected with valid input names.
+    let r4 = call_lua(
+        &lua,
+        temp.path(),
+        "reaper.api_call",
+        json!({"method": "GetTrackName", "args": [0]}),
+    );
+    assert_eq!(r4["ok"], json!(true), "{r4}");
+    let r5 = call_lua(
+        &lua,
+        temp.path(),
+        "reaper.api_call",
+        json!({"method": "GetTrackName", "args": {"bogus_key": 0}}),
+    );
+    assert_eq!(r5["ok"], json!(false), "{r5}");
+    assert!(r5["error"]["message"].as_str().unwrap_or("").contains("track"), "error lists valid inputs: {r5}");
+
+    // 5. Side-effect-free dry_run preflight via real batch.execute: validates all, calls ZERO target functions, returns lua_signature.
+    lua.load(" __gt_calls = 0 ").exec().unwrap();
+    let pf = call_lua(
+        &lua,
+        temp.path(),
+        "batch.execute",
+        json!({
+            "dry_run": true, "stop_on_error": false, "atomic": false,
+            "commands": [
+                {"command": "reaper.api_call", "args": {"method": "GetTrackName", "args": {"track_index": 0}}},
+                {"command": "reaper.api_call", "args": {"method": "GetTrackName", "args": {"track_index": 99999}}},
+                {"command": "reaper.api_call", "args": {"method": "TrackFX_SetParam", "args": {"track_index": 0, "fx_index": 0, "param_index": 0, "val": 0.5}}}
+            ]
+        }),
+    );
+    assert_eq!(pf["ok"], json!(true), "{pf}");
+    assert_eq!(pf["data"]["success"], json!(false), "preflight batch overall success=false when any entry invalid: {pf}");
+    let results = pf["data"]["results"].as_array().cloned().unwrap_or_default();
+    assert_eq!(results.len(), 3, "stop_on_error=false validates ALL entries in preflight: {pf}");
+    assert_eq!(results[0]["success"], json!(true), "{pf}");
+    assert!(results[0]["data"]["lua_signature"].as_str().unwrap_or("").contains("GetTrackName"), "{pf}");
+    assert_eq!(results[0]["data"]["mutating"], json!(false), "{pf}");
+    assert_eq!(results[1]["success"], json!(false), "{pf}");
+    assert!(results[1]["error"].as_str().unwrap_or("").contains("track not found"), "{pf}");
+    assert!(results[1]["error"].as_str().unwrap_or("").contains("GetTrackName("), "preflight error includes lua_signature: {pf}");
+    assert_eq!(results[2]["data"]["mutating"], json!(true), "TrackFX_SetParam mutating flag in preflight metadata: {pf}");
+    let calls_after_dry: i64 = lua.globals().get("__gt_calls").unwrap();
+    assert_eq!(calls_after_dry, 0, "dry-run preflight must call ZERO ReaScript functions!");
+}

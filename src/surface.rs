@@ -54,6 +54,9 @@ pub struct ToolBatchStep {
     /// Arguments object matching the tool input_schema (object or JSON object string).
     #[serde(default, alias = "args")]
     pub arguments: Option<Value>,
+    /// Dotted paths in step data for compact summary (alias: fields).
+    #[serde(default, alias = "fields")]
+    pub pick: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -82,6 +85,15 @@ pub struct ToolCallParams {
     /// Single `name` shorthand: set `arguments.dry_run = true` (enables dry_run preview gate without prior describe).
     #[serde(default)]
     pub dry_run: Option<bool>,
+    /// In `calls`: include full `results` bodies (default true; false = compact summary only).
+    #[serde(default)]
+    pub include_results: Option<bool>,
+    /// In `calls`: write full results JSON to file and return results_path + summaries.
+    #[serde(default)]
+    pub output_results_json_path: Option<String>,
+    /// In `calls`: default dotted `pick` paths per step (per-step `pick` wins).
+    #[serde(default, alias = "fields")]
+    pub pick: Option<Vec<String>>,
 }
 
 pub fn is_meta_tool(name: &str) -> bool {

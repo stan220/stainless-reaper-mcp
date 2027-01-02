@@ -18,6 +18,8 @@ pub mod mastering_dsp;
 pub mod music_theory;
 pub mod render_cli;
 pub mod server;
+pub mod plan_execute;
+pub mod render_metrics;
 pub mod setup;
 pub mod stem_mix;
 pub mod surface;

@@ -345,6 +345,36 @@ fn apply_bridge_build_identity(
     };
 }
 
+fn args_have_track_selector(args: &Value) -> bool {
+    let Some(obj) = args.as_object() else { return false };
+    for k in [
+        "track_guid",
+        "track_name",
+        "track_guids",
+        "source_track_guid",
+        "dest_track_guid",
+        "source_track_name",
+        "dest_track_name",
+    ] {
+        if obj.get(k).is_some_and(|v| !v.is_null()) {
+            return true;
+        }
+    }
+    for k in ["tracks", "entries", "sends", "writes", "targets"] {
+        if let Some(arr) = obj.get(k).and_then(Value::as_array)
+            && arr.iter().any(|e| {
+                e.get("track_guid").is_some_and(|v| !v.is_null())
+                    || e.get("track_name").is_some_and(|v| !v.is_null())
+                    || e.get("source_track_guid").is_some_and(|v| !v.is_null())
+                    || e.get("dest_track_guid").is_some_and(|v| !v.is_null())
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl BridgeClient {
     pub fn new() -> Self {
         let root = default_bridge_root();
@@ -412,6 +442,12 @@ impl BridgeClient {
     }
 
     fn route_root_for(&self, command: &str, args: &Value) -> &Path {
+        if command == "reaper.api_call" && args.get("args").is_some_and(Value::is_object) {
+            return &self.root;
+        }
+        if args_have_track_selector(args) {
+            return &self.root;
+        }
         if let Some(engine) = args.get("engine").and_then(Value::as_str) {
             if engine.eq_ignore_ascii_case("lua") {
                 return &self.root;
@@ -1143,6 +1179,33 @@ mod tests {
         BridgeClient::with_root(PathBuf::from("target/tmp/test-lua-root"))
             .with_adapter(BridgeAdapterMode::Eel2)
             .with_eel2_fallback(true)
+    }
+
+    #[test]
+    fn track_guid_selector_args_route_to_lua_root_for_eel2_native_commands() {
+        let client = BridgeClient::with_root(std::path::PathBuf::from("/tmp/srm-route-test")).with_adapter(BridgeAdapterMode::Eel2);
+        let guid_args = json!({"track_guid": "{ABC-123}", "volume_db": -3.0});
+        assert_eq!(client.route_root_for("track.set_volume", &guid_args), client.lua_root());
+        assert_eq!(client.route_root_for("fx.set_param", &json!({"track_guid": "{X}", "fx_index": 0, "param": 1, "value": 0.5})), client.lua_root());
+        let nested = json!({"entries": [{"track_guid": "{G}", "fx_index": 0}]});
+        assert_eq!(client.route_root_for("fx.batch_set_params", &nested), client.lua_root());
+        assert_eq!(
+            client.route_root_for("reaper.api_call", &json!({"method": "GetTrackName", "args": {"track_index": 1}})),
+            client.lua_root(),
+            "named args map for reaper.api_call must route to Lua (api_normalize_args_map lives in Lua)"
+        );
+        assert_eq!(
+            client.route_root_for("reaper.api_call", &json!({"method": "GetTrackName", "args": [1]})),
+            client.route_root("reaper.api_call"),
+            "positional reaper.api_call args keep default routing"
+        );
+        let plain = json!({"track_index": 3, "volume_db": -3.0});
+        assert_eq!(
+            client.route_root_for("track.set_volume", &plain),
+            client.route_root("track.set_volume"),
+            "numeric track_index args keep normal adapter routing"
+        );
+        assert_ne!(client.route_root("track.set_volume"), client.lua_root(), "test expects EEL2 default routing for track.set_volume");
     }
 
     #[test]
